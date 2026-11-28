@@ -97,10 +97,10 @@ fn notices() -> &'static Arc<Notices> {
 impl Notices {
     fn tell(&self, event: SystemEvent) {
         let sinks = self.0.lock().unwrap().clone();
+        // The app's builds abort at a panic, so there is nothing to catch
+        // here: a subscriber only sends on a channel.
         for sink in sinks {
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sink(event.clone()))).is_err() {
-                debug!("A Windows event subscriber stopped while handling a notice");
-            }
+            sink(event.clone());
         }
     }
 }
