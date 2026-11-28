@@ -106,6 +106,10 @@ impl ViewContent for SpeakerOptions {
             }
         });
 
+        if let Some(g) = &v.group {
+            sentence(ui, &group_words(lang, g));
+        }
+
         // The engine can discover that a speaker is busy after the initial click.
         if let Some(q) = snap.scene.situation.confirm_in_panel.as_ref().filter(|q| q.speaker() == &id) {
             if let About::Question(question) = &snap.panel.about {
@@ -174,7 +178,9 @@ impl ViewContent for SpeakerOptions {
             if let Some(n) = slider_line(ui, "", &limit.to_string(), limit as f32, 0.0..=100.0, 1.0, &spoken) {
                 self.port.act(Act::VolumeLimit(self.id.clone(), n.round() as u8));
             }
-            widgets::note(ui, &w!(lang, SetVolumeLimitLine, speaker = name));
+            // A group's volume is its rooms' average: a room can be louder.
+            let line = if v.row.kind == SpeakerKind::SonosGroup { w!(lang, SetVolumeLimitGroupLine) } else { w!(lang, SetVolumeLimitLine, speaker = name) };
+            widgets::note(ui, &line);
             gap(ui);
         }
         if let Some(on) = v.song_titles {
@@ -182,6 +188,12 @@ impl ViewContent for SpeakerOptions {
             widgets::note(ui, &w!(lang, SetTitlesLine, speaker = name));
             gap(ui);
         }
+        let reach = match v.row.kind {
+            SpeakerKind::Sonos | SpeakerKind::SonosPair | SpeakerKind::SonosGroup => w!(lang, SetSonosMoreRooms),
+            _ => w!(lang, SetOneAtATime),
+        };
+        widgets::note(ui, &reach);
+        gap(ui);
         self.devices(ui, lang, name, &v.allowed);
         if let Some(value) = &v.show_as {
             let label = w!(lang, SetNameInApp);
@@ -345,6 +357,19 @@ impl SpeakerOptions {
         }
     }
 
+}
+
+/// *These are Living Room’s settings. Dining Room plays along while the
+/// two are grouped. The volume moves both.*
+fn group_words(lang: Lang, g: &GroupRooms) -> String {
+    match g.others.as_slice() {
+        [one] => format!("{} {}", w!(lang, SetGroupLedByTwo, leader = &g.leader, other = one), w!(lang, SetGroupVolumeTwo)),
+        [first @ .., last] => {
+            let others = w!(lang, SetListAnd, list = &first.join(", "), last = last);
+            format!("{} {}", w!(lang, SetGroupLedByMore, leader = &g.leader, others = &others), w!(lang, SetGroupVolumeMore))
+        }
+        [] => String::new(),
+    }
 }
 
 /// *Bass, minus 2 decibels*.

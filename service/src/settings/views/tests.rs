@@ -1407,6 +1407,7 @@ pub(in crate::settings) fn say_everything() -> Vec<String> {
     cant_hear_says_when_an_airplay_speaker_hasnt_reached_this_pc();
     cant_hear_says_why_the_sound_stayed_on_this_pc();
     tone_name_and_speaker_commands();
+    a_groups_page_says_which_rooms_play_and_what_the_volume_moves();
     the_page_uses_the_panel_delay_commands_and_the_selected_ways_limits();
     // Draw the exact-delay row with a saved change so the reset link is covered too.
     let mut editor = speaker_in("kitchen", "kitchen-least-delay", |_| ());
@@ -2034,4 +2035,23 @@ fn the_routing_question_can_be_answered_under_the_setting() {
         h.click(if yes { "Play this PC’s sound on Kitchen" } else { "Cancel" });
         assert_eq!(h.asks(), [Asked::Command(Command::Confirm { yes })]);
     }
+}
+
+/// A Sonos group's page says whose settings these are, which rooms play
+/// along and what the volume moves; a Sonos speaker's says how to play in
+/// more rooms, any other speaker's that the sound plays on one at a time.
+#[test]
+fn a_groups_page_says_which_rooms_play_and_what_the_volume_moves() {
+    let h = speaker("living");
+    assert!(h.shows("These are Living Room’s settings. Dining Room plays along while the two are grouped. The volume moves both."));
+    assert!(h.shows("To play in more rooms, group them in the Sonos app. The group shows here as one row."));
+    assert!(h.shows("Sonos keeps the group’s volume as the average of its rooms"));
+    let three = speaker_in("living", "kitchen-playing", |s| {
+        let page = s.pages.iter_mut().find(|p| p.row.id == "living").unwrap();
+        page.group = Some(GroupRooms { leader: "Living Room".into(), others: vec!["Dining Room".into(), "Kitchen".into(), "Patio".into()] });
+    });
+    assert!(three.shows("These are Living Room’s settings. Dining Room, Kitchen and Patio play along while they are grouped. The volume moves all of them."));
+    let pair = speaker("bedroom");
+    assert!(pair.shows("This PC’s sound plays on one speaker, or one Sonos group, at a time."));
+    assert!(!pair.shows("These are"));
 }

@@ -182,6 +182,17 @@ pub struct SpeakerView {
     /// whenever the speaker plays. In the order they were allowed.
     pub allowed: Vec<Allowed>,
     pub details: Details,
+    /// A Sonos group's rooms; `None` for any other speaker.
+    pub group: Option<GroupRooms>,
+}
+
+/// The rooms of a Sonos group, for its page.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroupRooms {
+    /// The room that leads it: the page's settings are this room's.
+    pub leader: String,
+    /// The rooms that play along with it.
+    pub others: Vec<String>,
 }
 
 /// A device allowed for a speaker.

@@ -578,6 +578,11 @@ impl SettingsPort for AppSettings {
             _ => "AirPlay",
         };
         let address = app.speaker_view_opts(true).speakers.into_iter().find(|s| s.id == id).map(|s| s.ip);
+        // A Sonos group's page is its leading room's.
+        let group = app.discovery.as_ref().and_then(|d| d.find_by_id(id)).filter(|r| r.is_group()).map(|r| GroupRooms {
+            leader: r.zone_name.clone().unwrap_or_else(|| r.friendly_name.clone()),
+            others: r.group_members.clone(),
+        });
         Some(SpeakerView {
             details: Details {
                 model: model.clone(),
@@ -590,6 +595,7 @@ impl SettingsPort for AppSettings {
             song_titles,
             show_as: Some(stored.show_as.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| shown_name.clone())),
             allowed: self.allowed_on_page(id).into_iter().map(|(_, d)| Allowed { name: d.name, address: d.address.to_string() }).collect(),
+            group,
         })
     }
 
