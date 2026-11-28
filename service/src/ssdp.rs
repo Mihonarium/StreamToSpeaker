@@ -105,9 +105,9 @@ pub struct ScanMemory {
     pub(crate) self_reports: crate::sonos::SelfReports,
     /// The targets and devices whose refusal is already in the log.
     pub(crate) reported: Reported,
-    /// The Sonos units the last scan read a zone topology from, one per
-    /// Sonos system: their topology control URL and address.
-    pub(crate) topology_sources: Mutex<Vec<(String, IpAddr)>>,
+    /// The Sonos systems the last scan read, each with the unit its zone
+    /// topology came from.
+    pub(crate) topology_sources: Mutex<Vec<crate::sonos::TopologySource>>,
 }
 
 impl ScanMemory {
@@ -538,8 +538,8 @@ pub type ScopeFn = Arc<dyn Fn() -> SearchScope + Send + Sync>;
 /// immediately and then every `interval` afterwards, each sweep from
 /// wherever `scope` says at that moment (see [`discover_once`]). A sweep
 /// whose scope changed while it ran is discarded — its results belong to
-/// the old network.
-pub fn spawn_discovery(state: Arc<DiscoveryState>, interval: Duration, scope: ScopeFn) {
+/// the old network. `after` runs once a sweep's list is in place.
+pub fn spawn_discovery(state: Arc<DiscoveryState>, interval: Duration, scope: ScopeFn, after: Box<dyn Fn() + Send>) {
     thread::Builder::new()
         .name("stream-to-speaker-ssdp".to_string())
         .spawn(move || loop {
@@ -550,6 +550,7 @@ pub fn spawn_discovery(state: Arc<DiscoveryState>, interval: Duration, scope: Sc
                     Ok(found) if scope() == used => {
                         info!("SSDP discovery: {} renderer(s) found", found.len());
                         state.replace(found);
+                        after();
                     }
                     Ok(_) => debug!("SSDP sweep discarded: discovery scope changed meanwhile"),
                     Err(e) => warn!("SSDP discovery failed: {}", e),

@@ -254,6 +254,10 @@ impl PlaceDriver {
                     r.renderer.stream_peers(),
                     r.renderer.udn.clone(),
                     driver::upnp_info(s),
+                    // The rooms it played to when it connected: a change
+                    // after that is news even when the room's first event
+                    // came before the session was bound.
+                    r.renderer.zone_name.clone().map(|room| std::iter::once(room).chain(r.renderer.group_members.iter().cloned()).collect::<Vec<_>>()),
                 )),
                 _ => None,
             };
@@ -276,7 +280,7 @@ impl PlaceDriver {
             self.session.busy = true;
             say(SpeakerSignal::PlayingElse { who: None });
         }
-        let Some((given_at, played_at, peers, uuid, ours)) = upnp else { return events };
+        let Some((given_at, played_at, peers, uuid, ours, connected_group)) = upnp else { return events };
         if self.session.fetch.as_ref().is_none_or(|u| u.given_at != given_at) {
             self.session.fetch = Some(UpnpFetch {
                 given_at,
@@ -285,7 +289,7 @@ impl PlaceDriver {
                 reported: false,
                 state: None,
                 uri: None,
-                group: None,
+                group: connected_group,
             });
         }
         let u = self.session.fetch.as_mut().expect("the bound UPnP stream");

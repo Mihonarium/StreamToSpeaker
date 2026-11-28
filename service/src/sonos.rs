@@ -435,15 +435,30 @@ const PARALLEL_ASKS: usize = 8;
 /// address, and its groups.
 type Read = (String, std::net::IpAddr, Vec<ZoneGroup>);
 
+/// A Sonos system a scan read: the unit its topology came from (that
+/// unit's topology control URL and address), and every unit the topology
+/// names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TopologySource {
+    pub control_url: String,
+    pub addr: std::net::IpAddr,
+    pub units: std::collections::BTreeSet<String>,
+}
+
+/// Every unit `groups` names.
+pub fn units_of(groups: &[ZoneGroup]) -> std::collections::BTreeSet<String> {
+    groups.iter().flat_map(|g| g.members.iter().map(|m| m.uuid.clone())).collect()
+}
+
 /// Fold the topology of every Sonos system in `renderers` into the list;
-/// the units the topologies were read from (one per system).
+/// the systems read, each with the unit its topology came from.
 fn annotate_with(
     renderers: &mut Vec<Renderer>,
     reach: Reach<'_>,
     memory: &SelfReports,
     topology: &TopologyFn<'_>,
     describe: &DescribeFn<'_>,
-) -> Vec<(String, std::net::IpAddr)> {
+) -> Vec<TopologySource> {
     // A Sonos that no topology read so far names belongs to a system not
     // read yet: it is asked next.
     let mut read: Vec<Read> = Vec::new();
@@ -526,7 +541,9 @@ fn annotate_with(
         let key = unit_key(r)?;
         Some(OwnWord { report: *words.get(&key)?, topology: fresh.get(&key).map(|own| &**own) })
     });
-    read.iter().map(|(url, ip, _)| (url.clone(), *ip)).collect()
+    read.iter()
+        .map(|(url, ip, groups)| TopologySource { control_url: url.clone(), addr: *ip, units: units_of(groups) })
+        .collect()
 }
 
 /// The topology `r` serves at its own topology URL; None if it can't be

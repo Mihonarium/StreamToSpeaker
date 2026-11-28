@@ -161,6 +161,28 @@ pub fn registry() -> &'static SubscriptionRegistry {
     REGISTRY.get_or_init(SubscriptionRegistry::new)
 }
 
+thread_local! {
+    /// The subscription and publisher of the NOTIFY being handed to the
+    /// app's callback on this thread (see [`delivering`]).
+    static DELIVERY: std::cell::RefCell<Option<(String, IpAddr)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f`, the app's NOTIFY callback, for an event the registry admitted:
+/// one on the live subscription `sid`, sent from `publisher`, the address
+/// that subscription was made with. [`delivery`] tells `f` which.
+pub fn delivering<R>(sid: &str, publisher: IpAddr, f: impl FnOnce() -> R) -> R {
+    DELIVERY.with(|d| *d.borrow_mut() = Some((sid.to_string(), canonical_ip(publisher))));
+    let r = f();
+    DELIVERY.with(|d| *d.borrow_mut() = None);
+    r
+}
+
+/// The subscription and publisher of the admitted NOTIFY whose callback
+/// runs now; `None` outside one.
+pub fn delivery() -> Option<(String, IpAddr)> {
+    DELIVERY.with(|d| d.borrow().clone())
+}
+
 /// Addresses the publisher behind `event_url` can send NOTIFYs from:
 /// the event URL's host (an IP literal for every renderer we know of;
 /// a name is resolved).
@@ -233,6 +255,16 @@ impl GenaManager {
         }
         info!("GENA subscribed: sid={} timeout={}s", sid, timeout);
         Ok(sid)
+    }
+
+    /// The live subscription's SID, if there is one.
+    pub fn sid(&self) -> Option<String> {
+        self.state.lock().unwrap().as_ref().map(|s| s.sid.clone())
+    }
+
+    /// The URL the publisher calls back on.
+    pub fn callback_url(&self) -> &str {
+        &self.callback_url
     }
 
     /// Background renewer loop. Renews well before the timeout expires.

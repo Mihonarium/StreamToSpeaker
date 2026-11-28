@@ -38,6 +38,100 @@ use crate::volume_sync::{sonos_to_millibels, PendingCommands, SpeakerCommand, Vo
 use crate::web_access::{self, WebAccess, WebSecret};
 use crate::{upnp, PRODUCT_NAME, WIRE_SAMPLE_RATE};
 
+/// What keeps the speaker list in step with the Sonos app between
+/// searches: a subscription to group changes for each Sonos system the
+/// last search read, what each system last said, and the searches its
+/// changes start.
+#[derive(Default)]
+pub(crate) struct TopologyWatch {
+    systems: Vec<WatchedSystem>,
+    /// A search for a group change waits (never more than one).
+    search_pending: bool,
+    /// When the last search for a group change started.
+    last_search: Option<Instant>,
+}
+
+/// A Sonos system the speaker list follows.
+struct WatchedSystem {
+    /// The topology event URL of the unit the search read it from.
+    url: String,
+    /// The subscription there (`None` while it is being made).
+    sub: Option<Arc<GenaManager>>,
+    /// Every unit the search found in this system.
+    units: std::collections::BTreeSet<String>,
+    /// A digest of the groups its events last gave (`None` before its
+    /// first).
+    said: Option<u64>,
+}
+
+/// The least time between two searches that group changes start.
+const GROUP_SEARCH_GAP: Duration = Duration::from_secs(10);
+
+impl TopologyWatch {
+    /// The system an admitted event belongs to: for the playing room's own
+    /// subscription (`playing`: that room's id), the system the room is in;
+    /// else the system whose subscription `sid` is. `Err` when it is
+    /// neither, or when its groups name a unit of another system: no system
+    /// speaks for another. `Ok(None)`: the playing room's, in no system the
+    /// search read.
+    fn system_for(&self, sid: &str, playing: Option<&str>, groups: &[crate::sonos::ZoneGroup]) -> Result<Option<usize>, ()> {
+        let i = match playing {
+            Some(uuid) => self.systems.iter().position(|s| s.units.contains(uuid)),
+            None => {
+                let ours = |s: &WatchedSystem| s.sub.as_ref().and_then(|g| g.sid()).as_deref() == Some(sid);
+                Some(self.systems.iter().position(ours).ok_or(())?)
+            }
+        };
+        let units = crate::sonos::units_of(groups);
+        let foreign = self.systems.iter().enumerate().any(|(j, s)| Some(j) != i && !s.units.is_disjoint(&units));
+        if foreign {
+            return Err(());
+        }
+        Ok(i)
+    }
+
+    /// Note what system `i` said; true when its groups changed since it
+    /// last said them. Its first word is no change: the list was read from
+    /// it.
+    fn heard(&mut self, i: usize, groups: &[crate::sonos::ZoneGroup]) -> bool {
+        use std::hash::{Hash, Hasher};
+        let mut sorted: Vec<_> = groups
+            .iter()
+            .map(|g| {
+                let mut members: Vec<_> =
+                    g.members.iter().map(|m| (&m.uuid, &m.zone_name, m.invisible, m.stereo_pair)).collect();
+                members.sort();
+                (&g.coordinator_uuid, members)
+            })
+            .collect();
+        sorted.sort();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        sorted.hash(&mut hasher);
+        let digest = Some(hasher.finish());
+        let system = &mut self.systems[i];
+        let changed = system.said.is_some() && system.said != digest;
+        system.said = digest;
+        changed
+    }
+
+    /// A group change wants a search: the wait before it starts, for a new
+    /// one; `None` while one already waits. Searches start at least
+    /// [`GROUP_SEARCH_GAP`] apart.
+    fn want_search(&mut self, now: Instant) -> Option<Duration> {
+        if self.search_pending {
+            return None;
+        }
+        self.search_pending = true;
+        Some(self.last_search.map_or(Duration::ZERO, |at| GROUP_SEARCH_GAP.saturating_sub(now.saturating_duration_since(at))))
+    }
+
+    /// The waiting search starts.
+    fn search_starts(&mut self, now: Instant) {
+        self.search_pending = false;
+        self.last_search = Some(now);
+    }
+}
+
 /// One running renderer session: the speaker we've handed our stream URL
 /// to and its GENA subscription on RenderingControl.
 pub struct RendererSession {
@@ -925,6 +1019,9 @@ pub struct App {
     /// The bound Sonos room's latest topology event, until the engine
     /// reads it.
     topology: Mutex<Option<Vec<crate::sonos::ZoneGroup>>>,
+    /// What keeps the speaker list in step with the Sonos app between
+    /// searches.
+    topology_watch: Mutex<TopologyWatch>,
     /// What speakers said of themselves, until the engine reads it.
     pub signals: crate::engine::signals::SignalLog,
     /// The programs with real sound on the app's output at the latest sample.
@@ -1458,6 +1555,7 @@ impl App {
             allowed: Mutex::new(Vec::new()),
             transport_change: Mutex::new(None),
             topology: Mutex::new(None),
+            topology_watch: Mutex::default(),
             signals: Default::default(),
             sounding_apps: Mutex::default(),
             last_ended: Mutex::new(None),
@@ -4271,7 +4369,14 @@ impl App {
             let scope: crate::ssdp::ScopeFn = Arc::new(move || {
                 weak.upgrade().map(|a| a.ssdp_scope()).unwrap_or(SearchScope::Paused)
             });
-            crate::ssdp::spawn_discovery(d, ssdp_interval, scope);
+            // Each search's Sonos systems are followed until the next.
+            let weak = Arc::downgrade(self);
+            let after = Box::new(move || {
+                if let Some(app) = weak.upgrade() {
+                    app.follow_topology();
+                }
+            });
+            crate::ssdp::spawn_discovery(d, ssdp_interval, scope, after);
         }
         if let Some(state) = self.airplay_discovery.clone() {
             let found = state.clone();
@@ -4494,6 +4599,7 @@ impl App {
                         let n = found.len();
                         info!("manual rescan: {} renderer(s) found", n);
                         discovery.replace(found);
+                        app.follow_topology();
                         let now = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .map(|d| d.as_secs() as i64)
@@ -5378,9 +5484,138 @@ impl App {
         self.transport_change.lock().unwrap().take()
     }
 
-    /// A topology event from the bound Sonos room (the NOTIFY route).
-    pub fn note_topology(&self, groups: Vec<crate::sonos::ZoneGroup>) {
-        *self.topology.lock().unwrap() = Some(groups);
+    /// A topology event (the NOTIFY route). It counts only as the event of
+    /// one of the app's own live subscriptions, sent from the unit that
+    /// subscription was made with: what the HTTP server checked before it
+    /// handed the event on (see `gena::delivering`). On the playing room's
+    /// own subscription it gives the engine that room's group; on any
+    /// system's, a change of its groups searches again, spaced out, so the
+    /// list follows the Sonos app. Groups that name another system's units
+    /// count for neither.
+    pub fn note_topology(self: &Arc<Self>, groups: Vec<crate::sonos::ZoneGroup>) {
+        let Some((sid, from)) = crate::gena::delivery() else {
+            debug!("topology event outside an admitted NOTIFY: ignored");
+            return;
+        };
+        let playing = match self.session.lock().unwrap().as_ref() {
+            Some(ActiveSession::Upnp(s)) if s.topology.as_ref().and_then(|t| t.sid()).as_deref() == Some(sid.as_str()) => {
+                s.renderer.udn.as_deref().map(|u| u.trim_start_matches("uuid:").to_string())
+            }
+            _ => None,
+        };
+        let changed = {
+            let mut watch = self.topology_watch.lock().unwrap();
+            match watch.system_for(&sid, playing.as_deref(), &groups) {
+                Ok(system) => system.is_some_and(|i| watch.heard(i, &groups)),
+                Err(()) => {
+                    debug!("topology event from {} for another Sonos system, or on no subscription of its own: ignored", from);
+                    return;
+                }
+            }
+        };
+        if playing.is_some() {
+            *self.topology.lock().unwrap() = Some(groups);
+        }
+        if changed {
+            self.search_for_group_change();
+        }
+    }
+
+    /// A Sonos system's groups changed: search again, at most one search
+    /// waiting and [`GROUP_SEARCH_GAP`] at least between their starts.
+    fn search_for_group_change(self: &Arc<Self>) {
+        let Some(wait) = self.topology_watch.lock().unwrap().want_search(Instant::now()) else { return };
+        info!("Sonos groups changed; searching again");
+        let app = Arc::clone(self);
+        let spawned = std::thread::Builder::new().name("stream-to-speaker-sonos-search".into()).spawn(move || {
+            std::thread::sleep(wait);
+            // A search already under way may have read the groups before
+            // they changed: this one starts once it has ended.
+            let until = Instant::now() + Duration::from_secs(60);
+            while app.rescan_in_flight.load(Ordering::Acquire) && Instant::now() < until && !app.is_shutting_down() {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            app.topology_watch.lock().unwrap().search_starts(Instant::now());
+            if !app.is_shutting_down() {
+                app.trigger_rescan();
+            }
+        });
+        if spawned.is_err() {
+            self.topology_watch.lock().unwrap().search_starts(Instant::now());
+        }
+    }
+
+    /// Keep one subscription to group changes for each Sonos system the
+    /// last search read, so that the list follows the Sonos app between
+    /// searches, and drop those of systems no longer found.
+    pub(crate) fn follow_topology(self: &Arc<Self>) {
+        let Some(d) = self.discovery.as_ref() else { return };
+        let sources: Vec<(String, IpAddr, std::collections::BTreeSet<String>)> = d
+            .memory()
+            .topology_sources
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|s| Some((crate::sonos::topology_event_url(&s.control_url)?, s.addr, s.units.clone())))
+            .collect();
+        let (dropped, new) = {
+            let mut watch = self.topology_watch.lock().unwrap();
+            let (kept, dropped): (Vec<_>, Vec<_>) =
+                std::mem::take(&mut watch.systems).into_iter().partition(|s| sources.iter().any(|(u, _, _)| *u == s.url));
+            watch.systems = kept;
+            let mut new = Vec::new();
+            for (url, ip, units) in sources {
+                match watch.systems.iter_mut().find(|s| s.url == url) {
+                    Some(system) => system.units = units,
+                    None => {
+                        watch.systems.push(WatchedSystem { url: url.clone(), sub: None, units, said: None });
+                        new.push((url, ip));
+                    }
+                }
+            }
+            (dropped, new)
+        };
+        for sub in dropped.into_iter().filter_map(|s| s.sub) {
+            let _ = std::thread::Builder::new().name("stream-to-speaker-sonos-unwatch".into()).spawn(move || sub.unsubscribe());
+        }
+        for (url, ip) in new {
+            let app = Arc::clone(self);
+            let watched = url.clone();
+            let spawned = std::thread::Builder::new().name("stream-to-speaker-sonos-watch".into()).spawn(move || {
+                let url = watched;
+                let sub = app
+                    .local_ip_toward(ip)
+                    .map(|local| GenaManager::new(local_urls(local, app.config.bind.port()).1))
+                    .and_then(|sub| sub.subscribe(&url).map(|_| sub).map_err(|e| format!("{e:#}")));
+                let unwanted = {
+                    let mut watch = app.topology_watch.lock().unwrap();
+                    let slot = watch.systems.iter().position(|s| s.url == url);
+                    match (sub, slot) {
+                        (Ok(sub), Some(i)) => {
+                            sub.clone().spawn_renewer();
+                            watch.systems[i].sub = Some(sub);
+                            None
+                        }
+                        // Dropped meanwhile.
+                        (Ok(sub), None) => Some(sub),
+                        (Err(e), slot) => {
+                            debug!("Sonos group changes from {}: no subscription: {}", crate::discovery_net::shown(&url), e);
+                            // The next search tries again.
+                            if let Some(i) = slot {
+                                watch.systems.remove(i);
+                            }
+                            None
+                        }
+                    }
+                };
+                if let Some(sub) = unwanted {
+                    sub.unsubscribe();
+                }
+            });
+            if spawned.is_err() {
+                self.topology_watch.lock().unwrap().systems.retain(|s| s.url != url);
+            }
+        }
     }
 
     pub(crate) fn take_topology(&self) -> Option<Vec<crate::sonos::ZoneGroup>> {
@@ -7156,6 +7391,130 @@ mod tests {
             stream_given_at: Instant::now(),
             played_at: Instant::now(),
         })
+    }
+
+    const APART: &str = r#"<ZoneGroups><ZoneGroup Coordinator="RINCON_K"><ZoneGroupMember UUID="RINCON_K" ZoneName="Kitchen"/></ZoneGroup>
+<ZoneGroup Coordinator="RINCON_L"><ZoneGroupMember UUID="RINCON_L" ZoneName="Living Room"/></ZoneGroup></ZoneGroups>"#;
+    const TOGETHER: &str = r#"<ZoneGroups><ZoneGroup Coordinator="RINCON_L"><ZoneGroupMember UUID="RINCON_L" ZoneName="Living Room"/>
+<ZoneGroupMember UUID="RINCON_K" ZoneName="Kitchen"/></ZoneGroup></ZoneGroups>"#;
+    const OTHER: &str = r#"<ZoneGroups><ZoneGroup Coordinator="RINCON_O"><ZoneGroupMember UUID="RINCON_O" ZoneName="Office"/></ZoneGroup></ZoneGroups>"#;
+
+    /// A system the list follows, with its subscription.
+    fn watched(url: &str, sub: Option<Arc<GenaManager>>, units: &[&str]) -> WatchedSystem {
+        WatchedSystem { url: url.into(), sub, units: units.iter().map(|u| u.to_string()).collect(), said: None }
+    }
+
+    /// A Sonos system's first word is the list as it was read; a change of
+    /// its groups after that is news. A system's word about another
+    /// system's units counts for neither.
+    #[test]
+    fn sonos_group_changes_are_told_per_system() {
+        let groups = crate::sonos::parse_zone_group_state;
+        let mut watch = TopologyWatch::default();
+        watch.systems.push(watched("http://192.0.2.10:1400/ZoneGroupTopology/Event", None, &["RINCON_K", "RINCON_L"]));
+        watch.systems.push(watched("http://192.0.2.20:1400/ZoneGroupTopology/Event", None, &["RINCON_O"]));
+        assert!(!watch.heard(0, &groups(APART)), "the first word is the list as read");
+        assert!(!watch.heard(0, &groups(APART)));
+        assert!(!watch.heard(1, &groups(OTHER)), "the other system's first word");
+        assert!(watch.heard(0, &groups(TOGETHER)), "Kitchen joined Living Room");
+        assert!(!watch.heard(1, &groups(OTHER)));
+        assert!(watch.heard(0, &groups(APART)), "and left again");
+        // The playing room's own subscription speaks for its own system;
+        // groups that name another system's units count for none.
+        assert_eq!(watch.system_for("uuid:session", Some("RINCON_K"), &groups(TOGETHER)), Ok(Some(0)));
+        assert_eq!(watch.system_for("uuid:session", Some("RINCON_O"), &groups(TOGETHER)), Err(()));
+        assert_eq!(watch.system_for("uuid:session", Some("RINCON_X"), &groups(OTHER)), Err(()));
+        // A subscription that is none of the systems' speaks for none.
+        assert_eq!(watch.system_for("uuid:unknown", None, &groups(APART)), Err(()));
+    }
+
+    /// A burst of group changes starts one search at once and leaves at
+    /// most one waiting, never closer than the gap to the one before.
+    #[test]
+    fn a_burst_of_group_changes_waits_for_one_search() {
+        let mut watch = TopologyWatch::default();
+        let t0 = Instant::now();
+        assert_eq!(watch.want_search(t0), Some(Duration::ZERO));
+        for _ in 0..20 {
+            assert_eq!(watch.want_search(t0), None, "one waits already");
+        }
+        watch.search_starts(t0);
+        let soon = t0 + Duration::from_secs(3);
+        assert_eq!(watch.want_search(soon), Some(GROUP_SEARCH_GAP - Duration::from_secs(3)));
+        assert_eq!(watch.want_search(soon), None);
+        watch.search_starts(t0 + GROUP_SEARCH_GAP);
+        assert_eq!(watch.want_search(t0 + GROUP_SEARCH_GAP * 3), Some(Duration::ZERO));
+    }
+
+    /// Group-change events reach the list only on a subscription the app
+    /// holds, from the unit it was made with; the HTTP server turns the
+    /// others away before anything reads them.
+    #[test]
+    fn group_change_events_count_only_on_the_apps_own_subscriptions() {
+        use crate::fake_renderer::{FakeRenderer, Reply};
+        use std::io::{Read as _, Write as _};
+        // A Sonos on this PC's loopback that accepts the subscription.
+        let fake = FakeRenderer::start(|_| {
+            Reply::raw("HTTP/1.1 200 OK\r\nSID: uuid:watched-1\r\nTIMEOUT: Second-1800\r\nContent-Length: 0\r\n\r\n".to_string())
+        });
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bind = listener.local_addr().unwrap();
+        let app = App::with_settings(AppConfig { bind, ..App::test_config() }, UserConfig::in_memory(), None, None);
+        let mut config = crate::http_server::HttpServerConfig::minimal(bind, app.hub.clone());
+        let heard = app.clone();
+        config.gena_callback = Some(Arc::new(move |_path: &str, body: &str| {
+            if let Some(groups) = crate::sonos::parse_topology_notify(body) {
+                heard.note_topology(groups);
+            }
+        }));
+        let stopped = app.clone();
+        let server = crate::http_server::serve_on(listener, config, move || stopped.is_shutting_down()).unwrap();
+        let sub = GenaManager::new(format!("http://{bind}/gena"));
+        sub.subscribe(&fake.url("/ZoneGroupTopology/Event")).unwrap();
+        app.topology_watch.lock().unwrap().systems.push(watched(&fake.url("/ZoneGroupTopology/Event"), Some(sub), &["RINCON_K", "RINCON_L"]));
+        // Another Sonos system on the network, with Office.
+        app.topology_watch.lock().unwrap().systems.push(watched("http://192.0.2.20:1400/ZoneGroupTopology/Event", None, &["RINCON_O"]));
+        // A live subscription of the app's, made with another address.
+        let elsewhere = crate::gena::registry().begin_subscribe(vec!["192.0.2.7".parse().unwrap()]);
+        crate::gena::registry().finish_subscribe(elsewhere, Some("uuid:elsewhere"));
+        let notify = |sid: &str, topology: &str| {
+            let escaped = topology.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+            let body = format!(
+                "<e:propertyset xmlns:e=\"urn:schemas-upnp-org:event-1-0\"><e:property><ZoneGroupState>{escaped}</ZoneGroupState></e:property></e:propertyset>"
+            );
+            let mut conn = std::net::TcpStream::connect(bind).unwrap();
+            write!(
+                conn,
+                "NOTIFY /gena HTTP/1.1\r\nHOST: {bind}\r\nCONTENT-TYPE: text/xml\r\nNT: upnp:event\r\nNTS: upnp:propchange\r\nSID: {sid}\r\nSEQ: 0\r\nCONTENT-LENGTH: {}\r\nCONNECTION: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            let mut answer = String::new();
+            let _ = conn.read_to_string(&mut answer);
+            answer.lines().next().unwrap_or_default().to_string()
+        };
+        let said = |app: &App| app.topology_watch.lock().unwrap().systems[0].said;
+        assert!(notify("uuid:unknown", TOGETHER).contains(" 412"), "an id that is none of the app's");
+        assert!(notify("uuid:elsewhere", TOGETHER).contains(" 412"), "one of the app's ids, from another address");
+        assert_eq!(said(&app), None);
+        assert!(notify("uuid:watched-1", APART).contains(" 200"));
+        let first = said(&app);
+        assert!(first.is_some(), "the system's first word");
+        assert!(!app.topology_watch.lock().unwrap().search_pending);
+        // Its word about another system's units counts for nothing.
+        assert!(notify("uuid:watched-1", OTHER).contains(" 200"));
+        assert_eq!(said(&app), first);
+        // A burst of changes: one search, at most one waiting.
+        for topology in [TOGETHER, APART, TOGETHER, APART] {
+            assert!(notify("uuid:watched-1", topology).contains(" 200"));
+        }
+        assert_ne!(said(&app), first);
+        let watch = app.topology_watch.lock().unwrap();
+        assert!(watch.last_search.is_some() || watch.search_pending);
+        drop(watch);
+        app.request_shutdown();
+        let _ = std::net::TcpStream::connect(bind);
+        server.join().unwrap();
     }
 
     /// A Sonos whose every service is on `fake`: it is offered the

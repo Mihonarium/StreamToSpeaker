@@ -409,8 +409,11 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const BODY_TIMEOUT: Duration = Duration::from_secs(10);
 /// Writing an ordinary (non-stream) response.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
-/// GENA event bodies: a full RenderingControl LastChange is a few KB.
-const MAX_NOTIFY_BODY: usize = 64 * 1024;
+/// GENA event bodies: a full RenderingControl LastChange is a few KB, but
+/// a Sonos group-change event carries the whole system's topology
+/// (escaped), tens of KB in a large household. Only a NOTIFY for a
+/// subscription this app holds, from that subscription's speaker, is read.
+const MAX_NOTIFY_BODY: usize = 1024 * 1024;
 /// `/api/select` bodies: `{"id":"..."}`.
 const MAX_API_BODY: usize = 4 * 1024;
 /// Connections from everyone but the active speaker (see [`ConnLimiter`]).
@@ -920,7 +923,9 @@ impl Ctx {
         let path = redact_target(path);
         if let Some(cb) = &self.gena_callback {
             let _serial = self.notify_lock.lock().unwrap();
-            cb(&path, &body);
+            // The callback can tell which of the app's subscriptions this
+            // event came on: the one just checked, from its own publisher.
+            gena::delivering(sid, peer, || cb(&path, &body));
         } else {
             debug!("NOTIFY received but no callback registered; path={}", path);
         }
