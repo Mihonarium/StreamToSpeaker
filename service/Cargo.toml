@@ -260,3 +260,9 @@ eframe = { path = "vendor/eframe" }
 # read past the end, a panic). See the comments in vendor/mdns-sd.
 [patch.crates-io.mdns-sd]
 path = "vendor/mdns-sd"
+
+# cpal 0.15.3 whose WASAPI device name is an error, not a panic, when the
+# device's properties can't be read (it went away after it was listed):
+# the loopback capture without the driver reads every output's name.
+[patch.crates-io.cpal]
+path = "vendor/cpal"
