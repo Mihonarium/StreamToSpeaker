@@ -64,6 +64,17 @@ pub struct Renderer {
     /// privacy mode admits the whole group — any member may end up
     /// fetching the stream. Filled by `sonos::resolve_group_coordinator`.
     pub group_member_addrs: Vec<IpAddr>,
+    /// Sonos only: the ids (`uuid:RINCON_…`) of the OTHER rooms of the
+    /// group this renderer coordinates, from the zone topology. A room
+    /// that plays as part of a group has no row of its own.
+    pub group_member_ids: Vec<String>,
+    /// Sonos only: the addresses the zone topology gives for every OTHER
+    /// unit of this renderer's zone group (the group's other rooms, and
+    /// the speakers bonded into a room: a stereo pair's second speaker, a
+    /// Sub, surrounds). The speaker list leaves out their AirPlay entries.
+    /// They may come from another device's topology, so they are never
+    /// admitted for streaming (that is `group_member_addrs`).
+    pub group_member_hosts: Vec<IpAddr>,
     /// Every address the LOCATION host resolves to (just `ip` when the
     /// LOCATION carries a literal address). Privacy mode admits all of
     /// them, so a hostname resolving AAAA-first can't get the speaker
@@ -449,6 +460,39 @@ impl Renderer {
             }
         }
         &self.rendering_control_event_url
+    }
+}
+
+#[cfg(test)]
+impl Renderer {
+    /// A Sonos room at `ip`, every service on that address, for tests
+    /// elsewhere in the crate.
+    pub(crate) fn sonos_for_tests(udn: &str, room: &str, ip: &str) -> Renderer {
+        let ip: IpAddr = ip.parse().unwrap();
+        let base = format!("http://{ip}:1400");
+        Renderer {
+            friendly_name: format!("{ip} - Sonos One - {}", udn.trim_start_matches("uuid:")),
+            ip,
+            av_transport_control_url: format!("{base}/MediaRenderer/AVTransport/Control"),
+            rendering_control_control_url: format!("{base}/MediaRenderer/RenderingControl/Control"),
+            rendering_control_event_url: format!("{base}/MediaRenderer/RenderingControl/Event"),
+            av_transport_event_url: Some(format!("{base}/MediaRenderer/AVTransport/Event")),
+            connection_manager_control_url: None,
+            udn: Some(udn.into()),
+            zone_group_topology_control_url: Some(format!("{base}/ZoneGroupTopology/Control")),
+            group_rendering_control_control_url: Some(format!("{base}/MediaRenderer/GroupRenderingControl/Control")),
+            group_rendering_control_event_url: Some(format!("{base}/MediaRenderer/GroupRenderingControl/Event")),
+            zone_name: Some(room.into()),
+            stereo_pair: false,
+            group_members: Vec::new(),
+            group_member_addrs: Vec::new(),
+            group_member_ids: Vec::new(),
+            group_member_hosts: Vec::new(),
+            host_addrs: vec![ip],
+            model_name: Some("Sonos One".into()),
+            udn_conflict: false,
+            base_url: base,
+        }
     }
 }
 
@@ -895,6 +939,8 @@ fn parse_device_description(xml: &str, base_url: &str, ip: IpAddr, urls: Service
         stereo_pair: false,
         group_members: Vec::new(),
         group_member_addrs: Vec::new(),
+        group_member_ids: Vec::new(),
+        group_member_hosts: Vec::new(),
         host_addrs: vec![ip],
         model_name,
         udn_conflict: false,
@@ -985,6 +1031,8 @@ mod tests {
             stereo_pair: false,
             group_members: Vec::new(),
             group_member_addrs: Vec::new(),
+            group_member_ids: Vec::new(),
+            group_member_hosts: Vec::new(),
             host_addrs: vec![ip],
             model_name: Some("Model".into()),
             udn_conflict: false,

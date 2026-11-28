@@ -297,12 +297,26 @@ fn label(r: &mut Renderer, uuid: &str, groups: &[ZoneGroup]) {
             r.zone_name = Some(m.zone_name.clone());
             r.stereo_pair = m.stereo_pair;
         }
-        r.group_members = g
-            .members
-            .iter()
-            .filter(|m| m.uuid != uuid && !m.invisible)
-            .map(|m| m.zone_name.clone())
-            .collect();
+        name_members(r, g);
+    }
+}
+
+/// The other rooms of the group `g` that `r` coordinates: their names and
+/// ids, and the addresses of every other unit in it.
+fn name_members(r: &mut Renderer, g: &ZoneGroup) {
+    let others = || g.members.iter().filter(|m| m.uuid != g.coordinator_uuid);
+    r.group_members = others().filter(|m| !m.invisible).map(|m| m.zone_name.clone()).collect();
+    r.group_member_ids = others().filter(|m| !m.invisible).map(|m| format!("uuid:{}", m.uuid)).collect();
+    r.group_member_hosts = others().filter_map(|m| location_ip(&m.location)).collect();
+}
+
+/// The address in a topology `Location` when it is a literal one; no name
+/// is looked up for the list.
+fn location_ip(location: &str) -> Option<std::net::IpAddr> {
+    match url::Url::parse(location).ok()?.host()? {
+        url::Host::Ipv4(v4) => Some(std::net::IpAddr::V4(v4)),
+        url::Host::Ipv6(v6) => Some(std::net::IpAddr::V6(v6)),
+        url::Host::Domain(_) => None,
     }
 }
 
@@ -683,12 +697,7 @@ fn resolve_with(
         target.zone_name = Some(m.zone_name.clone());
         target.stereo_pair = m.stereo_pair;
     }
-    target.group_members = group
-        .members
-        .iter()
-        .filter(|m| m.uuid != group.coordinator_uuid && !m.invisible)
-        .map(|m| m.zone_name.clone())
-        .collect();
+    name_members(&mut target, group);
     // Every other member's address (invisible ones too — a stereo-pair
     // slave or Sub is still a device on the LAN that may fetch), so a
     // privacy-mode grant for this session covers the whole group.
@@ -840,6 +849,8 @@ mod tests {
             group_members: Vec::new(),
             host_addrs: Vec::new(),
             group_member_addrs: Vec::new(),
+            group_member_ids: Vec::new(),
+            group_member_hosts: Vec::new(),
             model_name: None,
             udn_conflict: false,
         }

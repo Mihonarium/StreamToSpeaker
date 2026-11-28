@@ -7140,6 +7140,8 @@ mod tests {
                 stereo_pair: false,
                 group_members: Vec::new(),
                 group_member_addrs: Vec::new(),
+                group_member_ids: Vec::new(),
+                group_member_hosts: Vec::new(),
                 host_addrs: vec![ip],
                 model_name: None,
                 udn_conflict: false,
