@@ -68,12 +68,12 @@ pub struct Renderer {
     /// group this renderer coordinates, from the zone topology. A room
     /// that plays as part of a group has no row of its own.
     pub group_member_ids: Vec<String>,
-    /// Sonos only: the addresses the zone topology gives for every OTHER
-    /// unit of this renderer's zone group (the group's other rooms, and
-    /// the speakers bonded into a room: a stereo pair's second speaker, a
-    /// Sub, surrounds). The speaker list leaves out their AirPlay entries.
-    /// They may come from another device's topology, so they are never
-    /// admitted for streaming (that is `group_member_addrs`).
+    /// Sonos only: the addresses of the OTHER units of this renderer's zone
+    /// group (the group's other rooms, and the speakers bonded into a
+    /// room: a stereo pair's second speaker, a Sub, surrounds) that the
+    /// list hid, each on its own word. The speaker list leaves out their
+    /// AirPlay entries. They are never admitted for streaming (that is
+    /// `group_member_addrs`).
     pub group_member_hosts: Vec<IpAddr>,
     /// Every address the LOCATION host resolves to (just `ip` when the
     /// LOCATION carries a literal address). Privacy mode admits all of

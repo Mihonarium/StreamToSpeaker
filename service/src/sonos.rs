@@ -390,14 +390,20 @@ pub fn apply_topology<'g>(
         }
     }
 
+    // The addresses of the units hidden here, each on its own word.
+    let mut hidden: Vec<std::net::IpAddr> = Vec::new();
     renderers.retain(|r| {
         let Some(udn) = r.udn.as_deref() else {
             return true; // non-Sonos / no UDN — leave it alone
         };
         // Not in the topology at all (non-Sonos renderer), or listed in
         // it: kept. Hidden by it: only if the renderer says so too.
-        standing(groups, bare_uuid(udn)) != Some(SelfReport::Hidden)
-            || own_word(r).map(|w| w.report) != Some(SelfReport::Hidden)
+        let kept = standing(groups, bare_uuid(udn)) != Some(SelfReport::Hidden)
+            || own_word(r).map(|w| w.report) != Some(SelfReport::Hidden);
+        if !kept {
+            hidden.extend(std::iter::once(r.ip).chain(r.host_addrs.iter().copied()));
+        }
+        kept
     });
 
     for r in renderers.iter_mut() {
@@ -413,6 +419,10 @@ pub fn apply_topology<'g>(
             // re-reads its group from the speaker itself.
             None => label(r, &uuid, groups),
         }
+        // The list leaves out the AirPlay entries of a group's units only
+        // where those units hid themselves: no topology hides another
+        // device's speaker.
+        r.group_member_hosts.retain(|ip| hidden.contains(ip));
     }
 }
 
@@ -1291,6 +1301,26 @@ mod tests {
         assert_eq!(renderers[0].display_name(), "Living Room + Kitchen");
         // The topology's source, then the two units it would hide.
         assert_eq!(asked.lock().unwrap().len(), 3);
+        // Kitchen and the satellite hid themselves: their AirPlay entries go.
+        let mut hosts = renderers[0].group_member_hosts.clone();
+        hosts.sort();
+        assert_eq!(hosts, ["192.168.1.11".parse::<IpAddr>().unwrap(), "192.168.1.13".parse().unwrap()]);
+    }
+
+    /// A device whose topology names real speakers as its group's units
+    /// hides none of them, not even their AirPlay entries: they say they
+    /// are rooms of their own.
+    #[test]
+    fn another_devices_topology_hides_no_airplay_entry() {
+        let mut renderers = vec![
+            renderer_at("uuid:RINCON_GHOST", "Ghost", "192.168.1.66"),
+            renderer_at("uuid:RINCON_AAA", "Living Room - Sonos One", "192.168.1.10"),
+            renderer_at("uuid:RINCON_BBB", "Kitchen - Sonos One", "192.168.1.11"),
+        ];
+        let topology = |url: &str| Ok(parse_zone_group_state(if url.contains("192.168.1.66") { HOSTILE } else { TWO_ROOMS }));
+        annotate_with(&mut renderers, home().reach(), &SelfReports::default(), &topology, &|_| None);
+        assert_eq!(renderers.len(), 3);
+        assert!(renderers.iter().all(|r| r.group_member_hosts.is_empty()));
     }
 
     #[test]
