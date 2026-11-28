@@ -289,7 +289,7 @@ impl AppSettings {
             .filter(|s| s.id != MA_OUTPUT_ID)
             .map(|s| {
                 let (name, unsupported) = clean_name(&s.friendly_name);
-                let kind = self.kind_of(&s.id, &name);
+                let kind = self.kind_of(&s.id);
                 let presence = if s.active {
                     if sending {
                         Presence::PlayingNow
@@ -316,7 +316,7 @@ impl AppSettings {
     }
 
     /// What kind of speaker `id` is, from what discovery announced.
-    fn kind_of(&self, id: &str, name: &str) -> SpeakerKind {
+    fn kind_of(&self, id: &str) -> SpeakerKind {
         let app = &self.app;
         if is_sendspin_id(id) {
             return SpeakerKind::Sendspin;
@@ -335,7 +335,8 @@ impl AppSettings {
             Some(r) if r.is_sonos() && r.is_group() => SpeakerKind::SonosGroup,
             Some(r) if r.is_sonos() && r.stereo_pair => SpeakerKind::SonosPair,
             Some(r) if r.is_sonos() => SpeakerKind::Sonos,
-            _ if name.contains(" + ") => SpeakerKind::SonosGroup,
+            // What discovery says of it, never a guess from its name: many
+            // a speaker's own name has a " + " in it.
             _ => SpeakerKind::Other { maker: None },
         }
     }
@@ -551,7 +552,7 @@ impl SettingsPort for AppSettings {
                 .and_then(|s| s.show_as.clone().filter(|n| !n.trim().is_empty()).or_else(|| s.seen_name.clone()))
                 .unwrap_or_else(|| w!(self.lang(), KindSpeaker));
             drop(cfg);
-            Some(SpeakerRow { id: id.into(), kind: self.kind_of(id, &name), name, presence: Presence::NotFound { last_seen: None },
+            Some(SpeakerRow { id: id.into(), kind: self.kind_of(id), name, presence: Presence::NotFound { last_seen: None },
                 added_by_address: false, cant_play: None })
         })?;
         let shown_name = row.name.clone();

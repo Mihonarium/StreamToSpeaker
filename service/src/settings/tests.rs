@@ -495,6 +495,20 @@ fn the_real_app_lists_its_speakers_and_keeps_each_change() {
     assert!(port.speaker(&id).is_none(), "removed");
 }
 
+/// A " + " in a speaker's own name makes no Sonos group of it: what kind
+/// it is comes from what the app found.
+#[test]
+fn a_plus_in_a_name_is_no_sonos_group() {
+    let (app, port, _) = real();
+    let id = app
+        .add_manual_speaker(crate::manual_speakers::ManualKind::Upnp, "Bang + Olufsen", "http://192.0.2.41:8080/description.xml", "")
+        .unwrap();
+    let page = port.speaker(&id).expect("the speaker is listed");
+    assert_eq!(page.row.name, "Bang + Olufsen");
+    assert_eq!(page.row.kind, SpeakerKind::Other { maker: None });
+    assert_eq!(page.details.connection.as_deref(), Some("UPnP"));
+}
+
 #[test]
 fn the_real_app_keeps_tone_per_speaker() {
     let (app, port, _) = real();
