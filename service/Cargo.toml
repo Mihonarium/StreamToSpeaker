@@ -237,3 +237,7 @@ strip = "symbols"
 
 [profile.dev]
 opt-level = 1
+
+# eframe 0.29.1 as published, built from a copy kept with the app.
+[patch.crates-io]
+eframe = { path = "vendor/eframe" }
