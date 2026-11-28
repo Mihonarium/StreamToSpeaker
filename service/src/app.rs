@@ -5612,9 +5612,12 @@ impl App {
     /// Move session `number`, a Sonos room's, to `to`, a room that played
     /// in its group, if `to` says itself that it plays this PC's stream:
     /// its transport plays the address this PC gave the room. Nothing is
-    /// sent to either room. The new session keeps the old one's stream
-    /// grant and listens to `to`'s volume, transport and group events; the
-    /// old one's subscriptions end. The id of the room it moved to, if it
+    /// sent to either room. The new session listens to `to`'s volume,
+    /// transport and group events, and what may fetch the stream is
+    /// `to`'s, as a pick of `to` would grant it: its addresses, its
+    /// group's and the devices allowed for it. The old room's grant and
+    /// subscriptions end once the new session is bound, so the stream is
+    /// never refused in between. The id of the room it moved to, if it
     /// did.
     pub(crate) fn move_session_to(self: &Arc<Self>, number: u64, to: Renderer) -> Option<String> {
         let (ours, callback) = {
@@ -5654,6 +5657,7 @@ impl App {
         let transport = to.av_transport_event_url.as_deref().and_then(subscribe);
         let topology = to.zone_group_topology_control_url.as_deref().and_then(crate::sonos::topology_event_url).and_then(|url| subscribe(&url));
         let id = to.stable_id();
+        let grant = self.grant_session(&id, to.stream_peers());
         let old = {
             let mut guard = self.session.lock().unwrap();
             match guard.take() {
@@ -5664,13 +5668,16 @@ impl App {
                         transport,
                         topology,
                         stream_uri: uri,
-                        stream_grant: old.stream_grant.take(),
+                        stream_grant: Some(grant),
                         id_override: None,
                         profile: old.profile,
                         stream_given_at: old.stream_given_at,
                         played_at: old.played_at,
                     };
                     self.bind_session(&mut guard, ActiveSession::Upnp(session));
+                    // The room that played, out of the group now, may no
+                    // longer fetch the stream.
+                    drop(old.stream_grant.take());
                     old
                 }
                 other => {
@@ -7765,9 +7772,11 @@ mod tests {
 
     /// The Sonos room that played this PC's sound left its group. The room
     /// that leads the rest is asked what it plays: on its own word that it
-    /// plays this PC's stream, the session moves there with its grant, the
-    /// new room's events and none of the old room's; when it plays
-    /// something else, the session stays as it was.
+    /// plays this PC's stream, the session moves there, with the new room's
+    /// events and none of the old room's, and with privacy on, the new
+    /// room, its group and the device allowed for it may fetch the stream
+    /// while the room that left may not. When it plays something else,
+    /// the session stays as it was.
     #[test]
     fn the_session_moves_to_the_room_that_leads_the_group_only_on_its_word() {
         use crate::fake_renderer::{FakeRenderer, Reply};
@@ -7789,21 +7798,33 @@ mod tests {
                 _ => Reply::ok(""),
             });
             let app = App::for_tests();
+            // Living Room at .20 played; Kitchen at .21 leads Bedroom at .22,
+            // and a device at .77 is allowed for Kitchen. Only the speaker
+            // picked may listen.
+            let at = |n: u8| IpAddr::from([192, 168, 1, n]);
             let ActiveSession::Upnp(mut s) = upnp_session(&living.url("/RenderingControl/Control")) else { unreachable!() };
             s.renderer.udn = Some("uuid:RINCON_L".into());
+            (s.renderer.ip, s.renderer.host_addrs) = (at(20), vec![at(20)]);
             s.gena = GenaManager::new("http://127.0.0.1:1/gena".into());
             s.gena.subscribe(&living.url("/RenderingControl/Event")).unwrap();
             s.stream_uri = STREAM.into();
-            s.stream_grant = Some(app.grant_session("uuid:RINCON_L", vec!["127.0.0.1".parse().unwrap()]));
+            s.stream_grant = Some(app.grant_session("uuid:RINCON_L", s.renderer.stream_peers()));
             bind(&app, ActiveSession::Upnp(s));
+            app.stream_gate.set_privacy(true);
+            let allowed = crate::user_config::AllowedDevice { address: at(77), name: None };
+            app.user_config.lock().unwrap().allowed_devices.insert("uuid:RINCON_K".into(), vec![allowed]);
             let number = app.session_number();
             let to = Renderer {
                 udn: Some("uuid:RINCON_K".into()),
                 zone_name: Some("Kitchen".into()),
+                ip: at(21),
+                host_addrs: vec![at(21)],
+                group_member_addrs: vec![at(22)],
                 av_transport_event_url: Some(kitchen.url("/AVTransport/Event")),
                 ..sonos_on(&kitchen)
             };
             let moved = app.move_session_to(number, to);
+            let may_fetch = |n: u8| app.stream_gate.check(at(n)).is_ok();
             let guard = app.session.lock().unwrap();
             let Some(ActiveSession::Upnp(now)) = guard.as_ref() else { panic!("a UPnP session") };
             let subscribed_to_kitchen = kitchen.requests().iter().filter(|r| r.method == "SUBSCRIBE").count();
@@ -7811,7 +7832,8 @@ mod tests {
                 assert_eq!(moved.as_deref(), Some("uuid:RINCON_K"));
                 assert_eq!(now.renderer.udn.as_deref(), Some("uuid:RINCON_K"));
                 assert_eq!(now.stream_uri, STREAM);
-                assert!(now.stream_grant.is_some(), "the grant moved with the session");
+                assert!(may_fetch(21) && may_fetch(22) && may_fetch(77), "Kitchen, its group and its allowed device may fetch");
+                assert!(!may_fetch(20), "Living Room, out of the group, may not");
                 assert!(now.transport.is_some() && now.topology.is_some());
                 assert_eq!(subscribed_to_kitchen, 3, "volume, transport and group events");
                 drop(guard);
@@ -7821,6 +7843,7 @@ mod tests {
             } else {
                 assert_eq!(moved, None);
                 assert_eq!(now.renderer.udn.as_deref(), Some("uuid:RINCON_L"));
+                assert!(may_fetch(20) && !may_fetch(21), "what may fetch stays Living Room's");
                 assert_eq!(subscribed_to_kitchen, 0);
                 drop(guard);
                 assert_eq!(app.session_number(), number);
