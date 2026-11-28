@@ -146,7 +146,8 @@ pub fn run(opts: ShellOptions, wiring: Wiring) -> anyhow::Result<()> {
         if opts.tray { "on" } else { "off" },
         if opts.open_at_start { "yes" } else { "no" }
     );
-    let native = native_options(opts.root, window_state_file());
+    remove_old_window_state();
+    let native = native_options(opts.root);
     eframe::run_native(
         ROOT_TITLE,
         native,
@@ -220,20 +221,20 @@ pub fn run(opts: ShellOptions, wiring: Wiring) -> anyhow::Result<()> {
     .map_err(|e| anyhow!("the windows couldn't start: {e}"))
 }
 
-/// eframe's options for the windows: what they remember (open sections,
-/// the zoom) is kept in `state_file`, beside the log. Given a file, eframe
-/// makes no folder of its own (it would name one after the root window's
-/// title, in the roaming profile).
-fn native_options(root: RootMode, state_file: Option<std::path::PathBuf>) -> eframe::NativeOptions {
-    eframe::NativeOptions { viewport: root_builder(root).with_icon(app_icon()), persist_window: false, persistence_path: state_file, ..Default::default() }
+/// eframe's options for the windows. eframe keeps nothing on disk for
+/// them: the windows' state lives in the app and in `config.json`, and a
+/// store would only bring back egui's zoom (which the panel's size doesn't
+/// follow) and, from files of earlier versions, another window's place and
+/// size for the root.
+fn native_options(root: RootMode) -> eframe::NativeOptions {
+    eframe::NativeOptions { viewport: root_builder(root).with_icon(app_icon()), persist_window: false, storage: false, ..Default::default() }
 }
 
-/// The file the windows' state is kept in, after moving there the one
-/// earlier versions let eframe keep in a folder of its own.
-fn window_state_file() -> Option<std::path::PathBuf> {
-    let file = crate::folders::window_state_file()?;
-    // Where `APPDATA` points, and where eframe itself looked (the folder
-    // Windows reports), when the two differ.
+/// Remove the files earlier versions let eframe keep: beside the log, and
+/// in the roaming profile where `APPDATA` points and where eframe itself
+/// looked (the folder Windows reports), when the two differ.
+fn remove_old_window_state() {
+    let Some(local_file) = crate::folders::old_window_state_file() else { return };
     let mut bases: Vec<std::path::PathBuf> = Vec::new();
     for base in [crate::folders::roaming_base().filter(|p| p.is_absolute()), crate::folders::known_roaming()] {
         if let Some(base) = base.filter(|b| !bases.contains(b)) {
@@ -241,9 +242,8 @@ fn window_state_file() -> Option<std::path::PathBuf> {
         }
     }
     for roaming in &bases {
-        crate::folders::move_old_window_state(roaming, &file);
+        crate::folders::remove_old_window_state(roaming, &local_file);
     }
-    Some(file)
 }
 
 struct Shell {
@@ -814,12 +814,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn eframe_keeps_what_the_windows_remember_in_the_file_it_is_given() {
-        let file = std::env::temp_dir().join("window-state.ron");
+    fn eframe_keeps_nothing_on_disk_for_the_windows() {
         for root in [RootMode::Hidden, RootMode::ToolWindow] {
-            let options = native_options(root, Some(file.clone()));
-            assert_eq!(options.persistence_path.as_ref(), Some(&file), "{root:?}");
+            let options = native_options(root);
+            // No store: no folder of eframe's own, no file read back, no
+            // saved window settings put onto the root.
+            assert!(!options.storage, "{root:?}");
             assert!(!options.persist_window, "{root:?}");
+            assert_eq!(options.persistence_path, None, "{root:?}");
         }
     }
 }

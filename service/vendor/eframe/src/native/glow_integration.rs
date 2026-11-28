@@ -33,6 +33,8 @@
 //!   again until that changes; a minimized (zero-size) one is not drawn.
 //! - A window's size, place and monitor are read for egui only while Windows
 //!   can tell them: winit panics when it can't.
+//! - `NativeOptions::storage` turns the store on disk off altogether, and
+//!   saved window settings are read only when `persist_window` is set.
 
 #![allow(clippy::undocumented_unsafe_blocks)]
 
@@ -431,7 +433,14 @@ impl<'app> GlowWinitApp<'app> {
     ) -> Result<(GlutinWindowContext, egui_glow::Painter)> {
         crate::profile_function!();
 
-        let window_settings = epi_integration::load_window_settings(storage);
+        // Saved window settings only when the window's place is kept: published
+        // eframe loads them whatever `persist_window` says, and would put another
+        // window's place and size onto this one.
+        let window_settings = if native_options.persist_window {
+            epi_integration::load_window_settings(storage)
+        } else {
+            None
+        };
 
         let winit_window_builder = epi_integration::viewport_builder(
             egui_ctx.zoom_factor(),
@@ -492,7 +501,10 @@ impl<'app> GlowWinitApp<'app> {
     ) -> Result<&mut GlowWinitRunning<'app>> {
         crate::profile_function!();
 
-        let storage = if let Some(file) = &self.native_options.persistence_path {
+        let storage = if !self.native_options.storage {
+            // No store at all: nothing is made, read or written.
+            None
+        } else if let Some(file) = &self.native_options.persistence_path {
             epi_integration::create_storage_with_file(file)
         } else {
             epi_integration::create_storage(

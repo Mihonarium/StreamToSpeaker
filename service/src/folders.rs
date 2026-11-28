@@ -3,20 +3,22 @@
 //! - `%APPDATA%\StreamToSpeaker\config.json` (roaming): the settings,
 //!   pairings and identities (see `user_config`). Every version reads
 //!   exactly this path.
-//! - `%LOCALAPPDATA%\StreamToSpeaker\` (this PC only): the log,
-//!   `startup.txt`, and `window-state.ron`, what the window remembers
-//!   (open sections, the zoom set with Ctrl+Plus).
+//! - `%LOCALAPPDATA%\StreamToSpeaker\` (this PC only): the log and
+//!   `startup.txt`.
 //!
 //! Each base folder is the environment variable when it holds an absolute
 //! path (tests, and people who redirect it, rely on that), else the folder
 //! Windows reports, else the variable as it is.
 //!
-//! Earlier versions let the window's framework keep its state in a folder
-//! of its own, named after a window's title: `%APPDATA%\Stream To
-//! Speaker\data\app.ron`, and in the first builds of the current windows
-//! `%APPDATA%\Stream To Speaker (background)\data\app.ron` (after the
-//! hidden window that holds the others). [`move_old_window_state`] moves
-//! such a file here and removes the folders it leaves empty.
+//! Earlier versions let the window's framework keep what the window
+//! remembered (open sections, the zoom set with Ctrl+Plus) on disk: in
+//! `window-state.ron` beside the log, and before that in folders of its own
+//! named after a window's title, `%APPDATA%\Stream To Speaker\data\app.ron`
+//! and, in the first builds of the current windows, `%APPDATA%\Stream To
+//! Speaker (background)\data\app.ron` (after the hidden window that holds
+//! the others). The current windows keep nothing there: their state lives
+//! in the app and in `config.json`. [`remove_old_window_state`] removes
+//! those files, and the folders they leave empty.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -24,7 +26,7 @@ use std::path::{Path, PathBuf};
 /// The app's folder inside each base folder.
 pub const APP_FOLDER: &str = "StreamToSpeaker";
 
-/// What the window remembers, in the local folder.
+/// What earlier versions' window remembered, in the local folder.
 pub const WINDOW_STATE_FILE: &str = "window-state.ron";
 
 /// The folders earlier versions' window framework created in the roaming
@@ -80,114 +82,61 @@ pub fn local_dir() -> Option<PathBuf> {
     local_base().map(|b| b.join(APP_FOLDER))
 }
 
-/// Where the window keeps what it remembers: the local folder, or the
-/// settings folder when there is no local one. The window's framework is
-/// always given a file, so it never picks a folder of its own.
-pub fn window_state_file() -> Option<PathBuf> {
+/// Where earlier versions kept what the window remembered: the local
+/// folder, or the settings folder when there was no local one.
+pub fn old_window_state_file() -> Option<PathBuf> {
     local_dir().or_else(settings_dir).map(|d| d.join(WINDOW_STATE_FILE))
 }
 
-/// What [`move_old_window_state`] did with the old file.
-#[derive(Debug, PartialEq, Eq)]
-pub enum OldWindowState {
-    /// There was none (or it isn't a plain file, so it was left alone).
-    None,
-    /// Moved to the new place.
-    Moved,
-    /// Deleted: the new place already had one, which is kept.
-    Deleted,
-    /// Left where it was: a step failed (logged).
-    Kept,
-}
-
-/// Move the window state earlier versions kept in
-/// `<roaming>\<old folder>\data\app.ron` to `new_file`, or delete it
-/// when `new_file` already exists (that one is kept); then remove `data`
-/// and the old folder, each only if it is empty and a real folder (not a
-/// link or a junction). The newer old folder goes first, so its file is
-/// the one kept when both have one. Nothing is deleted recursively and
-/// nothing else is touched. Every step is best effort: a failure is
-/// logged and the rest goes on. What happened to the first old file found
-/// is returned.
+/// Remove what earlier versions let the window's framework keep: `app.ron`
+/// in its folders under `roaming` (then `data` and the folder, each only if
+/// that leaves it empty), and `local_file`, their `window-state.ron` beside
+/// the log (its folder stays: the log is there). Only plain files are
+/// removed, never anything through a link or a junction, nothing
+/// recursively and nothing else. Every step is best effort: a failure is
+/// logged and the rest goes on. The files removed are returned.
 ///
-/// An older version started afterwards creates its old folder again; the
-/// next start of this version moves it again.
-pub fn move_old_window_state(roaming: &Path, new_file: &Path) -> OldWindowState {
-    let mut outcome = OldWindowState::None;
+/// An older version started afterwards makes its file again; the next start
+/// of this version removes it again.
+pub fn remove_old_window_state(roaming: &Path, local_file: &Path) -> Vec<PathBuf> {
+    let mut removed = Vec::new();
     for name in OLD_WINDOW_FOLDERS {
-        let this = move_old_folder(&roaming.join(name), new_file);
-        if outcome == OldWindowState::None {
-            outcome = this;
+        let old_folder = roaming.join(name);
+        // A link or junction on the way leads somewhere else: leave it all.
+        if !is_real_folder_at(&old_folder) {
+            continue;
         }
-    }
-    outcome
-}
-
-/// [`move_old_window_state`] for one old folder.
-fn move_old_folder(old_folder: &Path, new_file: &Path) -> OldWindowState {
-    let data = old_folder.join(OLD_WINDOW_DATA);
-    // A link or junction on the way leads somewhere else: leave it all.
-    if !is_real_folder_at(old_folder) {
-        return OldWindowState::None;
-    }
-    let mut outcome = OldWindowState::None;
-    if is_real_folder_at(&data) {
-        outcome = take_old_file(&data.join(OLD_WINDOW_FILE), new_file);
-        remove_if_empty(&data);
-    }
-    remove_if_empty(old_folder);
-    outcome
-}
-
-/// The file step of [`move_old_window_state`].
-fn take_old_file(old_file: &Path, new_file: &Path) -> OldWindowState {
-    match std::fs::symlink_metadata(old_file) {
-        Ok(meta) if meta.file_type().is_file() => {}
-        _ => return OldWindowState::None,
-    }
-    if std::fs::symlink_metadata(new_file).is_ok() {
-        return match std::fs::remove_file(old_file) {
-            Ok(()) => OldWindowState::Deleted,
-            Err(e) => {
-                log::info!("window state: couldn't delete the old copy {} ({e})", old_file.display());
-                OldWindowState::Kept
+        let data = old_folder.join(OLD_WINDOW_DATA);
+        if is_real_folder_at(&data) {
+            let file = data.join(OLD_WINDOW_FILE);
+            if remove_plain_file(&file) {
+                removed.push(file);
             }
-        };
-    }
-    match move_file(old_file, new_file) {
-        Ok(()) => {
-            log::info!("window state: moved {} to {}", old_file.display(), new_file.display());
-            OldWindowState::Moved
+            remove_if_empty(&data);
         }
-        Err(e) => {
-            log::info!(
-                "window state: couldn't move {} to {} ({e}); it stays where it is",
-                old_file.display(),
-                new_file.display()
-            );
-            OldWindowState::Kept
-        }
+        remove_if_empty(&old_folder);
     }
+    if remove_plain_file(local_file) {
+        removed.push(local_file.to_path_buf());
+    }
+    removed
 }
 
-/// Rename `from` to `to` (creating `to`'s folder); across volumes (a
-/// redirected roaming profile), copy and then delete the original. A
-/// partial copy is removed again.
-fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
-    if let Some(dir) = to.parent() {
-        std::fs::create_dir_all(dir)?;
+/// Remove `file` if it is a plain file (not a link): whether it went.
+fn remove_plain_file(file: &Path) -> bool {
+    match std::fs::symlink_metadata(file) {
+        Ok(meta) if meta.file_type().is_file() => match std::fs::remove_file(file) {
+            Ok(()) => {
+                log::info!("window state: removed {}, which earlier versions kept", file.display());
+                true
+            }
+            Err(e) => {
+                log::info!("window state: couldn't remove {} ({e})", file.display());
+                false
+            }
+        },
+        _ => false,
     }
-    if std::fs::rename(from, to).is_ok() {
-        return Ok(());
-    }
-    if let Err(e) = std::fs::copy(from, to) {
-        let _ = std::fs::remove_file(to);
-        return Err(e);
-    }
-    // The copy is in place; the original going too is best effort (the
-    // next start deletes it, since the new place has one then).
-    let _ = std::fs::remove_file(from);
-    Ok(())
 }
 
 /// Remove `folder`, a real folder, if it is empty: `remove_dir` itself
@@ -292,8 +241,8 @@ mod tests {
         assert_eq!(base_folder(Some("rel".into()), || Some("also-rel".into())), Some(PathBuf::from("rel")));
     }
 
-    /// A scratch profile: `<tmp>/<tag>/Roaming` and the new file under
-    /// `<tmp>/<tag>/Local`.
+    /// A scratch profile: `<tmp>/<tag>/Roaming`, and `window-state.ron`
+    /// beside the log under `<tmp>/<tag>/Local`.
     struct Profile {
         root: PathBuf,
     }
@@ -316,23 +265,11 @@ mod tests {
         fn background_folder(&self) -> PathBuf {
             self.roaming().join("Stream To Speaker (background)")
         }
-        fn write_background(&self, body: &str) {
-            let file = self.background_folder().join("data").join("app.ron");
-            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-            std::fs::write(file, body).unwrap();
-        }
         fn old_file(&self) -> PathBuf {
             self.old_folder().join("data").join("app.ron")
         }
-        fn new_file(&self) -> PathBuf {
+        fn local_file(&self) -> PathBuf {
             self.root.join("Local").join(APP_FOLDER).join(WINDOW_STATE_FILE)
-        }
-        fn write_old(&self, body: &str) {
-            std::fs::create_dir_all(self.old_file().parent().unwrap()).unwrap();
-            std::fs::write(self.old_file(), body).unwrap();
-        }
-        fn run(&self) -> OldWindowState {
-            move_old_window_state(&self.roaming(), &self.new_file())
         }
     }
 
@@ -342,121 +279,79 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_old_state_is_moved_and_its_folders_removed() {
-        let p = Profile::new("moved");
-        p.write_old("(zoom: 1.5)");
-        assert_eq!(p.run(), OldWindowState::Moved);
-        assert_eq!(std::fs::read_to_string(p.new_file()).unwrap(), "(zoom: 1.5)");
-        assert!(!p.old_folder().exists(), "the old folder is gone");
-        assert!(p.roaming().exists(), "the roaming folder itself stays");
-        // A second start finds nothing to do.
-        assert_eq!(p.run(), OldWindowState::None);
-        assert_eq!(std::fs::read_to_string(p.new_file()).unwrap(), "(zoom: 1.5)");
-    }
 
-    #[test]
-    fn the_state_the_hidden_windows_folder_holds_is_moved_and_the_folder_removed() {
-        let p = Profile::new("background");
-        p.write_background("(zoom: 1.25)");
-        assert_eq!(p.run(), OldWindowState::Moved);
-        assert_eq!(std::fs::read_to_string(p.new_file()).unwrap(), "(zoom: 1.25)");
-        assert!(!p.background_folder().exists(), "the stray folder is gone");
-        assert_eq!(p.run(), OldWindowState::None);
-    }
 
-    #[test]
-    fn with_both_old_folders_the_newer_ones_state_is_kept() {
-        let p = Profile::new("two-old");
-        p.write_old("older");
-        p.write_background("newer");
-        assert_eq!(p.run(), OldWindowState::Moved);
-        assert_eq!(std::fs::read_to_string(p.new_file()).unwrap(), "newer");
-        assert!(!p.old_folder().exists() && !p.background_folder().exists());
-    }
 
-    #[test]
-    fn when_both_exist_the_new_one_is_kept_and_the_old_deleted() {
-        let p = Profile::new("both");
-        std::fs::create_dir_all(p.new_file().parent().unwrap()).unwrap();
-        std::fs::write(p.new_file(), "new").unwrap();
-        p.write_old("old");
-        assert_eq!(p.run(), OldWindowState::Deleted);
-        assert_eq!(std::fs::read_to_string(p.new_file()).unwrap(), "new");
-        assert!(!p.old_folder().exists());
-    }
 
-    #[test]
-    fn a_folder_with_anything_else_in_it_is_kept() {
-        let p = Profile::new("non-empty");
-        p.write_old("old");
-        std::fs::write(p.old_file().with_file_name("notes.txt"), "mine").unwrap();
-        std::fs::write(p.old_folder().join("other.txt"), "mine too").unwrap();
-        assert_eq!(p.run(), OldWindowState::Moved);
-        assert_eq!(std::fs::read_to_string(p.old_folder().join("data").join("notes.txt")).unwrap(), "mine");
-        assert_eq!(std::fs::read_to_string(p.old_folder().join("other.txt")).unwrap(), "mine too");
-        // `data` emptied but its parent holds a file: only `data` goes.
-        std::fs::remove_file(p.old_folder().join("data").join("notes.txt")).unwrap();
-        assert_eq!(p.run(), OldWindowState::None);
-        assert!(!p.old_folder().join("data").exists());
-        assert!(p.old_folder().join("other.txt").exists());
-    }
 
     #[test]
     fn nothing_there_changes_nothing() {
         let p = Profile::new("nothing");
-        assert_eq!(p.run(), OldWindowState::None);
-        assert!(!p.new_file().exists());
-        assert!(!p.root.join("Local").exists(), "no new folder made for nothing");
+        assert_eq!(remove(&p), Vec::<PathBuf>::new());
+        assert!(!p.root.join("Local").exists(), "no folder made for nothing");
         // Empty folders an older version left behind are removed.
         std::fs::create_dir_all(p.old_folder().join("data")).unwrap();
-        assert_eq!(p.run(), OldWindowState::None);
-        assert!(!p.old_folder().exists());
+        std::fs::create_dir_all(p.background_folder().join("data")).unwrap();
+        assert_eq!(remove(&p), Vec::<PathBuf>::new());
+        assert!(!p.old_folder().exists() && !p.background_folder().exists());
+    }
+
+
+
+    /// Where this version looks for what earlier versions left: `app.ron` in
+    /// both old roaming folders, `window-state.ron` beside the log.
+    fn remove(p: &Profile) -> Vec<PathBuf> {
+        remove_old_window_state(&p.roaming(), &p.local_file())
+    }
+
+    fn write(file: &Path, body: &str) {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, body).unwrap();
+    }
+
+    #[test]
+    fn what_earlier_versions_kept_for_the_window_is_removed_with_its_folders() {
+        let p = Profile::new("removed");
+        let older = p.old_file();
+        let newer = p.background_folder().join("data").join("app.ron");
+        write(&older, "(window: (inner_size_points: Some((800.0, 600.0))))");
+        write(&newer, "(zoom: 1.25)");
+        write(&p.local_file(), "(zoom: 1.5)");
+        let mut removed = remove(&p);
+        removed.sort();
+        let mut expected = vec![older, newer, p.local_file()];
+        expected.sort();
+        assert_eq!(removed, expected);
+        assert!(!p.old_folder().exists() && !p.background_folder().exists(), "the stray folders are gone");
+        assert!(p.roaming().exists(), "the roaming folder itself stays");
+        assert!(p.local_file().parent().unwrap().exists(), "the folder beside the log stays");
+        // The next start finds nothing.
+        assert_eq!(remove(&p), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn anything_else_in_those_folders_stays() {
+        let p = Profile::new("others-stay");
+        write(&p.old_file(), "old");
+        write(&p.old_file().with_file_name("notes.txt"), "mine");
+        write(&p.local_file().with_file_name("stream-to-speaker.log"), "the log");
+        assert_eq!(remove(&p), vec![p.old_file()]);
+        assert_eq!(std::fs::read_to_string(p.old_file().with_file_name("notes.txt")).unwrap(), "mine");
+        assert_eq!(std::fs::read_to_string(p.local_file().with_file_name("stream-to-speaker.log")).unwrap(), "the log");
     }
 
     #[cfg(unix)]
     #[test]
-    fn links_are_left_alone() {
-        let p = Profile::new("links");
-        // The old folder is a link to a folder elsewhere: the link and what
-        // it points to stay.
+    fn nothing_is_removed_through_a_link() {
+        let p = Profile::new("remove-links");
         let elsewhere = p.root.join("elsewhere");
-        std::fs::create_dir_all(elsewhere.join("data")).unwrap();
-        std::os::unix::fs::symlink(&elsewhere, p.old_folder()).unwrap();
-        p.run();
-        assert!(std::fs::symlink_metadata(p.old_folder()).unwrap().file_type().is_symlink());
-        assert!(elsewhere.join("data").exists(), "nothing removed through the link");
-        // `data` a link inside a real folder: kept, and so is its parent.
-        std::fs::remove_file(p.old_folder()).unwrap();
-        std::fs::create_dir_all(p.old_folder()).unwrap();
-        std::os::unix::fs::symlink(elsewhere.join("data"), p.old_folder().join("data")).unwrap();
-        p.run();
-        assert!(std::fs::symlink_metadata(p.old_folder().join("data")).unwrap().file_type().is_symlink());
-        assert!(p.old_folder().exists());
-        // `app.ron` a link: not moved, not deleted.
-        std::fs::remove_file(p.old_folder().join("data")).unwrap();
-        std::fs::create_dir_all(p.old_folder().join("data")).unwrap();
-        std::fs::write(elsewhere.join("target.ron"), "theirs").unwrap();
-        std::os::unix::fs::symlink(elsewhere.join("target.ron"), p.old_file()).unwrap();
-        assert_eq!(p.run(), OldWindowState::None);
-        assert!(std::fs::symlink_metadata(p.old_file()).is_ok());
-        assert!(!p.new_file().exists());
-        assert_eq!(std::fs::read_to_string(elsewhere.join("target.ron")).unwrap(), "theirs");
+        write(&elsewhere.join("data").join("app.ron"), "theirs");
+        std::os::unix::fs::symlink(&elsewhere, p.background_folder()).unwrap();
+        std::fs::create_dir_all(p.local_file().parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("data").join("app.ron"), p.local_file()).unwrap();
+        assert_eq!(remove(&p), Vec::<PathBuf>::new());
+        assert_eq!(std::fs::read_to_string(elsewhere.join("data").join("app.ron")).unwrap(), "theirs");
+        assert!(std::fs::symlink_metadata(p.background_folder()).unwrap().file_type().is_symlink());
     }
 
-    #[test]
-    fn a_step_that_fails_leaves_the_file_and_goes_on() {
-        let p = Profile::new("fails");
-        p.write_old("old");
-        // The new place can't be made: a file holds its folder's name.
-        std::fs::create_dir_all(p.root.join("Local")).unwrap();
-        std::fs::write(p.new_file().parent().unwrap(), "in the way").unwrap();
-        assert_eq!(p.run(), OldWindowState::Kept);
-        assert_eq!(std::fs::read_to_string(p.old_file()).unwrap(), "old");
-        assert!(p.old_folder().exists(), "kept, since it still holds the file");
-        // Once the way is clear, the next start moves it.
-        std::fs::remove_file(p.new_file().parent().unwrap()).unwrap();
-        assert_eq!(p.run(), OldWindowState::Moved);
-        assert!(!p.old_folder().exists());
-    }
 }

@@ -356,6 +356,13 @@ pub struct NativeOptions {
     /// data storage path for each target system.
     pub persistence_path: Option<std::path::PathBuf>,
 
+    /// Whether eframe keeps a store on disk at all (egui's memory, the window's place, what
+    /// [`App::save`] writes). With `false` nothing is made, read or written: no folder and no
+    /// file, and no saved window settings reach the window. Defaults to true.
+    ///
+    /// (Added in the copy of eframe kept with Stream To Speaker.)
+    pub storage: bool,
+
     /// Controls whether to apply dithering to minimize banding artifacts.
     ///
     /// Dithering assumes an sRGB output and thus will apply noise to any input value that lies between
@@ -422,6 +429,8 @@ impl Default for NativeOptions {
             persist_window: true,
 
             persistence_path: None,
+
+            storage: true,
 
             dithering: true,
         }
