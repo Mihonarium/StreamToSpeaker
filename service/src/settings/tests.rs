@@ -465,6 +465,62 @@ fn real() -> (Arc<crate::app::App>, AppSettings, Arc<FakeDesktop>) {
     (app, port, desk)
 }
 
+/// A desktop on a PC with the app installed, whose driver can be installed
+/// again: Windows' approval comes when `approve` is sent, the end is
+/// `end`.
+struct InstalledDesktop {
+    approve: Mutex<crossbeam_channel::Receiver<()>>,
+    end: crate::platform::Reinstall,
+}
+
+impl Desktop for InstalledDesktop {
+    fn open_url(&self, _: &str) {}
+    fn open_folder(&self, _: &std::path::Path) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn utc_offset_secs(&self) -> i64 {
+        0
+    }
+    fn can_reinstall_driver(&self) -> bool {
+        true
+    }
+    fn reinstall_driver(&self, approved: &mut dyn FnMut()) -> crate::platform::Reinstall {
+        let _ = self.approve.lock().unwrap().recv();
+        approved();
+        let _ = self.approve.lock().unwrap().recv();
+        self.end
+    }
+}
+
+#[test]
+fn installing_the_driver_again_asks_windows_first_runs_once_and_keeps_how_it_ended() {
+    use crate::platform::Reinstall;
+    let wait_for = |port: &AppSettings, want: DriverAgain| {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while port.driver_again() != want {
+            assert!(std::time::Instant::now() < until, "still {:?}, not {want:?}", port.driver_again());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    // Not offered where this copy can't install it again.
+    let (_, port, _) = real();
+    assert_eq!(port.driver_again(), DriverAgain::Off);
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let desk = Arc::new(InstalledDesktop { approve: Mutex::new(rx), end: Reinstall::Done { restart: false } });
+    let port = AppSettings::with_desktop(crate::app::App::for_tests(), desk);
+    assert_eq!(port.driver_again(), DriverAgain::Ready);
+    port.act(Act::ReinstallDriver);
+    assert_eq!(port.driver_again(), DriverAgain::Asking);
+    // A second click while Windows asks starts nothing more.
+    port.act(Act::ReinstallDriver);
+    tx.send(()).unwrap();
+    wait_for(&port, DriverAgain::Running);
+    tx.send(()).unwrap();
+    wait_for(&port, DriverAgain::Ended(Reinstall::Done { restart: false }));
+    // The one helper ended: nothing waits for a second approval.
+    assert!(tx.send(()).is_ok() && tx.len() == 1, "a second helper was started");
+}
+
 /// A speaker the test app lists: added by address.
 fn with_speaker(app: &crate::app::App) -> String {
     app.add_manual_speaker(crate::manual_speakers::ManualKind::AirPlay, "Garage", "192.0.2.40", "7000").unwrap()

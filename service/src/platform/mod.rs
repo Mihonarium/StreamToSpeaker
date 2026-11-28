@@ -24,7 +24,7 @@ pub use hotkeys::{DelayKeys, DelayPress, Hotkeys, KeyRegistration, KeySink, KeyS
 #[cfg(windows)]
 pub(crate) mod win;
 #[cfg(windows)]
-pub use win::repair_output;
+pub use win::{reinstall_driver_elevated, repair_output};
 
 // Compile the same process matching, adapter classification and PCM code on test hosts.
 #[cfg(all(test, not(windows)))]
@@ -231,6 +231,91 @@ pub enum RepairExit {
     Cancelled,
     #[default]
     Failed,
+}
+
+/// How installing the sound driver again on purpose ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reinstall {
+    /// The driver went onto the device again; `restart`: Windows must restart
+    /// before it runs.
+    Done { restart: bool },
+    /// Windows asked for administrator approval, and it wasn't given.
+    NotApproved,
+    Failed(ReinstallFailure),
+}
+
+/// Why installing the driver again didn't work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReinstallFailure {
+    /// A file it needs is missing from the app's folder, so nothing was run.
+    Files,
+    /// Windows didn't accept the driver package; the device keeps its driver.
+    NotAccepted,
+    /// A test build, whose driver runs only in Windows' test-signing mode.
+    TestSigning,
+    /// Windows couldn't set the device up.
+    Device,
+    /// Windows didn't start the driver.
+    NotStarted,
+    /// The driver runs, but Windows shows no sound output for it.
+    NoOutput,
+    /// The sound output is turned off in Windows.
+    OutputOff,
+    /// Anything else: the helper couldn't start, failed, or ran too long.
+    Other,
+}
+
+impl Reinstall {
+    /// From the exit code of the approved helper, which passes on that of
+    /// scripts\Install-Driver.ps1.
+    pub fn from_exit_code(code: u32) -> Self {
+        use ReinstallFailure::*;
+        match code {
+            0 => Reinstall::Done { restart: false },
+            3010 => Reinstall::Done { restart: true },
+            20 => Reinstall::Failed(NotAccepted),
+            21 => Reinstall::Failed(Device),
+            22 => Reinstall::Failed(NotStarted),
+            23 => Reinstall::Failed(NoOutput),
+            24 => Reinstall::Failed(OutputOff),
+            25 => Reinstall::Failed(TestSigning),
+            _ => Reinstall::Failed(Other),
+        }
+    }
+}
+
+/// How long installing the driver again may take once approved: the
+/// script waits up to 45 s for the device and its output, and Windows' own
+/// tools can take a minute each.
+#[cfg(windows)]
+pub(crate) const REINSTALL_TIMEOUT_MS: u32 = 300_000;
+
+/// Whether this copy can install its sound driver again: the files that
+/// takes are beside it.
+pub fn can_reinstall_driver() -> bool {
+    #[cfg(windows)]
+    {
+        win::can_reinstall_driver()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Installs the sound driver again with administrator approval; calls
+/// `approved` once Windows has started the approved helper, then waits for
+/// it.
+pub fn reinstall_driver(approved: &mut dyn FnMut()) -> Reinstall {
+    #[cfg(windows)]
+    {
+        win::reinstall_driver(approved)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = approved;
+        Reinstall::Failed(ReinstallFailure::Other)
+    }
 }
 
 /// This app's own output in Windows.

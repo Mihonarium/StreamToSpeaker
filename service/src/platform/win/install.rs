@@ -14,6 +14,16 @@ pub(super) const REPAIR_FILES: &[&str] = &[
     r"driver\StreamToSpeaker.sys",
 ];
 
+/// What installing the driver again runs besides: Install-Driver.ps1 and the
+/// functions it loads.
+pub(super) const REINSTALL_FILES: &[&str] = &[
+    r"driver\devcon.exe",
+    r"driver\StreamToSpeaker.inf",
+    r"driver\StreamToSpeaker.sys",
+    r"scripts\Install-Driver.ps1",
+    r"scripts\InstallerFunctions.ps1",
+];
+
 // ShellExecute and driver tools take ordinary Win32 paths. Check that stripping
 // the extended prefix still opens exactly the object returned by canonicalize.
 fn resolved(path: &Path) -> Result<PathBuf> {
@@ -39,9 +49,9 @@ fn resolved(path: &Path) -> Result<PathBuf> {
 }
 
 /// The folder this program is in, when each of `files` (paths in that
-/// folder) is there: Repair uses the files beside the app, wherever the
-/// person installed it. A file that is missing keeps it from being
-/// offered.
+/// folder) is there: Repair and installing the driver again use the files
+/// beside the app, wherever the person installed it. A file that is missing
+/// keeps them from being offered.
 pub(super) fn app_with(files: &[&str]) -> Result<PathBuf> {
     let exe = resolved(&std::env::current_exe()?)?;
     let app = exe.parent().context("The app's program is in no folder")?.to_path_buf();

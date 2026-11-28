@@ -35,6 +35,7 @@ pub struct State {
     pub about: AboutView,
     pub lab: LabView,
     pub playback: PlaybackCheck,
+    pub driver_again: DriverAgain,
     pub report_save: ReportSave,
     pub discovery: DiscoveryCheck,
     pub wanted: Option<Wanted>,
@@ -144,6 +145,9 @@ impl SettingsPort for ScriptedSettings {
     }
     fn playback_check(&self) -> PlaybackCheck {
         self.state.lock().unwrap().playback.clone()
+    }
+    fn driver_again(&self) -> DriverAgain {
+        self.state.lock().unwrap().driver_again
     }
     fn discovery_check(&self) -> DiscoveryCheck {
         self.state.lock().unwrap().discovery.clone()
@@ -325,6 +329,8 @@ fn apply(s: &mut State, act: &Act) {
         Act::AddFound { .. } | Act::AddByHand { .. } => s.probe = Probe::Added,
         Act::ResetProbe => s.probe = Probe::Idle,
         Act::SubmitCode { .. } | Act::CancelPairing(_) | Act::CancelPassword(_) | Act::CancelSendspin(_) | Act::CancelMaPairing => s.wanted = None,
+        // Windows asks for approval first.
+        Act::ReinstallDriver => s.driver_again = DriverAgain::Asking,
         _ => {}
     }
 }
@@ -501,6 +507,7 @@ pub fn example() -> State {
             on_short: false,
             server_away: false,
         },
+        driver_again: DriverAgain::Ready,
         discovery: DiscoveryCheck {
             lines: vec![
                 FindLine::LookingOn {

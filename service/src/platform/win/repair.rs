@@ -1,5 +1,6 @@
-//! Run the app with administrator approval and restore its render endpoint,
-//! with the files beside the app's own program, wherever it is installed.
+//! Run the app with administrator approval to restore its render endpoint,
+//! or to install its sound driver again on purpose. Both use the files
+//! beside the app's own program, wherever it is installed.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -24,7 +25,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 use super::{active_endpoint, install, pnp};
 use crate::platform::repair_policy::{needs_restart, wait_for_tool, DriverTool};
-use crate::platform::RepairExit;
+use crate::platform::{Reinstall, ReinstallFailure, RepairExit};
 
 fn system_directory() -> io::Result<PathBuf> {
     let mut system = [0u16; 260];
@@ -57,8 +58,11 @@ fn use_windows_own_folders() -> io::Result<()> {
     Ok(())
 }
 
-fn launch(app: &Path, run_id: &str) -> io::Result<OwnedHandle> {
-    let parameters: Vec<_> = format!("--repair-output {run_id}").encode_utf16().chain(Some(0)).collect();
+/// Asks Windows to start the app's program, beside it in `app`, with
+/// administrator rights and these parameters; returns the process once it
+/// runs.
+fn launch(app: &Path, parameters: &str) -> io::Result<OwnedHandle> {
+    let parameters: Vec<_> = parameters.encode_utf16().chain(Some(0)).collect();
     let file: Vec<_> = app.join(install::EXE).as_os_str().encode_wide().chain(Some(0)).collect();
     let directory: Vec<_> = app.as_os_str().encode_wide().chain(Some(0)).collect();
 
@@ -99,7 +103,7 @@ pub(super) fn run(approved: &mut dyn FnMut()) -> RepairExit {
         }
     };
     let run_id = format!("{:032x}", rand::random::<u128>());
-    let process = match launch(&app, &run_id) {
+    let process = match launch(&app, &format!("--repair-output {run_id}")) {
         Ok(handle) => handle,
         Err(e) if e.raw_os_error() == Some(ERROR_CANCELLED as i32) => return RepairExit::Cancelled,
         Err(e) => {
@@ -121,6 +125,104 @@ pub(super) fn run(approved: &mut dyn FnMut()) -> RepairExit {
         log::warn!("Output repair failed (exited={exited}, code={code})");
         RepairExit::Failed
     }
+}
+
+/// Installs the sound driver again: the approved helper runs
+/// scripts\Install-Driver.ps1 -Reinstall from the app's folder, whose exit
+/// code says how it went. Nothing is asked of Windows while a file it needs
+/// is missing.
+pub(super) fn reinstall(approved: &mut dyn FnMut()) -> Reinstall {
+    let app = match install::app_with(install::REINSTALL_FILES) {
+        Ok(app) => app,
+        Err(e) => {
+            log::warn!("Installing the driver again can't find its files: {e:#}");
+            return Reinstall::Failed(ReinstallFailure::Files);
+        }
+    };
+    let run_id = format!("{:032x}", rand::random::<u128>());
+    let process = match launch(&app, &format!("--reinstall-driver {run_id}")) {
+        Ok(handle) => handle,
+        Err(e) if e.raw_os_error() == Some(ERROR_CANCELLED as i32) => return Reinstall::NotApproved,
+        Err(e) => {
+            log::warn!("Could not launch the driver reinstall: {e}");
+            return Reinstall::Failed(ReinstallFailure::Other);
+        }
+    };
+    log::info!("Driver reinstall log: {}", app.join("logs").join(format!("reinstall-driver-{run_id}.log")).display());
+    approved();
+    let mut code = 0;
+    // SAFETY: process owns the live process handle through both calls and code is writable.
+    let exited = unsafe {
+        WaitForSingleObject(process.as_raw_handle(), crate::platform::REINSTALL_TIMEOUT_MS) == WAIT_OBJECT_0
+            && GetExitCodeProcess(process.as_raw_handle(), &mut code) != 0
+    };
+    if !exited {
+        log::warn!("The driver reinstall didn't finish in time");
+        return Reinstall::Failed(ReinstallFailure::Other);
+    }
+    let outcome = Reinstall::from_exit_code(code);
+    log::info!("Driver reinstall: exit code {code} ({outcome:?})");
+    outcome
+}
+
+/// The approved helper of [`reinstall`]: exits with Install-Driver.ps1's
+/// exit code, 1 when it couldn't run the script.
+pub fn reinstall_driver_elevated(run_id: &str) -> ! {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+
+    if use_windows_own_folders().is_err() { std::process::exit(1); }
+    let deadline = Instant::now() + Duration::from_millis(u64::from(crate::platform::REINSTALL_TIMEOUT_MS) - 20_000);
+    let watchdog = std::thread::Builder::new().name("reinstall-deadline".into()).spawn(move || {
+        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        // SAFETY: the pseudo-handle identifies this process. Termination releases
+        // the mutex and the last job handle even if a tool is stuck.
+        unsafe { TerminateProcess(GetCurrentProcess(), 1) };
+    });
+    if watchdog.is_err() { std::process::exit(1); }
+    let Ok(_job) = tool_job() else { std::process::exit(1) };
+    std::process::exit(run_install_driver(run_id).unwrap_or(1));
+}
+
+fn run_install_driver(run_id: &str) -> Result<i32> {
+    ensure!(run_id.len() == 32 && run_id.bytes().all(|b| b.is_ascii_hexdigit()), "Invalid reinstall run id");
+    // SAFETY: this call checks membership of the current process token.
+    ensure!(unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() } != 0, "Installing the driver again needs administrator approval");
+    let app = install::app_with(install::REINSTALL_FILES)?;
+    let folder = app.join("logs");
+    std::fs::create_dir_all(&folder)?;
+    let mut log = File::create_new(folder.join(format!("reinstall-driver-{run_id}.log")))?;
+    writeln!(log, "Reinstall {run_id} started")?;
+    // Not beside a repair of the output, which changes the same device.
+    let _lock = match repair_lock() {
+        Ok(lock) => lock,
+        Err(e) => {
+            writeln!(log, "Reinstall failed: {e:#}")?;
+            return Ok(1);
+        }
+    };
+    let system = system_directory()?;
+    let powershell = system.join(r"WindowsPowerShell\v1.0\powershell.exe");
+    let script = app.join(r"scripts\Install-Driver.ps1");
+    let args: [&OsStr; 7] = ["-NoProfile".as_ref(), "-NonInteractive".as_ref(), "-ExecutionPolicy".as_ref(), "Bypass".as_ref(),
+        "-File".as_ref(), script.as_os_str(), "-Reinstall".as_ref()];
+    // Windows PowerShell loads modules only from its own folder, and puts
+    // what it compiles in Windows' temp folder, not in the folders of the
+    // profile the approved run inherits (the script sets the same itself,
+    // but only once it runs).
+    let windows = system.parent().map(Path::to_path_buf).unwrap_or_else(|| system.clone());
+    let modules = system.join(r"WindowsPowerShell\v1.0\Modules");
+    let temp = windows.join("Temp");
+    let env: [(&str, &OsStr); 3] = [("PSModulePath", modules.as_os_str()), ("TEMP", temp.as_os_str()), ("TMP", temp.as_os_str())];
+    let limit = Duration::from_millis(u64::from(crate::platform::REINSTALL_TIMEOUT_MS) - 40_000);
+    let code = match run_logged(&mut log, &system, &powershell, &args, &env, limit) {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(e) => {
+            writeln!(log, "Reinstall failed: {e:#}")?;
+            return Ok(1);
+        }
+    };
+    writeln!(log, "Reinstall finished: Install-Driver.ps1 exit code {code}")?;
+    Ok(code)
 }
 
 /// Exit 0 means the output works. Exit 2 means the enabled device is present
@@ -200,14 +302,23 @@ fn repair_lock() -> Result<OwnedHandle> {
     }
 }
 
-fn tool(log: &mut File, kind: DriverTool, system: &Path, path: &Path, args: &[&OsStr]) -> Result<()> {
+/// Runs a tool from Windows' own folder (or the app's devcon) with its
+/// output going to the run log, and `env` set besides the search path, ended
+/// at `limit`.
+fn run_logged(log: &mut File, system: &Path, path: &Path, args: &[&OsStr], env: &[(&str, &OsStr)], limit: Duration)
+    -> Result<std::process::ExitStatus> {
     writeln!(log, "{} {args:?}", path.display())?;
     let mut child = Command::new(path).args(args).current_dir(system).env("PATH", system)
+        .envs(env.iter().copied())
         .stdin(std::process::Stdio::null()).stdout(log.try_clone()?).stderr(log.try_clone()?)
         .creation_flags(CREATE_NO_WINDOW).spawn().with_context(|| format!("Start {}", path.display()))?;
-    let status = wait_for_tool(&mut child, Duration::from_secs(60))
-        .with_context(|| format!("Wait for {}", path.display()))?;
+    let status = wait_for_tool(&mut child, limit).with_context(|| format!("Wait for {}", path.display()))?;
     writeln!(log, "\nExit: {status}")?;
+    Ok(status)
+}
+
+fn tool(log: &mut File, kind: DriverTool, system: &Path, path: &Path, args: &[&OsStr]) -> Result<()> {
+    let status = run_logged(log, system, path, args, &[], Duration::from_secs(60))?;
     ensure!(kind.accepts(status.code()), "{} failed with {status}", path.display());
     Ok(())
 }

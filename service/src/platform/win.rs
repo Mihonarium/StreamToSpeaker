@@ -22,7 +22,17 @@ mod pnp;
 mod pass;
 mod players;
 mod repair;
-pub use repair::repair_output;
+pub use repair::{reinstall_driver_elevated, repair_output};
+
+/// Whether this copy can install its sound driver again: the files that
+/// takes are beside it.
+pub(super) fn can_reinstall_driver() -> bool {
+    install::app_with(install::REINSTALL_FILES).is_ok()
+}
+
+pub(super) fn reinstall_driver(approved: &mut dyn FnMut()) -> super::Reinstall {
+    repair::reinstall(approved)
+}
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};

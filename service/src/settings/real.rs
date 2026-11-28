@@ -33,6 +33,16 @@ pub trait Desktop: Send + Sync {
     fn open_folder(&self, dir: &std::path::Path) -> std::io::Result<()>;
     /// The local time's offset from UTC now, in seconds.
     fn utc_offset_secs(&self) -> i64;
+    /// Whether this copy can install its sound driver again.
+    fn can_reinstall_driver(&self) -> bool {
+        false
+    }
+    /// Installs the sound driver again with administrator approval, calling
+    /// `approved` once Windows has started the approved helper.
+    fn reinstall_driver(&self, approved: &mut dyn FnMut()) -> crate::platform::Reinstall {
+        let _ = approved;
+        crate::platform::Reinstall::Failed(crate::platform::ReinstallFailure::Other)
+    }
 }
 
 /// The desktop of the PC the app runs on.
@@ -57,6 +67,14 @@ impl Desktop for SystemDesktop {
 
     fn utc_offset_secs(&self) -> i64 {
         local_offset()
+    }
+
+    fn can_reinstall_driver(&self) -> bool {
+        crate::platform::can_reinstall_driver()
+    }
+
+    fn reinstall_driver(&self, approved: &mut dyn FnMut()) -> crate::platform::Reinstall {
+        crate::platform::reinstall_driver(approved)
     }
 }
 
@@ -173,7 +191,17 @@ struct Inner {
     ma_code_closed: Option<String>,
     phone_problem: Option<String>,
     sign_in_problem: Option<String>,
+    /// Installing the driver again once it was asked for: asking, running
+    /// or how it ended.
+    driver_again: Option<DriverAgain>,
+    /// Whether this copy can install its driver again, and when that was
+    /// last looked at (the page reads it at every frame).
+    driver_offered: Option<(bool, Instant)>,
 }
+
+/// How long the answer to whether this copy can install its driver again
+/// is kept.
+const DRIVER_OFFER_FOR: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The repository's pages.
 const REPOSITORY: &str = "https://github.com/Mihonarium/StreamToSpeaker";
@@ -707,6 +735,23 @@ impl SettingsPort for AppSettings {
         }
     }
 
+    fn driver_again(&self) -> DriverAgain {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(state) = inner.driver_again {
+            return state;
+        }
+        let now = Instant::now();
+        let offered = match inner.driver_offered {
+            Some((offered, at)) if now.duration_since(at) < DRIVER_OFFER_FOR => offered,
+            _ => {
+                let offered = self.desktop.can_reinstall_driver();
+                inner.driver_offered = Some((offered, now));
+                offered
+            }
+        };
+        if offered { DriverAgain::Ready } else { DriverAgain::Off }
+    }
+
     fn playback_check(&self) -> PlaybackCheck {
         use crate::model::situation::{Doing, Standing};
         let app = &self.app;
@@ -1081,6 +1126,7 @@ impl SettingsPort for AppSettings {
                 if let Err(e) = app.set_scripts_access(true, true) { app.record_error(e); }
             }
             Act::OpenApiHelp => self.desktop.open_url(&format!("{REPOSITORY}/blob/main/TECHNICAL.md#http-api")),
+            Act::ReinstallDriver => self.reinstall_driver(),
             Act::NewLink => {
                 if let Err(e) = app.new_web_link() {
                     self.inner.lock().unwrap().phone_problem = Some(e);
@@ -1240,6 +1286,33 @@ impl AppSettings {
                 uc.airplay_homepod_latency_ms = crate::user_config::HOMEPOD_LATENCY_MS_DEFAULT;
                 uc.airplay_homepod_buffered = false;
             }),
+        }
+    }
+
+    /// Installs the sound driver again on a thread of its own: Windows asks
+    /// for approval first, and the page follows what happens. While the
+    /// device restarts, the engine sees the app's output go and come back
+    /// and keeps the speaker as the place, connecting to it again once sound
+    /// reaches the output; the script gives that output back the default
+    /// roles Windows moved elsewhere meanwhile (Invoke-DriverInstall).
+    fn reinstall_driver(&self) {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if matches!(inner.driver_again, Some(DriverAgain::Asking | DriverAgain::Running)) {
+                return;
+            }
+            inner.driver_again = Some(DriverAgain::Asking);
+        }
+        let inner = self.inner.clone();
+        let desktop = self.desktop.clone();
+        let started = std::thread::Builder::new().name("stream-to-speaker-reinstall".into()).spawn(move || {
+            let end = desktop.reinstall_driver(&mut || inner.lock().unwrap().driver_again = Some(DriverAgain::Running));
+            inner.lock().unwrap().driver_again = Some(DriverAgain::Ended(end));
+        });
+        if let Err(e) = started {
+            log::warn!("settings: couldn't start installing the driver again: {e}");
+            let failed = crate::platform::Reinstall::Failed(crate::platform::ReinstallFailure::Other);
+            self.inner.lock().unwrap().driver_again = Some(DriverAgain::Ended(failed));
         }
     }
 }

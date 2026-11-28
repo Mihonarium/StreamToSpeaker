@@ -97,6 +97,7 @@ impl ViewContent for CantHearView {
                     }
                 });
             });
+            driver_again(ui, self.port.as_ref());
             return;
         };
         sentence(ui, &w!(lang, SetCheckLead));
@@ -386,5 +387,63 @@ impl ViewContent for CantHearView {
             || matches!(c.volume, Some(Err(_)));
         let live = w!(lang, SetCheckLive);
         sentence(ui, &if broken { format!("{live} {}", w!(lang, SetCheckStops)) } else { live });
+        driver_again(ui, self.port.as_ref());
+    }
+}
+
+/// Installing the app's sound driver again, at the end of the check: the
+/// last thing to try when the sound still doesn't reach the speaker, also
+/// where Windows says the driver is there and works. Before the click the
+/// line says what happens (Windows asks for approval, the sound stops for a
+/// moment); afterwards, what happened.
+fn driver_again(ui: &mut Ui, port: &dyn SettingsPort) {
+    use crate::platform::{Reinstall, ReinstallFailure};
+    let lang = port.lang();
+    let state = port.driver_again();
+    let offer = |ui: &mut Ui| {
+        if Button::standard(&w!(lang, SetDriverAgain)).show(ui).clicked() {
+            port.act(Act::ReinstallDriver);
+        }
+    };
+    match state {
+        DriverAgain::Off => {}
+        DriverAgain::Ready => {
+            gap(ui);
+            sentence(ui, &w!(lang, SetDriverAgainLine));
+            offer(ui);
+        }
+        DriverAgain::Asking | DriverAgain::Running => {
+            gap(ui);
+            let text = if state == DriverAgain::Asking { w!(lang, SetDriverAgainAsking) } else { w!(lang, SetDriverAgainRunning) };
+            check_line(ui, Found::Info, &text, None, |_| ());
+            // The page follows the helper, which nothing else redraws it for.
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+        }
+        DriverAgain::Ended(end) => {
+            gap(ui);
+            let restart = w!(lang, RestartForOutput);
+            let (found, title, detail) = match end {
+                Reinstall::Done { restart: false } => (Found::Good, w!(lang, SetDriverAgainDone), None),
+                Reinstall::Done { restart: true } => (Found::Warning, w!(lang, SetDriverAgainRestart), None),
+                Reinstall::NotApproved => (Found::Warning, w!(lang, SetDriverAgainNotApproved), None),
+                Reinstall::Failed(why) => (Found::Bad, w!(lang, SetDriverAgainFailed), Some(match why {
+                    ReinstallFailure::Files => w!(lang, SetDriverAgainFiles),
+                    ReinstallFailure::NotAccepted => w!(lang, SetDriverAgainNotAccepted),
+                    ReinstallFailure::TestSigning => w!(lang, SetDriverAgainTestSigning),
+                    ReinstallFailure::Device => format!("{} {restart}", w!(lang, SetDriverAgainDevice)),
+                    ReinstallFailure::NotStarted => format!("{} {restart}", w!(lang, SetDriverAgainNotStarted)),
+                    ReinstallFailure::NoOutput => format!("{} {restart}", w!(lang, SetDriverAgainNoOutput)),
+                    ReinstallFailure::OutputOff => w!(lang, SetDriverAgainOutputOff),
+                    ReinstallFailure::Other => restart.clone(),
+                })),
+            };
+            // One that wasn't approved, or didn't work, can be tried again.
+            let again = !matches!(end, Reinstall::Done { .. });
+            check_line(ui, found, &title, detail.as_deref(), |ui| {
+                if again {
+                    offer(ui);
+                }
+            });
+        }
     }
 }

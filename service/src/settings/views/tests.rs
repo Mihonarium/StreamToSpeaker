@@ -724,6 +724,58 @@ fn cant_hear_says_what_the_panel_says_while_the_app_connects_by_itself() {
     assert_eq!(port.acts(), vec![Act::Reconnect]);
 }
 
+/// Installing the sound driver again, in each of its states, as *Can't hear
+/// it?* says it.
+pub(in crate::settings) fn driver_again_states() -> Vec<DriverAgain> {
+    use crate::platform::{Reinstall, ReinstallFailure::*};
+    let mut states = vec![DriverAgain::Ready, DriverAgain::Asking, DriverAgain::Running,
+        DriverAgain::Ended(Reinstall::Done { restart: false }), DriverAgain::Ended(Reinstall::Done { restart: true }),
+        DriverAgain::Ended(Reinstall::NotApproved)];
+    states.extend([Files, NotAccepted, TestSigning, Device, NotStarted, NoOutput, OutputOff, Other]
+        .map(|why| DriverAgain::Ended(Reinstall::Failed(why))));
+    states
+}
+
+#[test]
+fn cant_hear_offers_to_install_the_sound_driver_again_and_says_what_happened() {
+    use crate::platform::{Reinstall, ReinstallFailure};
+    // Before the click: what it may help with, and what it costs.
+    let port = scripted(|_| ());
+    let mut h = H::new(port.clone(), Box::new(CantHearView::new(port.clone())), snap("kitchen-playing"));
+    assert!(h.has("If the sound still doesn’t reach the speaker, installing the app’s sound driver again may help. \
+        Windows asks for administrator approval first, and the sound stops for a moment."));
+    h.click("Install the sound driver again");
+    assert_eq!(h.acts(), vec![Act::ReinstallDriver]);
+    assert!(h.has("Windows is asking for administrator approval to install the sound driver again."));
+    assert!(!h.has("Install the sound driver again"), "no second try while one runs");
+    port.set(|s| s.driver_again = DriverAgain::Running);
+    h.settle();
+    assert!(h.has("Installing the sound driver again… The sound stops for a moment."));
+    // Afterwards: what happened, and a way to try again where it didn't.
+    for (end, said, detail, again) in [
+        (Reinstall::Done { restart: false }, "The sound driver was installed again.", None, false),
+        (Reinstall::Done { restart: true }, "The sound driver was installed again. Windows must restart before it runs.", None, false),
+        (Reinstall::NotApproved, "Installing the sound driver again needs administrator approval, and it wasn’t given.", None, true),
+        (Reinstall::Failed(ReinstallFailure::Files), "Installing the sound driver again didn’t work.",
+            Some("Some of the app’s files are missing from its folder, so nothing was run. Install the app again."), true),
+        (Reinstall::Failed(ReinstallFailure::NoOutput), "Installing the sound driver again didn’t work.",
+            Some("Windows doesn’t show the app’s sound output. Restarting Windows may help; if not, report the problem."), true),
+    ] {
+        port.set(|s| s.driver_again = DriverAgain::Ended(end));
+        h.settle();
+        assert!(h.has(said), "{end:?}");
+        if let Some(detail) = detail {
+            assert!(h.has(detail), "{end:?}");
+        }
+        assert_eq!(h.has("Install the sound driver again"), again, "{end:?}");
+    }
+    // Where this copy can't (a file it takes is missing beside it), nothing
+    // is offered.
+    let port = scripted(|s| s.driver_again = DriverAgain::Off);
+    let h = H::new(port.clone(), Box::new(CantHearView::new(port)), snap("kitchen-playing"));
+    assert!(!h.shows("sound driver"));
+}
+
 #[test]
 fn cant_hear_offers_the_one_fix_of_the_first_broken_step() {
     let port = scripted(|s| s.playback.volume = Some(Err(Volume::Muted)));
@@ -1400,6 +1452,12 @@ pub(in crate::settings) fn say_everything() -> Vec<String> {
     let engine = ScriptedEngine::new("pc-office-needs-password");
     look(&H::new(port.clone(), Box::new(SpeakerOptions::new(port.clone(), "office")), engine.snapshot()));
     look(&H::new(port.clone(), Box::new(super::LabView::new(port.clone())), snap("kitchen-playing")));
+    // Can't hear it? with the sound driver being installed again, in each
+    // of its states.
+    for state in driver_again_states() {
+        let port = scripted(|s| s.driver_again = state);
+        look(&H::new(port.clone(), Box::new(CantHearView::new(port)), snap("kitchen-playing")));
+    }
     // Can't hear it? while the app connects to the speaker.
     let connecting = scripted(|s| {
         s.playback.connected = Some(Err(()));

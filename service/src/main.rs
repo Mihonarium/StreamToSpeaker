@@ -298,12 +298,19 @@ fn report_arguments(e: &clap::Error) -> i32 {
 fn main() {
     #[cfg(windows)]
     {
+        // The two modes the app starts itself in with administrator
+        // approval, each with the run id of its log.
         let mut args = std::env::args_os().skip(1);
-        if args.next().as_deref() == Some(std::ffi::OsStr::new("--repair-output")) {
+        let mode = args.next();
+        let mode = mode.as_deref().and_then(|s| s.to_str());
+        if matches!(mode, Some("--repair-output" | "--reinstall-driver")) {
             let id = args.next();
             if args.next().is_none() {
                 if let Some(id) = id.as_deref().and_then(|s| s.to_str()) {
-                    stream_to_speaker::platform::repair_output(id);
+                    if mode == Some("--repair-output") {
+                        stream_to_speaker::platform::repair_output(id);
+                    }
+                    stream_to_speaker::platform::reinstall_driver_elevated(id);
                 }
             }
             std::process::exit(1);

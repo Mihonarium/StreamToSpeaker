@@ -79,6 +79,8 @@ pub fn scenes() -> Vec<Scene> {
         s("view-cant-hear-refused", 760.0, cant_hear_refused),
         s("view-cant-hear-paused", 760.0, cant_hear_paused),
         s("view-cant-hear-volume-zero", 760.0, cant_hear_zero),
+        s("view-cant-hear-driver-again-running", 900.0, cant_hear_driver_running),
+        s("view-cant-hear-driver-again-failed", 960.0, cant_hear_driver_failed),
         s("view-cant-hear-on-this-pc", 360.0, cant_hear_pc),
         s("view-music-assistant-off", 520.0, ma_off),
         s("view-music-assistant-setting-up", 1120.0, ma_setting_up),
@@ -463,6 +465,19 @@ fn cant_hear(ui: &mut Ui, key: &str, scenario: &str, f: impl FnOnce(&mut State))
 
 fn cant_hear_good(ui: &mut Ui, _: &mut Stage) {
     cant_hear(ui, "cant-hear-good", "kitchen-playing", |_| ());
+}
+
+/// The sound driver being installed again, from the end of the check.
+fn cant_hear_driver_running(ui: &mut Ui, _: &mut Stage) {
+    cant_hear(ui, "cant-hear-driver-again-running", "kitchen-playing", |s| s.driver_again = DriverAgain::Running);
+}
+
+/// Installing it again didn't work, with why, and a way to try again.
+fn cant_hear_driver_failed(ui: &mut Ui, _: &mut Stage) {
+    use crate::platform::{Reinstall, ReinstallFailure};
+    cant_hear(ui, "cant-hear-driver-again-failed", "kitchen-playing", |s| {
+        s.driver_again = DriverAgain::Ended(Reinstall::Failed(ReinstallFailure::NoOutput));
+    });
 }
 
 fn cant_hear_cant_tell(ui: &mut Ui, _: &mut Stage) {

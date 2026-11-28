@@ -32,6 +32,11 @@ pub trait SettingsPort: Send + Sync {
     fn about(&self) -> AboutView;
     fn lab(&self) -> LabView;
     fn playback_check(&self) -> PlaybackCheck;
+    /// Installing the sound driver again, offered at the end of *Can't hear
+    /// it?*; [`DriverAgain::Off`] where this copy can't.
+    fn driver_again(&self) -> DriverAgain {
+        DriverAgain::Off
+    }
     fn discovery_check(&self) -> DiscoveryCheck;
     /// A dialog the app needs now (a speaker asks for its code or password
     /// while connecting; Music Assistant is pairing).
@@ -443,6 +448,23 @@ pub struct PlaybackCheck {
 /// link is broken).
 pub type Link<T> = Option<Result<T, T>>;
 
+/// Installing the app's sound driver again on purpose, also where Windows
+/// says it has this one and it works.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriverAgain {
+    /// Not offered: a file it takes is missing beside this copy (or this
+    /// isn't Windows).
+    Off,
+    /// Offered.
+    Ready,
+    /// Windows is asking for administrator approval.
+    Asking,
+    /// Approved, and under way.
+    Running,
+    /// Finished, as it says.
+    Ended(crate::platform::Reinstall),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum WindowsSends {
     ToUs,
@@ -697,6 +719,8 @@ pub enum Act {
     NewKey,
     // Help
     OpenLogFolder,
+    /// Install the sound driver again, with administrator approval.
+    ReinstallDriver,
     Reconnect,
     TryAirPlay,
     TrySteady,
