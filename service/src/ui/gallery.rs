@@ -526,10 +526,9 @@ fn notices(ui: &mut Ui, st: &mut Stage) {
         ui.add_space(16.0);
         ui.spacing_mut().item_spacing.x = 24.0;
         panel_column(ui, "The notice line, one at a time", |ui| {
-            let list: [Notice; 7] = [
+            let list: [Notice; 6] = [
                 Notice { mark: Mark::Info, lead: "Restart Windows to finish updating.", text: "", actions: &["Restart…"], dismissable: false },
                 Notice { mark: Mark::Warning, lead: "Not looking for speakers:", text: "the network adapter “Wi-Fi” is off.", actions: &["Settings"], dismissable: false },
-                Notice { mark: Mark::Warning, lead: "Kitchen Sub asked for the sound and was refused.", text: "", actions: &["Allow"], dismissable: false },
                 Notice { mark: Mark::Lab, lead: "Lab settings are on.", text: "", actions: &["Turn off"], dismissable: false },
                 Notice { mark: Mark::Info, lead: "Version 0.2.1 is ready to install.", text: "", actions: &["What's new"], dismissable: false },
                 Notice { mark: Mark::Info, lead: "Updated to 0.2.1.", text: "", actions: &["What's new"], dismissable: true },
