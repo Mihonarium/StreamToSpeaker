@@ -770,6 +770,40 @@ fn a_speaker_that_is_gone_keeps_the_name_it_was_last_listed_under() {
     assert_eq!(page.row.name, "Den");
 }
 
+/// The place, a room used here, is taken into another room's group while
+/// the app is idle. It has no row of its own then; when sound starts the
+/// note says it was grouped (not that it can't be found), and once it is
+/// listed on its own again the note says it can play again.
+#[test]
+fn a_room_taken_into_a_group_says_so_and_can_play_again_once_it_leaves() {
+    let fake = FakeRenderer::start(answer);
+    let mut cfg = remembered();
+    cfg.last_speaker_id = Some(DEN.into());
+    let mut r = Rig::new(&fake, cfg);
+    let found = r.app.discovery.clone().unwrap();
+    let den = found.renderers().remove(0);
+    let mut leader = crate::ssdp::Renderer::sonos_for_tests("uuid:fake-living", "Living Room", "192.168.1.20");
+    leader.group_members = vec!["Den".into()];
+    leader.group_member_ids = vec![DEN.into()];
+    found.replace(vec![leader]);
+    r.advance(1_500);
+    r.windows.app_plays("Music", OURS, Some(0.5));
+    r.windows.player("Music", Some(Status::Playing));
+    r.driver.look();
+    r.settle();
+    let scene = r.driver.scene();
+    let note = scene.situation.note.clone().expect("a note about the room");
+    assert_eq!(note.cause, Cause::GroupedInto { speaker: id(), with: "Living Room".into() });
+    assert!(matches!(scene.situation.spot, Spot::ThisPc(_)));
+    assert!(scene.speaker(&id()).is_none(), "the room has no row while it is in the group");
+    assert_eq!(crate::model::notes::note(&scene, &note).title, "Den was grouped with Living Room");
+    found.replace(vec![den]);
+    r.advance(1_500);
+    let scene = r.driver.scene();
+    assert!(scene.situation.note.as_ref().is_some_and(|n| n.available_again));
+    assert!(scene.speaker(&id()).is_some());
+}
+
 #[test]
 fn a_sonos_and_its_twin_share_a_row_and_airplay_follows_the_delay_choice() {
     let row = |id: &str, kind, twin: Option<&str>| SpeakerFacts {

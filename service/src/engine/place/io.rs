@@ -114,6 +114,9 @@ pub struct SpeakerWorld {
     /// A receiver that announces another speaker's identity: it plays only
     /// from a switch made in the app's own windows.
     pub only_from_window: bool,
+    /// A Sonos room that plays as part of the group another room leads
+    /// (that room's name): it is on the network, with no way of its own.
+    pub grouped_with: Option<String>,
 }
 
 impl SpeakerWorld {
@@ -130,6 +133,7 @@ impl SpeakerWorld {
             max_level: None,
             network: None,
             only_from_window: false,
+            grouped_with: None,
         }
     }
 }

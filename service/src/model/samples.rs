@@ -82,6 +82,7 @@ pub fn scene() -> Scene {
         outputs: vec![output],
         outputs_open: false,
         speakers: vec![seen(kitchen(), "Kitchen")],
+        unlisted: Vec::new(),
         volume: VolumeFacts {
             pc: Some(Level::at(62)),
             place: Some(Level::at(35)),

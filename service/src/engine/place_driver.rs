@@ -75,6 +75,9 @@ pub(crate) struct PlaceDriver {
     offset: u64,
     panel_open: bool,
     list: Vec<SpeakerFacts>,
+    /// Each Sonos room that plays as part of another room's group, with
+    /// that room's name; read with `list`.
+    grouped: HashMap<SpeakerId, String>,
     list_at: Option<u64>,
     ids: Vec<world::Ids>,
     bound_ids: Option<world::Ids>,
@@ -125,6 +128,7 @@ impl PlaceDriver {
     ) -> Self {
         let clock = clock_since(now);
         let list = super::facts::speaker_list(&app);
+        let grouped = super::facts::grouped_members(&app);
         let rows = world::fold(&list, |id| app.delay_status_of(id).choice);
         let kept = {
             let cfg = app.user_config.lock().unwrap();
@@ -185,6 +189,7 @@ impl PlaceDriver {
             #[cfg(test)]
             offset: 0,
             list,
+            grouped,
             list_at: Some(clock.mono_ms),
             ids: rows.into_iter().map(|(s, _)| s).collect(),
             bound_ids: None,
@@ -233,6 +238,9 @@ impl PlaceDriver {
         let obs = self.observe(now, true);
         self.playback_was_ours = obs.world.default_output == Some(OutputRef::Ours);
         self.event(Event::Started(kind), &obs.world, now);
+        for e in watch::grouped_at_start(&obs.world) {
+            self.event(e, &obs.world, now);
+        }
         self.seen = Some(obs);
     }
 

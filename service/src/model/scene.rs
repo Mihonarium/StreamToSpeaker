@@ -23,6 +23,9 @@ pub struct Scene {
     pub outputs_open: bool,
     /// Visible speakers, in list order.
     pub speakers: Vec<SpeakerSeen>,
+    /// Speakers that have no row but that a note can name: a Sonos room
+    /// inside another room's group.
+    pub unlisted: Vec<(SpeakerId, String)>,
     pub volume: VolumeFacts,
     /// Progress of a delay change at the current place.
     pub progress: Progress,
@@ -140,6 +143,7 @@ impl Scene {
         } else {
             self.speaker(id)
                 .map(|s| s.name.clone())
+                .or_else(|| self.unlisted.iter().find(|(k, _)| k == id).map(|(_, name)| name.clone()))
                 .unwrap_or_else(|| t!(self.lang, KindSpeaker))
         }
     }

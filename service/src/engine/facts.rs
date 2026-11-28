@@ -119,6 +119,20 @@ pub(crate) fn speaker_list(app: &App) -> Vec<SpeakerFacts> {
     out
 }
 
+/// Each Sonos room that plays as part of another room's group in the list,
+/// with the name of the room that leads its group.
+pub(crate) fn grouped_members(app: &App) -> HashMap<SpeakerId, String> {
+    let Some(d) = app.discovery.as_ref() else { return HashMap::new() };
+    d.renderers()
+        .into_iter()
+        .filter(|r| r.is_group())
+        .flat_map(|r| {
+            let leader = r.zone_name.clone().unwrap_or_else(|| r.friendly_name.clone());
+            r.group_member_ids.into_iter().map(move |id| (SpeakerId::new(&id), leader.clone()))
+        })
+        .collect()
+}
+
 /// The adjustments offered for this way of playing on a speaker.
 pub(crate) fn delay_range(d: &crate::delay::DelayStatus) -> Option<(DelayRange, Applies)> {
     use crate::delay::{Applies as A, Unchangeable as U};

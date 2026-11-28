@@ -58,7 +58,36 @@ fn changes(old: &Observation, obs: &Observation, at_ms: u64) -> Vec<Event> {
             }
         }
     }
+    events.extend(group_changes(before, now));
     events
+}
+
+/// A Sonos room taken into another room's group, and one listed on its
+/// own again after it left a group.
+fn group_changes(before: &World, now: &World) -> Vec<Event> {
+    let mut events = Vec::new();
+    for s in &now.speakers {
+        let was = before.speakers.iter().find(|p| p.id == s.id).and_then(|p| p.grouped_with.as_ref());
+        let signal = match (&s.grouped_with, was) {
+            (Some(with), was) if was != Some(with) => SpeakerSignal::GroupedInto { with: with.clone() },
+            (None, Some(_)) if s.found => SpeakerSignal::LeftGroup,
+            _ => continue,
+        };
+        events.push(Event::Speaker { id: s.id.clone(), signal });
+    }
+    events
+}
+
+/// What the world at the app's start says of rooms that are inside
+/// another room's group already.
+pub(super) fn grouped_at_start(now: &World) -> Vec<Event> {
+    now.speakers
+        .iter()
+        .filter_map(|s| {
+            let with = s.grouped_with.clone()?;
+            Some(Event::Speaker { id: s.id.clone(), signal: SpeakerSignal::GroupedInto { with } })
+        })
+        .collect()
 }
 
 #[derive(Default)]

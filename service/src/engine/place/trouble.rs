@@ -472,6 +472,9 @@ impl Core {
                 if rec.away == Some(Away::NotFound) {
                     rec.away = None;
                 }
+                // A room listed on its own is in no other room's group:
+                // the rooms of a group are never listed.
+                rec.grouped = None;
                 if rec.last_try == Some(PickWhy::NotFound) {
                     rec.last_try = None;
                 }

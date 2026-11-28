@@ -122,6 +122,7 @@ impl PlaceDriver {
         let app = &self.app;
         if self.list_at.is_none_or(|at| clock.mono_ms.saturating_sub(at) >= 1000) {
             self.list = facts::speaker_list(app);
+            self.grouped = facts::grouped_members(app);
             self.list_at = Some(clock.mono_ms);
         }
         let binding = app.session.lock().unwrap().as_ref().map(|session| {
@@ -244,8 +245,13 @@ impl PlaceDriver {
             absent.dedup();
             for id in absent {
                 let saved = cfg.speaker_settings.get(id);
+                // A Sonos room inside another room's group is on the
+                // network, reached through that room: it has no way of its
+                // own until it leaves the group.
+                let grouped_with = self.grouped.get(&SpeakerId::new(id)).cloned();
                 speakers.push(SpeakerWorld {
-                    found: false,
+                    found: grouped_with.is_some(),
+                    grouped_with,
                     can_chime: self.core.connected_speaker().is_some_and(|k| k.as_str() == id && bound_speaker.as_ref() == Some(k)),
                     level_unreadable: local_level && bound_speaker.as_ref().is_some_and(|k| k.as_str() == id && kept.levels.contains_key(k)),
                     ways: Vec::new(),
