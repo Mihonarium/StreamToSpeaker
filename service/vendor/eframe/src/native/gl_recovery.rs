@@ -14,8 +14,8 @@
 //! makes few new surfaces: glutin leaks one device context of the window each
 //! time it makes one.
 //!
-//! This file uses nothing but `std`, so that its tests also run where the
-//! windows don't: the app builds it into its own tests too.
+//! This file uses nothing but `std` and `egui`, so that its tests also run
+//! where the windows don't: the app builds it into its own tests too.
 
 use std::time::{Duration, Instant};
 
@@ -102,6 +102,36 @@ pub(crate) fn needs_drawing(
     actions_waiting: bool,
 ) -> bool {
     !blank || actions_waiting || shown != Some(this_frame)
+}
+
+/// Add the texture changes of a pass, `newer`, to those waiting for a frame
+/// to be drawn (`pending`), keeping only what still matters, so that the
+/// queue stays as small as the textures that live: while windows are at two
+/// scales egui sends the whole font atlas on every pass, and a window that
+/// isn't drawn (minimized, blank, refused) would otherwise gather a copy per
+/// pass without end.
+///
+/// A whole image for a texture replaces what was queued for it. A texture
+/// freed in an earlier pass has its queued images dropped and its free kept
+/// (it may have been uploaded before); one freed in this pass keeps them,
+/// since this pass's frame may still show it (egui frees textures after
+/// the frame is painted). Parts of an image keep their order after its whole
+/// image. Applying the queue gives the textures that applying every change in
+/// order gives. (egui never gives a freed texture's id to another texture.)
+pub(crate) fn queue_textures(pending: &mut egui::TexturesDelta, newer: egui::TexturesDelta) {
+    let freed_before = &pending.free;
+    pending.set.retain(|(id, _)| !freed_before.contains(id));
+    for (id, delta) in newer.set {
+        if delta.pos.is_none() {
+            pending.set.retain(|(queued, _)| *queued != id);
+        }
+        pending.set.push((id, delta));
+    }
+    for id in newer.free {
+        if !pending.free.contains(&id) {
+            pending.free.push(id);
+        }
+    }
 }
 
 /// Driver refusals made up, for trying all this on a machine whose driver
@@ -241,6 +271,129 @@ mod tests {
         assert!(needs_drawing(Some(frame), BlankFrame { clear_color: [1.0; 4], ..frame }, true, false));
         assert!(needs_drawing(Some(frame), frame, false, false));
         assert!(needs_drawing(Some(frame), frame, true, true));
+    }
+
+    use egui::epaint::{ColorImage, ImageData, ImageDelta};
+    use egui::{Color32, TextureId, TextureOptions, TexturesDelta};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    /// An image of `size` filled with `v`.
+    fn image(size: [usize; 2], v: u8) -> ImageData {
+        ImageData::Color(Arc::new(ColorImage::new(size, Color32::from_gray(v))))
+    }
+
+    fn whole(size: [usize; 2], v: u8) -> ImageDelta {
+        ImageDelta::full(image(size, v), TextureOptions::LINEAR)
+    }
+
+    fn part(at: [usize; 2], size: [usize; 2], v: u8) -> ImageDelta {
+        ImageDelta::partial(at, image(size, v), TextureOptions::LINEAR)
+    }
+
+    /// The textures as a painter holds them after `delta`: every set in
+    /// order, then the frees, as egui_glow applies one frame's changes.
+    fn apply(textures: &mut HashMap<TextureId, ColorImage>, delta: &TexturesDelta) {
+        for (id, d) in &delta.set {
+            let ImageData::Color(img) = &d.image else { unreachable!() };
+            match d.pos {
+                None => {
+                    textures.insert(*id, (**img).clone());
+                }
+                Some([x, y]) => {
+                    let t = textures.get_mut(id).expect("a part of a texture never set whole");
+                    for row in 0..img.size[1] {
+                        for col in 0..img.size[0] {
+                            t.pixels[(y + row) * t.size[0] + x + col] = img.pixels[row * img.size[0] + col];
+                        }
+                    }
+                }
+            }
+        }
+        for id in &delta.free {
+            textures.remove(id);
+        }
+    }
+
+    /// A long run of passes, none of them drawn: the font atlas sent whole on
+    /// every pass (egui does that while windows are at two scales), a
+    /// texture patched now and then, one made and freed.
+    fn passes() -> Vec<TexturesDelta> {
+        let font = TextureId::default();
+        let icon = TextureId::User(1);
+        let brief = TextureId::User(2);
+        (0..400)
+            .map(|n| {
+                let mut d = TexturesDelta::default();
+                d.set.push((font, whole([64, 16], (n % 250) as u8)));
+                if n == 0 {
+                    d.set.push((icon, whole([8, 8], 1)));
+                }
+                if n % 7 == 3 {
+                    d.set.push((icon, part([n % 6, n % 5], [2, 2], (n % 200) as u8)));
+                }
+                if n == 10 {
+                    d.set.push((brief, whole([4, 4], 9)));
+                }
+                if n == 11 {
+                    d.free.push(brief);
+                }
+                d
+            })
+            .collect()
+    }
+
+    #[test]
+    fn texture_changes_waiting_for_a_frame_stay_bounded() {
+        let mut pending = TexturesDelta::default();
+        for delta in passes() {
+            queue_textures(&mut pending, delta);
+        }
+        // One whole font atlas, the icon's whole image and its parts since,
+        // and the freed texture's free; nothing of the 400 atlas copies.
+        let fonts = pending.set.iter().filter(|(id, _)| *id == TextureId::default()).count();
+        assert_eq!(fonts, 1);
+        assert!(pending.set.len() <= 2 + 400 / 7 + 1, "{} sets queued", pending.set.len());
+        assert_eq!(pending.free, [TextureId::User(2)], "a free is kept");
+    }
+
+    #[test]
+    fn the_queued_changes_give_the_textures_every_change_in_order_gives() {
+        for drawn_every in [usize::MAX, 50, 13, 1] {
+            // One painter fed every pass's changes; another fed the queue,
+            // emptied whenever a frame is drawn.
+            let (mut each, mut queued) = (HashMap::new(), HashMap::new());
+            let mut pending = TexturesDelta::default();
+            for (n, delta) in passes().into_iter().enumerate() {
+                apply(&mut each, &delta);
+                queue_textures(&mut pending, delta);
+                if n % drawn_every == 0 {
+                    apply(&mut queued, &std::mem::take(&mut pending));
+                }
+            }
+            apply(&mut queued, &pending);
+            assert_eq!(queued.len(), each.len(), "drawn every {drawn_every}");
+            for (id, t) in &each {
+                assert_eq!(queued[id].pixels, t.pixels, "texture {id:?}, drawn every {drawn_every}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_texture_freed_in_a_pass_is_still_there_for_that_pass_s_frame() {
+        // Made while nothing was drawn, then used and freed in the pass whose
+        // frame is drawn: egui frees textures after the frame is painted.
+        let mut pending = TexturesDelta::default();
+        let made = TexturesDelta { set: vec![(TextureId::User(5), whole([2, 2], 3))], free: vec![] };
+        let freed = TexturesDelta { set: vec![], free: vec![TextureId::User(5)] };
+        queue_textures(&mut pending, made);
+        queue_textures(&mut pending, freed);
+        assert_eq!(pending.set.len(), 1, "still uploaded before that frame is painted");
+        assert_eq!(pending.free, [TextureId::User(5)]);
+        // A later pass can't use it any more: its image goes, its free stays.
+        queue_textures(&mut pending, TexturesDelta::default());
+        assert!(pending.set.is_empty());
+        assert_eq!(pending.free, [TextureId::User(5)]);
     }
 
     #[test]

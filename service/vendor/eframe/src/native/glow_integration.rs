@@ -66,7 +66,7 @@ use crate::{
 
 use super::{
     epi_integration, event_loop_context,
-    gl_recovery::{needs_drawing, Attempt, BlankFrame, DrawHealth, InjectedFailures},
+    gl_recovery::{needs_drawing, queue_textures, Attempt, BlankFrame, DrawHealth, InjectedFailures},
     winit_integration::{create_egui_context, EventResult, UserEvent, WinitApp},
 };
 
@@ -124,7 +124,8 @@ struct GlutinWindowContext {
 
     /// Texture changes not drawn yet, because the frame they came with
     /// wasn't: the next frame drawn in any window takes them (the windows
-    /// share one context, so one set of textures).
+    /// share one context, so one set of textures). Kept as small as the
+    /// textures that live (see [`queue_textures`]).
     pending_textures: egui::TexturesDelta,
 
     viewports: ViewportIdMap<Viewport>,
@@ -928,7 +929,7 @@ impl<'app> GlowWinitRunning<'app> {
         } = &mut *glutin;
 
         // Textures change whether or not this frame can be drawn.
-        pending_textures.append(textures_delta);
+        queue_textures(pending_textures, textures_delta);
 
         let Some(viewport) = viewports.get_mut(&viewport_id) else {
             return Ok(EventResult::Wait);
@@ -1778,7 +1779,7 @@ fn render_immediate_viewport(
     } = &mut *glutin;
 
     // Textures change whether or not this frame can be drawn.
-    pending_textures.append(textures_delta);
+    queue_textures(pending_textures, textures_delta);
 
     // When to draw this window again, after it couldn't be drawn.
     let mut retry_at = None;
