@@ -648,5 +648,90 @@ class Watcher(unittest.TestCase):
         self.assertEqual(step_with(steps[kept], "retention-days"), "14")
 
 
+@unittest.skipUnless(HAVE_WORKFLOWS, "the workflow files are not checked out next to this script")
+class DisplayRecoveryWorkflow(unittest.TestCase):
+    # Puts the app through a display's moments on a hosted machine. It runs
+    # by hand and on a push to a rig branch, reads the repository only, uses
+    # no secrets and restores the Rust cache build.yml saves, saving none.
+    NAME = "display-recovery.yml"
+    SCRIPT = "Test-DisplayRecovery.ps1"
+
+    def text(self):
+        with open(os.path.join(WORKFLOWS_DIR, self.NAME), encoding="utf-8") as fh:
+            return fh.read()
+
+    def script(self):
+        with open(os.path.join(GITHUB_DIR, "scripts", self.SCRIPT), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_it_runs_by_hand_and_on_a_push_to_a_rig_branch_only(self):
+        on = top_block(self.NAME, "on")
+        triggers = [line.strip().rstrip(":") for line in on if _depth(line) == 2]
+        self.assertEqual(triggers, ["workflow_dispatch", "push"])
+        push = on[[line.strip() for line in on].index("push:") + 1:]
+        self.assertEqual([line.strip() for line in push], ["branches: ['rig/**']"])
+
+    def test_its_repository_permissions_are_read_only(self):
+        self.assertEqual([line.strip() for line in top_block(self.NAME, "permissions")], ["contents: read"])
+        jobs = job_fields(self.NAME)
+        self.assertEqual(set(jobs), {"recover"})
+        self.assertNotIn("permissions", jobs["recover"])
+        self.assertNotIn("secrets.", self.text())
+        scripts = [line for steps in jobs_steps(self.NAME).values() for step in steps for line in step_script(step)]
+        self.assertTrue(scripts)
+        self.assertEqual([line for line in scripts if "${{" in line], [])
+
+    def test_its_actions_are_pinned_and_it_restores_the_build_cache_only(self):
+        refs = [(ref, rest) for where, ref, rest in uses_lines() if where.startswith(f"workflows/{self.NAME}:")]
+        self.assertGreater(len(refs), 0)
+        self.assertEqual([ref for ref, rest in refs
+                          if not (PINNED_RE.fullmatch(ref) and VERSION_COMMENT_RE.fullmatch(rest))], [])
+        self.assertFalse([ref for ref, _ in refs if ref.startswith("actions/cache")])
+        caches = [step for step in jobs_steps(self.NAME)["recover"]
+                  if (step_field(step, "uses") or "").startswith("Swatinem/rust-cache@")]
+        # build.yml's job is "build"; a cache is keyed on the job's id
+        # unless a shared key names another.
+        self.assertIn("build", job_fields("build.yml"))
+        self.assertEqual([(step_with(s, "save-if"), step_with(s, "shared-key")) for s in caches], [("false", "build")])
+
+    def test_the_script_is_parsed_before_anything_is_built(self):
+        steps = jobs_steps(self.NAME)["recover"]
+        self.assertEqual(step_field(steps[0], "uses").split("@")[0], "actions/checkout")
+        self.assertEqual(step_field(steps[1], "shell"), "powershell")
+        parse = "\n".join(step_script(steps[1]))
+        self.assertIn("Parser]::ParseFile", parse)
+        self.assertIn(self.SCRIPT, parse)
+        names = [step_field(step, "name") for step in steps]
+        self.assertLess(1, names.index("Build the app"))
+        run = set(re.findall(r"\.github/scripts/([A-Za-z-]+\.ps1)", self.text()))
+        self.assertEqual(run, {self.SCRIPT})
+
+    def test_its_build_makes_up_refusals_and_the_script_asks_for_them(self):
+        build = next(step for step in jobs_steps(self.NAME)["recover"] if step_field(step, "name") == "Build the app")
+        self.assertIn('CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "true"', step_text(build))
+        script = self.script()
+        self.assertIn('$env2["EFRAME_FAIL_GL_SWITCH"] = $FailPattern', script)
+        self.assertIn('$env3["EFRAME_FAIL_FIRST_GL_SWITCHES"] = "$FailFirst"', script)
+
+    def test_it_judges_the_app_by_its_own_window_answering_and_drawing(self):
+        script = self.script()
+        # Found by process id, window class and title (the app's message
+        # boxes carry the title too), answering, and changing when pointed at.
+        self.assertIn('$WindowClass = "Window Class"', script)
+        self.assertIn("FindOwnWindow($proc.Id, $WindowClass, $MainTitle)", script)
+        self.assertIn("Answers($hwnd, 3000)", script)
+        self.assertIn("Test-Drawing $hwnd", script)
+        self.assertNotIn("FindWindowW", script)
+        # Stopping and starting the display adapter can't hold the run up.
+        self.assertEqual(len(re.findall(r'Invoke-Limited "(?:stopping|starting) it"', script)), 2)
+
+    def test_it_keeps_the_evidence_for_fourteen_days_and_writes_a_summary(self):
+        uploads = [(step_with(s, "name"), step_with(s, "retention-days"))
+                   for s in jobs_steps(self.NAME)["recover"]
+                   if (step_field(s, "uses") or "").startswith("actions/upload-artifact@")]
+        self.assertEqual(uploads, [("display-recovery", "14")])
+        self.assertIn("Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY", self.script())
+
+
 if __name__ == "__main__":
     unittest.main()

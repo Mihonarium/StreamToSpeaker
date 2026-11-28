@@ -3,17 +3,21 @@
     Starts Stream To Speaker with its ordinary window open and puts it
     through what a laptop's lid and a display driver do to a running app:
     the display turned off and on, the display adapter stopped and started,
-    made-up refusals to draw, and last a locked session. After each the app
-    must still run, with no panic and no ended windows in its log; its
-    window is pictured.
+    made-up refusals to draw, refusals when the app starts, and last a
+    locked session. After each the app must still run, with no panic and no
+    ended windows in its log, its window shown and answering, and still
+    drawing: pointing at the window must change what it shows.
 
 .DESCRIPTION
     The made-up refusals come from the app's copy of eframe, which reads
-    EFRAME_FAIL_GL_SWITCH=<f>/<p> only in a build with debug assertions:
-    every OpenGL context switch then fails for the last f seconds of every
-    p seconds, as a refusing display driver's does. A build that doesn't
-    read it is run all the same; the summary then says no refusals were
-    made up.
+    them only in a build with debug assertions:
+    - EFRAME_FAIL_GL_SWITCH=<f>/<p>: for the last f seconds of every p
+      seconds, every other context switch fails, and the frame after each
+      switch that works isn't shown (a refused SwapBuffers);
+    - EFRAME_FAIL_FIRST_GL_SWITCHES=<n>: the first n context switches fail,
+      the very first one the app makes at start among them.
+    A build that doesn't read them is run all the same; the summary then
+    says no refusals were made up.
 
     OpenGL here is Mesa's, drawn in software, not a PC's display driver:
     the run shows how the app gets through these moments and through
@@ -25,7 +29,8 @@
 param(
     [Parameter(Mandatory = $true)] [string]$Exe,
     [Parameter(Mandatory = $true)] [string]$Out,
-    [string]$FailPattern = "2/6"
+    [string]$FailPattern = "2/6",
+    [int]$FailFirst = 4
 )
 
 $ErrorActionPreference = "Stop"
@@ -37,8 +42,11 @@ $RigLog = Join-Path $Out "rig.log"
 $LogDir = Join-Path $env:LOCALAPPDATA "StreamToSpeaker"
 $AppLog = Join-Path $LogDir "stream-to-speaker.log"
 $SettingsDir = Join-Path $env:APPDATA "StreamToSpeaker"
-# The ordinary window's title: the app's name.
+# The ordinary window: the app's name as its title, and the window class
+# winit gives every window it makes ("Window Class", winit's default). The
+# app's message boxes carry the same title, in another class.
 $MainTitle = "Stream To Speaker"
+$WindowClass = "Window Class"
 
 function Say([string]$msg) {
     $line = "{0} {1}" -f [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"), $msg
@@ -47,8 +55,10 @@ function Say([string]$msg) {
 }
 
 Add-Type -AssemblyName System.Drawing
-Add-Type -TypeDefinition @"
+Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @"
 using System;
+using System.Drawing;
+using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -64,6 +74,8 @@ public static class DisplayRig
     public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     public static extern int GetWindowTextW(IntPtr hwnd, StringBuilder text, int count);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern int GetClassNameW(IntPtr hwnd, StringBuilder text, int count);
     [DllImport("user32.dll")]
     public static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")]
@@ -71,12 +83,16 @@ public static class DisplayRig
     [DllImport("user32.dll")]
     public static extern bool PostMessageW(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")]
+    public static extern IntPtr SendMessageTimeoutW(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result);
+    [DllImport("user32.dll")]
+    public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")]
     public static extern bool LockWorkStation();
 
-    // The top-level window of process pid titled exactly title, shown or
-    // not; zero when it has none. (Called from C#, so no string turns into
-    // an empty one on the way, as PowerShell's $null does.)
-    public static IntPtr FindOwnWindow(int pid, string title)
+    // The top-level window of process pid in window class cls titled exactly
+    // title, shown or not; zero when it has none. (Called from C#, so no
+    // string turns into an empty one on the way, as PowerShell's $null does.)
+    public static IntPtr FindOwnWindow(int pid, string cls, string title)
     {
         IntPtr found = IntPtr.Zero;
         EnumWindows(delegate (IntPtr hwnd, IntPtr lParam)
@@ -85,12 +101,45 @@ public static class DisplayRig
             GetWindowThreadProcessId(hwnd, out owner);
             if (owner != (uint)pid) { return true; }
             StringBuilder text = new StringBuilder(256);
+            GetClassNameW(hwnd, text, text.Capacity);
+            if (text.ToString() != cls) { return true; }
+            text.Length = 0;
             GetWindowTextW(hwnd, text, text.Capacity);
             if (text.ToString() != title) { return true; }
             found = hwnd;
             return false;
         }, IntPtr.Zero);
         return found;
+    }
+
+    // Whether the window's thread handles a message within the time: WM_NULL
+    // with SMTO_ABORTIFHUNG, which gives up at once on a hung window.
+    public static bool Answers(IntPtr hwnd, uint timeoutMs)
+    {
+        IntPtr result;
+        return SendMessageTimeoutW(hwnd, 0x0000, IntPtr.Zero, IntPtr.Zero, 0x0002, timeoutMs, out result) != IntPtr.Zero;
+    }
+
+    // What the screen shows in rect, as 32-bit pixels.
+    public static byte[] Grab(RECT r)
+    {
+        int w = r.Right - r.Left, h = r.Bottom - r.Top;
+        using (Bitmap bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb))
+        {
+            using (Graphics g = Graphics.FromImage(bmp)) { g.CopyFromScreen(r.Left, r.Top, 0, 0, new Size(w, h)); }
+            BitmapData data = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            byte[] bytes = new byte[data.Stride * h];
+            Marshal.Copy(data.Scan0, bytes, 0, bytes.Length);
+            bmp.UnlockBits(data);
+            return bytes;
+        }
+    }
+
+    public static bool Same(byte[] a, byte[] b)
+    {
+        if (a.Length != b.Length) { return false; }
+        for (int i = 0; i < a.Length; i++) { if (a[i] != b[i]) { return false; } }
+        return true;
     }
 
     // WM_SYSCOMMAND with SC_MONITORPOWER to every top-level window: 2 turns
@@ -118,15 +167,25 @@ function Get-AppLogText {
     }
 }
 
-function Save-Picture($proc, [string]$name) {
-    $hwnd = [DisplayRig]::FindOwnWindow($proc.Id, $MainTitle)
-    if ($hwnd -eq [IntPtr]::Zero) { Say "  no window to picture"; return }
+function Find-Window($proc) {
+    if ($proc.HasExited) { return [IntPtr]::Zero }
+    [DisplayRig]::FindOwnWindow($proc.Id, $WindowClass, $MainTitle)
+}
+
+function Get-WindowRect([IntPtr]$hwnd) {
     $r = New-Object DisplayRig+RECT
-    if (-not [DisplayRig]::GetWindowRect($hwnd, [ref]$r)) { Say "  its rectangle can't be read"; return }
-    $w = $r.Right - $r.Left; $h = $r.Bottom - $r.Top
-    if ($w -le 0 -or $h -le 0) { Say "  it has no size ($w x $h)"; return }
+    if (-not [DisplayRig]::GetWindowRect($hwnd, [ref]$r)) { return $null }
+    if ($r.Right - $r.Left -le 0 -or $r.Bottom - $r.Top -le 0) { return $null }
+    $r
+}
+
+function Save-Picture($proc, [string]$name) {
+    $hwnd = Find-Window $proc
+    if ($hwnd -eq [IntPtr]::Zero) { Say "  no window to picture"; return }
+    $r = Get-WindowRect $hwnd
+    if ($null -eq $r) { Say "  its rectangle can't be read"; return }
     try {
-        $bmp = New-Object System.Drawing.Bitmap $w, $h
+        $bmp = New-Object System.Drawing.Bitmap ($r.Right - $r.Left), ($r.Bottom - $r.Top)
         $g = [System.Drawing.Graphics]::FromImage($bmp)
         $g.CopyFromScreen($r.Left, $r.Top, 0, 0, $bmp.Size)
         $file = Join-Path $PictureDir ("run{0}-{1}.png" -f $script:Run, $name)
@@ -138,32 +197,85 @@ function Save-Picture($proc, [string]$name) {
     }
 }
 
+# Whether the window still draws: with the pointer away from it and then on
+# a point of it, what it shows must differ somewhere (a row lights up when
+# pointed at). The window shows nothing that moves by itself (no level
+# meter), so this is the sign that frames are still drawn. A few points and
+# a few tries, for frames refused on purpose in between.
+function Test-Drawing([IntPtr]$hwnd) {
+    for ($try = 1; $try -le 3; $try++) {
+        $r = Get-WindowRect $hwnd
+        if ($null -eq $r) { return $false }
+        $x = [int](($r.Left + $r.Right) / 2)
+        [void][DisplayRig]::SetCursorPos($r.Left - 40, $r.Top - 40)
+        Start-Sleep -Milliseconds 700
+        $away = [DisplayRig]::Grab($r)
+        foreach ($f in 0.25, 0.4, 0.55, 0.7, 0.85) {
+            [void][DisplayRig]::SetCursorPos($x, [int]($r.Top + ($r.Bottom - $r.Top) * $f))
+            Start-Sleep -Milliseconds 700
+            $on = [DisplayRig]::Grab($r)
+            if (-not [DisplayRig]::Same($away, $on)) {
+                [void][DisplayRig]::SetCursorPos($r.Left - 40, $r.Top - 40)
+                return $true
+            }
+        }
+        Start-Sleep -Seconds 2
+    }
+    [void][DisplayRig]::SetCursorPos($r.Left - 40, $r.Top - 40)
+    $false
+}
+
 # Whether the app got through `$moment`: still running, no panic and no
-# ended windows in its log, its window there and shown.
-function Test-App([string]$moment, $proc, [switch]$NoPicture) {
+# ended windows in its log, its window there, shown and answering, and (but
+# with -NoDrawing) still drawing.
+function Test-App([string]$moment, $proc, [switch]$NoPicture, [switch]$NoDrawing) {
     $log = Get-AppLogText
     $alive = -not $proc.HasExited
     $panic = $log.Contains("panic at ")
     $ended = $log.Contains("GUI exited with error")
-    $hwnd = [IntPtr]::Zero
-    if ($alive) { $hwnd = [DisplayRig]::FindOwnWindow($proc.Id, $MainTitle) }
+    $hwnd = Find-Window $proc
     $shown = ($hwnd -ne [IntPtr]::Zero) -and [DisplayRig]::IsWindowVisible($hwnd)
-    $ok = $alive -and (-not $panic) -and (-not $ended) -and $shown
+    $answers = $shown -and [DisplayRig]::Answers($hwnd, 3000)
+    $draws = $true
+    if ($answers -and -not $NoDrawing) { $draws = Test-Drawing $hwnd }
+    $ok = $alive -and (-not $panic) -and (-not $ended) -and $shown -and $answers -and $draws
     $what = @()
     if (-not $alive) { $what += "the app ended (exit code $($proc.ExitCode))" }
     if ($panic) { $what += "a panic is in its log" }
     if ($ended) { $what += "its windows ended with an error" }
     if ($alive -and $hwnd -eq [IntPtr]::Zero) {
-        $what += "it has no window titled '$MainTitle'"
+        $what += "it has no window titled '$MainTitle' of class '$WindowClass'"
     } elseif ($alive -and -not $shown) {
-        $what += "its window '$MainTitle' is hidden"
+        $what += "its window is hidden"
+    } elseif ($alive -and -not $answers) {
+        $what += "its window doesn't answer (hung)"
+    } elseif ($alive -and -not $draws) {
+        $what += "its window doesn't change when pointed at (not drawing)"
     }
-    if ($ok) { $what = @("running, its window shown") }
+    if ($ok) {
+        $what = @("running, its window shown and answering")
+        if (-not $NoDrawing) { $what = @("running, its window shown, answering and drawing") }
+    }
     $line = "run {0}, {1}: {2}" -f $script:Run, $moment, ($what -join "; ")
     Say $line
     $script:Results += [pscustomobject]@{ Run = $script:Run; Moment = $moment; Ok = $ok; What = ($what -join "; ") }
     if (-not $NoPicture) { Save-Picture $proc ($moment -replace '[^A-Za-z0-9]+', '-') }
     $ok
+}
+
+# A step that ends no later than $seconds: in a job of its own, stopped if it
+# runs on. Whether it finished.
+function Invoke-Limited([string]$what, [scriptblock]$block, $argument, [int]$seconds) {
+    $job = Start-Job -ScriptBlock $block -ArgumentList $argument
+    $done = $null -ne (Wait-Job $job -Timeout $seconds)
+    if ($done) {
+        try { Receive-Job $job -ErrorAction Stop | Out-Null } catch { Say "  $what failed: $_"; $done = $false }
+    } else {
+        Say "  $what didn't finish within $seconds s; stopped waiting"
+        Stop-Job $job
+    }
+    Remove-Job $job -Force
+    $done
 }
 
 function Start-App([hashtable]$environment) {
@@ -179,7 +291,7 @@ function Start-App([hashtable]$environment) {
     $deadline = (Get-Date).AddSeconds(90)
     $state = "never came"
     while ((Get-Date) -lt $deadline -and -not $p.HasExited) {
-        $hwnd = [DisplayRig]::FindOwnWindow($p.Id, $MainTitle)
+        $hwnd = Find-Window $p
         if ($hwnd -ne [IntPtr]::Zero) {
             $state = "is there, hidden"
             if ([DisplayRig]::IsWindowVisible($hwnd)) { $state = "is shown"; break }
@@ -201,24 +313,30 @@ function Stop-App($proc, [string]$keepLogAs) {
     Say "run $($script:Run): stopped the app; its log is $keepLogAs"
 }
 
+# A moment that isn't about the app's window: what a log shows.
+function Add-Result([string]$moment, [bool]$ok, [string]$what) {
+    Say "run $($script:Run), ${moment}: $what"
+    $script:Results += [pscustomobject]@{ Run = $script:Run; Moment = $moment; Ok = $ok; What = $what }
+}
+
 # ---------------------------------------------------------------------------
 
 Say "Exe: $Exe"
-Say "Refusals asked for: EFRAME_FAIL_GL_SWITCH=$FailPattern"
+Say "Refusals asked for: EFRAME_FAIL_GL_SWITCH=$FailPattern, EFRAME_FAIL_FIRST_GL_SWITCHES=$FailFirst"
 New-Item -ItemType Directory -Force -Path $SettingsDir, $LogDir | Out-Null
 Set-Content -LiteralPath (Join-Path $SettingsDir "config.json") -Value '{"onboarding_dismissed": true}' -Encoding Ascii
 if (Test-Path -LiteralPath $AppLog) { Move-Item -LiteralPath $AppLog -Destination (Join-Path $Out "app-before.log") -Force }
 
 $common = @{
-    "RUST_LOG"       = "eframe=debug,stream_to_speaker::shell=debug"
-    "GALLIUM_DRIVER" = "llvmpipe"
+    "RUST_LOG"                      = "eframe=debug,stream_to_speaker::shell=debug"
+    "GALLIUM_DRIVER"                = "llvmpipe"
+    "EFRAME_FAIL_GL_SWITCH"         = $null
+    "EFRAME_FAIL_FIRST_GL_SWITCHES" = $null
 }
 
 # Run 1: the display's moments, the ordinary window open (it redraws about
 # 30 times a second while open).
-$env1 = $common.Clone()
-$env1["EFRAME_FAIL_GL_SWITCH"] = $null
-$app = Start-App $env1
+$app = Start-App $common.Clone()
 Start-Sleep -Seconds 8
 $null = Test-App "at start" $app
 
@@ -235,48 +353,61 @@ if ($adapters.Count -eq 0) {
 } else {
     foreach ($a in $adapters) {
         Say "Stopping the display adapter $($a.FriendlyName) ($($a.InstanceId))"
-        try { Disable-PnpDevice -InstanceId $a.InstanceId -Confirm:$false -ErrorAction Stop } catch { Say "  it couldn't be stopped: $_" }
+        $null = Invoke-Limited "stopping it" { param($id) Disable-PnpDevice -InstanceId $id -Confirm:$false -ErrorAction Stop } $a.InstanceId 90
     }
     Start-Sleep -Seconds 6
-    $null = Test-App "display adapter stopped" $app -NoPicture
+    $null = Test-App "display adapter stopped" $app -NoPicture -NoDrawing
     foreach ($a in $adapters) {
         Say "Starting the display adapter $($a.FriendlyName) again"
-        try { Enable-PnpDevice -InstanceId $a.InstanceId -Confirm:$false -ErrorAction Stop } catch { Say "  it couldn't be started: $_" }
+        $null = Invoke-Limited "starting it" { param($id) Enable-PnpDevice -InstanceId $id -Confirm:$false -ErrorAction Stop } $a.InstanceId 90
     }
     Start-Sleep -Seconds 8
     $null = Test-App "display adapter started again" $app
 }
 Stop-App $app "app-run1.log"
 
-# Run 2: made-up refusals to draw, for 40 s.
+# Run 2: made-up refusals to draw, for 40 s: context switches refused, and
+# frames not shown.
 $env2 = $common.Clone()
 $env2["EFRAME_FAIL_GL_SWITCH"] = $FailPattern
 $app = Start-App $env2
-for ($i = 1; $i -le 8; $i++) {
+for ($i = 1; $i -le 4; $i++) {
     Start-Sleep -Seconds 5
-    $null = Test-App ("refusals, {0} s" -f ($i * 5)) $app
+    $null = Test-App ("refusals, {0} s" -f ($i * 10)) $app
 }
 $log2 = Get-AppLogText
-$refused = ([regex]::Matches($log2, "Couldn't draw viewport")).Count
+$madeUp = $log2.Contains("EFRAME_FAIL_GL_SWITCH: ")
+$switches = ([regex]::Matches($log2, "couldn't be made current on its window")).Count
+$swaps = ([regex]::Matches($log2, "its frame couldn't be shown")).Count
 $recovered = ([regex]::Matches($log2, "works again, after")).Count
-$madeUp = $log2.Contains("EFRAME_FAIL_GL_SWITCH: every OpenGL context switch fails")
-Say "run 2: refusals made up: $madeUp; windows that couldn't be drawn: $refused; drawn again after failing: $recovered"
+Say "run 2: refusals made up: $madeUp; refused switches: $switches; frames not shown: $swaps; drawn again after failing: $recovered"
 if ($madeUp) {
     # Refusals that never reached a frame, or windows never drawn again
     # after one, would make the run above prove nothing.
-    $reached = ($refused -gt 0) -and ($recovered -gt 0)
-    $what = "refusals reached $refused window(s), $recovered drawn again after failing"
-    if (-not $reached) { $what = "the made-up refusals reached $refused window(s) and $recovered were drawn again: the refusal run proves nothing" }
-    Say "run 2, refusals reaching frames: $what"
-    $script:Results += [pscustomobject]@{ Run = 2; Moment = "refusals reaching frames"; Ok = $reached; What = $what }
+    $reached = ($switches -gt 0) -and ($swaps -gt 0) -and ($recovered -gt 0)
+    Add-Result "refusals reaching frames" $reached "$switches refused switches and $swaps frames not shown were logged; $recovered windows were drawn again after failing"
+}
+Stop-App $app "app-run2.log"
+
+# Run 3: the first context switches refused, the very first one the app
+# makes at start among them: the app must start all the same.
+$env3 = $common.Clone()
+$env3["EFRAME_FAIL_FIRST_GL_SWITCHES"] = "$FailFirst"
+$app = Start-App $env3
+Start-Sleep -Seconds 5
+$null = Test-App "refused at start" $app
+$log3 = Get-AppLogText
+if ($log3.Contains("EFRAME_FAIL_FIRST_GL_SWITCHES: ")) {
+    $refusedAtStart = ([regex]::Matches($log3, "couldn't be made current on its window")).Count
+    Add-Result "refusals at start" ($refusedAtStart -gt 0) "$refusedAtStart refused switches were logged before the app drew"
 }
 
 # Last, as nothing can unlock the session again: lock it with the app running.
 Say "Locking the session"
 [void][DisplayRig]::LockWorkStation()
 Start-Sleep -Seconds 15
-$null = Test-App "session locked" $app -NoPicture
-Stop-App $app "app-run2.log"
+$null = Test-App "session locked" $app -NoPicture -NoDrawing
+Stop-App $app "app-run3.log"
 
 # ---------------------------------------------------------------------------
 
@@ -285,10 +416,8 @@ $verdict = if ($failed.Count -eq 0) { "The app got through every moment." } else
 $summary = @("### Display recovery", "", $verdict, "", "| Run | Moment | What the app did |", "|---|---|---|")
 foreach ($r in $script:Results) { $summary += "| $($r.Run) | $($r.Moment) | $($r.What) |" }
 $summary += ""
-if ($madeUp) {
-    $summary += "Run 2 made up refusals ($FailPattern): $refused window(s) couldn't be drawn, $recovered were drawn again after failing."
-} else {
-    $summary += "Run 2 made up no refusals: this build doesn't read EFRAME_FAIL_GL_SWITCH (it needs debug assertions and the app's copy of eframe)."
+if (-not $madeUp) {
+    $summary += "No refusals were made up: this build doesn't read EFRAME_FAIL_GL_SWITCH (it needs debug assertions and the app's copy of eframe)."
 }
 $summary | Set-Content -LiteralPath (Join-Path $Out "verdict.txt") -Encoding UTF8
 if ($env:GITHUB_STEP_SUMMARY) { $summary | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding UTF8 }
