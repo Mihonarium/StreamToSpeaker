@@ -596,5 +596,57 @@ class PanelClick(unittest.TestCase):
             self.assertIn("Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY", fh.read())
 
 
+@unittest.skipUnless(HAVE_WORKFLOWS, "the workflow files are not checked out next to this script")
+class Watcher(unittest.TestCase):
+    # watcher.yml runs the app on a hosted Windows machine and ends it as a
+    # crash does. It runs by hand or on a push to a rig/ branch, reads the
+    # repository only, uses no secrets and saves no cache.
+    NAME = "watcher.yml"
+
+    def text(self):
+        with open(os.path.join(WORKFLOWS_DIR, self.NAME), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_it_runs_by_hand_and_on_a_push_to_a_rig_branch_only(self):
+        on = top_block(self.NAME, "on")
+        triggers = [line.strip().rstrip(":") for line in on if _depth(line) == 2]
+        self.assertEqual(triggers, ["workflow_dispatch", "push"])
+        push = on[[line.strip() for line in on].index("push:") + 1:]
+        self.assertEqual([line.strip() for line in push], ["branches: ['rig/**']"])
+
+    def test_its_permissions_are_read_only_and_no_value_becomes_script_text(self):
+        self.assertEqual([line.strip() for line in top_block(self.NAME, "permissions")], ["contents: read"])
+        jobs = job_fields(self.NAME)
+        self.assertEqual(set(jobs), {"watcher"})
+        self.assertNotIn("permissions", jobs["watcher"])
+        self.assertNotIn("secrets.", self.text())
+        scripts = [line for steps in jobs_steps(self.NAME).values() for step in steps for line in step_script(step)]
+        self.assertTrue(scripts)
+        self.assertEqual([line for line in scripts if "${{" in line], [])
+
+    def test_its_actions_are_pinned_and_no_cache_is_saved(self):
+        refs = [(ref, rest) for where, ref, rest in uses_lines() if where.startswith(f"workflows/{self.NAME}:")]
+        self.assertGreater(len(refs), 0)
+        self.assertEqual([ref for ref, rest in refs
+                          if not (PINNED_RE.fullmatch(ref) and VERSION_COMMENT_RE.fullmatch(rest))], [])
+        caches = [step for steps in jobs_steps(self.NAME).values() for step in steps
+                  if (step_field(step, "uses") or "").startswith("Swatinem/rust-cache@")]
+        self.assertEqual([step_with(step, "save-if") for step in caches], ["false"])
+
+    def test_the_check_is_parsed_before_the_app_is_built_and_its_evidence_kept(self):
+        steps = jobs_steps(self.NAME)["watcher"]
+        names = [step_field(step, "name") for step in steps]
+        parse = names.index("Parse the check's PowerShell (Windows PowerShell)")
+        build = names.index("Build the app")
+        check = names.index("End the app as a crash does and see what its watcher does")
+        kept = names.index("Keep the pictures and logs")
+        self.assertTrue(parse < build < check < kept)
+        self.assertEqual(step_field(steps[parse], "shell"), "powershell")
+        self.assertTrue(any("Test-Watcher.ps1" in line for line in step_script(steps[parse])))
+        self.assertEqual(step_field(steps[check], "shell"), "powershell")
+        self.assertEqual(expression(step_field(steps[kept], "if")), "always()")
+        self.assertEqual(step_with(steps[kept], "retention-days"), "14")
+
+
 if __name__ == "__main__":
     unittest.main()
