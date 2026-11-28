@@ -22,6 +22,8 @@
   let volumeNext = null;
   let pendingRow = null;
   let errorTimer = 0;
+  // The speaker whose delay is being typed in, while the field is open.
+  let exactFor = null;
 
   function call(method, path, body, timeoutMs) {
     const ctrl = new AbortController();
@@ -83,15 +85,18 @@
     }
   }
 
-  // A tap's request. When it is refused, the app's words say why.
+  // A tap's request: whether the app did it. When it refused, its words
+  // say why.
   async function act(path, body, timeoutMs) {
+    let done = false;
     try {
       const r = await call('POST', path, body, timeoutMs);
       if (isGone(r)) {
         showGone();
-        return;
+        return false;
       }
       if (r.ok) {
+        done = true;
         hideError();
       } else {
         let text = '';
@@ -108,6 +113,7 @@
       failures = Math.max(failures, 1);
     }
     poll();
+    return done;
   }
 
   function setOffline(on) {
@@ -120,6 +126,7 @@
   function showGone() {
     gone = true;
     clearTimeout(timer);
+    closeExact();
     $('app').hidden = true;
     $('offline').hidden = true;
     hideError();
@@ -139,6 +146,8 @@
     clearTimeout(errorTimer);
   }
 
+  // What plays now comes first (the place, its volume, its delay or what
+  // the app says about it), then the list.
   function render(s) {
     status = s;
     $('app').hidden = false;
@@ -147,12 +156,43 @@
     setText($('output'), p.output ? ' · ' + p.output : '');
     setText($('state'), p.state);
     $('sign').dataset.sign = p.sign;
+    renderOffers($('place-offers'), p.offers);
     renderVolume(p);
-    renderPlaces(s.places);
-    $('search').hidden = !s.search;
-    setText($('search'), s.search || '');
     renderDelay(s.delay);
     renderMessage(s.message);
+    renderPlaces(s.places);
+    $('search').hidden = !s.search;
+    if (s.search) {
+      setText($('search-text'), s.search.text);
+      renderOffers($('search-offers'), s.search.offers);
+    }
+  }
+
+  // The app's buttons at one spot, then the sentence that says where on
+  // the PC the rest is done. Built again only when they change, so a
+  // button isn't replaced under a finger.
+  function renderOffers(box, offers) {
+    const shape = JSON.stringify(offers);
+    if (box.dataset.shape === shape) return;
+    box.dataset.shape = shape;
+    box.textContent = '';
+    for (const o of offers.buttons) box.append(actButton(o, ''));
+    if (offers.on_pc) {
+      const p = document.createElement('p');
+      p.className = 'on-pc';
+      p.textContent = offers.on_pc;
+      box.append(p);
+    }
+  }
+
+  function actButton(o, className) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    if (className) b.className = className;
+    b.textContent = o.label;
+    if (o.spoken) b.setAttribute('aria-label', o.spoken);
+    b.dataset.act = o.act;
+    return b;
   }
 
   function renderVolume(p) {
@@ -216,9 +256,15 @@
   function renderDelay(d) {
     const box = $('delay');
     box.hidden = !d;
-    if (!d) return;
+    if (!d) {
+      closeExact();
+      return;
+    }
     box.dataset.speaker = d.speaker_id;
-    setText($('delay-text'), d.text);
+    renderWays(d.ways);
+    const text = $('delay-text');
+    text.hidden = !!d.ways;
+    setText(text, d.text);
     // One grid: each question over its column, and the buttons of a row
     // share its height, so they stay side by side however words wrap.
     const grid = $('columns');
@@ -253,13 +299,11 @@
       }
     }
     setText($('delay-line'), d.line || '');
+    renderExact(d);
   }
 
-  function cell(el, column, row) {
-    el.style.gridColumn = String(column + 1);
-    el.style.gridRow = String(row + 1);
-  }
-
+  // What the app says about the place instead of the delay: a note, a
+  // question or a line, with its buttons.
   function renderMessage(m) {
     const box = $('message');
     box.hidden = !m;
@@ -269,6 +313,95 @@
     setText(title, m.title || '');
     setText($('message-text'), m.text);
     box.classList.toggle('warn', !!m.warn);
+    renderOffers($('message-offers'), m.offers);
+  }
+
+  function cell(el, column, row) {
+    el.style.gridColumn = String(column + 1);
+    el.style.gridRow = String(row + 1);
+  }
+
+  // The ways to the speaker: the one in use marked, a tap on another
+  // switches to it.
+  function renderWays(ways) {
+    $('ways').hidden = !ways;
+    if (!ways) return;
+    setText($('ways-label'), ways.label);
+    const list = $('way-options');
+    const shape = JSON.stringify(ways.options);
+    if (list.dataset.shape === shape) return;
+    list.dataset.shape = shape;
+    list.textContent = '';
+    for (const o of ways.options) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'way';
+      b.setAttribute('aria-pressed', String(o.chosen));
+      b.setAttribute('aria-label', o.spoken);
+      const name = document.createElement('span');
+      name.className = 'way-name';
+      name.textContent = o.name;
+      const gives = document.createElement('span');
+      gives.className = 'way-gives';
+      gives.textContent = o.gives;
+      b.append(name, gives);
+      if (o.act) {
+        b.dataset.act = o.act;
+      } else {
+        b.disabled = true;
+      }
+      list.append(b);
+      if (o.cancel) list.append(actButton(o.cancel, 'way-cancel'));
+    }
+  }
+
+  // The delay typed in: a link that opens the field with the delay in
+  // use, and the way back to the speaker's own delay.
+  function renderExact(d) {
+    const e = d.exact;
+    $('exact').hidden = !e;
+    if (!e || (exactFor !== null && exactFor !== d.speaker_id)) closeExact();
+    if (!e) return;
+    setText($('exact-open'), e.open);
+    const def = $('exact-default');
+    def.hidden = !e.default;
+    if (e.default) {
+      setText(def, e.default.label);
+      def.dataset.act = e.default.act;
+    }
+    setText($('exact-label'), e.label);
+    setText($('exact-unit'), e.unit);
+    setText($('exact-set'), e.set);
+  }
+
+  function openExact() {
+    const d = status && status.delay;
+    if (!d || !d.exact) return;
+    exactFor = d.speaker_id;
+    const input = $('exact-ms');
+    input.value = String(d.exact.ms);
+    $('exact-set').disabled = false;
+    $('exact-open').hidden = true;
+    $('exact-form').hidden = false;
+    input.focus();
+    input.select();
+  }
+
+  function closeExact() {
+    exactFor = null;
+    $('exact-form').hidden = true;
+    $('exact-open').hidden = false;
+  }
+
+  function typedMs() {
+    const text = $('exact-ms').value.trim();
+    return /^[0-9]{1,5}$/.test(text) ? Number(text) : null;
+  }
+
+  async function setExact() {
+    const ms = typedMs();
+    if (ms === null || exactFor === null) return;
+    if (await act('/api/delay', { speaker: exactFor, delay_ms: ms }, 10000)) closeExact();
   }
 
   function sendVolume(change) {
@@ -337,6 +470,29 @@
     const body = { speaker: $('delay').dataset.speaker };
     body[b.dataset.change + '_ms'] = Number(b.dataset.ms);
     act('/api/delay', body, 10000);
+  });
+
+  // Every other button is one the app offered by name.
+  document.addEventListener('click', (ev) => {
+    const b = ev.target.closest('button[data-act]');
+    if (!b || b.disabled) return;
+    act('/api/act', { act: b.dataset.act }, 15000);
+  });
+
+  $('exact-open').addEventListener('click', openExact);
+  $('exact-close').addEventListener('click', closeExact);
+  $('exact-close').setAttribute('aria-label', words.close);
+  $('exact-set').addEventListener('click', setExact);
+  $('exact-ms').addEventListener('input', () => {
+    $('exact-set').disabled = typedMs() === null;
+  });
+  $('exact-ms').addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      setExact();
+    } else if (ev.key === 'Escape') {
+      closeExact();
+    }
   });
 
   $('retry').textContent = words.tryAgain;

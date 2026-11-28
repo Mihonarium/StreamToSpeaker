@@ -87,13 +87,53 @@ pub trait Remote: Send + Sync {
     /// `GET /api/status`: where the sound plays and what the panel shows,
     /// in its words; `None` until the app has a view.
     fn status(&self) -> Option<crate::model::phone::Status>;
+    /// `POST /api/select`: switch to `id`, a speaker's or This PC's.
+    fn select(&self, id: &str) -> Result<(), Declined>;
     /// `POST /api/volume`: `place` is the place the asker saw (an id the
     /// status gave); a request about a place that isn't the place any
-    /// more changes nothing. `Err` holds the words that say why not.
-    fn volume(&self, place: Option<&str>, level: Option<u8>, muted: Option<bool>) -> Result<(), String>;
-    /// `POST /api/delay`: remove or add delay on `speaker`, or on the
-    /// place's speaker when `None`.
-    fn delay(&self, speaker: Option<&str>, step: crate::model::DelayStep) -> Result<(), String>;
+    /// more changes nothing.
+    fn volume(&self, place: Option<&str>, level: Option<u8>, muted: Option<bool>) -> Result<(), Declined>;
+    /// `POST /api/delay`: change the delay of `speaker`, or of the place's
+    /// speaker when `None`.
+    fn delay(&self, speaker: Option<&str>, ask: DelayAsk) -> Result<(), Declined>;
+    /// `POST /api/act`: do what the act named `act` does, while the status
+    /// offers it.
+    fn act(&self, act: &str) -> Result<(), Declined>;
+}
+
+/// Why the app didn't do what a request asked, in its words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Declined {
+    /// The app refuses it in its current state: `409`.
+    Refused(String),
+    /// It was tried and didn't happen, or the app couldn't be asked: `500`.
+    Failed(String),
+}
+
+impl Declined {
+    pub fn into_text(self) -> String {
+        match self {
+            Declined::Refused(text) | Declined::Failed(text) => text,
+        }
+    }
+
+    fn reply(&self) -> Reply {
+        match self {
+            Declined::Refused(text) => Reply::error(409, text),
+            Declined::Failed(text) => Reply::error(500, text),
+        }
+    }
+}
+
+/// What `POST /api/delay` asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DelayAsk {
+    /// Remove or add this much.
+    Step(crate::model::DelayStep),
+    /// The delay itself, in ms.
+    To(u32),
+    /// The speaker's own delay again.
+    Default,
 }
 
 /// Callback deciding whether a client IP may fetch the stream (the
@@ -339,8 +379,9 @@ pub struct HttpServerConfig {
     /// If set, exposes `POST /api/latency/adjust?ms=N` for gradual
     /// runtime latency trim / pad.
     pub latency_adjust: Option<LatencyAdjustCallback>,
-    /// If set, exposes `GET /api/status`, `POST /api/volume` and `POST
-    /// /api/delay`, which the phone page lives on.
+    /// If set, exposes `GET /api/status`, `POST /api/volume`, `POST
+    /// /api/delay` and `POST /api/act`, which the phone page lives on, and
+    /// answers `POST /api/select` in place of `speaker_select`.
     pub remote: Option<Arc<dyn Remote>>,
     /// The web page (under `/r/<key>/`) and the JSON API (`/api/*`):
     /// whether they are on, and the key they need (see `web_access`).
@@ -717,7 +758,7 @@ impl Ctx {
             // whatever the key.
             ("GET", p, _) if p == "/" || p == "/app.js" || p.starts_with(LINK_PREFIX) => self.page(p),
             ("GET", "/api/speakers" | "/api/status", _)
-            | ("POST", "/api/select" | "/api/resync" | "/api/latency/adjust" | "/api/volume" | "/api/delay", _) => {
+            | ("POST", "/api/select" | "/api/resync" | "/api/latency/adjust" | "/api/volume" | "/api/delay" | "/api/act", _) => {
                 self.api(conn, head, path, &mut body_read)
             }
             (m, _, _) if m.eq_ignore_ascii_case("NOTIFY") => self.notify(conn, head, path, &mut body_read),
@@ -802,6 +843,7 @@ impl Ctx {
             "/api/resync" => self.resync(),
             "/api/volume" => self.volume(conn, head, body_read),
             "/api/delay" => self.delay(conn, head, body_read),
+            "/api/act" => self.act(conn, head, body_read),
             _ => self.latency_adjust(&head.target),
         }
     }
@@ -847,36 +889,64 @@ impl Ctx {
         let Some(remote) = &self.remote else {
             return Reply::error(503, "volume unavailable");
         };
-        match remote.volume(body.place.as_deref(), body.level, body.muted) {
-            Ok(()) => Reply::json(200, &ApiOk { ok: true }),
-            Err(msg) => Reply::error(409, &msg),
-        }
+        Self::done(remote.volume(body.place.as_deref(), body.level, body.muted))
     }
 
-    /// `POST /api/delay`: `{"remove_ms": N}` or `{"add_ms": N}`, with the
-    /// speaker as `"speaker"` (optional: the place's speaker).
+    /// `POST /api/delay`: one of `{"remove_ms": N}`, `{"add_ms": N}`,
+    /// `{"delay_ms": N}` (the delay itself) and `{"use_default": true}`,
+    /// with the speaker as `"speaker"` (optional: the place's speaker).
     fn delay(&self, conn: &mut Conn, head: &Head, body_read: &mut bool) -> Reply {
         #[derive(serde::Deserialize)]
         struct Body {
             speaker: Option<String>,
             remove_ms: Option<u32>,
             add_ms: Option<u32>,
+            delay_ms: Option<u32>,
+            use_default: Option<bool>,
         }
         let body: Body = match self.json_body(conn, head, body_read) {
             Ok(b) => b,
             Err(reply) => return reply,
         };
-        let step = match (body.remove_ms, body.add_ms) {
-            (Some(ms), None) if (1..=5000).contains(&ms) => crate::model::DelayStep::Remove(ms),
-            (None, Some(ms)) if (1..=5000).contains(&ms) => crate::model::DelayStep::Add(ms),
-            _ => return Reply::error(400, "give one of 'remove_ms' and 'add_ms', from 1 to 5000"),
+        let ask = match (body.remove_ms, body.add_ms, body.delay_ms, body.use_default) {
+            (Some(ms), None, None, None) if (1..=5000).contains(&ms) => DelayAsk::Step(crate::model::DelayStep::Remove(ms)),
+            (None, Some(ms), None, None) if (1..=5000).contains(&ms) => DelayAsk::Step(crate::model::DelayStep::Add(ms)),
+            (None, None, Some(ms), None) if ms <= 60_000 => DelayAsk::To(ms),
+            (None, None, None, Some(true)) => DelayAsk::Default,
+            _ => {
+                return Reply::error(
+                    400,
+                    "give one of 'remove_ms' or 'add_ms' (1 to 5000), 'delay_ms' (0 to 60000) and 'use_default': true",
+                )
+            }
         };
         let Some(remote) = &self.remote else {
             return Reply::error(503, "delay unavailable");
         };
-        match remote.delay(body.speaker.as_deref(), step) {
+        Self::done(remote.delay(body.speaker.as_deref(), ask))
+    }
+
+    /// `POST /api/act`: `{"act": "<name>"}`, a button the status offers.
+    fn act(&self, conn: &mut Conn, head: &Head, body_read: &mut bool) -> Reply {
+        #[derive(serde::Deserialize)]
+        struct Body {
+            act: String,
+        }
+        let body: Body = match self.json_body(conn, head, body_read) {
+            Ok(b) => b,
+            Err(reply) => return reply,
+        };
+        let Some(remote) = &self.remote else {
+            return Reply::error(503, "acts unavailable");
+        };
+        Self::done(remote.act(&body.act))
+    }
+
+    /// The answer to a request the app was asked to carry out.
+    fn done(result: Result<(), Declined>) -> Reply {
+        match result {
             Ok(()) => Reply::json(200, &ApiOk { ok: true }),
-            Err(msg) => Reply::error(409, &msg),
+            Err(why) => why.reply(),
         }
     }
 
@@ -968,6 +1038,11 @@ impl Ctx {
         let Some(id) = extract_json_string(&body, "id") else {
             return Reply::error(400, "missing 'id' field");
         };
+        // The app behind the phone page tells a switch it refuses (409) from
+        // one that didn't happen (500).
+        if let Some(remote) = &self.remote {
+            return Self::done(remote.select(&id));
+        }
         let Some(cb) = &self.speaker_select else {
             return Reply::error(503, "speaker switching unavailable");
         };
@@ -3144,7 +3219,16 @@ mod tests {
     #[derive(Default)]
     struct FakeRemote {
         asked: Mutex<Vec<String>>,
-        refuse: Mutex<Option<String>>,
+        /// The ids switched to, as the select callback keeps them.
+        picked: Arc<Mutex<Vec<String>>>,
+        refuse: Mutex<Option<Declined>>,
+    }
+
+    impl FakeRemote {
+        fn answer(&self, asked: String) -> Result<(), Declined> {
+            self.asked.lock().unwrap().push(asked);
+            self.refuse.lock().unwrap().clone().map_or(Ok(()), Err)
+        }
     }
 
     impl Remote for FakeRemote {
@@ -3152,13 +3236,21 @@ mod tests {
             let sample = crate::model::samples::named("kitchen-playing");
             Some(crate::model::phone::status(&crate::model::view::view(sample, None, false, 7)))
         }
-        fn volume(&self, place: Option<&str>, level: Option<u8>, muted: Option<bool>) -> Result<(), String> {
-            self.asked.lock().unwrap().push(format!("volume {place:?} {level:?} {muted:?}"));
-            self.refuse.lock().unwrap().clone().map_or(Ok(()), Err)
+        fn select(&self, id: &str) -> Result<(), Declined> {
+            let answer = self.refuse.lock().unwrap().clone().map_or(Ok(()), Err);
+            if answer.is_ok() {
+                self.picked.lock().unwrap().push(id.to_string());
+            }
+            answer
         }
-        fn delay(&self, speaker: Option<&str>, step: crate::model::DelayStep) -> Result<(), String> {
-            self.asked.lock().unwrap().push(format!("delay {speaker:?} {step:?}"));
-            self.refuse.lock().unwrap().clone().map_or(Ok(()), Err)
+        fn volume(&self, place: Option<&str>, level: Option<u8>, muted: Option<bool>) -> Result<(), Declined> {
+            self.answer(format!("volume {place:?} {level:?} {muted:?}"))
+        }
+        fn delay(&self, speaker: Option<&str>, ask: DelayAsk) -> Result<(), Declined> {
+            self.answer(format!("delay {speaker:?} {ask:?}"))
+        }
+        fn act(&self, act: &str) -> Result<(), Declined> {
+            self.answer(format!("act {act}"))
         }
     }
 
@@ -3190,7 +3282,9 @@ mod tests {
             Ok(())
         }));
         cfg.latency_adjust = Some(Arc::new(|ms| ms as i64 * 10));
-        let remote = Arc::new(FakeRemote::default());
+        // Switches go to the app behind the phone page, which keeps them
+        // where the callback would.
+        let remote = Arc::new(FakeRemote { picked: picked.clone(), ..Default::default() });
         cfg.remote = Some(remote.clone());
         cfg.web_access = Some(access.clone());
         ApiServer { port: start(cfg), picked, resyncs, access, remote }
@@ -3291,7 +3385,7 @@ mod tests {
         // A refused tap shows the app's words in the page.
         assert!(js.contains("(await r.json()).error") && js.contains("showError(text)"), "{js}");
         // Taps go to the API scripts use.
-        for route in ["'/api/select'", "'/api/volume'", "'/api/delay'"] {
+        for route in ["'/api/select'", "'/api/volume'", "'/api/delay'", "'/api/act'"] {
             assert!(js.contains(route), "{route}");
         }
     }
@@ -3322,6 +3416,9 @@ mod tests {
             ("/api/volume", r#"{"muted":true}"#),
             ("/api/delay", r#"{"speaker":"kitchen","remove_ms":25}"#),
             ("/api/delay", r#"{"add_ms":100}"#),
+            ("/api/delay", r#"{"delay_ms":180}"#),
+            ("/api/delay", r#"{"speaker":"kitchen","use_default":true}"#),
+            ("/api/act", r#"{"act":"0123456789abcdef"}"#),
         ] {
             let r = post_json(srv.port, path, body);
             assert!(r.starts_with("HTTP/1.1 200"), "{path} {body}: {r}");
@@ -3332,8 +3429,11 @@ mod tests {
             [
                 "volume Some(\"this-pc\") Some(40) None",
                 "volume None None Some(true)",
-                "delay Some(\"kitchen\") Remove(25)",
-                "delay None Add(100)",
+                "delay Some(\"kitchen\") Step(Remove(25))",
+                "delay None Step(Add(100))",
+                "delay None To(180)",
+                "delay Some(\"kitchen\") Default",
+                "act 0123456789abcdef",
             ]
         );
     }
@@ -3348,24 +3448,60 @@ mod tests {
             ("/api/delay", r#"{"remove_ms":25,"add_ms":25}"#),
             ("/api/delay", r#"{"remove_ms":0}"#),
             ("/api/delay", r#"{"add_ms":5001}"#),
+            ("/api/delay", r#"{"delay_ms":60001}"#),
+            ("/api/delay", r#"{"delay_ms":100,"add_ms":5}"#),
+            ("/api/delay", r#"{"use_default":false}"#),
             ("/api/delay", "not json"),
+            ("/api/act", "{}"),
+            ("/api/act", r#"{"act":7}"#),
         ] {
             let r = post_json(srv.port, path, body);
             assert!(r.starts_with("HTTP/1.1 400"), "{path} {body}: {r}");
             assert!(json_of(&r)["error"].as_str().is_some_and(|e| !e.is_empty()), "{r}");
         }
         assert!(srv.remote.asked.lock().unwrap().is_empty());
-        // The app's own refusal reaches the asker as it was said.
-        *srv.remote.refuse.lock().unwrap() = Some("Kitchen’s delay can’t be changed.".into());
-        let r = post_json(srv.port, "/api/delay", r#"{"remove_ms":25}"#);
-        assert!(r.starts_with("HTTP/1.1 409"), "{r}");
-        assert_eq!(json_of(&r)["error"], "Kitchen’s delay can’t be changed.");
+        // The app's own refusal reaches the asker as it was said, on every
+        // route that asks the app, switching too.
+        let refused = "Kitchen’s delay can’t be changed.";
+        *srv.remote.refuse.lock().unwrap() = Some(Declined::Refused(refused.into()));
+        for (path, body) in [
+            ("/api/delay", r#"{"remove_ms":25}"#),
+            ("/api/volume", r#"{"level":5}"#),
+            ("/api/act", r#"{"act":"0123456789abcdef"}"#),
+            ("/api/select", r#"{"id":"kitchen"}"#),
+        ] {
+            let r = post_json(srv.port, path, body);
+            assert!(r.starts_with("HTTP/1.1 409"), "{path}: {r}");
+            assert_eq!(json_of(&r)["error"], refused);
+        }
+        // What was tried and didn't happen is not a refusal.
+        *srv.remote.refuse.lock().unwrap() = Some(Declined::Failed("Kitchen didn’t answer.".into()));
+        let r = post_json(srv.port, "/api/select", r#"{"id":"kitchen"}"#);
+        assert!(r.starts_with("HTTP/1.1 500"), "{r}");
+        assert_eq!(json_of(&r)["error"], "Kitchen didn’t answer.");
+        assert!(srv.picked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn switching_works_as_before_without_the_phone_pages_app() {
+        let picked = Arc::new(Mutex::new(Vec::new()));
+        let picked2 = picked.clone();
+        let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), StreamHub::new());
+        cfg.web_access = Some(WebAccess::with_secret(crate::web_access::WebSecret::parse(KEY).unwrap()));
+        cfg.speaker_select = Some(Arc::new(move |id: &str| {
+            picked2.lock().unwrap().push(id.to_string());
+            if id == "office" { Err("Office didn’t answer.".into()) } else { Ok(()) }
+        }));
+        let port = start(cfg);
+        assert!(post_json(port, "/api/select", r#"{"id":"kitchen"}"#).starts_with("HTTP/1.1 200"));
+        assert!(post_json(port, "/api/select", r#"{"id":"office"}"#).starts_with("HTTP/1.1 500"));
+        assert_eq!(*picked.lock().unwrap(), ["kitchen", "office"]);
     }
 
     #[test]
     fn the_phone_pages_routes_need_the_key_and_refuse_other_sites() {
         let srv = api_server();
-        for (method, path) in [("GET", "/api/status"), ("POST", "/api/volume"), ("POST", "/api/delay")] {
+        for (method, path) in [("GET", "/api/status"), ("POST", "/api/volume"), ("POST", "/api/delay"), ("POST", "/api/act")] {
             let r = exchange(
                 srv.port,
                 format!(
@@ -3377,7 +3513,7 @@ mod tests {
             );
             assert!(r.starts_with("HTTP/1.1 401"), "{method} {path}: {r}");
         }
-        for path in ["/api/volume", "/api/delay"] {
+        for path in ["/api/volume", "/api/delay", "/api/act"] {
             let body = r#"{"level":10}"#;
             let r = exchange(
                 srv.port,

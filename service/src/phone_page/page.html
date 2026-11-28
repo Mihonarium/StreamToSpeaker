@@ -27,7 +27,7 @@ body {
 main, .gone, footer { max-width: 480px; margin: 0 auto; }
 main { padding: 20px 16px 0; }
 fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
-button { font: inherit; color: inherit; }
+button, input { font: inherit; color: inherit; }
 button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 h1 { margin: 0; font-size: 26px; line-height: 1.2; font-weight: 600; overflow-wrap: anywhere; }
@@ -51,7 +51,6 @@ h1 .output { font-size: 17px; font-weight: 400; color: var(--muted); }
 @keyframes spin { to { transform: rotate(360deg); } }
 
 .volume { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
-.volume[hidden] { display: none; }
 .mute { flex: none; width: 44px; height: 44px; margin-left: -10px; border: 0; border-radius: 22px; background: transparent; }
 .mute svg { display: block; width: 24px; height: 24px; margin: auto; }
 .mute .off, .mute.muted .on { display: none; }
@@ -60,7 +59,61 @@ h1 .output { font-size: 17px; font-weight: 400; color: var(--muted); }
 input[type="range"] { flex: 1; min-width: 0; height: 44px; margin: 0; accent-color: var(--accent); }
 output { flex: none; min-width: 2.4em; text-align: right; font-variant-numeric: tabular-nums; }
 
-.places { list-style: none; margin: 16px -16px 0; padding: 0; border-top: 1px solid var(--line); }
+/* What the app offers at a spot: buttons, then where on the PC the rest is. */
+.offers { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.offers:empty { display: none; }
+.offers button, .way-cancel {
+  min-height: 44px; padding: 6px 16px; border: 1px solid var(--button-line); border-radius: 8px;
+  background: var(--button); font-size: 16px; text-align: center;
+}
+.on-pc { flex-basis: 100%; margin: 0; color: var(--muted); font-size: 15px; }
+button:not(:disabled):active { background: var(--tint); }
+
+.delay { margin-top: 20px; }
+.ways-label, .delay-text { margin: 0 0 10px; }
+.ways-label { color: var(--muted); font-size: 15px; }
+.way {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 2px; width: 100%; min-height: 56px;
+  margin: 0 0 8px; padding: 8px 14px; border: 1px solid var(--button-line); border-radius: 8px;
+  background: var(--button); text-align: left;
+}
+.way[aria-pressed="true"] { background: var(--tint); border-color: var(--accent); box-shadow: inset 4px 0 0 var(--accent); }
+.way-name { font-weight: 600; }
+.way-gives { color: var(--muted); font-size: 15px; }
+.way:disabled:not([aria-pressed="true"]) .way-name { color: var(--muted); }
+.way-cancel { margin: -2px 0 10px; }
+.ways { margin-bottom: 14px; }
+.columns { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; }
+.question { align-self: end; margin: 0; color: var(--muted); font-size: 15px; }
+.columns button {
+  display: block; width: 100%; min-height: 48px; margin: 0; padding: 6px 4px;
+  border: 1px solid var(--button-line); border-radius: 8px; background: var(--button); font-size: 16px;
+}
+@media (max-width: 360px) { .columns button { font-size: 15px; } }
+.columns button:disabled { color: var(--muted); opacity: 0.55; }
+.delay-line { margin: 12px 0 0; color: var(--muted); font-size: 15px; }
+.delay-line:empty { display: none; }
+.exact-links { display: flex; flex-wrap: wrap; gap: 0 20px; margin-top: 6px; }
+button.link {
+  min-height: 44px; padding: 0; border: 0; background: transparent; color: var(--accent);
+  font-size: 16px; text-decoration: underline; text-underline-offset: 3px; text-align: left;
+}
+.exact-form { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+.exact-form input {
+  width: 5.5em; min-width: 0; height: 44px; padding: 0 10px; border: 1px solid var(--button-line); border-radius: 8px;
+  background: var(--button); font-variant-numeric: tabular-nums;
+}
+.exact-form .set {
+  min-height: 44px; padding: 0 18px; border: 1px solid var(--button-line); border-radius: 8px; background: var(--button);
+}
+.exact-form .close { flex: none; width: 44px; height: 44px; border: 0; background: transparent; font-size: 22px; line-height: 1; }
+
+.message { margin-top: 20px; padding: 12px 16px; border-radius: 8px; background: var(--surface); }
+.message.warn { box-shadow: inset 4px 0 0 var(--warn); }
+.message p { margin: 0; }
+.message .title { margin-bottom: 4px; font-weight: 600; }
+
+.places { list-style: none; margin: 24px -16px 0; padding: 0; border-top: 1px solid var(--line); }
 .row {
   display: flex; align-items: center; gap: 12px; width: 100%; min-height: 56px; padding: 8px 16px;
   border: 0; border-bottom: 1px solid var(--line); background: transparent; font-size: 17px; text-align: left;
@@ -73,31 +126,13 @@ output { flex: none; min-width: 2.4em; text-align: right; font-variant-numeric: 
 .row[aria-current="true"] { background: var(--tint); box-shadow: inset 4px 0 0 var(--accent); }
 .row[aria-current="true"] .name { font-weight: 600; }
 .row:disabled:not([aria-current="true"]) .name { color: var(--muted); }
-.row:not(:disabled):active { background: var(--tint); }
 .row.warn .row-state { color: var(--warn); }
 .row.busy .row-state::after {
   content: ""; display: inline-block; width: 14px; height: 14px; margin-left: 8px; vertical-align: -2px;
   border-radius: 50%; border: 2px solid var(--line); border-top-color: var(--accent); animation: spin 0.9s linear infinite;
 }
-.search { margin: 12px 0 0; color: var(--muted); }
-
-.delay { margin-top: 20px; }
-.delay-text { margin: 0 0 14px; }
-.columns { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; }
-.question { align-self: end; margin: 0; color: var(--muted); font-size: 15px; }
-.columns button {
-  display: block; width: 100%; min-height: 48px; margin: 0; padding: 6px 4px;
-  border: 1px solid var(--button-line); border-radius: 8px; background: var(--button); font-size: 16px;
-}
-@media (max-width: 360px) { .columns button { font-size: 15px; } }
-.columns button:not(:disabled):active { background: var(--tint); }
-.columns button:disabled { color: var(--muted); opacity: 0.55; }
-.delay-line { margin: 12px 0 0; min-height: 1.4em; color: var(--muted); font-size: 15px; }
-
-.message { margin-top: 20px; padding: 12px 16px; border-radius: 8px; background: var(--surface); }
-.message.warn { box-shadow: inset 4px 0 0 var(--warn); }
-.message p { margin: 0; }
-.message .title { margin-bottom: 4px; font-weight: 600; }
+.search { margin-top: 12px; }
+.search p { margin: 0; color: var(--muted); }
 
 .banner {
   position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px;
@@ -133,20 +168,32 @@ footer { padding: 24px 16px calc(88px + env(safe-area-inset-bottom)); color: var
   <section class="place">
     <h1><span id="name"></span><span id="output" class="output"></span></h1>
     <p class="state"><span id="sign" class="sign" aria-hidden="true"><i></i><i></i><i></i><span class="ring"></span><svg viewBox="0 0 18 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M9 1.5 17 14.5H1z"/><path d="M9 6v4M9 12v.6"/></svg></span><span id="state"></span></p>
+    <div id="place-offers" class="offers"></div>
     <div id="volume" class="volume">
       <button type="button" id="mute" class="mute"><svg class="on" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11"/></svg><svg class="off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path d="M15.5 9.5l5 5M20.5 9.5l-5 5"/></svg></button>
       <input type="range" id="level" min="0" max="100" step="1">
       <output id="number" for="level"></output>
     </div>
   </section>
-  <ul id="places" class="places"></ul>
-  <p id="search" class="search" hidden></p>
   <section id="delay" class="delay" hidden>
+    <div id="ways" class="ways" hidden><p id="ways-label" class="ways-label"></p><div id="way-options"></div></div>
     <p id="delay-text" class="delay-text"></p>
     <div id="columns" class="columns"></div>
     <p id="delay-line" class="delay-line"></p>
+    <div id="exact" hidden>
+      <div class="exact-links"><button type="button" id="exact-open" class="link"></button><button type="button" id="exact-default" class="link" hidden></button></div>
+      <div id="exact-form" class="exact-form" hidden>
+        <label id="exact-label" for="exact-ms"></label>
+        <input id="exact-ms" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="5" autocomplete="off" enterkeyhint="done">
+        <span id="exact-unit"></span>
+        <button type="button" id="exact-set" class="set"></button>
+        <button type="button" id="exact-close" class="close">×</button>
+      </div>
+    </div>
   </section>
-  <section id="message" class="message" hidden><p id="message-title" class="title"></p><p id="message-text"></p></section>
+  <section id="message" class="message" hidden><p id="message-title" class="title"></p><p id="message-text"></p><div id="message-offers" class="offers"></div></section>
+  <ul id="places" class="places"></ul>
+  <div id="search" class="search" hidden><p id="search-text"></p><div id="search-offers" class="offers"></div></div>
 </fieldset>
 </main>
 <section id="gone" class="gone" hidden><p id="gone-text"></p></section>

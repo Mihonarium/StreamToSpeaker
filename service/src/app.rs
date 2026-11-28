@@ -25,7 +25,7 @@ use crate::discovery_net::{self, MdnsController, NetAdapter, Resolved, SavedAdap
 use crate::diagnostics::{Fault, Snapshot, WindowsAudio};
 use crate::equalizer::{EqControl, EqReport, EqSettings};
 use crate::gena::GenaManager;
-use crate::http_server::{SpeakerInfo, StreamHub};
+use crate::http_server::{Declined, SpeakerInfo, StreamHub};
 use crate::manual_speakers::{self, ManualKind, ManualSpeaker};
 use crate::silence::DEFAULT_QUIESCENT_AFTER_PACKETS;
 use crate::ssdp::{DiscoveryState, Renderer, SearchScope};
@@ -2741,6 +2741,12 @@ impl App {
     /// prompt): with the engine running, the pick goes to it, after the same
     /// guard as before.
     pub fn select_speaker_from(self: &Arc<Self>, from: crate::model::Surface, id: &str) -> Result<(), String> {
+        self.switch_from(from, id).map_err(Declined::into_text)
+    }
+
+    /// [`Self::select_speaker_from`], telling a switch the app refuses from
+    /// one that was tried and didn't happen.
+    pub(crate) fn switch_from(self: &Arc<Self>, from: crate::model::Surface, id: &str) -> Result<(), Declined> {
         // A receiver announcing another speaker's identity plays only when
         // a person picks it in the window, never through this entry: the
         // web API (which scripts can drive), the launch connect, a resync
@@ -2748,45 +2754,58 @@ impl App {
         if self.is_airplay_newcomer(id) {
             // Its name says what it is ("<speaker> — another receiver with
             // the same ID: …").
-            return Err(format!(
+            return Err(Declined::Refused(format!(
                 "To play to “{}”, pick it in the Stream To Speaker window.",
                 self.speaker_name(id).unwrap_or_else(|| id.to_string())
-            ));
+            )));
         }
         if self.command_sink.get().is_some() {
-            return self.play_and_wait(from, id, None);
+            return self.play_and_wait_declined(from, id, None);
         }
-        self.select_speaker_now(id)
+        self.select_speaker_now(id).map_err(Declined::Failed)
     }
 
     /// Ask the engine to play on `id` and wait (on this thread, which does
     /// no network I/O meanwhile) until the connect it starts has ended:
     /// `Ok` once the speaker plays, else the words saying why not.
     fn play_and_wait(self: &Arc<Self>, from: crate::model::Surface, id: &str, picks_seen: Option<u64>) -> Result<(), String> {
+        self.play_and_wait_declined(from, id, picks_seen).map_err(Declined::into_text)
+    }
+
+    /// [`Self::play_and_wait`], telling the engine's refusal from a switch
+    /// that was tried and didn't happen.
+    fn play_and_wait_declined(
+        self: &Arc<Self>,
+        from: crate::model::Surface,
+        id: &str,
+        picks_seen: Option<u64>,
+    ) -> Result<(), Declined> {
         let speaker = crate::engine::place_driver::speaker_for_pick(self, id);
         // Only a generation that had already ended can be ignored.
         let finished_before = self.engine_connects.lock().unwrap().by_id.get(speaker.as_str())
             .and_then(|(gen, result)| result.as_ref().map(|_| *gen));
-        let Some(sink) = self.command_sink.get() else { return Err("Stream To Speaker isn't running.".into()) };
+        let Some(sink) = self.command_sink.get() else {
+            return Err(Declined::Failed("Stream To Speaker isn't running.".into()));
+        };
         let command = match picks_seen {
             Some(count) => crate::model::Command::PlayWhenListed { speaker: speaker.clone(), picks_seen: count },
             None => crate::model::Command::Switch { place: place_of(id), way: None },
         };
         let outcome = sink(from, command).wait(Duration::from_secs(10));
         let Some(outcome) = outcome else {
-            return Err(format!("{} didn't answer. Try again in a moment.", PRODUCT_NAME));
+            return Err(Declined::Failed(format!("{} didn't answer. Try again in a moment.", PRODUCT_NAME)));
         };
         let latest = || self.engine_view().unwrap_or_else(|| outcome.snapshot.clone());
         if let Err(why) = &outcome.result {
             let view = latest();
-            return Err(crate::model::view::refusal_text(view.lang, why, &view));
+            return Err(Declined::Refused(crate::model::view::refusal_text(view.lang, why, &view)));
         }
         // The connect it started, or the one already under way to it.
         let end = Instant::now() + CONNECT_BUDGET + Duration::from_secs(15);
         let mut connects = self.engine_connects.lock().unwrap();
         loop {
             match connects.by_id.get(speaker.as_str()).cloned() {
-                Some((gen, Some(result))) if Some(gen) != finished_before => return result,
+                Some((gen, Some(result))) if Some(gen) != finished_before => return result.map_err(Declined::Failed),
                 Some((_, None)) => {}
                 // Nothing new to wait for: it plays there already, or the
                 // engine had no reason to connect.
@@ -2795,19 +2814,19 @@ impl App {
                     return if view.scene.situation.place_speaker() == Some(&speaker) {
                         Ok(())
                     } else if from == crate::model::Surface::CommandLine {
-                        Err(view.cli_status.clone())
+                        Err(Declined::Failed(view.cli_status.clone()))
                     } else {
-                        Err(view.status.clone())
+                        Err(Declined::Failed(view.status.clone()))
                     };
                 }
             }
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Err(format!(
+                return Err(Declined::Failed(format!(
                     "{} is still connecting to {}.",
                     PRODUCT_NAME,
                     latest().scene.speaker_name(&speaker)
-                ));
+                )));
             }
             connects = self.engine_connect_ended.wait_timeout(connects, left).unwrap().0;
         }
@@ -5252,8 +5271,15 @@ impl App {
     /// (it would bind a speaker the app is about to leave, after the quit
     /// switched streaming off for exactly that reason).
     pub fn select_speaker_from_remote(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        self.switch_from_remote(id).map_err(Declined::into_text)
+    }
+
+    /// [`Self::select_speaker_from_remote`], telling a switch the app
+    /// refuses from one that was tried and didn't happen. `id` is a
+    /// speaker's, or This PC's ([`crate::model::phone::THIS_PC_ID`]).
+    pub(crate) fn switch_from_remote(self: &Arc<Self>, id: &str) -> Result<(), Declined> {
         if self.is_shutting_down() {
-            return Err(format!("{} is quitting: no speaker can be chosen now.", PRODUCT_NAME));
+            return Err(Declined::Refused(format!("{} is quitting: no speaker can be chosen now.", PRODUCT_NAME)));
         }
         if id == crate::model::phone::THIS_PC_ID {
             return self.command_and_wait(
@@ -5261,23 +5287,24 @@ impl App {
                 crate::model::Command::Switch { place: crate::model::Place::ThisPc, way: None },
             );
         }
-        self.select_speaker_from(crate::model::Surface::Api, id)
+        self.switch_from(crate::model::Surface::Api, id)
     }
 
     /// Send `cmd` to the engine from `from` and wait for its answer: `Ok`
-    /// once it is done, else the words that say why it wasn't.
-    pub(crate) fn command_and_wait(&self, from: crate::model::Surface, cmd: crate::model::Command) -> Result<(), String> {
+    /// once it is done, else why it wasn't: the engine's refusal in its
+    /// words, or that it couldn't be asked.
+    pub(crate) fn command_and_wait(&self, from: crate::model::Surface, cmd: crate::model::Command) -> Result<(), Declined> {
         let Some(sink) = self.command_sink.get() else {
-            return Err(format!("{PRODUCT_NAME} isn't running."));
+            return Err(Declined::Failed(format!("{PRODUCT_NAME} isn't running.")));
         };
         let Some(outcome) = sink(from, cmd).wait(Duration::from_secs(10)) else {
-            return Err(format!("{} didn't answer. Try again in a moment.", PRODUCT_NAME));
+            return Err(Declined::Failed(format!("{} didn't answer. Try again in a moment.", PRODUCT_NAME)));
         };
         match &outcome.result {
             Ok(_) => Ok(()),
             Err(why) => {
                 let view = self.engine_view().unwrap_or_else(|| outcome.snapshot.clone());
-                Err(crate::model::view::refusal_text(view.lang, why, &view))
+                Err(Declined::Refused(crate::model::view::refusal_text(view.lang, why, &view)))
             }
         }
     }
@@ -6793,6 +6820,11 @@ mod tests {
         let refused = app.select_speaker_from_remote(THIS_PC_ID).unwrap_err();
         assert!(refused.contains("no speaker delay to change"), "{refused}");
         assert_eq!(place_of(THIS_PC_ID), Place::ThisPc);
+        // The API tells the app's refusal from a switch that couldn't be
+        // asked for: an app with no engine to ask.
+        assert!(matches!(app.switch_from_remote(THIS_PC_ID), Err(crate::http_server::Declined::Refused(_))));
+        let not_running = App::for_tests().switch_from_remote(THIS_PC_ID);
+        assert!(matches!(not_running, Err(crate::http_server::Declined::Failed(_))), "{not_running:?}");
     }
 
     #[test]

@@ -478,6 +478,9 @@ keys! {
     PhoneLinkGone,
     PhoneTapSpeaker,
     PhoneTapSpeakerApps,
+    PhoneOnPc,
+    PhoneOnPcEither,
+    PhoneActGone,
 
     // Windows' name for the sound output.
     DeviceForPlace,
@@ -1209,6 +1212,9 @@ pub fn english(key: Key) -> Template {
         PhoneLinkGone => text("This link no longer works. On the PC, open Settings and scan the code under “Control from your phone”."),
         PhoneTapSpeaker => text("Tap a speaker to play this PC’s sound on it."),
         PhoneTapSpeakerApps => text("Tap a speaker for the apps you choose."),
+        PhoneOnPc => text("On the PC, choose “{act}”."),
+        PhoneOnPcEither => text("On the PC, choose “{one}” or “{other}”."),
+        PhoneActGone => text("That is no longer offered."),
         DeviceForPlace => text("{place} (Stream To Speaker)"),
         DeviceNotRunning => text("Stream To Speaker (not running)"),
         WatchStoppedTitle => text("Stream To Speaker stopped"),

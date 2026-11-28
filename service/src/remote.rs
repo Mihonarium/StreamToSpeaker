@@ -1,12 +1,12 @@
 //! The app behind the phone page and the API routes it uses: what the
-//! panel shows now, and the panel's own commands for the volume and the
-//! delay, sent to the engine as any other surface sends them.
+//! panel shows now, and the panel's own commands, sent to the engine as any
+//! other surface sends them.
 
 use std::sync::Arc;
 
 use crate::app::App;
-use crate::http_server::Remote;
-use crate::model::{phone, Command, DelayStep, Surface};
+use crate::http_server::{Declined, DelayAsk, Remote};
+use crate::model::{phone, Command, Surface};
 
 /// The phone page's way into `app`.
 pub fn for_app(app: Arc<App>) -> Arc<dyn Remote> {
@@ -20,12 +20,16 @@ impl Remote for AppRemote {
         self.0.engine_view().map(|view| phone::status(&view))
     }
 
-    fn volume(&self, place: Option<&str>, level: Option<u8>, muted: Option<bool>) -> Result<(), String> {
+    fn select(&self, id: &str) -> Result<(), Declined> {
+        self.0.switch_from_remote(id)
+    }
+
+    fn volume(&self, place: Option<&str>, level: Option<u8>, muted: Option<bool>) -> Result<(), Declined> {
         let view = self.0.engine_view().ok_or_else(not_running)?;
         volume_commands(&view, place, level, muted)?.into_iter().try_for_each(|cmd| self.0.command_and_wait(Surface::Api, cmd))
     }
 
-    fn delay(&self, speaker: Option<&str>, step: DelayStep) -> Result<(), String> {
+    fn delay(&self, speaker: Option<&str>, ask: DelayAsk) -> Result<(), Declined> {
         let view = self.0.engine_view().ok_or_else(not_running)?;
         let speaker = match speaker {
             // An id from the status, or one that names a way of reaching a
@@ -34,16 +38,34 @@ impl Remote for AppRemote {
             None => match view.scene.situation.place_speaker() {
                 Some(id) => id.clone(),
                 None => {
-                    return Err(crate::model::view::refusal_text(view.lang, &crate::model::Refusal::NoDelayHere, &view))
+                    let why = crate::model::view::refusal_text(view.lang, &crate::model::Refusal::NoDelayHere, &view);
+                    return Err(Declined::Refused(why));
                 }
             },
         };
-        self.0.command_and_wait(Surface::Api, Command::ChangeDelay { speaker, step })
+        self.0.command_and_wait(Surface::Api, delay_command(speaker, ask))
+    }
+
+    fn act(&self, act: &str) -> Result<(), Declined> {
+        let view = self.0.engine_view().ok_or_else(not_running)?;
+        match phone::act(&view, act) {
+            Some(command) => self.0.command_and_wait(Surface::Api, command),
+            None => Err(Declined::Refused(phone::act_gone(view.lang))),
+        }
     }
 }
 
-fn not_running() -> String {
-    format!("{} isn't running.", crate::PRODUCT_NAME)
+fn not_running() -> Declined {
+    Declined::Failed(format!("{} isn't running.", crate::PRODUCT_NAME))
+}
+
+/// The panel's command for what `POST /api/delay` asked of `speaker`.
+fn delay_command(speaker: crate::model::SpeakerId, ask: DelayAsk) -> Command {
+    match ask {
+        DelayAsk::Step(step) => Command::ChangeDelay { speaker, step },
+        DelayAsk::To(ms) => Command::SetDelay { speaker, ms },
+        DelayAsk::Default => Command::UseDefaultDelay(speaker),
+    }
 }
 
 /// The commands that set the place's volume as asked, for `place` (the
@@ -54,15 +76,15 @@ fn volume_commands(
     place: Option<&str>,
     level: Option<u8>,
     muted: Option<bool>,
-) -> Result<Vec<Command>, String> {
+) -> Result<Vec<Command>, Declined> {
     if place.is_some_and(|p| p != phone::place_id(view)) {
         return Ok(Vec::new());
     }
     let Some(volume) = view.panel.place.volume.as_ref().filter(|v| !v.dimmed) else {
-        return Err(view.status.clone());
+        return Err(Declined::Refused(view.status.clone()));
     };
     let Some(owner) = volume.owner.clone() else {
-        return Err(view.status.clone());
+        return Err(Declined::Refused(view.status.clone()));
     };
     let mut commands = Vec::new();
     if let Some(muted) = muted {
@@ -78,7 +100,7 @@ fn volume_commands(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{samples, view::view, VolumeOwner};
+    use crate::model::{samples, view::view, DelayStep, VolumeOwner};
 
     fn snapshot(sample: &str) -> crate::model::Snapshot {
         view(samples::named(sample), Some(&samples::kitchen()), false, 1)
@@ -107,5 +129,16 @@ mod tests {
         let limit = v.panel.place.volume.as_ref().and_then(|v| v.limit).expect("the sample has a limit");
         let commands = volume_commands(&v, None, Some(100), None).unwrap();
         assert!(matches!(commands.as_slice(), [Command::SetVolume { level, .. }] if *level == limit), "{commands:?}");
+    }
+
+    #[test]
+    fn the_delay_typed_in_and_the_default_are_the_panels_commands() {
+        let k = samples::kitchen();
+        assert_eq!(
+            delay_command(k.clone(), DelayAsk::Step(DelayStep::Remove(25))),
+            Command::ChangeDelay { speaker: k.clone(), step: DelayStep::Remove(25) }
+        );
+        assert_eq!(delay_command(k.clone(), DelayAsk::To(180)), Command::SetDelay { speaker: k.clone(), ms: 180 });
+        assert_eq!(delay_command(k.clone(), DelayAsk::Default), Command::UseDefaultDelay(k));
     }
 }
