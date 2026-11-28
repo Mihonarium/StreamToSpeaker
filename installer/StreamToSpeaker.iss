@@ -30,7 +30,8 @@
 ;      "reinstalldriver", offered on an update and off unless asked for
 ;      (/MERGETASKS=reinstalldriver in a silent run), installs the driver on
 ;      the device again although it has this one already.
-;   5. Adds a Windows Firewall rule for the app (scripts\Set-FirewallRule.ps1).
+;   5. Adds the Windows Firewall rules for the app: private and work networks,
+;      and public ones from this PC's own subnets (scripts\Set-FirewallRule.ps1).
 ;   6. Turns "start at sign-in" on or off for the account that ran Setup.
 ;   7. When the person chose another folder than the earlier install's,
 ;      removes from that folder what releases put there
@@ -198,7 +199,7 @@ CloseFailedUnknown=Setup couldn't close Stream To Speaker, so it installed nothi
 ClosedYoursStarts=Setup did close the copy that ran in your account, and starts it again when you close Setup.
 ClosedYoursStartIt=Setup did close the copy that ran in your account: start it again from the Start menu.
 StatusDriver=Installing the Stream To Speaker sound driver (sound on this PC may stop for a moment)...
-StatusFirewall=Adding the Windows Firewall rule for Stream To Speaker...
+StatusFirewall=Adding the Windows Firewall rules for Stream To Speaker...
 StatusEarlier=Removing the earlier copy of Stream To Speaker...
 DoneNew=Stream To Speaker is installed.%n%nNext: make Stream To Speaker the sound output in Windows (select the speaker icon on the taskbar and choose it), then pick a speaker in the app.
 NextAfterRestart=After the restart: start Stream To Speaker from the Start menu, make it the sound output in Windows (select the speaker icon on the taskbar and choose it), then pick a speaker in the app.
@@ -228,7 +229,7 @@ EndpointMissing=Stream To Speaker is installed and its driver runs, but Windows 
 EndpointOff=Stream To Speaker is installed, but its sound output is turned off in Windows.%n%nOpen Sound settings, choose Stream To Speaker and allow it, then pick a speaker in the app.
 ScriptFailed=Stream To Speaker's files are installed, but its driver step couldn't run to the end (a policy on this PC may block PowerShell scripts), so Setup can't tell whether the sound output works.%n%nDetails are in %1.
 TestSigningOff=Stream To Speaker is installed, but its sound driver wasn't: this is a test build, whose driver runs only in Windows' test-signing mode.%n%nInstall the release instead, from github.com/Mihonarium/StreamToSpeaker/releases.
-FirewallFailed=Setup couldn't add the Windows Firewall rule for Stream To Speaker. If speakers stay silent, allow it in Windows Security, under Firewall & network protection, Allow an app through firewall.
+FirewallFailed=Setup couldn't add the Windows Firewall rules for Stream To Speaker. If speakers stay silent, allow it in Windows Security, under Firewall & network protection, Allow an app through firewall.
 RestartReplacing=Windows must restart to start Stream To Speaker's new sound driver; until then, the driver it replaces keeps running.
 RestartStarting=Windows must restart before Stream To Speaker's sound driver starts.
 RestartAppAgain=Stream To Speaker starts again after the restart, or when Setup closes if you restart later.
@@ -331,7 +332,7 @@ Name: "{group}\{#MyAppName}";         Filename: "{app}\{#MyAppExeName}"; AppUser
 Name: "{commondesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; AppUserModelID: "{#MyAppUserModelID}"; Tasks: desktopicon
 
 [Run]
-; The driver, the firewall rule and start-at-sign-in are set up in [Code]
+; The driver, the firewall rules and start-at-sign-in are set up in [Code]
 ; (CurStepChanged, ssPostInstall), which reads back whether each step
 ; worked; [Run] entries can't.
 Filename: "{app}\{#MyAppExeName}"; Description: "Start {#MyAppName}"; \

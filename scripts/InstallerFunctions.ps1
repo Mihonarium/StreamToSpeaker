@@ -34,6 +34,7 @@ $StsServiceKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\StreamToSpeaker'
 $StsInstallerKey = 'HKLM:\SOFTWARE\StreamToSpeaker\Installer'
 $StsTestCertificateSubject = 'CN=Stream To Speaker (test sign)'
 $StsFirewallRuleName = 'StreamToSpeaker-Inbound'
+$StsPublicFirewallRuleName = 'StreamToSpeaker-Inbound-Public'
 # Windows' own folders, from Windows itself: an elevated script inherits the
 # environment of the user who approved it, who could have set %windir% to a
 # folder of their own.
@@ -871,18 +872,23 @@ function Remove-TestCertificateFromStores([string]$Thumbprint) {
 # Windows Firewall
 # ---------------------------------------------------------------------------
 
-# The rule Setup adds. The app accepts connections from speakers: Sonos and
+# The rules Setup adds. The app accepts connections from speakers: Sonos and
 # other UPnP speakers fetch the sound from its HTTP port and send it events
 # there, AirPlay receivers send timing and resend requests to its UDP ports,
 # AirPlay 2 speakers send clock messages, Music Assistant connects to its
 # Sendspin port, and replies to its discovery come back to it. The ports
-# can be changed and some are picked at random, so the rule is for the
-# program. It covers private and work (domain) networks, from any address,
-# because a speaker or Music Assistant can sit on another subnet of the same
-# home or office; it doesn't cover networks Windows treats as public, where
-# anyone nearby could fetch the PC's sound.
-function Get-FirewallRuleSpec([string]$Program) {
-    @{
+# can be changed and some are picked at random, so the rules are for the
+# program. On private and work (domain) networks the first rule lets in any
+# address, because a speaker or Music Assistant can sit on another subnet of
+# the same home or office. On networks Windows treats as public, such as a
+# hotel's, the second lets in only addresses on this PC's own subnets
+# (LocalSubnet), so that a speaker in the same room plays and nothing from
+# beyond that network reaches the app. Everyone else on those subnets can
+# reach it too: while the app plays to a speaker and "Let any device on this
+# network listen" is on in it (the default), any of them can fetch the
+# sound this PC plays.
+function Get-FirewallRuleSpec([string]$Program, [switch]$Public) {
+    $spec = @{
         Name        = $StsFirewallRuleName
         DisplayName = $StsProductName
         Group       = $StsProductName
@@ -893,14 +899,26 @@ function Get-FirewallRuleSpec([string]$Program) {
         Profile     = 'Domain, Private'
         Enabled     = 'True'
     }
+    if ($Public) {
+        $spec.Name = $StsPublicFirewallRuleName
+        $spec.DisplayName = "$StsProductName (public networks)"
+        $spec.Description = 'Lets speakers on a public network reach Stream To Speaker from addresses on this PC''s own part of that network only: they fetch the sound it plays and answer it. Added by its installer, removed when it is uninstalled.'
+        $spec.Profile = 'Public'
+        $spec.RemoteAddress = 'LocalSubnet'
+    }
+    $spec
 }
 
 function Set-AppFirewallRule([string]$Program) {
-    $old = @(Get-NetFirewallRule -Name $StsFirewallRuleName -ErrorAction SilentlyContinue)
-    if ($old.Count) { $old | Remove-NetFirewallRule -ErrorAction Stop }
+    foreach ($name in $StsFirewallRuleName, $StsPublicFirewallRuleName) {
+        $old = @(Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue)
+        if ($old.Count) { $old | Remove-NetFirewallRule -ErrorAction Stop }
+    }
     $spec = Get-FirewallRuleSpec $Program
     $null = New-NetFirewallRule @spec -ErrorAction Stop
-    Write-Step "Added the Windows Firewall rule '$StsProductName' for $Program (private and work networks)."
+    $spec = Get-FirewallRuleSpec $Program -Public
+    $null = New-NetFirewallRule @spec -ErrorAction Stop
+    Write-Step "Added the Windows Firewall rules '$StsProductName' for ${Program}: private and work networks, and public ones from this PC's own subnets."
 }
 
 # Whether a firewall rule's program is this one (paths compared as Windows
@@ -910,11 +928,15 @@ function Test-SameProgram([string]$RuleProgram, [string]$Program) {
     [Environment]::ExpandEnvironmentVariables($RuleProgram).Trim().Trim('"') -ieq $Program
 }
 
-# Setup's rule and every other rule for the program (the ones Windows'
+# Setup's two rules and every other rule for the program (the ones Windows'
 # first-run prompt made); with -OnlyForProgram, only the latter.
 function Get-AppFirewallRules([string]$Program, [switch]$OnlyForProgram) {
     $rules = @()
-    if (-not $OnlyForProgram) { $rules += @(Get-NetFirewallRule -Name $StsFirewallRuleName -ErrorAction SilentlyContinue) }
+    if (-not $OnlyForProgram) {
+        foreach ($name in $StsFirewallRuleName, $StsPublicFirewallRuleName) {
+            $rules += @(Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue)
+        }
+    }
     $rules += @(Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue |
         Where-Object { Test-SameProgram $_.Program $Program } |
         Get-NetFirewallRule -ErrorAction SilentlyContinue)

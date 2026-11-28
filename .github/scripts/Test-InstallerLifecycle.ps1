@@ -9,7 +9,7 @@
     record), the Apps & Features entry, shortcuts, start-at-sign-in, the
     test certificate in the machine trust stores, the driver package in the
     driver store, the root-enumerated device (exactly one), the Windows
-    Firewall rule, and a user-data
+    Firewall rules, and a user-data
     sentinel in %APPDATA%\StreamToSpeaker, which no phase may touch
     (uninstall leaves user data in place).
 
@@ -151,6 +151,7 @@ $StartMenuLink = Join-Path $StartMenuDir "$AppName.lnk"
 $DesktopLink = Join-Path ([Environment]::GetFolderPath("CommonDesktopDirectory")) "$AppName.lnk"
 $RunKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 $FirewallRuleName = "StreamToSpeaker-Inbound"
+$PublicFirewallRuleName = "StreamToSpeaker-Inbound-Public"
 $ConfigDir = Join-Path $env:APPDATA "StreamToSpeaker"
 $Sentinel = Join-Path $ConfigDir "lifecycle-sentinel.txt"
 $LogDir = Join-Path $WorkDir "logs"
@@ -736,17 +737,26 @@ function Get-FirewallRulesForApp([string]$exe) {
         Get-NetFirewallRule -ErrorAction SilentlyContinue)
 }
 
-# The rule Setup adds: inbound, allowed, for the app, on private and work
-# networks only.
+# The rules Setup adds: inbound, allowed, for the app; on private and work
+# networks from any address, on public ones from this PC's own subnets only.
 function Assert-FirewallRule([string]$app) {
     $exe = Join-Path $app $ExeName
-    $rule = Get-NetFirewallRule -Name $FirewallRuleName -ErrorAction SilentlyContinue
-    if (-not $rule) { Fail "no Windows Firewall rule '$FirewallRuleName' for the app"; return }
-    $filter = $rule | Get-NetFirewallApplicationFilter
-    Check ($rule.Enabled -eq "True" -and $rule.Direction -eq "Inbound" -and $rule.Action -eq "Allow") "firewall rule is an enabled inbound allow rule ($($rule.Enabled), $($rule.Direction), $($rule.Action))"
-    Check ($filter.Program -ieq $exe) "firewall rule is for $exe (is: $($filter.Program))"
-    $profiles = "$($rule.Profile)"
-    Check ($profiles -match "Private" -and $profiles -match "Domain" -and $profiles -notmatch "Public|Any") "firewall rule covers private and work networks only ($profiles)"
+    foreach ($name in $FirewallRuleName, $PublicFirewallRuleName) {
+        $rule = Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue
+        if (-not $rule) { Fail "no Windows Firewall rule '$name' for the app"; continue }
+        $filter = $rule | Get-NetFirewallApplicationFilter
+        $remote = @(($rule | Get-NetFirewallAddressFilter).RemoteAddress) -join ","
+        Check ($rule.Enabled -eq "True" -and $rule.Direction -eq "Inbound" -and $rule.Action -eq "Allow") "firewall rule $name is an enabled inbound allow rule ($($rule.Enabled), $($rule.Direction), $($rule.Action))"
+        Check ($filter.Program -ieq $exe) "firewall rule $name is for $exe (is: $($filter.Program))"
+        $profiles = "$($rule.Profile)"
+        if ($name -eq $FirewallRuleName) {
+            Check ($profiles -match "Private" -and $profiles -match "Domain" -and $profiles -notmatch "Public|Any") "firewall rule $name covers private and work networks only ($profiles)"
+            Check ($remote -eq "Any") "firewall rule $name lets in any address there (remote: $remote)"
+        } else {
+            Check ($profiles -eq "Public") "firewall rule $name covers public networks only ($profiles)"
+            Check ($remote -eq "LocalSubnet") "firewall rule $name lets in this PC's own subnets only (remote: $remote)"
+        }
+    }
 }
 
 
@@ -1037,7 +1047,7 @@ function Assert-Removed([string]$app, [string]$uninstallLog, [switch]$FirewallSk
     $certs = @(Get-TrustedTestCertificates)
     Check ($certs.Count -eq 0) "no Stream To Speaker test certificate trusted after uninstall (left: $($certs -join ', '))"
     Check (-not (Test-Path $InstallerKey)) "the installer's record ($InstallerKey) removed"
-    $rules = @(Get-FirewallRulesForApp (Join-Path $app $ExeName)) + @(Get-NetFirewallRule -Name $FirewallRuleName -ErrorAction SilentlyContinue)
+    $rules = @(Get-FirewallRulesForApp (Join-Path $app $ExeName)) + @(Get-NetFirewallRule -Name $FirewallRuleName, $PublicFirewallRuleName -ErrorAction SilentlyContinue)
     if ($FirewallSkipped) {
         Assert-FirewallRule $app
     } else {

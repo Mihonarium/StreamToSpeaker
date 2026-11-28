@@ -153,8 +153,16 @@ Repair runs from the folder its own program is in. Setup:
    again), and so does the app, at the end of *Can't hear it?* (it runs this
    script through `stream-to-speaker.exe --reinstall-driver <run id>`, with
    administrator approval);
-4. adds an inbound Windows Firewall rule for the app on private and work
-   networks (`scripts\Set-FirewallRule.ps1`);
+4. adds two inbound Windows Firewall rules for the app
+   (`scripts\Set-FirewallRule.ps1`): one for private and work networks,
+   from any address (a speaker or Music Assistant can be on another subnet
+   of the same home or office), and one for networks Windows treats as
+   public, from addresses on this PC's own subnets only (`LocalSubnet`), so
+   that a speaker in the same hotel room plays. Everyone else on those
+   subnets can reach the app too: while it plays to a speaker and *Let any
+   device on this network listen* is on (the default), any device there can
+   fetch the sound this PC plays; with it off, only the speaker the sound
+   goes to (and the devices the person allows);
 5. writes "start at sign-in" for the account that ran Setup, not the
    administrator who approved it;
 6. when the person chose another folder than the earlier install's, takes

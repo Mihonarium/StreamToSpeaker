@@ -1,9 +1,10 @@
-# Adds (or, with -Remove, removes) the Windows Firewall rule that lets
-# speakers on private and work networks reach Stream To Speaker. Setup and
-# the uninstaller run it elevated. Without the rule, Windows asks at the
+# Adds (or, with -Remove, removes) the Windows Firewall rules that let
+# speakers reach Stream To Speaker: on private and work networks from any
+# address, on public ones from this PC's own subnets only. Setup and
+# the uninstaller run it elevated. Without the rules, Windows asks at the
 # app's first start; answered from a standard account, or with Cancel, that
 # question leaves rules that block every speaker, and it isn't asked again.
-# What the rule allows, and why, is in InstallerFunctions.ps1
+# What the rules allow, and why, is in InstallerFunctions.ps1
 # (Get-FirewallRuleSpec).
 #
 # -Remove also removes the rules Windows' question made for the program,

@@ -839,13 +839,21 @@ Test 'a program in a folder with [ and ] in its name is started' {
 # Firewall, sign-in, test signing
 # ---------------------------------------------------------------------------
 
-Test 'the firewall rule is for the program, inbound, on private and work networks' {
-    $spec = Get-FirewallRuleSpec 'C:\Program Files\Stream To Speaker\stream-to-speaker.exe'
+Test 'the firewall rules are for the program, inbound: private and work networks from anywhere, public ones from their own subnet' {
+    $app = 'C:\Program Files\Stream To Speaker\stream-to-speaker.exe'
+    $spec = Get-FirewallRuleSpec $app
     Assert-Equal 'Inbound' $spec.Direction 'direction'
     Assert-Equal 'Allow' $spec.Action 'action'
     Assert-Equal 'Domain, Private' $spec.Profile 'networks'
-    Assert-Equal 'C:\Program Files\Stream To Speaker\stream-to-speaker.exe' $spec.Program 'program'
+    Assert-Equal $app $spec.Program 'program'
     Assert-True (-not $spec.ContainsKey('RemoteAddress')) 'any address on those networks'
+    $public = Get-FirewallRuleSpec $app -Public
+    Assert-Equal 'Inbound Allow' "$($public.Direction) $($public.Action)" 'the public rule: direction and action'
+    Assert-Equal 'Public' $public.Profile 'the public rule: networks'
+    Assert-Equal 'LocalSubnet' $public.RemoteAddress 'the public rule: only from this PC''s own subnets'
+    Assert-Equal $app $public.Program 'the public rule: program'
+    Assert-Equal $StsPublicFirewallRuleName $public.Name 'the public rule: a name of its own'
+    Assert-Equal $spec.Group $public.Group 'the same group, one entry in Windows'' list of allowed apps'
     Assert-True (Test-SameProgram '%ProgramFiles%\Stream To Speaker\stream-to-speaker.exe' (Join-Path $env:ProgramFiles 'Stream To Speaker\stream-to-speaker.exe')) 'environment variables'
     Assert-True (-not (Test-SameProgram 'C:\Other\stream-to-speaker.exe' 'C:\Program Files\Stream To Speaker\stream-to-speaker.exe')) 'another folder'
 }
@@ -854,6 +862,7 @@ Test 'a firewall rule Windows refuses to remove is found again afterwards' {
     $app = 'C:\Program Files\Stream To Speaker\stream-to-speaker.exe'
     $script:Rules = @(
         [pscustomobject]@{ Name = $StsFirewallRuleName; DisplayName = 'Stream To Speaker'; Action = 'Allow'; Direction = 'Inbound'; Program = $app; Locked = $false },
+        [pscustomobject]@{ Name = $StsPublicFirewallRuleName; DisplayName = 'Stream To Speaker (public networks)'; Action = 'Allow'; Direction = 'Inbound'; Program = $app; Locked = $false },
         [pscustomobject]@{ Name = 'Asked'; DisplayName = 'stream-to-speaker.exe'; Action = 'Block'; Direction = 'Inbound'; Program = $app; Locked = $true },
         [pscustomobject]@{ Name = 'Other'; DisplayName = 'Another program'; Action = 'Allow'; Direction = 'Inbound'; Program = 'C:\Other\other.exe'; Locked = $false })
     # Stand-ins for Windows' firewall commands, over the list above.
@@ -878,11 +887,40 @@ Test 'a firewall rule Windows refuses to remove is found again afterwards' {
             $script:Rules = @($script:Rules | Where-Object { $_.Name -ne $Rule.Name })
         }
     }
-    Assert-Equal 2 @(Get-AppFirewallRules $app).Count 'Setup''s rule and the one Windows'' question made'
+    Assert-Equal 3 @(Get-AppFirewallRules $app).Count 'Setup''s two rules and the one Windows'' question made'
     Assert-Equal 'Other' (@(Get-AppFirewallRules 'C:\Other\other.exe' -OnlyForProgram) | ForEach-Object { $_.Name }) 'only a program''s own rules when asked so'
-    Assert-Equal 1 (Remove-AppFirewallRules $app) 'removed'
+    Assert-Equal 2 (Remove-AppFirewallRules $app) 'removed'
     Assert-Equal 'Asked' (@(Get-AppFirewallRules $app) | ForEach-Object { $_.Name }) 'the refused rule is found again'
     Assert-Equal 'Asked | Other' ($script:Rules | ForEach-Object { $_.Name }) 'another program''s rule is not touched'
+}
+
+Test 'Setup adds both firewall rules in place of the ones an earlier Setup added' {
+    $app = 'D:\Apps\Stream To Speaker\stream-to-speaker.exe'
+    $script:Rules = @(
+        [pscustomobject]@{ Name = $StsFirewallRuleName; Program = 'C:\Program Files\Stream To Speaker\stream-to-speaker.exe' },
+        [pscustomobject]@{ Name = 'Asked'; Program = $app })
+    $script:Added = @()
+    # Stand-ins for Windows' firewall commands, over the list above.
+    function Get-NetFirewallRule {
+        [CmdletBinding()]
+        param([string]$Name)
+        @($script:Rules | Where-Object { $_.Name -eq $Name })
+    }
+    function Remove-NetFirewallRule {
+        [CmdletBinding()]
+        param([Parameter(ValueFromPipeline = $true)]$Rule)
+        process { $script:Rules = @($script:Rules | Where-Object { $_.Name -ne $Rule.Name }) }
+    }
+    function New-NetFirewallRule {
+        [CmdletBinding()]
+        param($Name, $DisplayName, $Group, $Description, $Direction, $Action, $Program, $Profile, $Enabled, $RemoteAddress)
+        $script:Added += [pscustomobject]@{ Name = $Name; Profile = $Profile; RemoteAddress = $RemoteAddress; Program = $Program }
+    }
+    Set-AppFirewallRule $app
+    Assert-Equal 'Asked' (@($script:Rules) | ForEach-Object { $_.Name }) 'the earlier Setup''s rule went, the one Windows'' question made stayed'
+    $added = @($script:Added | ForEach-Object { "$($_.Name) $($_.Profile) $($_.RemoteAddress)".Trim() }) -join ' | '
+    Assert-Equal "$StsFirewallRuleName Domain, Private | $StsPublicFirewallRuleName Public LocalSubnet" $added 'both rules'
+    Assert-True (-not @($script:Added | Where-Object { $_.Program -ne $app }).Count) 'for the program in the folder it is in now'
 }
 
 Test 'sign-in entries are removed for every account that starts this install, and only those' {
