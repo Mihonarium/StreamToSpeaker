@@ -207,6 +207,10 @@ impl PlaceDriver {
                             if matches!(cmd, Command::RemoveSpeaker(_)) && app.find_manual_speaker(&id).is_some() {
                                 app.remove_manual_speaker(&id);
                             } else {
+                                // Devices allowed for it are refused again at
+                                // once, also while it plays, as its page no
+                                // longer lists them.
+                                app.forget_allowed(&id);
                                 let mut cfg = app.user_config.lock().unwrap();
                                 if cfg.speaker_settings.remove(&id).is_some() {
                                     cfg.save();

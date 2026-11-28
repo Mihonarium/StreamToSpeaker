@@ -288,6 +288,16 @@ pub struct UserConfig {
     /// non-default setting have an entry.
     #[serde(default)]
     pub speaker_settings: HashMap<String, SpeakerSettings>,
+    /// Devices the person allowed to fetch the stream whenever a speaker
+    /// plays (by UPnP) while privacy mode admits only that speaker: its
+    /// sub, the other speaker of a pair, a room grouped with it. Keyed by
+    /// the speaker's id, in the order they were allowed; each asked for
+    /// the sound and was refused first. Kept apart from `speaker_settings`,
+    /// which is read and written back whole, and changed only by
+    /// `App::allow_for`, `App::stop_allowing` and `App::forget_allowed`,
+    /// together with the stream gate.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub allowed_devices: HashMap<String, Vec<AllowedDevice>>,
     /// Ten-band equalizer applied to everything streamed (all output
     /// types). Off by default; disabling keeps the curve. A malformed
     /// entry falls back to the default rather than failing the file.
@@ -385,6 +395,15 @@ pub struct SpeakerSettings {
     /// doesn't know, kept as they are across saves.
     #[serde(flatten)]
     pub unknown_keys: serde_json::Map<String, serde_json::Value>,
+}
+
+/// A device allowed for a speaker (see `UserConfig::allowed_devices`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllowedDevice {
+    pub address: std::net::IpAddr,
+    /// Its name, when the search knew one when it was allowed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 impl SpeakerSettings {
@@ -1097,6 +1116,7 @@ const SETTING_LABELS: &[(&str, &str, bool)] = &[
     ("manual_speakers", "Speakers added by address", false),
     ("discovery_adapter", "Look for speakers on", true),
     ("speaker_settings", "Each speaker's settings", false),
+    ("allowed_devices", "Devices allowed to get a speaker's sound", false),
     // The tone of every speaker without one of its own, shown only as
     // that speaker's *Bass* and *Treble*.
     ("equalizer", "Equalizer", false),
@@ -2280,6 +2300,13 @@ mod tests {
                 unknown_keys: [("future_speaker_setting".to_string(), serde_json::json!({"x": 1}))].into_iter().collect(),
             },
         );
+        c.allowed_devices.insert(
+            "uuid:RINCON_ALL".into(),
+            vec![
+                AllowedDevice { address: "192.168.1.51".parse().unwrap(), name: Some("Kitchen Sub".into()) },
+                AllowedDevice { address: "fe80::51".parse().unwrap(), name: None },
+            ],
+        );
         c.equalizer = EqSettings { enabled: true, preamp_db: -3.0, bands_db: [1.5; crate::equalizer::EQ_BANDS] };
         c.equalizer.bands_db[0] = -2.0;
         c.delay_at_once = true;
@@ -2439,6 +2466,7 @@ mod tests {
             &["sound_place", "closed_note", "cause", "Disconnected", "speaker"],
             &["manual_speakers", "*", "kind"],
             &["manual_speakers", "*", "host"],
+            &["allowed_devices", "*", "*", "address"],
             &["discovery_adapter", "key"],
             &["discovery_adapter", "name"],
             &["sendspin", "server_pairings", "*", "server_id"],

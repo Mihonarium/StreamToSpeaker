@@ -944,6 +944,10 @@ pub type CommandSink = Box<dyn Fn(crate::model::Surface, crate::model::Command) 
 pub struct RefusedDevice {
     /// The speaker the app was connected to when the device asked.
     pub speaker: Option<String>,
+    /// Whether that connection was a UPnP one, where the speaker fetches
+    /// the sound from this PC: only for such a speaker can a device be
+    /// allowed (see [`App::allow_for`]).
+    pub upnp: bool,
     /// The number of that connection's session.
     pub session: u64,
     pub address: IpAddr,
@@ -2180,6 +2184,7 @@ impl App {
         uc.speaker_settings.remove(id);
         uc.save();
         drop(uc);
+        self.forget_allowed(id);
         info!("manual speaker removed: {}", id);
         // Gone from the list first, then: a connect that starts from now on
         // can't find it, and one already under way may have, and is watched.
@@ -3205,8 +3210,9 @@ impl App {
         // fails it drops on the error path and the gate forgets it.
         // (`stream_peers` includes the other Sonos group members' addresses
         // resolved by the caller, so the whole group is admitted, whichever
-        // unit ends up fetching.)
-        let grant = self.stream_gate.grant(r.stream_peers());
+        // unit ends up fetching.) The devices the person allowed for this
+        // speaker come with it.
+        let grant = self.grant_session(settings_id, r.stream_peers());
         // What was removed from or added to its delay applies from its
         // first fetch, which can come before Play is answered.
         self.delay_for_upnp(settings_id);
@@ -5790,19 +5796,96 @@ impl App {
         let peer = canonical_ip(peer);
         let name = self.speaker_name_at(peer).unwrap_or_else(|| peer.to_string());
         // A session gets its number under this lock.
-        let (speaker, session) = {
+        let (speaker, upnp, session) = {
             let bound = self.session.lock().unwrap();
-            (bound.as_ref().map(|s| s.stable_id()), self.session_number())
+            let upnp = matches!(bound.as_ref(), Some(ActiveSession::Upnp(_)));
+            (bound.as_ref().map(|s| s.stable_id()), upnp, self.session_number())
         };
         let mut list = self.refused.lock().unwrap();
         list.retain(|r| r.address != peer);
-        list.insert(0, RefusedDevice { speaker, session, address: peer, name, at: std::time::SystemTime::now() });
+        list.insert(0, RefusedDevice { speaker, upnp, session, address: peer, name, at: std::time::SystemTime::now() });
         list.truncate(REFUSALS_KEPT);
     }
 
     /// The devices refused the stream lately, newest first.
     pub fn recently_refused(&self) -> Vec<RefusedDevice> {
         self.refused.lock().unwrap().clone()
+    }
+
+    // Devices allowed for a speaker are kept in `UserConfig::allowed_devices`
+    // and admitted by the stream gate beside that speaker's grants. Allowing
+    // one, taking that back and making a session's grant each hold the
+    // settings lock across both, settings first, then the gate's own brief
+    // lock (which never waits on the settings): so a device taken back is
+    // in no grant made after, and in no grant made before it either.
+
+    /// Let `address` fetch the stream whenever the UPnP speaker `speaker`
+    /// (its session's id) plays: kept with the settings, so it lasts across
+    /// restarts, and admitted at once while a session of that speaker is
+    /// live. Its refusal stays listed: the pages say it is allowed now, and
+    /// taking that back shows the refusal again.
+    pub fn allow_for(&self, speaker: &str, address: IpAddr, name: Option<String>) {
+        let address = canonical_ip(address);
+        let mut uc = self.user_config.lock().unwrap();
+        let list = uc.allowed_devices.entry(speaker.to_string()).or_default();
+        if !list.iter().any(|d| d.address == address) {
+            list.push(crate::user_config::AllowedDevice { address, name });
+            uc.save();
+            info!("{} may fetch the stream whenever {} plays", address, speaker);
+        }
+        self.stream_gate.allow_beside(speaker, address);
+    }
+
+    /// Take back [`Self::allow_for`]: `address` is refused beside
+    /// `speaker` again, at once, and a stream it has open is cut.
+    pub fn stop_allowing(&self, speaker: &str, address: IpAddr) {
+        let address = canonical_ip(address);
+        {
+            let mut uc = self.user_config.lock().unwrap();
+            if let Some(list) = uc.allowed_devices.get_mut(speaker) {
+                let before = list.len();
+                list.retain(|d| d.address != address);
+                if list.len() != before {
+                    if list.is_empty() {
+                        uc.allowed_devices.remove(speaker);
+                    }
+                    uc.save();
+                    info!("{} no longer fetches the stream when {} plays", address, speaker);
+                }
+            }
+            self.stream_gate.stop_allowing_beside(speaker, address);
+        }
+        self.prune_stream_clients();
+    }
+
+    /// Take back every device allowed for `speaker`: its settings were
+    /// reset, or it was removed.
+    pub fn forget_allowed(&self, speaker: &str) {
+        {
+            let mut uc = self.user_config.lock().unwrap();
+            let Some(list) = uc.allowed_devices.remove(speaker) else { return };
+            uc.save();
+            for d in list {
+                self.stream_gate.stop_allowing_beside(speaker, d.address);
+            }
+            info!("no device is allowed for {} any more", speaker);
+        }
+        self.prune_stream_clients();
+    }
+
+    /// The devices allowed for `speaker` (a session's id), in the order
+    /// they were allowed.
+    pub fn allowed_for(&self, speaker: &str) -> Vec<crate::user_config::AllowedDevice> {
+        self.user_config.lock().unwrap().allowed_devices.get(speaker).cloned().unwrap_or_default()
+    }
+
+    /// The stream gate's grant for a session of `speaker` (its id): its
+    /// own addresses `peers` and the devices allowed for it, read in the
+    /// same step as the grant is made (see `allow_for`).
+    fn grant_session(&self, speaker: &str, peers: Vec<IpAddr>) -> crate::stream_gate::Grant {
+        let uc = self.user_config.lock().unwrap();
+        let allowed = uc.allowed_devices.get(speaker).into_iter().flatten().map(|d| d.address);
+        self.stream_gate.grant_beside(speaker, peers, allowed)
     }
 
     /// Let `address` fetch the stream for the rest of this run, whatever
@@ -8032,6 +8115,81 @@ mod tests {
         // A device that asks afresh is.
         assert_eq!(app.check_stream_client(peer), Err(Refusal::NotGranted));
         assert_eq!(app.recently_refused().len(), 1);
+    }
+
+    #[test]
+    fn a_device_allowed_for_a_speaker_is_kept_and_let_in_only_with_that_speakers_session() {
+        let app = test_app();
+        let (kitchen, sub) = ("uuid:kitchen", ip("192.168.1.51"));
+        assert_eq!(app.check_stream_client(sub), Err(Refusal::NotGranted));
+        app.allow_for(kitchen, sub, Some("Kitchen Sub".into()));
+        // Kept in the settings, so it lasts across restarts; its refusal
+        // stays listed, for the pages to say it is allowed since.
+        let kept = crate::user_config::AllowedDevice { address: sub, name: Some("Kitchen Sub".into()) };
+        assert_eq!(app.allowed_for(kitchen), vec![kept.clone()]);
+        assert_eq!(app.user_config.lock().unwrap().allowed_devices[kitchen], vec![kept]);
+        assert_eq!(app.recently_refused().len(), 1);
+        // Admitted only beside that speaker's session.
+        assert!(!app.is_speaker_peer(sub), "no session of Kitchen is live");
+        let other = app.grant_session("uuid:den", vec![ip("192.168.1.60")]);
+        assert_eq!(app.check_stream_client(sub), Err(Refusal::NotGranted));
+        drop(other);
+        let session = app.grant_session(kitchen, vec![ip("192.168.1.50")]);
+        assert_eq!(app.check_stream_client(sub), Ok(()));
+        // Taken back: refused at once, its open stream cut, and nothing
+        // left of it in the settings.
+        let listening = app.hub.subscribe_from(sub);
+        app.stop_allowing(kitchen, sub);
+        assert!(!app.is_speaker_peer(sub) && app.is_speaker_peer(ip("192.168.1.50")));
+        publish(&app);
+        assert_cut(&listening, "the device no longer allowed");
+        assert!(app.allowed_for(kitchen).is_empty());
+        assert!(!app.user_config.lock().unwrap().allowed_devices.contains_key(kitchen));
+        // Forgotten with the speaker (its settings reset, or removed):
+        // refused at once too.
+        app.allow_for(kitchen, sub, None);
+        assert!(app.is_speaker_peer(sub));
+        app.forget_allowed(kitchen);
+        assert!(!app.is_speaker_peer(sub) && app.allowed_for(kitchen).is_empty());
+        drop(session);
+    }
+
+    #[test]
+    fn a_device_taken_back_while_a_session_is_granted_is_refused_whichever_comes_first() {
+        let app = test_app();
+        let (kitchen, sub) = ("uuid:kitchen", ip("192.168.1.51"));
+        let peers = || vec![ip("192.168.1.50")];
+        // Taken back before the grant is made: the grant leaves it out.
+        app.allow_for(kitchen, sub, None);
+        app.stop_allowing(kitchen, sub);
+        let grant = app.grant_session(kitchen, peers());
+        assert_eq!(app.check_stream_client(sub), Err(Refusal::NotGranted));
+        drop(grant);
+        // Taken back after: the live grant loses it.
+        app.allow_for(kitchen, sub, None);
+        let grant = app.grant_session(kitchen, peers());
+        assert_eq!(app.check_stream_client(sub), Ok(()));
+        app.stop_allowing(kitchen, sub);
+        assert_eq!(app.check_stream_client(sub), Err(Refusal::NotGranted));
+        drop(grant);
+        // At the same moment, many times over: once both are done, the
+        // device is refused, by the grant made then and by one made after.
+        for _ in 0..200 {
+            app.allow_for(kitchen, sub, None);
+            let start = Arc::new(std::sync::Barrier::new(2));
+            let (a, s) = (app.clone(), start.clone());
+            let granting = std::thread::spawn(move || {
+                s.wait();
+                a.grant_session(kitchen, vec![ip("192.168.1.50")])
+            });
+            start.wait();
+            app.stop_allowing(kitchen, sub);
+            let grant = granting.join().unwrap();
+            assert!(!app.is_speaker_peer(sub), "a device taken back is let in by a grant made meanwhile");
+            let after = app.grant_session(kitchen, peers());
+            assert!(!app.is_speaker_peer(sub));
+            drop((grant, after));
+        }
     }
 
     #[test]
