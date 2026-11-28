@@ -219,6 +219,14 @@ features = [
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
+    # The watcher's window: a task dialog (version 6 of the common
+    # controls, through an activation context), copying its details, and a
+    # crash's stack as offsets into the program.
+    "Win32_UI_Controls",
+    "Win32_System_ApplicationInstallationAndServicing",
+    "Win32_System_DataExchange",
+    "Win32_System_Ole",
+    "Win32_System_Diagnostics_Debug",
 ]
 
 [profile.release]

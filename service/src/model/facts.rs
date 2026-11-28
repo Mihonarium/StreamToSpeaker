@@ -14,6 +14,20 @@ pub struct PcOutput {
     pub kind: OutputKind,
 }
 
+impl PcOutput {
+    /// The name it is shown by among `outputs`: its own name ("Speakers"),
+    /// or Windows' full name, which adds the device, while another output
+    /// has the same name.
+    pub(crate) fn label_among(&self, outputs: &[PcOutput]) -> String {
+        let shared = outputs.iter().filter(|o| o.name == self.name).count() > 1;
+        if self.name.is_empty() || (shared && !self.friendly.is_empty()) {
+            self.friendly.clone()
+        } else {
+            self.name.clone()
+        }
+    }
+}
+
 /// One of this PC's network connections, as Windows describes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetworkSeen {

@@ -712,18 +712,110 @@ fn return_roles(plan: &super::HandbackPlan) {
     }
 }
 
-/// Hand the sound back before the app's own panic hook runs (which logs
-/// and may show a dialog).
+/// Hand the sound back before the app's own panic hook runs (which records
+/// what happened and logs it), unless the app's watcher is there to decide:
+/// it keeps Windows on the app's output for the copy it starts again, or
+/// gives Windows the PC's own output when it gives up.
 fn install_crash_handback(windows: &Windows) {
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(|| {
         windows.prepare(&super::HandbackPlan::before_driver(windows));
         let earlier = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            hand_back_now();
+            if !crate::watcher::takes_over_after_a_crash() {
+                hand_back_now();
+            }
             earlier(info);
         }));
     });
+}
+
+/// What the watcher does when it gives up, in its own process, after the
+/// app has ended (by a panic, a fault, a kill: nothing is expected of the
+/// app): pause the players that play into the app's output, give each of
+/// Windows' defaults that is the app's output the PC's own output (the one
+/// Windows used last, `used_last` most recent first, else by kind), and
+/// name the app's output `name`. Returns where Windows plays afterwards.
+pub(crate) fn hand_back_for_watcher(used_last: &[PcOutputId], name: &str) -> crate::watcher::SoundAfter {
+    use crate::watcher::SoundAfter;
+    let Some(shared) = Shared::start() else { return SoundAfter::MayBeOnApp };
+    let w = Windows(shared);
+    let ours = w.our_output();
+    let held: Vec<Role> = match &ours {
+        Some(ours) => super::ALL_ROLES.iter().copied().filter(|r| w.default_for(*r).as_ref() == Some(ours)).collect(),
+        None => Vec::new(),
+    };
+    if let (Some(ours), false) = (&ours, held.is_empty()) {
+        let everything = held.iter().any(|r| *r != Role::Communications);
+        let paused = pause_players_on(&w, ours, everything);
+        info!("watcher: paused {} player(s) that played into the app's output: {}", paused.len(), paused.join(", "));
+        let active: Vec<crate::engine::place::OutputWorld> = w
+            .list()
+            .into_iter()
+            .filter(|o| &o.id != ours)
+            .map(|o| crate::engine::place::OutputWorld { id: o.id, kind: o.kind, name: o.name })
+            .collect();
+        let playback = crate::engine::place::outputs::pc_own_output(used_last, &active);
+        let calls = w
+            .calls_output()
+            .filter(|c| c != ours && active.iter().any(|o| &o.id == c))
+            .or_else(|| playback.clone());
+        return_roles(&super::HandbackPlan { our_output: Some(ours.clone()), playback, calls, name: name.to_string() });
+    }
+    if let Err(e) = crate::endpoint_name::rename_endpoint_now(name) {
+        debug!("watcher: the app's output wasn't renamed: {e:#}");
+    }
+    // The worker looks every quarter second: read Windows' default after
+    // its next look.
+    std::thread::sleep(LOOK_EVERY * 2);
+    let outputs = w.list();
+    match w.default_output() {
+        Some(id) if Some(&id) != ours.as_ref() => match outputs.iter().find(|o| o.id == id) {
+            Some(o) => {
+                let models: Vec<_> = outputs.iter().map(OutputInfo::to_model).collect();
+                SoundAfter::On { output: o.to_model().label_among(&models), moved: !held.is_empty() }
+            }
+            None => SoundAfter::MayBeOnApp,
+        },
+        _ => SoundAfter::MayBeOnApp,
+    }
+}
+
+/// Pause the players that play into the app's output `ours`: those whose
+/// app has sound there, and, while Windows sends everything there
+/// (`everything`), every player that plays and isn't heard elsewhere.
+/// Returns the names of those it paused.
+fn pause_players_on(w: &Windows, ours: &PcOutputId, everything: bool) -> Vec<String> {
+    use super::{PlayerStatus, Players as _};
+    let sessions = w.sessions();
+    let on = |output: &dyn Fn(&PcOutputId) -> bool| -> std::collections::HashSet<String> {
+        sessions.iter().filter(|s| !s.key.is_empty() && output(&s.output)).map(|s| s.key.clone()).collect()
+    };
+    let there = on(&|o| o == ours);
+    let elsewhere = on(&|o| o != ours);
+    let players = players::players();
+    // The players' worker reads Windows' media sessions on its own thread.
+    let until = std::time::Instant::now() + Duration::from_millis(1500);
+    let mut list = players.list();
+    while list.is_empty() && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(100));
+        list = players.list();
+    }
+    let mut paused = Vec::new();
+    for p in list.iter().filter(|p| p.status == PlayerStatus::Playing) {
+        let plays_there = match &p.app {
+            Some(key) => there.contains(key) || (everything && !elsewhere.contains(key)),
+            None => everything,
+        };
+        if plays_there {
+            let name = p.name.clone().unwrap_or_else(|| p.id.clone());
+            match players.pause(&p.id) {
+                Ok(()) => paused.push(name),
+                Err(e) => warn!("watcher: couldn't pause {name}: {e}"),
+            }
+        }
+    }
+    paused
 }
 
 /// A hidden top-level window on its own thread: Windows sends it the
@@ -811,8 +903,11 @@ unsafe extern "system" fn session_window_proc(
         // Signing out or shutting down is fine by this app.
         WM_QUERYENDSESSION => 1,
         WM_ENDSESSION if wparam != 0 => {
-            // The process may end as soon as this returns: hand the sound
+            // The process may end as soon as this returns: tell the watcher
+            // first that this end is coming (a sign-out, a shutdown, or an
+            // installer's Restart Manager closing the app), hand the sound
             // back here, then let the engine do the rest if it still can.
+            crate::watcher::announce(crate::watcher::Announced::SessionEnd);
             info!("Windows is ending the session: giving the sound back");
             hand_back_now();
             notices().tell(SystemEvent::SessionEnding);

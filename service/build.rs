@@ -9,6 +9,9 @@ fn main() {
     // (option_env! in lib.rs). Declare it so a cached target/ from a
     // non-tag build is never reused with the old (empty) value.
     println!("cargo:rerun-if-env-changed=STS_RELEASE_VERSION");
+    // The commit a CI build is made from goes into crash records (lib.rs
+    // build_commit).
+    println!("cargo:rerun-if-env-changed=GITHUB_SHA");
 
     // In a build script `cfg(windows)` is the machine doing the build, not
     // the target: only a build on Windows embeds the icon. A Windows exe

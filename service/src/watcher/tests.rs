@@ -1,0 +1,450 @@
+use super::*;
+
+fn os(args: &[&str]) -> Vec<OsString> {
+    args.iter().map(OsString::from).collect()
+}
+
+fn facts(ended: Ended, since_restart: Option<u64>) -> Facts {
+    Facts { ended, session_ending: false, another_copy: false, since_restart: since_restart.map(Duration::from_secs) }
+}
+
+const PORT: StartFailure = StartFailure::PortInUse { port: 5901 };
+
+#[test]
+fn an_announced_end_is_never_followed_by_a_start() {
+    for since in [None, Some(5), Some(500)] {
+        assert_eq!(decide(&facts(Ended::Announced, since)), Step::Leave);
+    }
+}
+
+#[test]
+fn a_first_unannounced_end_starts_the_app_again() {
+    assert_eq!(decide(&facts(Ended::Stopped, None)), Step::StartAgain);
+    // A copy started again that ran for more than a minute is started
+    // again too.
+    assert_eq!(decide(&facts(Ended::Stopped, Some(61))), Step::StartAgain);
+    assert_eq!(decide(&facts(Ended::Stopped, Some(3600))), Step::StartAgain);
+}
+
+#[test]
+fn a_copy_that_stops_again_within_a_minute_of_its_restart_is_given_up() {
+    for s in [0, 1, 30, 59] {
+        assert_eq!(decide(&facts(Ended::Stopped, Some(s))), Step::GiveUp, "{s} s");
+    }
+}
+
+#[test]
+fn a_start_that_fails_is_never_tried_again() {
+    // The person's own start: the window says why.
+    assert_eq!(decide(&facts(Ended::CouldntStart(PORT), None)), Step::CouldntStart(PORT));
+    // A copy the watcher started: it gives up, however long since.
+    assert_eq!(decide(&facts(Ended::CouldntStart(PORT), Some(5))), Step::GiveUp);
+    assert_eq!(decide(&facts(Ended::CouldntStart(StartFailure::Other), Some(500))), Step::GiveUp);
+}
+
+#[test]
+fn nothing_is_started_while_windows_ends_the_session_or_another_copy_runs() {
+    for ended in [Ended::Stopped, Ended::CouldntStart(PORT)] {
+        let mut f = facts(ended, None);
+        f.session_ending = true;
+        assert_eq!(decide(&f), Step::Leave);
+        let mut f = facts(ended, Some(5));
+        f.another_copy = true;
+        assert_eq!(decide(&f), Step::Leave);
+    }
+}
+
+#[test]
+fn an_end_is_told_by_the_event_or_by_what_the_copy_wrote() {
+    let record = |kind| EndRecord { pid: 7, kind, message: "m".into(), at: None, version: "1".into(), commit: None, stack: None, time: 1, gave_up: false };
+    let ending = |announced, record| Ending { pid: 7, announced, exit_code: Some(1), record };
+    assert_eq!(ending(true, Some(record(EndKind::Panic))).kind(), Ended::Announced);
+    assert_eq!(ending(false, Some(record(EndKind::Panic))).kind(), Ended::Stopped);
+    assert_eq!(ending(false, Some(record(EndKind::Error))).kind(), Ended::Stopped);
+    assert_eq!(ending(false, Some(record(EndKind::CouldntStart(PORT)))).kind(), Ended::CouldntStart(PORT));
+    // A kill, a fault Windows ended it for: nothing written.
+    assert_eq!(ending(false, None).kind(), Ended::Stopped);
+}
+
+#[test]
+fn a_copy_started_again_keeps_the_place_and_starts_in_the_tray() {
+    assert_eq!(restart_args(&os(&[])), os(&["--startup"]));
+    assert_eq!(restart_args(&os(&["--startup"])), os(&["--startup"]), "never twice: the command line would be refused");
+    assert_eq!(
+        restart_args(&os(&["--port", "5902", "--player", "Kitchen", "--no-tray", "--player=Den", "--web"])),
+        os(&["--port", "5902", "--no-tray", "--web", "--startup"])
+    );
+    // A copy started again is never told to switch, nor given old handles.
+    assert_eq!(restart_args(&os(&["--restarted", "12", "34", "--source", "sine"])), os(&["--source", "sine", "--startup"]));
+}
+
+#[test]
+fn start_it_again_opens_the_window_as_a_persons_start_does() {
+    assert_eq!(fresh_args(&os(&["--startup", "--player", "Kitchen", "--bind", "127.0.0.1"])), os(&["--bind", "127.0.0.1"]));
+    assert_eq!(fresh_args(&os(&[])), os(&[]));
+}
+
+fn line(args: &[&str]) -> String {
+    let mut out = Vec::new();
+    for a in args {
+        append_arg(&mut out, &a.encode_utf16().collect::<Vec<_>>());
+    }
+    String::from_utf16(&out).unwrap()
+}
+
+#[test]
+fn a_command_line_reads_back_as_the_arguments_it_was_made_of() {
+    assert_eq!(line(&["--port", "5901"]), "--port 5901");
+    assert_eq!(line(&[r"C:\Program Files\Stream To Speaker\stream-to-speaker.exe", "--startup"]),
+        r#""C:\Program Files\Stream To Speaker\stream-to-speaker.exe" --startup"#);
+    assert_eq!(line(&[""]), r#""""#);
+    assert_eq!(line(&["Living Room"]), r#""Living Room""#);
+    assert_eq!(line(&[r#"say "hi""#]), r#""say \"hi\"""#);
+    // Backslashes count only before a quote and at the closing quote.
+    assert_eq!(line(&[r"D:\a b\"]), r#""D:\a b\\""#);
+    assert_eq!(line(&[r#"a\"b c"#]), r#""a\\\"b c""#);
+    assert_eq!(line(&[r"plain\path"]), r"plain\path");
+}
+
+fn on(output: &str, moved: bool) -> SoundAfter {
+    SoundAfter::On { output: output.into(), moved }
+}
+
+#[test]
+fn the_window_after_a_give_up_says_what_the_design_says() {
+    let en = Lang::English;
+    let w = window_text(en, &Window::Stopped { sound: on("Speakers", true) }, "d".into());
+    assert_eq!(w.title, "Stream To Speaker stopped");
+    assert_eq!(w.main, "Stream To Speaker stopped because of an error.");
+    assert_eq!(w.content, "This PC’s sound is on Speakers.");
+    assert_eq!(w.buttons, vec![(Choice::StartAgain, "Start it again".to_string()), (Choice::Close, "Close".to_string())]);
+    assert_eq!((w.show_details.as_str(), w.hide_details.as_str()), ("Show details", "Hide details"));
+    assert_eq!(w.copy_link.as_deref(), Some("Copy details"));
+    assert_eq!(w.log_folder, "Open the log folder");
+    assert_eq!(w.details, "d");
+    let w = window_text(en, &Window::Stopped { sound: SoundAfter::MayBeOnApp }, String::new());
+    assert_eq!(w.content, "This PC’s sound may still be going to Stream To Speaker. Start it again, or choose another output in Windows’ sound settings.");
+}
+
+#[test]
+fn the_window_after_a_failed_start_says_why_and_where_the_sound_is_only_when_it_had_to_move() {
+    let en = Lang::English;
+    let w = window_text(en, &Window::CouldntStart { why: PORT, sound: on("Speakers", false) }, "d".into());
+    assert_eq!(w.title, "Stream To Speaker");
+    assert_eq!(w.main, "Stream To Speaker couldn’t start.");
+    assert_eq!(w.content, "Another program is using network port 5901, which Stream To Speaker needs.");
+    assert_eq!(w.buttons, vec![(Choice::CopyDetails, "Copy details".to_string()), (Choice::Close, "Close".to_string())]);
+    assert_eq!(w.copy_link, None, "the button copies");
+    let w = window_text(en, &Window::CouldntStart { why: StartFailure::PortRefused { port: 80 }, sound: on("Headphones", true) }, String::new());
+    assert_eq!(w.content, "Windows doesn’t let Stream To Speaker use network port 80, which it needs. This PC’s sound is on Headphones.");
+    let w = window_text(en, &Window::CouldntStart { why: StartFailure::Other, sound: SoundAfter::MayBeOnApp }, String::new());
+    assert!(w.content.starts_with("The details say what went wrong. This PC’s sound may still be going"), "{}", w.content);
+}
+
+#[test]
+fn the_details_list_each_end_with_its_time() {
+    let en = Lang::English;
+    let panic = EndRecord {
+        pid: 9,
+        kind: EndKind::Panic,
+        message: "called `Option::unwrap()` on a `None` value".into(),
+        at: Some(r"src\engine\place.rs:123:5".into()),
+        version: "0.1.10".into(),
+        commit: None,
+        stack: Some("0x1a2b3c 0x1a2a10".into()),
+        time: 1,
+        gave_up: false,
+    };
+    let seen = [
+        SeenEnd { time: "2026-11-28 21:13:40".into(), what: What::Exit(Some(0xC000_0005)) },
+        SeenEnd { time: "2026-11-28 21:14:07".into(), what: What::Record(panic) },
+        SeenEnd { time: "2026-11-28 21:14:09".into(), what: What::NotStarted("the program file is missing".into()) },
+    ];
+    let text = details_of_build(en, &seen, Some("0123abc"));
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines[0], format!("Stream To Speaker {}, built from commit 0123abc", crate::display_version()));
+    let local = details_of_build(en, &seen, None);
+    assert_eq!(local.lines().next().unwrap(), format!("Stream To Speaker {}", crate::display_version()), "a build that doesn't say");
+    assert_eq!(lines[1], "2026-11-28 21:13:40 · Exit code 0xC0000005 (access violation)");
+    assert_eq!(lines[2], r"2026-11-28 21:14:07 · called `Option::unwrap()` on a `None` value (at src\engine\place.rs:123:5)");
+    assert_eq!(lines[3], "Stack, as offsets into the program: 0x1a2b3c 0x1a2a10");
+    assert_eq!(lines[4], "2026-11-28 21:14:09 · Couldn’t be started again: the program file is missing");
+    assert_eq!(lines.len(), 5);
+}
+
+#[test]
+fn the_give_up_record_keeps_what_the_last_copy_wrote() {
+    let en = Lang::English;
+    let panic = EndRecord {
+        pid: 9,
+        kind: EndKind::Panic,
+        message: "boom".into(),
+        at: Some("src\\x.rs:1:1 in thread main".into()),
+        version: "0.1.10".into(),
+        commit: Some("abc".into()),
+        stack: Some("0x10".into()),
+        time: 1,
+        gave_up: false,
+    };
+    let kept = gave_up_record(en, &SeenEnd { time: "t".into(), what: What::Record(panic.clone()) }, 9, 50);
+    assert_eq!(kept, EndRecord { time: 50, gave_up: true, ..panic });
+    let kept = gave_up_record(en, &SeenEnd { time: "t".into(), what: What::Exit(Some(1)) }, 4, 50);
+    assert_eq!((kept.pid, kept.kind, kept.message.as_str(), kept.gave_up), (4, EndKind::Error, "Exit code 1", true));
+}
+
+#[test]
+fn exit_codes_read_as_windows_writes_them() {
+    assert_eq!(exit_code_text(Some(1)), "1");
+    assert_eq!(exit_code_text(Some(0xFFFF_FFFF)), "0xFFFFFFFF");
+    assert_eq!(exit_code_text(Some(0xC000_0409)), "0xC0000409 (the program stopped itself)");
+    assert_eq!(exit_code_text(None), "unknown");
+}
+
+#[test]
+fn the_next_start_begins_on_this_pc_only_after_a_give_up() {
+    let r = |gave_up| EndRecord { pid: 1, kind: EndKind::Panic, message: String::new(), at: None, version: String::new(), commit: None, stack: None, time: 0, gave_up };
+    assert_eq!(previous_from(false, None), Previous::Ordinary);
+    assert_eq!(previous_from(false, Some(&r(false))), Previous::Ordinary);
+    assert_eq!(previous_from(false, Some(&r(true))), Previous::GaveUp);
+    assert_eq!(previous_from(true, None), Previous::Restarted);
+}
+
+fn temp(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("sts-watcher-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir.join(RECORD_FILE)
+}
+
+#[test]
+fn a_give_up_stays_on_record_until_a_start_has_acted_on_it() {
+    let path = temp("carry");
+    let base = EndRecord { pid: 1, kind: EndKind::Panic, message: "first".into(), at: None, version: "v".into(), commit: None, stack: None, time: 5, gave_up: true };
+    write_record_at(&path, base.clone());
+    assert_eq!(read_record_at(&path), Some(base.clone()));
+    // A start after the give-up that couldn't start writes its own end,
+    // and the give-up stays for the next start.
+    let failed = EndRecord { pid: 2, kind: EndKind::CouldntStart(PORT), message: "bind".into(), gave_up: false, ..base.clone() };
+    write_record_at(&path, failed);
+    let read = read_record_at(&path).unwrap();
+    assert_eq!((read.pid, read.gave_up), (2, true));
+    // An unreadable record counts as none.
+    std::fs::write(&path, b"{not json").unwrap();
+    assert_eq!(read_record_at(&path), None);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn a_port_that_is_taken_or_refused_is_told_apart_from_other_failures() {
+    // As the stream server says it on Windows.
+    let bind = |code: u32| {
+        anyhow::anyhow!(
+            "HTTP server bind 0.0.0.0:5901 failed: Only one usage of each socket address is normally permitted. (os error {code})"
+        )
+        .context("starting the stream server")
+    };
+    assert_eq!(start_failure(&bind(10048)), StartFailure::PortInUse { port: 5901 });
+    assert_eq!(start_failure(&bind(10013)), StartFailure::PortRefused { port: 5901 });
+    assert_eq!(start_failure(&bind(10049)), StartFailure::Other);
+    let v6 = anyhow::anyhow!("HTTP server bind [::1]:6000 failed: in use (os error 10048)");
+    assert_eq!(start_failure(&v6), StartFailure::PortInUse { port: 6000 });
+    assert_eq!(start_failure(&anyhow::anyhow!("the driver is missing")), StartFailure::Other);
+}
+
+// ---------------------------------------------------------------------------
+// The loop, over a Windows that plays its part
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct FakeWindows {
+    /// The ends to come, each with how long the copy ran before it.
+    ends: Vec<(u64, Ending)>,
+    clock: Duration,
+    session_ending: bool,
+    another_copy: bool,
+    start_fails: bool,
+    sound: Option<SoundAfter>,
+    choice: Option<Choice>,
+    /// What the watcher did, in order.
+    did: Vec<String>,
+    shown: Vec<WindowText>,
+    kept: Vec<EndRecord>,
+}
+
+impl FakeWindows {
+    fn with_ends(ends: Vec<(u64, Ending)>) -> Self {
+        FakeWindows { ends, ..Default::default() }
+    }
+}
+
+fn crash(pid: u32) -> Ending {
+    Ending { pid, announced: false, exit_code: Some(0xC000_0409), record: None }
+}
+
+fn quit(pid: u32) -> Ending {
+    Ending { pid, announced: true, exit_code: Some(0), record: None }
+}
+
+fn couldnt_start(pid: u32) -> Ending {
+    let record = EndRecord { pid, kind: EndKind::CouldntStart(PORT), message: "HTTP server bind 0.0.0.0:5901 failed".into(), at: None, version: "v".into(), commit: None, stack: None, time: 1, gave_up: false };
+    Ending { pid, announced: false, exit_code: Some(1), record: Some(record) }
+}
+
+impl Host for FakeWindows {
+    fn wait_for_end(&mut self) -> Ending {
+        assert!(!self.ends.is_empty(), "waited for an end that never comes: {:?}", self.did);
+        let (ran, ending) = self.ends.remove(0);
+        self.clock += Duration::from_secs(ran);
+        self.did.push(format!("end {}", ending.pid));
+        ending
+    }
+    fn pause(&mut self, d: Duration) {
+        self.clock += d;
+        self.did.push(format!("pause {}", d.as_secs()));
+    }
+    fn now(&self) -> Duration {
+        self.clock
+    }
+    fn local_time(&self) -> String {
+        format!("t+{}", self.clock.as_secs())
+    }
+    fn session_ending(&self) -> bool {
+        self.session_ending
+    }
+    fn another_copy_runs(&self) -> bool {
+        self.another_copy
+    }
+    fn start_again(&mut self) -> Result<(), String> {
+        self.did.push("start again".into());
+        if self.start_fails { Err("the program file is missing".into()) } else { Ok(()) }
+    }
+    fn hand_back(&mut self) -> SoundAfter {
+        self.did.push("hand back".into());
+        self.sound.clone().unwrap_or(SoundAfter::On { output: "Speakers".into(), moved: true })
+    }
+    fn keep(&mut self, record: &EndRecord) {
+        self.did.push("keep".into());
+        self.kept.push(record.clone());
+    }
+    fn show(&mut self, text: &WindowText) -> Choice {
+        self.did.push(format!("show {}", text.main));
+        self.shown.push(text.clone());
+        self.choice.unwrap_or(Choice::Close)
+    }
+    fn start_fresh(&mut self) {
+        self.did.push("start fresh".into());
+    }
+    fn log(&mut self, _: &str) {}
+}
+
+fn run(fake: &mut FakeWindows) -> Vec<String> {
+    watch(fake, Lang::English);
+    fake.did.clone()
+}
+
+#[test]
+fn quitting_ends_the_watcher_without_a_start() {
+    let mut w = FakeWindows::with_ends(vec![(300, quit(1))]);
+    assert_eq!(run(&mut w), ["end 1"]);
+}
+
+#[test]
+fn a_crash_starts_the_app_again_after_the_grace_and_a_second_soon_after_gives_up() {
+    let mut w = FakeWindows::with_ends(vec![(300, crash(1)), (20, crash(2))]);
+    let did = run(&mut w);
+    assert_eq!(did, ["end 1", "pause 2", "start again", "end 2", "pause 2", "hand back", "keep", "show Stream To Speaker stopped because of an error."]);
+    assert_eq!(w.shown[0].content, "This PC’s sound is on Speakers.");
+    // The next start begins on this PC.
+    assert!(w.kept[0].gave_up && w.kept[0].pid == 2);
+    // The details name both ends.
+    assert_eq!(w.shown[0].details.lines().count(), 3, "{}", w.shown[0].details);
+}
+
+#[test]
+fn the_minute_runs_from_the_restart_and_holds_across_restarts() {
+    // Crashes 90 s after each restart: started again each time; then one
+    // within the minute ends it.
+    let mut w = FakeWindows::with_ends(vec![(10, crash(1)), (90, crash(2)), (90, crash(3)), (59, crash(4))]);
+    let did = run(&mut w);
+    assert_eq!(did.iter().filter(|d| *d == "start again").count(), 3);
+    assert_eq!(did.last().unwrap(), "show Stream To Speaker stopped because of an error.");
+    // The grace counts toward the restart's minute only from the start on.
+    let mut w = FakeWindows::with_ends(vec![(10, crash(1)), (61, crash(2)), (1, quit(3))]);
+    let did = run(&mut w);
+    assert_eq!(did.iter().filter(|d| *d == "start again").count(), 2);
+    assert_eq!(did.last().unwrap(), "end 3");
+}
+
+#[test]
+fn a_persons_start_that_fails_says_why_and_is_not_tried_again() {
+    let mut w = FakeWindows::with_ends(vec![(0, couldnt_start(1))]);
+    w.sound = Some(SoundAfter::On { output: "Speakers".into(), moved: false });
+    let did = run(&mut w);
+    assert_eq!(did, ["end 1", "pause 2", "hand back", "show Stream To Speaker couldn’t start."]);
+    assert!(w.kept.is_empty(), "the place stays as it was");
+    assert_eq!(w.shown[0].content, "Another program is using network port 5901, which Stream To Speaker needs.");
+}
+
+#[test]
+fn a_copy_started_again_that_cant_start_gives_up() {
+    let mut w = FakeWindows::with_ends(vec![(400, crash(1)), (600, couldnt_start(2))]);
+    let did = run(&mut w);
+    assert_eq!(&did[did.len() - 3..], ["hand back", "keep", "show Stream To Speaker stopped because of an error."]);
+}
+
+#[test]
+fn an_app_that_cant_be_started_again_gives_up_and_says_why() {
+    let mut w = FakeWindows::with_ends(vec![(400, crash(1))]);
+    w.start_fails = true;
+    let did = run(&mut w);
+    assert_eq!(did, ["end 1", "pause 2", "start again", "hand back", "keep", "show Stream To Speaker stopped because of an error."]);
+    assert!(w.shown[0].details.contains("Couldn’t be started again: the program file is missing"), "{}", w.shown[0].details);
+}
+
+#[test]
+fn nothing_happens_when_the_session_ends_or_another_copy_took_over() {
+    let mut w = FakeWindows::with_ends(vec![(400, crash(1))]);
+    w.session_ending = true;
+    assert_eq!(run(&mut w), ["end 1", "pause 2"]);
+    let mut w = FakeWindows::with_ends(vec![(400, crash(1))]);
+    w.another_copy = true;
+    assert_eq!(run(&mut w), ["end 1", "pause 2"]);
+}
+
+#[test]
+fn start_it_again_starts_a_copy_as_a_person_does() {
+    let mut w = FakeWindows::with_ends(vec![(300, crash(1)), (5, crash(2))]);
+    w.choice = Some(Choice::StartAgain);
+    assert_eq!(run(&mut w).last().unwrap(), "start fresh");
+    // Close starts nothing.
+    let mut w = FakeWindows::with_ends(vec![(300, crash(1)), (5, crash(2))]);
+    assert!(!run(&mut w).contains(&"start fresh".to_string()));
+}
+
+#[test]
+fn windows_couldnt_be_put_on_the_pcs_own_output_the_window_says_so() {
+    let mut w = FakeWindows::with_ends(vec![(300, crash(1)), (5, crash(2))]);
+    w.sound = Some(SoundAfter::MayBeOnApp);
+    run(&mut w);
+    assert!(w.shown[0].content.starts_with("This PC’s sound may still be going to Stream To Speaker."));
+}
+
+/// Every word of the watcher's windows, for the check that no sentence is
+/// unused.
+pub(crate) fn say_everything() {
+    let en = Lang::English;
+    for sound in [SoundAfter::On { output: "Speakers".into(), moved: true }, SoundAfter::MayBeOnApp] {
+        window_text(en, &Window::Stopped { sound: sound.clone() }, String::new());
+        for why in [PORT, StartFailure::PortRefused { port: 1 }, StartFailure::Other] {
+            window_text(en, &Window::CouldntStart { why, sound: sound.clone() }, String::new());
+        }
+    }
+    let record = EndRecord { pid: 1, kind: EndKind::Panic, message: "m".into(), at: Some("a".into()), version: "v".into(), commit: None, stack: Some("0x10".into()), time: 0, gave_up: false };
+    let seen = [
+        SeenEnd { time: "t".into(), what: What::Record(record) },
+        SeenEnd { time: "t".into(), what: What::Exit(Some(1)) },
+        SeenEnd { time: "t".into(), what: What::NotStarted("w".into()) },
+    ];
+    for commit in [None, Some("abc")] {
+        details_of_build(en, &seen, commit);
+    }
+}

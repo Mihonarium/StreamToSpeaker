@@ -4,6 +4,7 @@ use std::time::Duration;
 use crossbeam_channel::Sender;
 use log::debug;
 use super::place::StartKind;
+use crate::watcher::Previous;
 use super::place_driver::{run, PlaceInput};
 use super::signals::SpeakerSignal;
 use crate::app::App;
@@ -38,8 +39,28 @@ pub struct Engine {
 }
 
 
+/// How the app starts, from how its last run ended and whether it closed
+/// for an update.
+pub(crate) fn start_kind(previous: Previous, closed_for_update: bool) -> StartKind {
+    match previous {
+        // The watcher gave Windows the PC's own output: the start begins on
+        // this PC, whatever else is on record.
+        Previous::GaveUp => StartKind::AfterGivingUp,
+        // Windows is still on the app's output.
+        Previous::Restarted => StartKind::AfterCrash,
+        Previous::Ordinary if closed_for_update => StartKind::AfterUpdate,
+        Previous::Ordinary => StartKind::Normal,
+    }
+}
+
 impl Engine {
     pub fn start(app: Arc<App>, platform: Platform) -> anyhow::Result<Arc<Engine>> {
+        Self::start_after(app, platform, Previous::Ordinary)
+    }
+
+    /// Start, knowing how the last run ended (`previous`, from the
+    /// watcher's record and the command line).
+    pub fn start_after(app: Arc<App>, platform: Platform, previous: Previous) -> anyhow::Result<Arc<Engine>> {
         let start = {
             let mut cfg = app.user_config.lock().unwrap();
             let updated = std::mem::take(&mut cfg.closed_for_update);
@@ -47,8 +68,9 @@ impl Engine {
                 cfg.last_version_seen.get_or_insert_with(|| crate::display_version().to_string());
                 cfg.save();
             }
-            if updated { StartKind::AfterUpdate } else { StartKind::Normal }
+            start_kind(previous, updated)
         };
+        log::info!("engine: start {start:?}");
         if LEVEL_THROUGH_WINDOWS {
             let outputs = platform.outputs.clone();
             let levels = crate::latest::Latest::new("stream-to-speaker-windows-level", move |(id, level, muted): &(crate::model::PcOutputId, u32, bool)| {
@@ -269,6 +291,27 @@ pub(crate) fn local_time() -> LocalTime {
 mod tests {
     use super::*;
     use crate::{platform::fake::FakePlatform, user_config::UserConfig};
+
+    #[test]
+    fn a_start_follows_how_the_last_run_ended() {
+        for update in [false, true] {
+            assert_eq!(start_kind(Previous::GaveUp, update), StartKind::AfterGivingUp);
+            assert_eq!(start_kind(Previous::Restarted, update), StartKind::AfterCrash);
+        }
+        assert_eq!(start_kind(Previous::Ordinary, true), StartKind::AfterUpdate);
+        assert_eq!(start_kind(Previous::Ordinary, false), StartKind::Normal);
+    }
+
+    #[test]
+    fn after_a_give_up_the_start_begins_on_this_pc() {
+        let mut saved = UserConfig::in_memory();
+        saved.last_speaker_id = Some("kitchen".into());
+        let app = App::with_settings(App::test_config(), saved, None, None);
+        let engine = Engine::start_after(app.clone(), FakePlatform::new().platform(), Previous::GaveUp).unwrap();
+        assert_eq!(engine.snapshot().scene.situation.place_speaker(), None);
+        assert_eq!(app.user_config.lock().unwrap().sound_place.as_ref().unwrap().place, None);
+        engine.quit();
+    }
 
     #[test]
     fn quit_returns_the_roles_when_the_driver_never_reads_the_ticket() {

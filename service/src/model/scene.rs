@@ -160,11 +160,6 @@ impl Scene {
     /// Windows' full name, which adds the device, while another output
     /// has the same name.
     pub(crate) fn output_label(&self, output: &PcOutput) -> String {
-        let shared = self.outputs.iter().filter(|o| o.name == output.name).count() > 1;
-        if output.name.is_empty() || (shared && !output.friendly.is_empty()) {
-            output.friendly.clone()
-        } else {
-            output.name.clone()
-        }
+        output.label_among(&self.outputs)
     }
 }

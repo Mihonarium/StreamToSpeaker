@@ -143,6 +143,13 @@ pub fn announce_closing() {
     imp::announce_closing()
 }
 
+/// A copy of the app is the session's instance now: the app's watcher asks
+/// before it starts one again, since a copy a person started meanwhile has
+/// a watcher of its own.
+pub fn session_copy_runs() -> bool {
+    imp::session_copy_runs()
+}
+
 /// One look at the session's instance.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -257,6 +264,19 @@ mod imp {
         Claim::First
     }
 
+    pub fn session_copy_runs() -> bool {
+        use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+        use windows_sys::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+        let name = wide(MUTEX_NAME);
+        let h = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) };
+        if h.is_null() {
+            // There, but this process may not open it.
+            return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+        }
+        unsafe { CloseHandle(h) };
+        true
+    }
+
     pub fn announce_closing() {
         let name = wide(CLOSING_NAME);
         // Leaked on purpose: it says "quitting" until this process ends.
@@ -297,6 +317,9 @@ mod imp {
         Claim::First
     }
     pub fn announce_closing() {}
+    pub fn session_copy_runs() -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

@@ -204,6 +204,11 @@ struct Cli {
     /// Max frames added/dropped per packet for runtime latency adjust.
     #[arg(long, default_value_t = 4)]
     latency_adjust_step_frames: u32,
+
+    /// Started again by the app's watcher after an end it wasn't told of:
+    /// the handles it passed on (internal).
+    #[arg(long, hide = true, num_args = 2, value_names = ["EVENT", "WATCHER"])]
+    restarted: Option<Vec<usize>>,
 }
 
 impl Cli {
@@ -299,14 +304,22 @@ fn main() {
     #[cfg(windows)]
     {
         let mut args = std::env::args_os().skip(1);
-        if args.next().as_deref() == Some(std::ffi::OsStr::new("--repair-output")) {
-            let id = args.next();
-            if args.next().is_none() {
-                if let Some(id) = id.as_deref().and_then(|s| s.to_str()) {
-                    stream_to_speaker::platform::repair_output(id);
+        match args.next() {
+            Some(first) if first == "--repair-output" => {
+                let id = args.next();
+                if args.next().is_none() {
+                    if let Some(id) = id.as_deref().and_then(|s| s.to_str()) {
+                        stream_to_speaker::platform::repair_output(id);
+                    }
                 }
+                std::process::exit(1);
             }
-            std::process::exit(1);
+            // The app's watcher, started by the app itself: it starts the
+            // app again after an end the app didn't announce.
+            Some(first) if first == stream_to_speaker::watcher::WATCH_FLAG => {
+                stream_to_speaker::watcher::run_watcher(args.collect())
+            }
+            _ => {}
         }
     }
     // Ordinary startup leaves a trace before CLI parsing, logging or the singleton check.
@@ -318,6 +331,11 @@ fn main() {
         Ok(cli) => cli,
         Err(e) => std::process::exit(report_arguments(&e)),
     };
+    // A copy its watcher started again: its ends are told to that watcher
+    // from here on, before anything can end it.
+    if let Some([event, watcher]) = cli.restarted.as_deref() {
+        stream_to_speaker::watcher::adopt(*event, *watcher);
+    }
 
     // Console programs (--headless, --list-speakers, --web-link): attach to
     // the parent terminal so the user sees the output. GUI mode: no console
@@ -339,13 +357,13 @@ fn main() {
     // Crash visibility. With windows_subsystem="windows" the default
     // panic handler writes to stderr — which is a dead handle in GUI
     // mode, so a panic just kills the process with no on-screen
-    // indication. Install a hook that:
-    //   1. logs the panic + a backtrace into the log file (so the
-    //      Help menu's "Open log folder" gives the user something to
-    //      report);
-    //   2. on Windows GUI mode, shows a MessageBox so they at least
-    //      see WHY the window disappeared, instead of "task manager
-    //      shows it but nothing's painted."
+    // indication. Release builds abort right after the hook, so it does
+    // only what is safe in a dying process: it writes what happened
+    // (message, place, thread, version, commit, the stack as offsets into
+    // the program) where the watcher and the next start read it, and logs
+    // the panic with a backtrace. The window that says what happened is
+    // the watcher's, shown after this process has gone; nothing here waits
+    // for a person.
     #[allow(unused_variables)]
     let console = cli.console();
     std::panic::set_hook(Box::new(move |info| {
@@ -359,16 +377,16 @@ fn main() {
         };
         let location = info
             .location()
-            .map(|l| format!("{}:{}", l.file(), l.line()))
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
             .unwrap_or_else(|| "<unknown location>".to_string());
-        let bt = std::backtrace::Backtrace::force_capture();
-        let full = format!("panic at {}: {}\n{}", location, msg, bt);
-        log::error!("{}", full);
-        #[cfg(windows)]
+        let thread = std::thread::current();
+        let place = format!("{} in thread {}", location, thread.name().unwrap_or("without a name"));
         if !console {
-            show_crash_dialog(&format!("Stream To Speaker hit a fatal error:\n\n{}\n\n{}\n\nFull backtrace is in the log file (Help → Open log folder).",
-                location, msg));
+            stream_to_speaker::watcher::record_panic(&msg, &place, stream_to_speaker::watcher::stack_offsets());
         }
+        let bt = std::backtrace::Backtrace::force_capture();
+        let full = format!("panic at {}: {}\n{}", place, msg, bt);
+        log::error!("{}", full);
     }));
 
     // Single-instance gate. If another instance is already running in
@@ -393,10 +411,12 @@ fn main() {
             }
             stream_to_speaker::single_instance::Claim::Another => {
                 info!("another instance is running; asked it to show its window, exiting");
+                stream_to_speaker::watcher::announce(stream_to_speaker::watcher::Announced::NotStarted);
                 return;
             }
             stream_to_speaker::single_instance::Claim::StillClosing => {
                 info!("the copy that is quitting hasn't ended yet; exiting");
+                stream_to_speaker::watcher::announce(stream_to_speaker::watcher::Announced::NotStarted);
                 if !cli.startup {
                     show_info_dialog(stream_to_speaker::single_instance::STILL_CLOSING);
                 }
@@ -435,6 +455,7 @@ fn main() {
             stream_to_speaker::single_instance::launch(machine_lock, cli.startup)
         {
             info!("{}; exiting", log);
+            stream_to_speaker::watcher::announce(stream_to_speaker::watcher::Announced::NotStarted);
             if let Some(message) = tell {
                 show_info_dialog(message);
             }
@@ -455,17 +476,41 @@ fn main() {
         return;
     }
 
-    if let Err(e) = run(cli) {
-        error!("fatal: {:#}", e);
-        #[cfg(windows)]
-        if !console {
-            show_crash_dialog(&format!(
-                "Stream To Speaker couldn't start:\n\n{:#}\n\nSee the log file for details (Help → Open log folder in a working instance, or %LOCALAPPDATA%\\StreamToSpeaker\\stream-to-speaker.log).",
-                e
-            ));
-        }
-        std::process::exit(1);
+    // A watcher of the app's own starts it again after an end it didn't
+    // announce. The copy a person started starts it, once this copy is sure
+    // to run; a copy the watcher started is watched already.
+    #[cfg(windows)]
+    if !cli.console() && cli.restarted.is_none() {
+        stream_to_speaker::watcher::start_watcher(&std::env::args_os().skip(1).collect::<Vec<_>>());
     }
+
+    match run(cli) {
+        Ok(Ran::Through) => {}
+        Ok(Ran::IntoAnError) => std::process::exit(1),
+        Err(e) => {
+            error!("fatal: {:#}", e);
+            if !console {
+                // The watcher says why; without one, this copy does.
+                let text = format!("{e:#}");
+                let why = stream_to_speaker::watcher::start_failure(&e);
+                stream_to_speaker::watcher::record_couldnt_start(why, &text);
+                #[cfg(windows)]
+                if !stream_to_speaker::watcher::watched() {
+                    stream_to_speaker::watcher::show_couldnt_start(why, &text);
+                }
+            }
+            std::process::exit(1);
+        }
+    }
+}
+
+/// How a run ended that started.
+enum Ran {
+    /// Quit, sign-out, a command done.
+    Through,
+    /// The app's windows ended with an error (on record for the watcher).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    IntoAnError,
 }
 
 /// Write a one-line marker file to %LOCALAPPDATA%\StreamToSpeaker\
@@ -697,17 +742,17 @@ fn create_singleton_mutex() -> (Option<isize>, stream_to_speaker::single_instanc
     }
 }
 
-fn run(cli: Cli) -> Result<()> {
+fn run(cli: Cli) -> Result<Ran> {
     info!("{} v{}", PRODUCT_NAME, stream_to_speaker::display_version());
 
     // --list-speakers short-circuit
     if cli.list_speakers {
-        return cmd_list_speakers(&cli);
+        return cmd_list_speakers(&cli).map(|()| Ran::Through);
     }
     // --web-link: before anything that claims the driver, the port or the
     // network, none of which printing a link needs.
     if cli.web_link {
-        return cmd_web_link(&cli);
+        return cmd_web_link(&cli).map(|()| Ran::Through);
     }
 
     // Build the audio source up front so we fail fast if the driver is
@@ -804,13 +849,22 @@ fn run(cli: Cli) -> Result<()> {
     // tray, the web API and the terminal prompt send it commands. It brings
     // a saved speaker back by its own rule, and gives Windows' sound back
     // at quit.
-    let engine = stream_to_speaker::engine::Engine::start(
+    // How the last run ended: a copy the watcher started again goes on
+    // where it was; after the watcher gave up, the start begins on this PC.
+    let (previous, last_end) = stream_to_speaker::watcher::last_end(cli.restarted.is_some());
+    if let Some(end) = &last_end {
+        info!("the last run ended: {}", end.summary());
+    }
+    let engine = stream_to_speaker::engine::Engine::start_after(
         app.clone(),
         stream_to_speaker::platform::Platform::this_pc(),
+        previous,
     )?;
+    stream_to_speaker::watcher::forget_last_end();
     let quitting = engine.clone();
     let headless = cli.headless;
     app.on_quit_from(move |from| {
+        stream_to_speaker::watcher::announce(stream_to_speaker::watcher::Announced::Quit);
         if !headless { stream_to_speaker::single_instance::announce_closing(); }
         quitting.quit_from(from);
     });
@@ -832,7 +886,7 @@ fn run(cli: Cli) -> Result<()> {
     }
 
     if cli.headless {
-        run_headless(app)
+        run_headless(app).map(|()| Ran::Through)
     } else {
         // Keep an existing sign-in entry pointing at this exe.
         stream_to_speaker::autostart::reapply();
@@ -857,24 +911,21 @@ fn run_headless(app: Arc<App>) -> Result<()> {
 // -----------------------------------------------------------------------------
 
 #[cfg(windows)]
-fn run_gui_mode(app: Arc<App>, engine: Arc<stream_to_speaker::engine::Engine>, cli: &Cli) -> Result<()> {
+fn run_gui_mode(app: Arc<App>, engine: Arc<stream_to_speaker::engine::Engine>, cli: &Cli) -> Result<Ran> {
     // The panel by the clock, the tray and the app's windows (blocks until
     // Quit). Started at sign-in, the panel waits for a click.
     let options = stream_to_speaker::shell::ShellOptions {
         open_at_start: !cli.startup,
         ..stream_to_speaker::shell::ShellOptions::from_env(!cli.no_tray)
     };
-    let ran = stream_to_speaker::shell::run_app(app.clone(), engine, options);
-    if let Err(e) = ran {
+    let failed = stream_to_speaker::shell::run_app(app.clone(), engine, options).err().map(|e| {
         warn!("GUI exited with error: {:#}", e);
-        // Surface to the user — without this the process just
-        // disappears from the screen (window never created) but
-        // remains in the tray, looking like "no window opened at all".
-        show_crash_dialog(&format!(
-            "Stream To Speaker couldn't open its window:\n\n{:#}\n\nLog file: %LOCALAPPDATA%\\StreamToSpeaker\\stream-to-speaker.log",
-            e
-        ));
-    }
+        // On record first: the quit that follows is then not announced, so
+        // the watcher starts the app again, or says what happened.
+        let text = format!("its windows ended with an error: {e:#}");
+        stream_to_speaker::watcher::record_error(&text);
+        text
+    });
 
     // Tell the audio loop to stop. Its reader thread is deliberately not
     // joined: it waits inside the driver's read for the next packet,
@@ -882,11 +933,16 @@ fn run_gui_mode(app: Arc<App>, engine: Arc<stream_to_speaker::engine::Engine>, c
     // it, and Windows closes its handle.
     app.request_shutdown();
     app.shut_down();
-    Ok(())
+    let Some(text) = failed else { return Ok(Ran::Through) };
+    // Without a watcher, this copy says it, once the sound is back.
+    if !stream_to_speaker::watcher::watched() {
+        stream_to_speaker::watcher::show_couldnt_start(stream_to_speaker::watcher::StartFailure::Other, &text);
+    }
+    Ok(Ran::IntoAnError)
 }
 
 #[cfg(not(windows))]
-fn run_gui_mode(_app: Arc<App>, _engine: Arc<stream_to_speaker::engine::Engine>, _cli: &Cli) -> Result<()> {
+fn run_gui_mode(_app: Arc<App>, _engine: Arc<stream_to_speaker::engine::Engine>, _cli: &Cli) -> Result<Ran> {
     anyhow::bail!("GUI mode is Windows-only — pass --headless on this platform")
 }
 
