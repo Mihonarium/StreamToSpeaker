@@ -491,7 +491,14 @@ pub type ScopeFn = Arc<dyn Fn() -> SearchScope + Send + Sync>;
 /// whose scope changed while it ran is discarded — its results belong to
 /// the old network.
 pub fn spawn_discovery(state: Arc<DiscoveryState>, interval: Duration, scope: ScopeFn) {
-    thread::Builder::new()
+    spawn_discovery_on(thread::Builder::new(), state, interval, scope);
+}
+
+/// [`spawn_discovery`] on a thread `builder` makes. One that can't be made
+/// is said in the log, and the app goes on: speakers are then found when
+/// the window searches again.
+fn spawn_discovery_on(builder: thread::Builder, state: Arc<DiscoveryState>, interval: Duration, scope: ScopeFn) {
+    let spawned = builder
         .name("stream-to-speaker-ssdp".to_string())
         .spawn(move || loop {
             let used = scope();
@@ -507,8 +514,10 @@ pub fn spawn_discovery(state: Arc<DiscoveryState>, interval: Duration, scope: Sc
                 },
             }
             thread::sleep(interval);
-        })
-        .expect("spawning SSDP thread");
+        });
+    if let Err(e) = spawned {
+        warn!("SSDP discovery couldn't start ({}); speakers are found when the window searches again", e);
+    }
 }
 
 /// One-shot discovery. Returns a deduped list of renderers.
@@ -952,6 +961,14 @@ pub fn http_get(url_str: &str, timeout: Duration) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_search_thread_that_cant_start_leaves_the_app_going() {
+        // A stack of 128 TiB can't be reserved: Windows and Linux refuse
+        // the thread, as when either runs short of memory or threads.
+        let builder = thread::Builder::new().stack_size(1 << 47);
+        spawn_discovery_on(builder, DiscoveryState::new(), Duration::from_secs(60), Arc::new(|| SearchScope::Paused));
+    }
 
     fn r(name: &str, udn: &str, ip: &str) -> Renderer {
         let ip: IpAddr = ip.parse().unwrap();

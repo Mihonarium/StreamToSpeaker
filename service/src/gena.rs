@@ -238,7 +238,14 @@ impl GenaManager {
     /// Background renewer loop. Renews well before the timeout expires.
     /// Exits once [`GenaManager::unsubscribe`] has run.
     pub fn spawn_renewer(self: Arc<Self>) {
-        thread::Builder::new()
+        self.spawn_renewer_on(thread::Builder::new());
+    }
+
+    /// [`Self::spawn_renewer`] on a thread `builder` makes. One that can't
+    /// be made is said in the log: the subscription then runs out at the
+    /// speaker's timeout and its events stop, and the session goes on.
+    fn spawn_renewer_on(self: Arc<Self>, builder: thread::Builder) {
+        let spawned = builder
             .name("stream-to-speaker-gena-renew".to_string())
             .spawn(move || loop {
                 {
@@ -278,8 +285,10 @@ impl GenaManager {
                         }
                     }
                 }
-            })
-            .expect("spawning GENA renewer");
+            });
+        if let Err(e) = spawned {
+            warn!("GENA: couldn't start renewing the subscription ({}); its events stop when it runs out", e);
+        }
     }
 
     /// UNSUBSCRIBE on shutdown / speaker switch.  Best-effort. NOTIFYs
@@ -717,6 +726,15 @@ mod tests {
         );
         let volume_only = r#"<e:propertyset xmlns:e="urn:schemas-upnp-org:event-1-0"><e:property><LastChange>&lt;Event&gt;&lt;InstanceID val=&quot;0&quot;&gt;&lt;Volume channel=&quot;Master&quot; val=&quot;3&quot;/&gt;&lt;/InstanceID&gt;&lt;/Event&gt;</LastChange></e:property></e:propertyset>"#;
         assert_eq!(parse_transport_notify(volume_only), None);
+    }
+
+    #[test]
+    fn a_renewer_that_cant_start_leaves_the_session_going() {
+        // A stack of 128 TiB can't be reserved: Windows and Linux refuse
+        // the thread, as when either runs short of memory or threads.
+        let gena = GenaManager::new("http://127.0.0.1:9/gena".into());
+        gena.clone().spawn_renewer_on(thread::Builder::new().stack_size(1 << 47));
+        gena.unsubscribe();
     }
 
     #[test]
