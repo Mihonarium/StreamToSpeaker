@@ -214,15 +214,19 @@ pub fn stored_or_new_secret(
 /// and service installs have no window to show their link in, and what
 /// they print as they start may go nowhere. Fails when a new key didn't
 /// reach the settings (a config.json this account can't write, say): the
-/// app would refuse that link.
+/// app would refuse that link. The port is `port` (`--port`), else the one
+/// the app recorded in those settings as it last started, else the
+/// default; never one a program on the network claims.
 pub fn link_from_settings(
     host: &str,
-    port: u16,
+    port: Option<u16>,
     load: impl Fn() -> UserConfig,
     save: impl FnOnce(&UserConfig),
 ) -> Result<String, String> {
+    let mut config = load();
+    let port = port.or(config.stream_port).unwrap_or(crate::http_server::DEFAULT_PORT);
     // Just loaded: config.json holds nothing newer for `stored` to read.
-    let key = stored_or_new_secret(&mut load(), |_| None, save)?.to_hex();
+    let key = stored_or_new_secret(&mut config, |_| None, save)?.to_hex();
     let kept = load().web_secret.as_deref().and_then(WebSecret::parse);
     if !kept.is_some_and(|secret| secret.matches(&key)) {
         return Err("couldn't save the web UI's key in the settings (config.json)".into());
@@ -396,14 +400,14 @@ mod tests {
         let load = || UserConfig::load_from_with(&path, &FakeCodec(7));
         let save = |c: &UserConfig| c.save_to_with(&path, &FakeCodec(7));
         // The first time: a key is made, sealed into the file, and linked.
-        let first = link_from_settings("192.168.1.10", 5901, load, save).unwrap();
+        let first = link_from_settings("192.168.1.10", Some(5901), load, save).unwrap();
         let key = load().web_secret.expect("saved");
         assert_eq!(first, format!("http://192.168.1.10:5901/r/{key}/"));
         let disk = std::fs::read_to_string(&path).unwrap();
         assert!(!disk.contains(&key), "{disk}");
         // Later: the same link, nothing saved; and the app turning its web UI
         // on with these settings takes the same key.
-        let again = link_from_settings("192.168.1.10", 5901, load, |_| panic!("saved again")).unwrap();
+        let again = link_from_settings("192.168.1.10", Some(5901), load, |_| panic!("saved again")).unwrap();
         assert_eq!(again, first);
         let app_secret = stored_or_new_secret(&mut load(), |_| None, |_| panic!("the app saved")).unwrap();
         assert_eq!(app_secret.to_hex(), key);
@@ -412,7 +416,7 @@ mod tests {
         c.web_secret = Some(HEX.into());
         save(&c);
         assert_eq!(
-            link_from_settings("fe80::1", 8080, load, |_| panic!()).unwrap(),
+            link_from_settings("fe80::1", Some(8080), load, |_| panic!()).unwrap(),
             format!("http://[fe80::1]:8080/r/{HEX}/")
         );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
@@ -430,7 +434,7 @@ mod tests {
         save(&UserConfig::default());
         let mut app = load();
         // `--web-link` meanwhile: it stores a key and prints the link.
-        let printed = link_from_settings("192.168.1.10", 5901, load, save).unwrap();
+        let printed = link_from_settings("192.168.1.10", Some(5901), load, save).unwrap();
         // The app saves another setting, then its web UI is turned on.
         app.onboarding_dismissed = true;
         save(&app);
@@ -445,11 +449,44 @@ mod tests {
     }
 
     #[test]
+    fn without_a_port_the_link_names_the_one_the_app_recorded() {
+        let link = |asked: Option<u16>, recorded: Option<u16>| {
+            let mut c = UserConfig::default();
+            c.web_secret = Some(HEX.into());
+            c.stream_port = recorded;
+            link_from_settings("192.168.1.10", asked, || c.clone(), |_| panic!("saved")).unwrap()
+        };
+        assert_eq!(link(None, Some(5902)), format!("http://192.168.1.10:5902/r/{HEX}/"));
+        assert_eq!(link(Some(6000), Some(5902)), format!("http://192.168.1.10:6000/r/{HEX}/"));
+        assert_eq!(link(None, None), format!("http://192.168.1.10:5901/r/{HEX}/"));
+    }
+
+    #[test]
+    fn a_program_answering_as_this_app_is_never_asked_for_the_port() {
+        // A program on a port a copy of the app could have taken: the link
+        // still names the port the app recorded, and no connection reaches
+        // that program.
+        let stranger = crate::http_server::default_ports()
+            .find_map(|p| std::net::TcpListener::bind(("127.0.0.1", p)).ok())
+            .unwrap_or_else(|| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+        stranger.set_nonblocking(true).unwrap();
+        let mut c = UserConfig::default();
+        c.web_secret = Some(HEX.into());
+        c.stream_port = Some(5907);
+        let link = link_from_settings("127.0.0.1", None, || c.clone(), |_| panic!("saved")).unwrap();
+        assert_eq!(link, format!("http://127.0.0.1:5907/r/{HEX}/"));
+        assert!(
+            matches!(stranger.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "the port was looked up on the network"
+        );
+    }
+
+    #[test]
     fn a_key_the_settings_did_not_keep_gives_no_link() {
         // Settings this run can't write: every load starts from scratch, so
         // the key just made would be a link the app never accepts.
         let mut saved = 0;
-        let err = link_from_settings("192.168.1.10", 5901, UserConfig::default, |_| saved += 1)
+        let err = link_from_settings("192.168.1.10", Some(5901), UserConfig::default, |_| saved += 1)
             .unwrap_err();
         assert_eq!(saved, 1);
         assert!(err.contains("config.json") && !err.contains(LINK_PREFIX), "{err}");

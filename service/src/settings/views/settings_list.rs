@@ -104,6 +104,7 @@ impl ViewContent for SettingsView {
             if let Some(on) = setting(ui, &w!(lang, SetPhone), Some(w!(lang, SetPhoneHelp)), phone.on) { self.port.act(Act::Phone(on)); }
             if let Some(why) = &phone.problem { marked(ui, Mark::Error, Tone::Red, why, &[]); }
             if let (true, Some(link)) = (phone.on, &phone.link) {
+                if let Some(why) = &phone.moved { marked(ui, Mark::Warning, Tone::Amber, why, &[]); }
                 crate::settings::phone_qr::show(ui, link);
                 ui.add(egui::Hyperlink::from_label_and_url(link, link));
                 crate::settings::widgets::note(ui, &w!(lang, SetPhoneLinkLine));
@@ -165,6 +166,7 @@ impl ViewContent for SettingsView {
         if let Some(api) = &p.api {
             if let Some(on) = switch_line(ui, &w!(lang, SetApi), api.on) { self.port.act(Act::Api(on)); }
             if let (true, Some(key)) = (api.on, &api.key) {
+                if let Some(why) = &api.moved { marked(ui, Mark::Warning, Tone::Amber, why, &[]); }
                 super::parts::buttons(ui, |ui| {
                     crate::settings::widgets::copy_button(ui, &mut self.st, "api-key", &w!(lang, SetCopyKey), &w!(lang, SetCopied), key);
                     if page_button(&w!(lang, SetNewKey)).show(ui).clicked() { self.port.act(Act::NewKey); }

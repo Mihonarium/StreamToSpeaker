@@ -354,6 +354,13 @@ const REAL_ONLY: &[Key] = &[
     Key::SetReportVersionLine,
     Key::SetReportFolderClosed,
     Key::SetReportSaveFailed,
+    // A start on another port than the link's (see
+    // `the_phone_section_says_why_its_link_and_key_are_new`).
+    Key::SetLinkMovedInUse,
+    Key::SetLinkMovedInUseUnknown,
+    Key::SetLinkMovedKept,
+    Key::SetLinkMoved,
+    Key::SetKeyMoved,
 ];
 
 #[test]
@@ -463,6 +470,41 @@ fn real() -> (Arc<crate::app::App>, AppSettings, Arc<FakeDesktop>) {
     let desk = Arc::new(FakeDesktop::default());
     let port = AppSettings::with_desktop(app.clone(), desk.clone());
     (app, port, desk)
+}
+
+#[test]
+fn the_phone_section_says_why_its_link_and_key_are_new() {
+    use crate::http_server::{Listening, PortRefused};
+    let said = |refused: Option<PortRefused>, recorded: u16| {
+        let (app, port, _) = real();
+        app.user_config.lock().unwrap().stream_port = Some(recorded);
+        app.set_web_ui_enabled(true).unwrap();
+        app.set_scripts_access(true, false).unwrap();
+        app.stream_server_started(&Listening { port: 5902, refused: refused.map(|why| (5901, why)) });
+        let p = port.privacy();
+        (p.phone.unwrap().moved.unwrap_or_default(), p.api.unwrap().moved.unwrap_or_default())
+    };
+    let (phone, scripts) = said(Some(PortRefused::InUse(Some("vncserver.exe (process 3120)".into()))), 5901);
+    assert_eq!(
+        phone,
+        "This link is new. Port 5901, which the old link named, is in use by vncserver.exe (process 3120), so \
+         this app now listens on port 5902, and the old link no longer works. Scan this code again, or copy \
+         this link to your phone."
+    );
+    assert_eq!(
+        scripts,
+        "This key is new: this app now listens on port 5902, not on port 5901. Give your scripts the new port \
+         and the new key; the old key no longer works."
+    );
+    assert!(said(Some(PortRefused::InUse(None)), 5901).0.contains("is in use by another program"));
+    assert!(said(Some(PortRefused::Kept), 5901).0.contains("Windows keeps port 5901"));
+    assert!(said(None, 5903).0.starts_with("This link is new. This app now listens on port 5902, not on port 5903"));
+    // The port the link was made for: nothing to say.
+    let (app, port, _) = real();
+    app.user_config.lock().unwrap().stream_port = Some(5902);
+    app.set_web_ui_enabled(true).unwrap();
+    app.stream_server_started(&Listening { port: 5902, refused: None });
+    assert_eq!(port.privacy().phone.unwrap().moved, None);
 }
 
 /// A speaker the test app lists: added by address.

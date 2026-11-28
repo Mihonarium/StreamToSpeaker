@@ -319,12 +319,16 @@ pub struct Phone {
     pub link: Option<String>,
     /// Why it couldn't start.
     pub problem: Option<String>,
+    /// The link is new because this app listens on another port now: why.
+    pub moved: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Api {
     pub on: bool,
     pub key: Option<String>,
+    /// The key is new because this app listens on another port now: why.
+    pub moved: Option<String>,
 }
 
 // -------------------------------------------------------------------------

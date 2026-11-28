@@ -692,10 +692,20 @@ impl SettingsPort for AppSettings {
                     })
                     .collect(),
             ),
-            phone: Some(Phone { on, link: on.then(|| app.web_link()).flatten(), problem: self.inner.lock().unwrap().phone_problem.clone() }),
+            phone: Some(Phone {
+                on,
+                link: on.then(|| app.web_link()).flatten(),
+                problem: self.inner.lock().unwrap().phone_problem.clone(),
+                moved: app.link_move().filter(|m| m.phone).map(|m| link_moved_line(self.lang(), &m)),
+            }),
             api: Some({
+                let moved = app.link_move().filter(|m| m.scripts);
                 let cfg = app.user_config.lock().unwrap();
-                Api { on: cfg.scripts_enabled, key: cfg.scripts_key.clone() }
+                Api {
+                    on: cfg.scripts_enabled,
+                    key: cfg.scripts_key.clone(),
+                    moved: moved.map(|m| w!(self.lang(), SetKeyMoved, old = m.old, new = m.new)),
+                }
             }),
         }
     }
@@ -1386,6 +1396,20 @@ fn subnet(ip: &str) -> String {
     match ip.rsplit_once('.') {
         Some((net, _)) => format!("{net}.x"),
         None => ip.to_string(),
+    }
+}
+
+/// What the phone section says of a link made new because this app
+/// listens on another port now (see `App::stream_server_started`).
+fn link_moved_line(lang: Lang, m: &crate::app::LinkMove) -> String {
+    use crate::http_server::PortRefused;
+    match &m.refused {
+        Some(PortRefused::InUse(Some(holder))) => {
+            w!(lang, SetLinkMovedInUse, old = m.old, new = m.new, holder = holder)
+        }
+        Some(PortRefused::InUse(None)) => w!(lang, SetLinkMovedInUseUnknown, old = m.old, new = m.new),
+        Some(PortRefused::Kept) => w!(lang, SetLinkMovedKept, old = m.old, new = m.new),
+        None => w!(lang, SetLinkMoved, old = m.old, new = m.new),
     }
 }
 

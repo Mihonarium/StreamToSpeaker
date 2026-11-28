@@ -38,6 +38,29 @@ pub fn tcp_port_holder(port: u16) -> Option<String> {
     }
 }
 
+/// A listening TCP socket on `addr`. On Windows it is the port's only one
+/// (`SO_EXCLUSIVEADDRUSE`): no other program can bind the same port beside
+/// it, on any address, and the bind fails when one already has; see
+/// [`share_port_after`] for the one exception. Elsewhere, as
+/// `TcpListener::bind` makes it.
+pub fn bind_tcp_listener(addr: std::net::SocketAddr) -> std::io::Result<std::net::TcpListener> {
+    #[cfg(windows)]
+    return win::bind_exclusive(addr);
+    #[cfg(not(windows))]
+    std::net::TcpListener::bind(addr)
+}
+
+/// Whether a port that can't be had for one socket alone (`error`) is
+/// taken shared instead: only when no program listens on it and what holds
+/// it are connections that are closing. Windows keeps a closed connection
+/// a few minutes, and an exclusive port can't be bound again before its
+/// connections are gone: the app started again at once would otherwise
+/// lose its port to its own last run. No other program is let in beside it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn share_port_after(error: std::io::ErrorKind, listened: bool, closing: bool) -> bool {
+    error == std::io::ErrorKind::AddrInUse && !listened && closing
+}
+
 // Compile the same process matching, adapter classification and PCM code on test hosts.
 #[cfg(all(test, not(windows)))]
 #[path = "win/players.rs"]
@@ -528,5 +551,17 @@ mod tests {
         assert_eq!(app_key("Apple Music.exe"), "apple music", "a space in the name stays");
         assert_eq!(app_key("foobar2000"), "foobar2000");
         assert_eq!(app_key(""), "");
+    }
+
+    #[test]
+    fn a_port_is_shared_only_with_connections_that_are_closing() {
+        use std::io::ErrorKind::{AddrInUse, PermissionDenied};
+        // Only closing connections hold it (the app's own last run): shared.
+        assert!(share_port_after(AddrInUse, false, true));
+        // A program listens there, or nothing is seen holding it, or
+        // Windows keeps it: never shared.
+        assert!(!share_port_after(AddrInUse, true, true));
+        assert!(!share_port_after(AddrInUse, false, false));
+        assert!(!share_port_after(PermissionDenied, false, true));
     }
 }

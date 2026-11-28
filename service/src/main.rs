@@ -37,7 +37,7 @@ use stream_to_speaker::app::{App, AppConfig};
 use stream_to_speaker::audio_source::AudioSource;
 use stream_to_speaker::gena::parse_rendering_notify;
 use stream_to_speaker::http_server::{
-    start_http_server, HttpServerConfig, LatencyAdjustCallback, ResyncCallback, SpeakerInfo,
+    start_stream_server, HttpServerConfig, LatencyAdjustCallback, ResyncCallback, SpeakerInfo,
     SpeakerListCallback, SpeakerSelectCallback, StreamClientAllowedCallback,
 };
 use stream_to_speaker::picker;
@@ -1076,7 +1076,7 @@ fn start_http(app: &Arc<App>, port_asked: bool) -> Result<u16> {
         Arc::new(move |ip| app2.check_open_stream(ip))
     };
 
-    let port = start_http_server(HttpServerConfig {
+    let listening = start_stream_server(HttpServerConfig {
         bind: app.config.bind,
         port_asked,
         hub: app.hub.clone(),
@@ -1098,8 +1098,8 @@ fn start_http(app: &Arc<App>, port_asked: bool) -> Result<u16> {
         }),
         catch_up: Some(app.delay.catch_up()),
     })?;
-    app.set_stream_port(port);
-    Ok(port)
+    app.stream_server_started(&listening);
+    Ok(listening.port)
 }
 
 // -----------------------------------------------------------------------------
@@ -1139,14 +1139,13 @@ fn cmd_list_speakers(cli: &Cli) -> Result<()> {
 /// the account this runs as (made and saved there if there is none yet),
 /// so it must be the account the app runs under; the address is worked out
 /// as a run with the same flags does before it has a speaker. Without
-/// `--port`, the port is the one the copy that runs took (another program
-/// may have had the default one), else the default.
+/// `--port`, the port is the one the app recorded in those settings when
+/// it last started (another program may have had the default one).
 /// The link is the web UI's credential: it goes to standard output only,
 /// never to the log.
 fn cmd_web_link(cli: &Cli) -> Result<()> {
     use std::io::Write as _;
     use stream_to_speaker::app;
-    use stream_to_speaker::http_server::{running_port, DEFAULT_PORT};
     use stream_to_speaker::user_config::UserConfig;
     let bind: IpAddr = cli.bind.parse().with_context(|| format!("parsing --bind {}", cli.bind))?;
     let host = app::this_pc_address_from(
@@ -1157,17 +1156,9 @@ fn cmd_web_link(cli: &Cli) -> Result<()> {
         app::default_route_ip,
         app::first_local_ipv4,
     );
-    let port = cli.port.unwrap_or_else(|| {
-        let ask = match bind {
-            IpAddr::V4(a) if a.is_unspecified() => IpAddr::from([127, 0, 0, 1]),
-            IpAddr::V6(a) if a.is_unspecified() => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
-            other => other,
-        };
-        running_port(ask).unwrap_or(DEFAULT_PORT)
-    });
     let link = stream_to_speaker::web_access::link_from_settings(
         &host.to_string(),
-        port,
+        cli.port,
         UserConfig::load,
         UserConfig::save,
     )

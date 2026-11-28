@@ -672,6 +672,23 @@ pub struct SelectedSpeaker {
     pub ip: IpAddr,
 }
 
+/// The phone's link and the scripts key were made for one port, and the
+/// stream server listens on another now, so they were made again: what
+/// Settings tells the person.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkMove {
+    /// The port the old link and key named.
+    pub old: u16,
+    /// The port the server listens on now.
+    pub new: u16,
+    /// Why the server isn't on `old`, when it wanted it.
+    pub refused: Option<crate::http_server::PortRefused>,
+    /// The phone's link is new.
+    pub phone: bool,
+    /// The scripts key is new.
+    pub scripts: bool,
+}
+
 /// Stable summary of the runtime config that the GUI / tray can render.
 #[derive(Clone, Debug)]
 pub struct AppConfig {
@@ -743,6 +760,9 @@ pub struct App {
     /// it took when that wasn't asked for and another program had it (see
     /// `http_server::start_http_server`).
     stream_port: std::sync::atomic::AtomicU16,
+    /// Set when this start made a new phone link or scripts key because the
+    /// port changed (see [`App::stream_server_started`]).
+    link_move: Mutex<Option<LinkMove>>,
 
     // ---- Discovery + active session ----
     pub discovery: Option<Arc<DiscoveryState>>,
@@ -1396,6 +1416,7 @@ impl App {
         let catch_up_step = Arc::new(AtomicU32::new(4));
         let app = Arc::new(Self {
             stream_port: std::sync::atomic::AtomicU16::new(config.bind.port()),
+            link_move: Mutex::new(None),
             config,
             discovery,
             airplay_discovery,
@@ -4767,6 +4788,78 @@ impl App {
     /// The stream server listens on `port`.
     pub fn set_stream_port(&self, port: u16) {
         self.stream_port.store(port, Ordering::Release);
+    }
+
+    /// The stream server started, on `listening.port`, which every address
+    /// the app gives out names from now on. The phone's link and the
+    /// scripts key name the port the settings recorded at the last start
+    /// (with none recorded, the port the server wanted). When that isn't
+    /// this one, both are made again: whatever listens on the old port now
+    /// would be handed the old ones by every phone and script that still
+    /// uses them. Settings then says why ([`App::link_move`]).
+    pub fn stream_server_started(&self, listening: &crate::http_server::Listening) {
+        let port = listening.port;
+        self.set_stream_port(port);
+        let (old, phone_key, scripts_key) = {
+            let cfg = self.user_config.lock().unwrap();
+            let old = cfg.stream_port.or(listening.refused.as_ref().map(|(wanted, _)| *wanted));
+            (old, cfg.web_secret.is_some() || cfg.stored_web_secret().is_some(), cfg.scripts_key.is_some())
+        };
+        let moved = old.filter(|old| *old != port);
+        let renewed = |what: &str, done: Result<(), String>| match done {
+            Ok(()) => true,
+            Err(e) => {
+                warn!("port {port}: the {what} couldn't be replaced ({e})");
+                false
+            }
+        };
+        let phone = moved.is_some() && phone_key && renewed("phone link", self.new_web_link());
+        let scripts = moved.is_some() && scripts_key && renewed("scripts key", self.renew_scripts_key());
+        {
+            let mut cfg = self.user_config.lock().unwrap();
+            if cfg.stream_port != Some(port) {
+                cfg.stream_port = Some(port);
+                cfg.save();
+            }
+        }
+        let Some(old) = moved else { return };
+        warn!(
+            "the stream server listens on port {port}, not on port {old}, which the phone link and scripts \
+             key named; {}",
+            match (phone, scripts) {
+                (false, false) => "there were none to replace",
+                (true, false) => "made a new phone link",
+                (false, true) => "made a new scripts key",
+                (true, true) => "made a new phone link and scripts key",
+            }
+        );
+        if phone || scripts {
+            let refused = listening.refused.clone().filter(|(wanted, _)| *wanted == old).map(|(_, why)| why);
+            *self.link_move.lock().unwrap() = Some(LinkMove { old, new: port, refused, phone, scripts });
+        }
+    }
+
+    /// What this start did to the phone's link and the scripts key because
+    /// the port changed, if anything.
+    pub fn link_move(&self) -> Option<LinkMove> {
+        self.link_move.lock().unwrap().clone()
+    }
+
+    /// Replace the scripts key, saved; in force when scripts may control the
+    /// app. A key that isn't in force is replaced too: turned on again, it
+    /// would be one that scripts already sent elsewhere.
+    fn renew_scripts_key(&self) -> Result<(), String> {
+        let key = WebSecret::generate()?;
+        let mut cfg = self.user_config.lock().unwrap();
+        let old = cfg.scripts_key.replace(key.to_hex());
+        if let Err(e) = cfg.try_save() {
+            cfg.scripts_key = old;
+            return Err(e.to_string());
+        }
+        let enabled = cfg.scripts_enabled;
+        drop(cfg);
+        self.web_access.set_scripts_key(enabled.then_some(key));
+        Ok(())
     }
 
     /// A separate bearer key for scripts. Rotating it never invalidates a phone link.
@@ -9115,6 +9208,53 @@ mod tests {
     }
 
     #[test]
+    fn a_start_on_another_port_makes_new_keys_and_says_why() {
+        use crate::http_server::{Listening, PortRefused};
+        let app = test_app();
+        app.user_config.lock().unwrap().stream_port = Some(5901);
+        app.set_web_ui_enabled(true).unwrap();
+        app.set_scripts_access(true, false).unwrap();
+        let (phone, scripts) = {
+            let c = app.user_config.lock().unwrap();
+            (c.web_secret.clone().unwrap(), c.scripts_key.clone().unwrap())
+        };
+        // Another program has the port the link and key were made for.
+        let vnc = PortRefused::InUse(Some("vncserver.exe (process 3120)".into()));
+        app.stream_server_started(&Listening { port: 5902, refused: Some((5901, vnc.clone())) });
+        let c = app.user_config.lock().unwrap().clone();
+        assert_ne!(c.web_secret.as_deref(), Some(phone.as_str()), "a new phone key");
+        assert_ne!(c.scripts_key.as_deref(), Some(scripts.as_str()), "a new scripts key");
+        assert_eq!(c.stream_port, Some(5902), "recorded for --web-link and the next start");
+        assert!(!app.web_access.path_key_ok(&phone), "the old link no longer works");
+        assert!(app.web_link().unwrap().contains(":5902/r/"));
+        assert_eq!(app.link_move(), Some(LinkMove { old: 5901, new: 5902, refused: Some(vnc), phone: true, scripts: true }));
+    }
+
+    #[test]
+    fn the_keys_stay_while_the_port_does() {
+        use crate::http_server::{Listening, PortRefused};
+        let started = |recorded: Option<u16>, listening: Listening| {
+            let app = test_app();
+            app.user_config.lock().unwrap().stream_port = recorded;
+            app.set_web_ui_enabled(true).unwrap();
+            let before = app.user_config.lock().unwrap().web_secret.clone();
+            app.stream_server_started(&listening);
+            let after = app.user_config.lock().unwrap().clone();
+            (after.web_secret != before, after.stream_port, app.link_move().is_some())
+        };
+        // The port the link was made for, whoever has the default.
+        let kept = Listening { port: 5902, refused: Some((5901, PortRefused::Kept)) };
+        assert_eq!(started(Some(5902), kept), (false, Some(5902), false));
+        // Settings from before ports were recorded: the default, got, stays...
+        assert_eq!(started(None, Listening { port: 5901, refused: None }), (false, Some(5901), false));
+        // ...and, not got, is the port the old link named: a new one.
+        let taken = Listening { port: 5902, refused: Some((5901, PortRefused::InUse(None))) };
+        assert_eq!(started(None, taken), (true, Some(5902), true));
+        // Back on the default after a start elsewhere: a new one too.
+        assert_eq!(started(Some(5902), Listening { port: 5901, refused: None }), (true, Some(5901), true));
+    }
+
+    #[test]
     fn turning_the_web_ui_on_makes_its_secret_once_and_keeps_it() {
         let app = test_app();
         assert!(!app.is_web_ui_enabled());
@@ -9196,7 +9336,7 @@ mod tests {
         *app.user_config.lock().unwrap() = UserConfig::at_path(path.clone());
         let printed = web_access::link_from_settings(
             "192.168.1.10",
-            8080,
+            Some(8080),
             || UserConfig::load_from(&path),
             |c| c.save_to(&path),
         )

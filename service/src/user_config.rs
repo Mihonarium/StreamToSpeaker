@@ -157,6 +157,12 @@ pub struct UserConfig {
     /// `--web-link` may store one while the app runs.
     #[serde(default)]
     pub web_secret: Option<String>,
+    /// The port the stream server listened on at the last start, which
+    /// the phone's link and scripts name. `--web-link` prints a link with
+    /// it; a start on another port makes new keys (see
+    /// `App::stream_server_started`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scripts_key: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1094,6 +1100,7 @@ const SETTING_LABELS: &[(&str, &str, bool)] = &[
     ("airplay_controller_id", "This PC's AirPlay pairing identity", false),
     ("airplay_controller_seed_hex", "This PC's AirPlay pairing identity", false),
     ("web_secret", "Control from your phone", true),
+    ("stream_port", "Control from your phone", true),
     ("phone_enabled", "Control from your phone", true),
     ("scripts_enabled", "Let scripts and home automation control this app", true),
     ("scripts_key", "Scripts and home automation key", false),
