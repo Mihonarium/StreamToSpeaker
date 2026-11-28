@@ -7,10 +7,16 @@
 //! keys, and the pump is the only party that decrypts. A hook runs inline
 //! for every `noise/handshake` JSON message that arrives in transport mode.
 
-use crossbeam_channel::{unbounded, Receiver};
+use crossbeam_channel::{bounded, Receiver};
 use log::debug;
 use serde_json::Value;
 use std::time::Instant;
+
+/// Events a pump holds that haven't been read. When as many wait, it stops
+/// reading the socket until one is taken: the peer then waits (TCP's own
+/// flow control), where before every message it sent, up to 8 MiB each,
+/// waited in the app's memory however many came.
+const QUEUED_EVENTS: usize = 16;
 
 use super::channel::{msg_type, ChannelReader, Incoming};
 use super::handshake::ResolvedPsk;
@@ -30,7 +36,7 @@ pub enum Event {
 pub type HandshakeHook = Box<dyn FnMut(&mut ChannelReader, &Value) -> Option<Event> + Send>;
 
 pub fn spawn_pump(mut reader: ChannelReader, name: &str, mut hook: HandshakeHook) -> Receiver<Event> {
-    let (tx, rx) = unbounded();
+    let (tx, rx) = bounded(QUEUED_EVENTS);
     let _ = std::thread::Builder::new().name(format!("sendspin-rx-{}", name)).spawn(move || loop {
         let ev = match reader.recv() {
             Ok(Incoming::Json { value, received_at, .. }) => {
@@ -61,4 +67,41 @@ pub fn spawn_pump(mut reader: ChannelReader, name: &str, mut hook: HandshakeHook
         }
     });
     rx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sendspin::ws::{encode_frame, WsRole};
+    use std::io::Write;
+    use std::time::Duration;
+
+    #[test]
+    fn a_peer_sending_while_nothing_reads_waits_for_room() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (ours, _) = listener.accept().unwrap();
+        let events = spawn_pump(ChannelReader::plain_for_tests(ours), "test", Box::new(|_, _| None));
+        let sent = QUEUED_EVENTS * 3;
+        let writer = std::thread::spawn(move || {
+            for i in 0..sent {
+                let text = format!("{{\"type\":\"n\",\"i\":{i}}}");
+                if peer.write_all(&encode_frame(0x1, text.as_bytes(), WsRole::Client)).is_err() {
+                    break;
+                }
+            }
+            peer
+        });
+        // Nothing reads for a while: the pump holds no more than its share.
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(events.len() <= QUEUED_EVENTS, "{} queued", events.len());
+        // Then everything arrives, in order.
+        for i in 0..sent {
+            match events.recv_timeout(Duration::from_secs(5)) {
+                Ok(Event::Json { value, .. }) => assert_eq!(value["i"], i),
+                other => panic!("message {i}: {other:?}"),
+            }
+        }
+        drop(writer.join().unwrap());
+    }
 }

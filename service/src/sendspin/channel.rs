@@ -149,6 +149,16 @@ pub struct ChannelReader {
     reassembly: Option<(u8, Vec<u8>)>,
 }
 
+#[cfg(test)]
+impl ChannelReader {
+    /// The unencrypted channel on `stream`, whose peer writes as a
+    /// WebSocket client.
+    pub(crate) fn plain_for_tests(stream: std::net::TcpStream) -> Self {
+        let (ws, _writer) = super::ws::test_pair_from_stream(stream);
+        ChannelReader { ws, cipher: None, reassembly: None }
+    }
+}
+
 impl ChannelReader {
     pub fn recv(&mut self) -> Result<Incoming> {
         loop {
