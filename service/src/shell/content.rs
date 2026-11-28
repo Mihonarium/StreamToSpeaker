@@ -50,6 +50,13 @@ pub fn pair_from_outside(open: &Open, snap: &Snapshot, from_window: bool) -> Opt
     }
 }
 
+/// Whether `open` starts something that the view it opens then shows:
+/// the shell does both. *Update now* starts the update, and About shows
+/// the download and asks before Setup runs.
+pub fn starts_with_its_view(open: &Open) -> bool {
+    matches!(open, Open::Update)
+}
+
 /// The dialogs on `port`, and what opens outside the app.
 pub struct SettingsContents {
     pub port: Arc<dyn SettingsPort>,
@@ -267,10 +274,27 @@ mod tests {
             let view = views.view(&open, &playing).unwrap_or_else(|| panic!("{open:?}: no view"));
             assert_eq!(view.bar(&playing).title, title, "{open:?}");
             assert!(c.open(&open, &playing, true).is_none(), "{open:?}: no window");
+            assert!(!starts_with_its_view(&open), "{open:?}");
         }
-        for open in [Open::Donate, Open::WhatsNew, Open::DownloadPage, Open::Update] {
+        for open in [Open::Donate, Open::WhatsNew, Open::DownloadPage] {
             assert!(views.view(&open, &playing).is_none(), "{open:?}");
         }
+    }
+
+    #[test]
+    fn update_now_in_the_panel_starts_the_update_and_opens_about() {
+        use crate::shell::Views;
+        let (c, s) = contents();
+        let views = crate::settings::views::SettingsViews::new(s.clone());
+        let snap = snap("notice-update");
+        // The view that shows the download and asks before Setup runs.
+        let view = views.view(&Open::Update, &snap).expect("a view");
+        assert_eq!(view.bar(&snap).title, "About");
+        // The shell asks for both, and building the view started nothing.
+        assert!(starts_with_its_view(&Open::Update));
+        assert!(s.take_acts().is_empty());
+        assert!(c.open(&Open::Update, &snap, true).is_none(), "no window of its own");
+        assert_eq!(s.take_acts(), vec![Act::UpdateNow]);
     }
 
     #[test]

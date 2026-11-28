@@ -60,6 +60,8 @@ impl Views for SettingsViews {
             Open::AddByAddress => Box::new(MissingView::new(port).to_add()),
             Open::CantHear(target) => Box::new(CantHearView::for_speaker(port, target.clone())),
             Open::MusicAssistantSettings | Open::MusicAssistantHowTo => Box::new(MusicAssistantView::new(port)),
+            // About shows an update as it goes, and asks before Setup runs.
+            Open::Update => Box::new(AboutView::new(port)),
             _ => return None,
         })
     }

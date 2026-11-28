@@ -310,7 +310,8 @@ pub trait Views {
     /// `Open::SpeakerSettings(id)` (a speaker's options, one per row, so
     /// two ways to one speaker are two views), `Open::Settings`,
     /// `Open::SpeakerMissing`, `Open::CantHear(_)`,
-    /// `Open::MusicAssistantSettings` and `Open::MusicAssistantHowTo`.
+    /// `Open::MusicAssistantSettings`, `Open::MusicAssistantHowTo`, and
+    /// `Open::Update` (About, where the update shows as it goes).
     fn view(&self, open: &Open, snap: &Snapshot) -> Option<Box<dyn ViewContent>>;
 }
 

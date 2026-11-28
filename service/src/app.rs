@@ -1786,12 +1786,6 @@ impl App {
         uc.save();
     }
 
-    /// Whether *Update now* installs a newer version here. Until it does,
-    /// About and the panel's line open its download page instead.
-    pub fn update_installs_here(&self) -> bool {
-        false
-    }
-
     /// The newer version for the panel's line: on offer, while the update
     /// checks are on and its line isn't hidden.
     pub fn update_offer(&self) -> Option<crate::model::facts::UpdateOffer> {
@@ -1805,7 +1799,7 @@ impl App {
         };
         (!hidden).then(|| crate::model::facts::UpdateOffer {
             version: release.tag.trim_start_matches('v').to_string(),
-            installs_here: self.update_installs_here(),
+            installs_here: self.installs_here(),
         })
     }
 
