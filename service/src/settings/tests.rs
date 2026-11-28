@@ -256,6 +256,29 @@ fn a_sendspin_code_or_its_token() {
 }
 
 #[test]
+fn the_report_is_made_again_only_when_what_it_includes_changes_or_it_is_old() {
+    // With the log in it, making the report reads the whole log file: not
+    // at every frame the dialog draws.
+    let mut h = Harness::dialog(Dialog::Report(ReportDialog::default()), ScriptedSettings::new());
+    let made = |h: &Harness| {
+        let mut n = 0;
+        h.port.set(|s| n = s.reports_made);
+        n
+    };
+    for _ in 0..10 {
+        h.run(vec![]);
+    }
+    assert_eq!(made(&h), 1, "one report for 13 frames");
+    h.click("The log file");
+    assert_eq!(made(&h), 2, "made again for what it includes now");
+    // Each frame here is 0.05 s apart: three seconds on, made again once.
+    for _ in 0..60 {
+        h.run(vec![]);
+    }
+    assert_eq!(made(&h), 3);
+}
+
+#[test]
 fn the_report_previews_exactly_what_is_copied() {
     let mut h = Harness::dialog(Dialog::Report(ReportDialog::default()), ScriptedSettings::new());
     let preview = |h: &Harness| h.texts.iter().find(|t| t.text.contains("Speakers: Kitchen")).unwrap().text.clone();

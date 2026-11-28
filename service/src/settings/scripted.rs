@@ -38,6 +38,8 @@ pub struct State {
     pub lab: LabView,
     pub playback: PlaybackCheck,
     pub report_save: ReportSave,
+    /// How many reports were made (the real one reads the log file).
+    pub reports_made: usize,
     pub discovery: DiscoveryCheck,
     pub wanted: Option<Wanted>,
     /// A password typed now is used for one connection and not saved.
@@ -180,6 +182,7 @@ impl SettingsPort for ScriptedSettings {
         Some(ToneView { name, eq: EqSettings::default(), headroom_db: None })
     }
     fn report(&self, parts: ReportParts) -> String {
+        self.state.lock().unwrap().reports_made += 1;
         let mut lines = Vec::new();
         if parts.versions {
             lines.push("Stream To Speaker 0.2.0 · Windows".to_string());
@@ -536,6 +539,7 @@ pub fn example() -> State {
             carried_over: None,
         },
         report_save: ReportSave::Opened,
+        reports_made: 0,
         playback: PlaybackCheck {
             speaker: Some("Kitchen".into()),
             playing: Some(Ok(None)),
