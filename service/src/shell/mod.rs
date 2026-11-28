@@ -14,6 +14,14 @@ pub mod content;
 pub mod page;
 #[cfg(test)]
 mod eframe_model;
+/// When eframe draws a window again after Windows' display driver refused to
+/// draw it, and when it leaves the root window undrawn: the rules live with
+/// the vendored eframe that uses them, and are built here as well so that
+/// their tests run on every platform (eframe itself is built for Windows only).
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../vendor/eframe/src/native/gl_recovery.rs"]
+mod gl_recovery;
 pub mod icons;
 pub mod main_window;
 pub mod panel_window;

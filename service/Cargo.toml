@@ -238,6 +238,10 @@ strip = "symbols"
 [profile.dev]
 opt-level = 1
 
-# eframe 0.29.1 as published, built from a copy kept with the app.
+# eframe 0.29.1 as published, with its OpenGL window code changed so that
+# a context switch or a buffer swap that Windows' display driver refuses
+# (as it may while a display sleeps, wakes or changes) skips that window's
+# frame and is tried again, instead of ending the app. The changes are in
+# vendor/eframe/src/native/glow_integration.rs (see its module comment).
 [patch.crates-io]
 eframe = { path = "vendor/eframe" }

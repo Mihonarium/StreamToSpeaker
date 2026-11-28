@@ -1,0 +1,267 @@
+//! When a window whose OpenGL drawing failed is drawn again, and when a
+//! window needs no drawing at all.
+//!
+//! On Windows the display driver may refuse, for a moment or for longer, to
+//! make the OpenGL context current on a window (`wglMakeCurrent` returns
+//! FALSE, often with no error code) or to show a frame (`SwapBuffers`): while
+//! a display sleeps, wakes or is re-enumerated, while the session is remote,
+//! while the driver restarts. A window whose frame couldn't be drawn is tried
+//! again after a wait that doubles with each failure in a row, from a tenth
+//! of a second up to two seconds; before the try that follows its second
+//! failure in a row, and its 4th, 8th, 16th and so on, it gets a new surface
+//! (a new device context, with its pixel format set again), in case the old
+//! one went bad. The failures come in powers of two so that a long outage
+//! makes few new surfaces: glutin leaks one device context of the window each
+//! time it makes one.
+//!
+//! This file uses nothing but `std`, so that its tests also run where the
+//! windows don't: the app builds it into its own tests too.
+
+use std::time::{Duration, Instant};
+
+/// The wait after the first failure in a row; it doubles with each further one.
+const FIRST_WAIT: Duration = Duration::from_millis(100);
+/// The longest wait between two tries.
+const LONGEST_WAIT: Duration = Duration::from_secs(2);
+
+/// How drawing a window went lately.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DrawHealth {
+    /// Tries that failed in a row; 0 while drawing works.
+    failures: u32,
+    /// When the first of them failed.
+    since: Option<Instant>,
+    /// No try before this.
+    next_try: Option<Instant>,
+}
+
+/// What to do about a window's frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Attempt {
+    /// Draw it; first give the window a new surface when `fresh_surface`.
+    Draw { fresh_surface: bool },
+    /// Leave the driver alone for this window until then.
+    Wait { until: Instant },
+}
+
+impl DrawHealth {
+    /// What to do about a frame of this window at `now`.
+    pub(crate) fn attempt(&self, now: Instant) -> Attempt {
+        match self.next_try {
+            Some(until) if now < until => Attempt::Wait { until },
+            _ => Attempt::Draw {
+                fresh_surface: self.failures >= 2 && self.failures.is_power_of_two(),
+            },
+        }
+    }
+
+    /// A try failed at `now`: when to try again, and whether it is the
+    /// first failure of a run of them.
+    pub(crate) fn failed(&mut self, now: Instant) -> (Instant, bool) {
+        let first = self.failures == 0;
+        self.failures = self.failures.saturating_add(1);
+        self.since.get_or_insert(now);
+        let until = now + wait_after(self.failures);
+        self.next_try = Some(until);
+        (until, first)
+    }
+
+    /// A try worked at `now`: how many failed in a row before it and for how
+    /// long, if any did.
+    pub(crate) fn worked(&mut self, now: Instant) -> Option<(u32, Duration)> {
+        let before = std::mem::take(self);
+        (before.failures > 0).then(|| {
+            let since = before.since.unwrap_or(now);
+            (before.failures, now.saturating_duration_since(since))
+        })
+    }
+}
+
+/// The wait after `failures` failures in a row.
+fn wait_after(failures: u32) -> Duration {
+    let doublings = failures.saturating_sub(1).min(16);
+    FIRST_WAIT.saturating_mul(1 << doublings).min(LONGEST_WAIT)
+}
+
+/// A frame that showed nothing but the clear colour, at a size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BlankFrame {
+    pub(crate) size: [u32; 2],
+    pub(crate) clear_color: [f32; 4],
+}
+
+/// Whether a frame must be drawn: anything but the clear colour, a picture
+/// that differs from the blank one the window last showed (`shown`), or an
+/// action that reads the frame back (a screenshot) needs it. A window that
+/// only ever shows the clear colour (the app's root window, which only holds
+/// the others) then touches the driver once, not on every frame.
+pub(crate) fn needs_drawing(
+    shown: Option<BlankFrame>,
+    this_frame: BlankFrame,
+    blank: bool,
+    actions_waiting: bool,
+) -> bool {
+    !blank || actions_waiting || shown != Some(this_frame)
+}
+
+/// Driver refusals made up, for trying all this on a machine whose driver
+/// never refuses. Only a build with debug assertions makes them, and only
+/// with `EFRAME_FAIL_GL_SWITCH=<f>/<p>` set (two whole numbers of seconds,
+/// 0 < f < p): then every context switch in the last `f` seconds of each
+/// `p` seconds after the first switch fails, as a refusing driver's does.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct InjectedFailures {
+    /// How long switches fail, and how often.
+    pattern: Option<(Duration, Duration)>,
+    /// When the first switch was asked for.
+    start: Option<Instant>,
+}
+
+impl InjectedFailures {
+    /// From the environment, in a build with debug assertions; none otherwise.
+    pub(crate) fn from_env() -> Self {
+        let value = if cfg!(debug_assertions) {
+            std::env::var("EFRAME_FAIL_GL_SWITCH").ok()
+        } else {
+            None
+        };
+        let failures = Self::parse(value.as_deref());
+        if let Some((fail, period)) = failures.pattern {
+            log::warn!(
+                "EFRAME_FAIL_GL_SWITCH: every OpenGL context switch fails for {}s of every {}s",
+                fail.as_secs(),
+                period.as_secs()
+            );
+        }
+        failures
+    }
+
+    /// From a value of `EFRAME_FAIL_GL_SWITCH`: none unless it is well formed.
+    pub(crate) fn parse(value: Option<&str>) -> Self {
+        let pattern = value.and_then(|v| {
+            let (fail, period) = v.trim().split_once('/')?;
+            let (fail, period) = (fail.trim().parse::<u64>().ok()?, period.trim().parse::<u64>().ok()?);
+            (0 < fail && fail < period).then(|| (Duration::from_secs(fail), Duration::from_secs(period)))
+        });
+        Self { pattern, start: None }
+    }
+
+    /// Whether a switch asked for at `now` fails.
+    pub(crate) fn fails_at(&mut self, now: Instant) -> bool {
+        let Some((fail, period)) = self.pattern else {
+            return false;
+        };
+        let start = *self.start.get_or_insert(now);
+        let into = now.saturating_duration_since(start).as_millis() % period.as_millis();
+        into >= period.as_millis() - fail.as_millis()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    #[test]
+    fn a_window_that_failed_waits_longer_after_each_failure_up_to_two_seconds() {
+        let t0 = Instant::now();
+        let mut health = DrawHealth::default();
+        assert_eq!(health.attempt(t0), Attempt::Draw { fresh_surface: false });
+        let mut now = t0;
+        let mut waits = Vec::new();
+        for _ in 0..8 {
+            let (until, _) = health.failed(now);
+            waits.push(until - now);
+            // Not before the wait is over; then a try.
+            assert_eq!(health.attempt(until - ms(1)), Attempt::Wait { until });
+            assert!(matches!(health.attempt(until), Attempt::Draw { .. }));
+            now = until;
+        }
+        assert_eq!(waits, [100, 200, 400, 800, 1600, 2000, 2000, 2000].map(ms));
+    }
+
+    #[test]
+    fn only_the_first_failure_of_a_run_is_the_first() {
+        let t0 = Instant::now();
+        let mut health = DrawHealth::default();
+        assert!(health.failed(t0).1);
+        assert!(!health.failed(t0 + ms(100)).1);
+        assert_eq!(health.worked(t0 + ms(400)), Some((2, ms(400))));
+        assert!(health.failed(t0 + ms(500)).1, "a new run after drawing worked again");
+    }
+
+    #[test]
+    fn a_window_gets_a_new_surface_after_its_2nd_4th_and_8th_failure_in_a_row() {
+        let t0 = Instant::now();
+        let mut health = DrawHealth::default();
+        let mut fresh = Vec::new();
+        for n in 1..=16u32 {
+            let (until, _) = health.failed(t0);
+            if let Attempt::Draw { fresh_surface: true } = health.attempt(until) {
+                fresh.push(n);
+            }
+        }
+        assert_eq!(fresh, [2, 4, 8, 16]);
+    }
+
+    #[test]
+    fn drawing_that_works_again_ends_the_wait_and_reports_the_run() {
+        let t0 = Instant::now();
+        let mut health = DrawHealth::default();
+        assert_eq!(health.worked(t0), None, "nothing to report while drawing works");
+        health.failed(t0);
+        health.failed(t0 + ms(100));
+        health.failed(t0 + ms(300));
+        assert_eq!(health.worked(t0 + ms(700)), Some((3, ms(700))));
+        assert_eq!(health, DrawHealth::default());
+        assert_eq!(health.attempt(t0 + ms(701)), Attempt::Draw { fresh_surface: false });
+    }
+
+    #[test]
+    fn a_blank_window_is_drawn_once_per_size_and_colour() {
+        let clear = [0.0; 4];
+        let frame = BlankFrame { size: [1, 1], clear_color: clear };
+        // Never drawn: draw it.
+        assert!(needs_drawing(None, frame, true, false));
+        // Shown already: nothing to do.
+        assert!(!needs_drawing(Some(frame), frame, true, false));
+        // Another size, another colour, something to show, a screenshot.
+        assert!(needs_drawing(Some(frame), BlankFrame { size: [2, 1], ..frame }, true, false));
+        assert!(needs_drawing(Some(frame), BlankFrame { clear_color: [1.0; 4], ..frame }, true, false));
+        assert!(needs_drawing(Some(frame), frame, false, false));
+        assert!(needs_drawing(Some(frame), frame, true, true));
+    }
+
+    #[test]
+    fn made_up_refusals_follow_their_pattern_and_need_a_well_formed_value() {
+        let t0 = Instant::now();
+        let mut f = InjectedFailures::parse(Some("2/8"));
+        // The first switch starts the clock and works.
+        assert!(!f.fails_at(t0));
+        assert!(!f.fails_at(t0 + ms(5_999)));
+        assert!(f.fails_at(t0 + ms(6_000)));
+        assert!(f.fails_at(t0 + ms(7_999)));
+        assert!(!f.fails_at(t0 + ms(8_000)));
+        assert!(f.fails_at(t0 + ms(14_500)));
+        for bad in [None, Some(""), Some("2"), Some("8/2"), Some("0/8"), Some("2/2"), Some("a/8"), Some("2/8/9")] {
+            let mut f = InjectedFailures::parse(bad);
+            assert!((0..20).all(|s| !f.fails_at(t0 + Duration::from_secs(s))), "{bad:?}");
+        }
+        // Spaces around the numbers are fine.
+        let mut f = InjectedFailures::parse(Some(" 1 / 5 "));
+        assert!(!f.fails_at(t0) && f.fails_at(t0 + ms(4_500)));
+    }
+
+    #[test]
+    fn no_refusals_are_made_up_unless_asked_for() {
+        // The variable is not set where the tests run; a release build never
+        // reads it.
+        if std::env::var_os("EFRAME_FAIL_GL_SWITCH").is_none() {
+            let mut f = InjectedFailures::from_env();
+            assert!((0..20).all(|s| !f.fails_at(Instant::now() + Duration::from_secs(s))));
+        }
+    }
+}
