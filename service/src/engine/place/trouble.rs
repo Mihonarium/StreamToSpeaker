@@ -564,6 +564,12 @@ impl Core {
                 rec.grouped = None;
                 rec.answered_ms = Some(now.mono_ms);
             }
+            // The session moved already: the place follows it.
+            SpeakerSignal::MovedTo { to } => {
+                if is_place && to != id {
+                    self.sound_moved(to, w, now, out);
+                }
+            }
         }
     }
 

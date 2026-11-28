@@ -946,3 +946,26 @@ fn the_tray_switch_carries_the_welcome_level_and_heard_can_update_it() {
         assert_eq!(r.sit().first_run, Some(FirstRunStep::Three { speaker: id(K) }));
     }
 }
+
+/// Kitchen, the Sonos room that played, left its group, and Bedroom, which
+/// leads the rest, says it plays this PC's stream: the place follows the
+/// sound to Bedroom, where it goes on as it was. Nothing is sent to either
+/// room, Windows and the players are left alone, and the person is told
+/// by the clock where the sound plays now.
+#[test]
+fn the_place_follows_the_sound_to_the_room_that_leads_the_group_now() {
+    let mut r = Rig::playing_on_kitchen();
+    r.speaker(K, SpeakerSignal::MovedTo { to: id(B) });
+    let sit = r.sit();
+    assert_eq!(sit.spot, Spot::Speaker(id(B)));
+    assert_eq!(sit.doing, Doing::Playing);
+    assert_eq!(popup(&r), Some(Popup::PlayingOn { speaker: id(B) }));
+    let dos = r.take();
+    assert!(dos.iter().all(|d| matches!(d, Do::Save)), "{dos:?}");
+    assert_eq!(r.status(SPOTIFY), PlayerStatus::Playing);
+    // Said of a room that isn't the place, it changes nothing.
+    r.speaker(K, SpeakerSignal::MovedTo { to: id(OFFICE) });
+    assert_eq!(r.sit().spot, Spot::Speaker(id(B)));
+    assert!(r.take().is_empty());
+}
+

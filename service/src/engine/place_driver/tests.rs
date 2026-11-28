@@ -805,6 +805,68 @@ fn a_room_taken_into_a_group_says_so_and_can_play_again_once_it_leaves() {
     assert!(scene.speaker(&id()).is_some());
 }
 
+/// Den, the Sonos room that plays this PC's sound, leaves its group, and
+/// Kitchen, which leads the rest, is asked what it plays. On its own word
+/// that it plays this PC's stream, the session and the place follow the
+/// sound to Kitchen, and the stop Den reports meanwhile pauses nothing.
+/// When Kitchen plays something else, Den's stop counts as it always did.
+#[test]
+fn the_sound_is_followed_to_the_room_that_leads_the_group_on_its_own_word() {
+    for follows in [true, false] {
+        let fake = FakeRenderer::start(answer);
+        let mut r = Rig::new(&fake, UserConfig::in_memory());
+        r.playing();
+        let ours = match r.app.session.lock().unwrap().as_ref() {
+            Some(crate::app::ActiveSession::Upnp(s)) => s.stream_uri.clone(),
+            _ => panic!("a UPnP session"),
+        };
+        let uri = if follows { ours } else { "x-sonos-spotify:spotify%3atrack%3a1".into() };
+        let kitchen = FakeRenderer::start(move |req| match req.soap_action() {
+            Some("GetTransportInfo") => Reply::soap_ok(AV_TRANSPORT, "GetTransportInfo", &[("CurrentTransportState", "PLAYING")]),
+            Some("GetMediaInfo") => Reply::soap_ok(AV_TRANSPORT, "GetMediaInfo", &[("CurrentURI", &uri)]),
+            Some(action) => Reply::soap_ok(AV_TRANSPORT, action, &[]),
+            None if req.method == "GET" => Reply::ok(&renderer_description("Kitchen", &["ZoneGroupTopology"])),
+            None => Reply::raw("HTTP/1.1 200 OK\r\nSID: uuid:kitchen-1\r\nTIMEOUT: Second-1800\r\nContent-Length: 0\r\n\r\n".to_string()),
+        });
+        let (den_at, kitchen_at) = (fake.url("/description.xml"), kitchen.url("/description.xml"));
+        let room = |uuid: &str, name: &str, at: &str| format!(r#"<ZoneGroupMember UUID="{uuid}" ZoneName="{name}" Location="{at}"/>"#);
+        let together = format!(
+            r#"<ZoneGroups><ZoneGroup Coordinator="fake-den">{}{}</ZoneGroup></ZoneGroups>"#,
+            room("fake-den", "Den", &den_at),
+            room("fake-kitchen", "Kitchen", &kitchen_at)
+        );
+        let apart = format!(
+            r#"<ZoneGroups><ZoneGroup Coordinator="fake-den">{}</ZoneGroup><ZoneGroup Coordinator="fake-kitchen">{}</ZoneGroup></ZoneGroups>"#,
+            room("fake-den", "Den", &den_at),
+            room("fake-kitchen", "Kitchen", &kitchen_at)
+        );
+        r.app.heard_own_topology(crate::sonos::parse_zone_group_state(&together));
+        r.driver.look();
+        r.app.heard_own_topology(crate::sonos::parse_zone_group_state(&apart));
+        r.app.note_transport(crate::gena::TransportChange { state: Some("STOPPED".into()), ..Default::default() });
+        r.driver.look();
+        let kitchen_id = SpeakerId::new("uuid:fake-kitchen");
+        let end = Instant::now() + WAIT;
+        let answered = |r: &mut Rig| if follows { r.driver.situation().spot == Spot::Speaker(kitchen_id.clone()) } else { !r.windows.asked().is_empty() };
+        while !answered(&mut r) {
+            assert!(Instant::now() < end, "Kitchen's answer didn't come");
+            std::thread::sleep(Duration::from_millis(10));
+            r.driver.look();
+        }
+        let sit = r.driver.situation();
+        if follows {
+            assert_eq!(sit.doing, Doing::Playing);
+            assert!(r.windows.asked().is_empty(), "Den's stop paused nothing");
+            let session = r.app.session.lock().unwrap().as_ref().map(|s| s.stable_id());
+            assert_eq!(session.as_deref(), Some("uuid:fake-kitchen"));
+        } else {
+            assert_eq!(sit.spot, Spot::Speaker(id()));
+            assert_eq!(r.windows.asked(), [Asked::Pause("music".into())], "Den's stop counts");
+        }
+        assert!(kitchen.soap_actions().iter().all(|a| a == "GetTransportInfo" || a == "GetMediaInfo"), "nothing sent to Kitchen to play");
+    }
+}
+
 #[test]
 fn a_sonos_and_its_twin_share_a_row_and_airplay_follows_the_delay_choice() {
     let row = |id: &str, kind, twin: Option<&str>| SpeakerFacts {

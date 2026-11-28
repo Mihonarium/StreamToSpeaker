@@ -878,6 +878,34 @@ fn resolve_with(
     target
 }
 
+/// The room `leader` that leads a group in `groups` (the topology of the
+/// room that plays this PC's sound), as a Renderer named for its group,
+/// found as [`resolve_group_coordinator`] finds a coordinator: at the
+/// address the topology gives for it, where `reach` allows.
+pub fn group_leader(
+    groups: &[ZoneGroup],
+    leader: &str,
+    lookup: &dyn Fn(&str) -> Option<Renderer>,
+    reach: Option<Reach<'_>>,
+) -> Option<Renderer> {
+    let leader = bare_uuid(leader);
+    let group = groups.iter().find(|g| g.coordinator_uuid == leader)?;
+    let describe = |location: &str| describe_device(location, reach.map(|r| r.reported));
+    let mut r = verified_coordinator(group, &format!("uuid:{leader}"), reach, lookup, &describe)?;
+    if let Some(m) = group.members.iter().find(|m| m.uuid == leader) {
+        r.zone_name = Some(m.zone_name.clone());
+        r.stereo_pair = m.stereo_pair;
+    }
+    name_members(&mut r, group);
+    r.group_member_addrs = group
+        .members
+        .iter()
+        .filter(|m| m.uuid != leader)
+        .filter_map(|m| location_host_addr(&m.location))
+        .collect();
+    Some(r)
+}
+
 /// The group's coordinator as a Renderer. The topology came from the
 /// speaker the user picked, so the coordinator is trusted only at the
 /// address that topology gives for it: a discovery entry claiming the

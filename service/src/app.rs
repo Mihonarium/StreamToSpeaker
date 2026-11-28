@@ -5590,6 +5590,115 @@ impl App {
         }
     }
 
+    /// The rooms of the group that played this PC's sound go on under
+    /// `leader`, a room of that group named in `groups` (the topology the
+    /// playing room sent on its own subscription). Ask that room, at the
+    /// address the topology gives for it, whether it plays this PC's
+    /// stream: only on its own word does session `number` move there (see
+    /// [`Self::move_session_to`]). The id of the room it moved to, if it
+    /// did. Blocks: asked off the engine's thread.
+    pub(crate) fn follow_sound_to(self: &Arc<Self>, number: u64, leader: &str, groups: &[crate::sonos::ZoneGroup]) -> Option<String> {
+        let d = self.discovery.clone()?;
+        let lan = crate::discovery_net::LanTargets::current();
+        // The tests' fake speakers listen on loopback.
+        #[cfg(test)]
+        let lan = lan.with_fakes_on_loopback();
+        let reach = crate::discovery_net::Reach { lan: &lan, reported: &d.memory().reported };
+        let found = d.clone();
+        let to = crate::sonos::group_leader(groups, leader, &move |id| found.find_by_id(id), Some(reach))?;
+        self.move_session_to(number, to)
+    }
+
+    /// Move session `number`, a Sonos room's, to `to`, a room that played
+    /// in its group, if `to` says itself that it plays this PC's stream:
+    /// its transport plays the address this PC gave the room. Nothing is
+    /// sent to either room. The new session keeps the old one's stream
+    /// grant and listens to `to`'s volume, transport and group events; the
+    /// old one's subscriptions end. The id of the room it moved to, if it
+    /// did.
+    pub(crate) fn move_session_to(self: &Arc<Self>, number: u64, to: Renderer) -> Option<String> {
+        let (ours, callback) = {
+            let guard = self.session.lock().unwrap();
+            let Some(ActiveSession::Upnp(s)) = guard.as_ref().filter(|_| self.session_number() == number) else { return None };
+            let host = s.stream_uri.strip_prefix("http://").and_then(|rest| rest.split('/').next())?;
+            (format!("http://{host}/"), s.gena.callback_url().to_string())
+        };
+        let name = to.display_name();
+        let avt = to.av_transport_control_url.clone();
+        let asked = upnp::get_transport_state(&avt).and_then(|state| Ok((state, upnp::get_media_info(&avt)?.0)));
+        let uri = match asked {
+            Ok((state, uri)) if matches!(state.to_ascii_uppercase().as_str(), "PLAYING" | "TRANSITIONING") && uri.starts_with(&ours) => uri,
+            Ok((state, _)) => {
+                info!("Sonos: {} doesn't play this PC's stream ({}); the sound isn't followed there", name, state);
+                return None;
+            }
+            Err(e) => {
+                info!("Sonos: {} couldn't be asked what it plays: {:#}", name, e);
+                return None;
+            }
+        };
+        let subscribe = |url: &str| {
+            let events = GenaManager::new(callback.clone());
+            match events.subscribe(url) {
+                Ok(_) => {
+                    events.clone().spawn_renewer();
+                    Some(events)
+                }
+                Err(e) => {
+                    debug!("Sonos: no events from {} at {}: {:#}", name, crate::discovery_net::shown(url), e);
+                    None
+                }
+            }
+        };
+        let gena = subscribe(to.volume_event_url()).unwrap_or_else(|| GenaManager::new(callback.clone()));
+        let transport = to.av_transport_event_url.as_deref().and_then(subscribe);
+        let topology = to.zone_group_topology_control_url.as_deref().and_then(crate::sonos::topology_event_url).and_then(|url| subscribe(&url));
+        let id = to.stable_id();
+        let old = {
+            let mut guard = self.session.lock().unwrap();
+            match guard.take() {
+                Some(ActiveSession::Upnp(mut old)) if self.session_number() == number => {
+                    let session = RendererSession {
+                        renderer: to,
+                        gena,
+                        transport,
+                        topology,
+                        stream_uri: uri,
+                        stream_grant: old.stream_grant.take(),
+                        id_override: None,
+                        profile: old.profile,
+                        stream_given_at: old.stream_given_at,
+                        played_at: old.played_at,
+                    };
+                    self.bind_session(&mut guard, ActiveSession::Upnp(session));
+                    old
+                }
+                other => {
+                    *guard = other;
+                    drop(guard);
+                    for events in std::iter::once(gena).chain(transport).chain(topology) {
+                        events.unsubscribe();
+                    }
+                    return None;
+                }
+            }
+        };
+        info!("Sonos: this PC's sound plays on in {}, which leads the rooms it played in", name);
+        self.delay_session_bound();
+        #[cfg(windows)]
+        crate::endpoint_name::update_endpoint_name(Some(&name));
+        // The room that played keeps nothing of this PC's: its events end.
+        let ended = std::thread::Builder::new().name("stream-to-speaker-sonos-unwatch".into()).spawn(move || {
+            for events in std::iter::once(old.gena).chain(old.transport).chain(old.topology) {
+                events.unsubscribe();
+            }
+        });
+        if let Err(e) = ended {
+            debug!("Sonos: the old room's events weren't ended: {}", e);
+        }
+        Some(id)
+    }
+
     /// A Sonos system's groups changed: search again, at most one search
     /// waiting and [`GROUP_SEARCH_GAP`] at least between their starts.
     fn search_for_group_change(self: &Arc<Self>) {
@@ -5689,6 +5798,12 @@ impl App {
 
     pub(crate) fn take_topology(&self) -> Option<Vec<crate::sonos::ZoneGroup>> {
         self.topology.lock().unwrap().take()
+    }
+
+    /// The playing room's topology, as its own event brings it.
+    #[cfg(test)]
+    pub(crate) fn heard_own_topology(&self, groups: Vec<crate::sonos::ZoneGroup>) {
+        *self.topology.lock().unwrap() = Some(groups);
     }
 
     /// Look at speaker `id` before sound plays on it: whether it answers,
@@ -7646,6 +7761,73 @@ mod tests {
         app.request_shutdown();
         let _ = std::net::TcpStream::connect(bind);
         server.join().unwrap();
+    }
+
+    /// The Sonos room that played this PC's sound left its group. The room
+    /// that leads the rest is asked what it plays: on its own word that it
+    /// plays this PC's stream, the session moves there with its grant, the
+    /// new room's events and none of the old room's; when it plays
+    /// something else, the session stays as it was.
+    #[test]
+    fn the_session_moves_to_the_room_that_leads_the_group_only_on_its_word() {
+        use crate::fake_renderer::{FakeRenderer, Reply};
+        const STREAM: &str = "http://192.168.1.10:8080/stream.raw";
+        const AVT: &str = "urn:schemas-upnp-org:service:AVTransport:1";
+        let subscribed = |sid: &str| Reply::raw(format!("HTTP/1.1 200 OK\r\nSID: {sid}\r\nTIMEOUT: Second-1800\r\nContent-Length: 0\r\n\r\n"));
+        for (plays, moves) in [(STREAM, true), ("x-sonos-spotify:spotify%3atrack%3a1", false)] {
+            let kitchen = FakeRenderer::start(move |req| match req.method.as_str() {
+                "SUBSCRIBE" => subscribed("uuid:kitchen-events"),
+                "UNSUBSCRIBE" => Reply::ok(""),
+                _ => match req.soap_action().unwrap_or_default() {
+                    "GetTransportInfo" => Reply::soap_ok(AVT, "GetTransportInfo", &[("CurrentTransportState", "PLAYING")]),
+                    "GetMediaInfo" => Reply::soap_ok(AVT, "GetMediaInfo", &[("CurrentURI", plays)]),
+                    other => Reply::soap_fault(401, other),
+                },
+            });
+            let living = FakeRenderer::start(move |req| match req.method.as_str() {
+                "SUBSCRIBE" => subscribed("uuid:living-events"),
+                _ => Reply::ok(""),
+            });
+            let app = App::for_tests();
+            let ActiveSession::Upnp(mut s) = upnp_session(&living.url("/RenderingControl/Control")) else { unreachable!() };
+            s.renderer.udn = Some("uuid:RINCON_L".into());
+            s.gena = GenaManager::new("http://127.0.0.1:1/gena".into());
+            s.gena.subscribe(&living.url("/RenderingControl/Event")).unwrap();
+            s.stream_uri = STREAM.into();
+            s.stream_grant = Some(app.grant_session("uuid:RINCON_L", vec!["127.0.0.1".parse().unwrap()]));
+            bind(&app, ActiveSession::Upnp(s));
+            let number = app.session_number();
+            let to = Renderer {
+                udn: Some("uuid:RINCON_K".into()),
+                zone_name: Some("Kitchen".into()),
+                av_transport_event_url: Some(kitchen.url("/AVTransport/Event")),
+                ..sonos_on(&kitchen)
+            };
+            let moved = app.move_session_to(number, to);
+            let guard = app.session.lock().unwrap();
+            let Some(ActiveSession::Upnp(now)) = guard.as_ref() else { panic!("a UPnP session") };
+            let subscribed_to_kitchen = kitchen.requests().iter().filter(|r| r.method == "SUBSCRIBE").count();
+            if moves {
+                assert_eq!(moved.as_deref(), Some("uuid:RINCON_K"));
+                assert_eq!(now.renderer.udn.as_deref(), Some("uuid:RINCON_K"));
+                assert_eq!(now.stream_uri, STREAM);
+                assert!(now.stream_grant.is_some(), "the grant moved with the session");
+                assert!(now.transport.is_some() && now.topology.is_some());
+                assert_eq!(subscribed_to_kitchen, 3, "volume, transport and group events");
+                drop(guard);
+                assert_ne!(app.session_number(), number);
+                let ended = std::iter::from_fn(|| living.next_request(Duration::from_secs(5))).any(|r| r.method == "UNSUBSCRIBE");
+                assert!(ended, "the old room's events end");
+            } else {
+                assert_eq!(moved, None);
+                assert_eq!(now.renderer.udn.as_deref(), Some("uuid:RINCON_L"));
+                assert_eq!(subscribed_to_kitchen, 0);
+                drop(guard);
+                assert_eq!(app.session_number(), number);
+            }
+            let sent: Vec<String> = kitchen.soap_actions();
+            assert!(sent.iter().all(|a| a == "GetTransportInfo" || a == "GetMediaInfo"), "nothing sent to play: {sent:?}");
+        }
     }
 
     /// A room joins the Sonos room that plays this PC's sound, in the Sonos
