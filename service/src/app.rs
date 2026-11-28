@@ -1459,6 +1459,10 @@ impl App {
         // `delay::upgrade`), and the Music Assistant input, which ran only
         // while Sendspin was on as well, stays on only if Sendspin was.
         let mut user_config = user_config;
+        // Pairs seen before: one whose other HomePod is away is still a pair.
+        if let Some(airplay) = airplay_discovery.as_ref() {
+            airplay.remember_pairs(&user_config.homepod_pairs);
+        }
         let delays_moved = user_config.upgrade_delays();
         let input_turned_off = user_config.sendspin.upgrade_source_switch();
         if delays_moved || input_turned_off {

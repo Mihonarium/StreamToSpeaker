@@ -71,6 +71,10 @@ pub(super) fn fold(list: &[SpeakerFacts], mut choice: impl FnMut(&str) -> Option
                 shows_doing: upnp(s),
                 can_chime: (upnp(s) && s.presence == Presence::Found) || ap.is_some_and(|t| t.presence == Presence::Found),
                 level_unreadable: airplay(s),
+                pair_waiting: match s.presence {
+                    Presence::WaitingForPair { found, of } => Some((found, of)),
+                    _ => None,
+                },
                 ..SpeakerWorld::found(s.id.as_str())
             },
         ));
@@ -259,6 +263,13 @@ impl PlaceDriver {
                     max_level: saved.and_then(|s| s.volume_limit),
                     ..SpeakerWorld::found(id)
                 });
+            }
+            // The HomePod pairs seen, for the next run.
+            if let Some(pairs) = app.airplay_discovery.as_ref().map(|a| a.pair_memory()) {
+                if cfg.homepod_pairs != pairs {
+                    cfg.homepod_pairs = pairs;
+                    changed = true;
+                }
             }
             if changed {
                 cfg.save();

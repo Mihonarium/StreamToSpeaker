@@ -121,8 +121,9 @@ pub enum Presence {
     /// Found, but this app can't play to it (left out of the panel; its
     /// page in Settings says why).
     CantPlay,
-    /// A stereo pair with one HomePod missing.
-    WaitingForPair,
+    /// A stereo pair with `found` of its `of` HomePods present: it can't
+    /// play until they all are.
+    WaitingForPair { found: u8, of: u8 },
 }
 
 /// The search for speakers.

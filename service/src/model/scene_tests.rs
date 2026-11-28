@@ -273,6 +273,29 @@ fn the_tray_tooltip_says_why_the_icon_is_amber_over_this_pc() {
     assert_eq!(by_clock::tray(&s).tooltip, "Stream To Speaker – Kitchen · Not responding. Trying again…");
 }
 
+/// A pair with a speaker missing says so in its state's place, and what a
+/// click does: it can't play yet, so the row is grey and does nothing.
+#[test]
+fn a_pair_with_a_speaker_missing_says_it_cant_play_yet() {
+    let mut s = scene();
+    let pair = id("bedroom");
+    let mut row = seen(pair.clone(), "Bedroom");
+    row.kind = SpeakerKind::HomePodPair;
+    s.speakers.push(row);
+    s.situation.speakers.push(SpeakerNow {
+        id: pair.clone(),
+        state: RowState::PairWaiting { found: 1, of: 2 },
+        way: WayChoice::Native,
+        is_place: false,
+        can_chime: false,
+    });
+    let drawn = speaker_row(&s, s.speaker(&pair).unwrap());
+    assert_eq!(drawn.text.as_deref(), Some("1 of 2 found · can’t play yet"));
+    assert_eq!(drawn.spoken, "Bedroom, 1 of 2 found, can’t play yet");
+    assert!(drawn.grey && drawn.command.is_none());
+    view(&s);
+}
+
 /// Two speakers that play as one carry the pair glyph: a Sonos stereo
 /// pair as a HomePod pair does.
 #[test]

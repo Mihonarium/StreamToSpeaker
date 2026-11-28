@@ -128,7 +128,7 @@ impl SpeakerSeen {
 
 impl RowState {
     pub(crate) fn grey(self) -> bool {
-        matches!(self, Self::NotFound | Self::RepairFirst)
+        matches!(self, Self::NotFound | Self::RepairFirst | Self::PairWaiting { .. })
     }
 }
 

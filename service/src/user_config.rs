@@ -138,6 +138,11 @@ pub struct UserConfig {
     /// stored sealed in the file's `protected` section.
     #[serde(default)]
     pub airplay_pairings: HashMap<String, PairingCredentials>,
+    /// HomePod stereo pairs seen: each pair's group id and its HomePods'
+    /// identities, so that a pair with a HomePod missing is known as one
+    /// after a restart.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub homepod_pairs: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     /// Persistent per-install HomeKit controller identity (pairing id +
     /// Ed25519 seed, hex), minted by the first PIN ceremony and reused
     /// for every later pair-setup: HAP accessories key stored pairings on
@@ -1164,6 +1169,8 @@ const RELEARNED: &[&[&str]] = &[
     // The name a speaker was last listed under: written whenever it is
     // listed.
     &["speaker_settings", "*", "seen_name"],
+    // HomePod stereo pairs seen: learned again from their announcements.
+    &["homepod_pairs"],
 ];
 
 /// Whether `path` is one of [`RELEARNED`].

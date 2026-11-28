@@ -117,6 +117,9 @@ pub struct SpeakerWorld {
     /// A Sonos room that plays as part of the group another room leads
     /// (that room's name): it is on the network, with no way of its own.
     pub grouped_with: Option<String>,
+    /// A stereo pair with some of its speakers missing: how many are
+    /// present, of how many.
+    pub pair_waiting: Option<(u8, u8)>,
 }
 
 impl SpeakerWorld {
@@ -134,6 +137,7 @@ impl SpeakerWorld {
             network: None,
             only_from_window: false,
             grouped_with: None,
+            pair_waiting: None,
         }
     }
 }

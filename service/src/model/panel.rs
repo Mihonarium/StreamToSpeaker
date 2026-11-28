@@ -509,6 +509,10 @@ pub(crate) fn speaker_row(scene: &Scene, speaker: &SpeakerSeen) -> Row {
             Some(t!(lang, RowRepairFirst)),
             t!(lang, SpokenRepairFirst, name = &name),
         ),
+        RowState::PairWaiting { found, of } => (
+            Some(t!(lang, RowPairWaiting, found = found, of = of)),
+            t!(lang, SpokenPairWaiting, name = &name, found = found, of = of),
+        ),
     };
     let mark = match state {
         RowState::Connecting => Some(Mark::Busy),

@@ -80,17 +80,21 @@ pub(crate) fn speaker_list(app: &App) -> Vec<SpeakerFacts> {
                 .then(|| upnp_id_at.get(&r.ip).cloned())
                 .flatten();
             let (kind, presence) = match &r.pair {
-                Some(pair) => (
-                    SpeakerKind::HomePodPair,
-                    if pair.is_complete() { Presence::Found } else { Presence::WaitingForPair },
-                ),
+                Some(pair) if pair.is_complete() => (SpeakerKind::HomePodPair, Presence::Found),
+                Some(pair) => {
+                    let count = |n: usize| u8::try_from(n).unwrap_or(u8::MAX);
+                    (SpeakerKind::HomePodPair, Presence::WaitingForPair { found: count(pair.members.len()), of: count(pair.expected) })
+                }
                 None if r.is_homepod() => (SpeakerKind::HomePod, Presence::Found),
                 None if r.model.as_deref().is_some_and(|m| m.contains("AppleTV")) => {
                     (SpeakerKind::AppleTv, Presence::Found)
                 }
                 None => (SpeakerKind::AirPlay, Presence::Found),
             };
-            let presence = if usable { presence } else { Presence::CantPlay };
+            // A pair that waits for a HomePod says so; anything else that
+            // can't be played is one the app can't play to.
+            let waiting = matches!(presence, Presence::WaitingForPair { .. });
+            let presence = if usable || waiting { presence } else { Presence::CantPlay };
             let mut entry = row(r.stable_id(), r.friendly_name.clone(), kind, r.ip.to_string(), presence);
             if let Some(t) = twin {
                 let airplay = entry.id.clone();
