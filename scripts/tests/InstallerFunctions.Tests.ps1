@@ -181,9 +181,9 @@ $FakeTools = @{
     Pause            = { }
 }
 
-function Install([string]$Previous = '', [switch]$AllowTestBuild, [switch]$NoAppAfterwards) {
+function Install([string]$Previous = '', [switch]$AllowTestBuild, [switch]$NoAppAfterwards, [switch]$Reinstall) {
     Invoke-DriverInstall -PackageDir 'PKG' -PreviousCertificate $Previous -Tools $FakeTools -DeviceAttempts 3 -EndpointAttempts 3 `
-        -AllowTestBuild:$AllowTestBuild -NoAppAfterwards:$NoAppAfterwards
+        -AllowTestBuild:$AllowTestBuild -NoAppAfterwards:$NoAppAfterwards -Reinstall:$Reinstall
 }
 
 # ---------------------------------------------------------------------------
@@ -508,6 +508,58 @@ Test 'a restart Windows asks for is a restart' {
     Assert-True (Install).Restart 'restart after pnputil''s 3010'
 }
 
+Test 'asked to install the driver again, a device that has it and works gets it again, in place' {
+    New-World -Devices @(Fake-Device) -BoundFolder 'OLD' -BoundHashes $NewHashes -Packages @('oem5.inf') `
+        -Endpoints @(Fake-Endpoint -Roles @(0, 1)) -NewInf 'oem5.inf'
+    $r = Install -Reinstall
+    Assert-Equal 'ok' $r.Result 'result'
+    Assert-Equal 'Update' $r.Action 'plan'
+    Assert-True $r.Reinstalled 'says the driver was installed again'
+    Assert-Equal 1 (Called 'Update') 'the driver put on the device again'
+    foreach ($forbidden in 'Create', 'RemoveDevice', 'RemoveEndpoints', 'RestartAudio', 'DeletePackage', 'MoveDefaultAway') {
+        Assert-Equal 0 (Called $forbidden) "calls to $forbidden"
+    }
+    Assert-True (-not $r.NewOutput) 'the output is the one Windows had'
+    Assert-True (-not $r.Restart) 'no restart: no other driver is loaded'
+    Assert-True ($r.WasDefault -and $r.IsDefault) 'Windows still plays to it, as checked'
+    # Not asked: the device is left alone.
+    New-World -Devices @(Fake-Device) -BoundFolder 'OLD' -BoundHashes $NewHashes -Packages @('oem5.inf') -Endpoints @(Fake-Endpoint)
+    $r = Install
+    Assert-Equal 'Keep' $r.Action 'plan when not asked'
+    Assert-True (-not $r.Reinstalled) 'nothing installed again'
+}
+
+Test 'a driver installed again in place gives Windows'' default roles back to its output' {
+    New-World -Devices @(Fake-Device) -BoundFolder 'OLD' -BoundHashes $NewHashes -Packages @('oem5.inf') `
+        -Endpoints @(Fake-Endpoint -Roles @(0, 1)) -NewInf 'oem5.inf'
+    $restarting = $FakeTools.Clone()
+    # As Windows may do while the device restarts: it plays elsewhere
+    # meanwhile, and stays there.
+    $restarting.UpdateDevice = { param($Inf) Note 'Update'
+        foreach ($role in @($script:W.RoleOf.Keys)) { $script:W.RoleOf[$role] = 'elsewhere' }
+        $script:W.Devices = @($script:W.Devices | ForEach-Object { Fake-Device $_.InstanceId 0 $script:W.NewInf })
+        0 }
+    $r = Invoke-DriverInstall -PackageDir 'PKG' -Tools $restarting -DeviceAttempts 3 -EndpointAttempts 3 -Reinstall
+    Assert-Equal 'ok' $r.Result 'result'
+    Assert-Equal 1 (Called 'SetDefault:0') 'console role back'
+    Assert-Equal 1 (Called 'SetDefault:1') 'multimedia role back'
+    Assert-Equal 0 (Called 'SetDefault:2') 'communications role (not held before)'
+    Assert-True ($r.WasDefault -and $r.IsDefault) 'Windows plays to it again, as checked'
+    # The same after an update to another driver.
+    New-World -Devices @(Fake-Device) -BoundFolder 'OLD' -BoundHashes $OldHashes -Packages @('oem5.inf') -Endpoints @(Fake-Endpoint -Roles @(2))
+    $r = Invoke-DriverInstall -PackageDir 'PKG' -Tools $restarting -DeviceAttempts 3 -EndpointAttempts 3
+    Assert-Equal 'Update' $r.Action 'plan with another driver'
+    Assert-Equal 1 (Called 'SetDefault:2') 'the communications role back after an update'
+}
+
+Test 'the plan when the driver is to be installed again' {
+    Assert-Equal 'Update' (Get-DriverPlan -Devices @(Fake-Device) -BoundFilesAreNew $true -Reinstall $true).Action 'a working device with this driver'
+    Assert-Equal 'Update' (Get-DriverPlan -Devices @(Fake-Device -Problem 52) -BoundFilesAreNew $true -Reinstall $true).Action 'one whose problem a reinstall doesn''t fix: it was asked for'
+    Assert-Equal 'Create' (Get-DriverPlan -Devices @() -BoundFilesAreNew $false -Reinstall $true).Action 'no device'
+    Assert-Equal 'Rebuild' (Get-DriverPlan -Devices @(Fake-Device) -BoundFilesAreNew $true -LegacyEndpointCache $true -Reinstall $true).Action 'an early build''s cache'
+    Assert-Equal 'Keep' (Get-DriverPlan -Devices @(Fake-Device) -BoundFilesAreNew $true).Action 'not asked'
+}
+
 Test 'a test certificate that couldn''t be trusted is removed again, and a staged package that couldn''t be used too' {
     New-World -HasCer $true -CurrentThumb 'NEWTHUMB' -TestSigning $true -TrustFails $true
     $r = Install
@@ -555,7 +607,9 @@ Test 'the result line carries what Setup reads back' {
     $r.ExtrasRemoved = 1
     $r.WasDefault = $true
     Assert-Equal ('driver-step-result: driver-not-started restart=0 replaced=0 new-output=0 problem=52 kept-before=1 action=Update ' +
-        'extras-removed=1 extras-left=0 was-default=1 is-default=0 sound-moved=0') (Format-DriverResult $r) 'line'
+        'extras-removed=1 extras-left=0 was-default=1 is-default=0 sound-moved=0 reinstalled=0') (Format-DriverResult $r) 'line'
+    $r.Reinstalled = $true
+    Assert-True ((Format-DriverResult $r).EndsWith(' reinstalled=1')) 'a driver installed again'
 }
 
 Test 'the uninstall says what it couldn''t remove' {

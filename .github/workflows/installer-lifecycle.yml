@@ -5,20 +5,27 @@ name: Installer lifecycle
 # .github/scripts/Test-InstallerLifecycle.ps1):
 #
 #   the scripts' own tests (Windows PowerShell)
-#   → Setup refuses Windows Server, a test build without test signing, and
-#     a /DIR= outside Program Files, each before changing anything
+#   → Setup refuses Windows Server and a test build without test signing,
+#     each before changing anything
 #   → Windows' sound services started, as a PC has them
-#   → fresh install → repair output → repair
+#   → fresh install → repair output → repair → the sound driver installed
+#     again on purpose (Setup's task, by hand, the app)
 #   → update while the app runs, here and in another account
 #   → uninstall (with the test certificate's file gone)
 #   → install and a second run with Windows' sound services stopped
 #     → uninstall
 #   → start at sign-in through /TASKS → uninstall
+#   → install in a folder of the person's that holds a file of theirs, on
+#     another drive where the runner has one, with a space and a letter
+#     beyond ASCII in its path → the app's Repair there → the sound driver
+#     installed again there → update there (no /DIR) → uninstall, which
+#     leaves the person's file
 #   → previous public release → upgrade to this build
 #     (→ to the Microsoft-signed-driver variant, when built) → uninstall
 #   → previous public release in C:\STS [lifecycle], with a file of the
-#     person's and a fake uninstaller planted there → update, which moves
-#     it to Program Files → uninstall
+#     person's and a fake uninstaller planted there → update, which stays
+#     there and runs nothing it finds there → update into Program Files,
+#     which leaves the person's file there → uninstall
 #   → an older release (default v0.1.6) → upgrade → uninstall
 #
 # A user-data sentinel in %APPDATA%\StreamToSpeaker must survive all of it:
@@ -94,7 +101,7 @@ jobs:
     # Same image as the build, so the installer meets the OS it was built
     # alongside.
     runs-on: windows-2022
-    timeout-minutes: 120
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -305,14 +312,6 @@ jobs:
           .github/scripts/Test-InstallerLifecycle.ps1 -Phase refuse-test-build
           -Installer $env:STS_DEV_EXE
 
-      - name: Setup refuses a folder outside Program Files
-        id: refuse_dir
-        continue-on-error: true
-        shell: pwsh
-        run: >
-          .github/scripts/Test-InstallerLifecycle.ps1 -Phase refuse-dir
-          -Installer $env:STS_DEV_EXE -InstallDir 'C:\STS [lifecycle]'
-
       # The runner comes with Windows' two sound services stopped; a PC runs
       # them. Started here for every phase but the one that stops them.
       - name: Start Windows' sound services
@@ -343,6 +342,15 @@ jobs:
         shell: pwsh
         run: >
           .github/scripts/Test-InstallerLifecycle.ps1 -Phase repair
+          -Installer $env:STS_DEV_EXE -DriverRecord $env:STS_DEV_RECORD
+          -ExpectVersion $env:STS_VERSION -ExpectExe $env:STS_SERVICE_EXE
+
+      - name: Install the sound driver again on purpose
+        id: reinstall
+        continue-on-error: true
+        shell: pwsh
+        run: >
+          .github/scripts/Test-InstallerLifecycle.ps1 -Phase reinstall
           -Installer $env:STS_DEV_EXE -DriverRecord $env:STS_DEV_RECORD
           -ExpectVersion $env:STS_VERSION -ExpectExe $env:STS_SERVICE_EXE
 
@@ -400,6 +408,64 @@ jobs:
         shell: pwsh
         run: .github/scripts/Test-InstallerLifecycle.ps1 -Phase uninstall
 
+      # A folder of the person's, which already holds a file of theirs: Setup
+      # installs beside it, every step finds its files there, and the
+      # uninstall leaves the person's file. D: where the runner has it (the
+      # test uses the system drive otherwise).
+      - name: A file of the person's in the folder they choose
+        id: chosen_person_file
+        continue-on-error: true
+        shell: pwsh
+        run: >
+          .github/scripts/Test-InstallerLifecycle.ps1 -Phase person-file
+          -InstallDir 'D:\Apps für Ton [lifecycle]\Stream To Speaker'
+
+      - name: Install in that folder
+        id: chosen_install
+        continue-on-error: true
+        shell: pwsh
+        run: >
+          .github/scripts/Test-InstallerLifecycle.ps1 -Phase install
+          -Installer $env:STS_DEV_EXE -DriverRecord $env:STS_DEV_RECORD
+          -ExpectVersion $env:STS_VERSION -ExpectExe $env:STS_SERVICE_EXE
+          -InstallDir 'D:\Apps für Ton [lifecycle]\Stream To Speaker'
+
+      - name: The app's Repair in that folder
+        id: chosen_repair
+        continue-on-error: true
+        shell: pwsh
+        run: >
+          .github/scripts/Test-InstallerLifecycle.ps1 -Phase repair-healthy
+          -InstallDir 'D:\Apps für Ton [lifecycle]\Stream To Speaker'
+
+      - name: Install the sound driver again in that folder
+        id: chosen_reinstall
+        continue-on-error: true
+        shell: pwsh
+        run: >
+          .github/scripts/Test-InstallerLifecycle.ps1 -Phase reinstall
+          -Installer $env:STS_DEV_EXE -DriverRecord $env:STS_DEV_RECORD
+          -ExpectVersion $env:STS_VERSION -ExpectExe $env:STS_SERVICE_EXE
+          -InstallDir 'D:\Apps für Ton [lifecycle]\Stream To Speaker' -NoDir
+
+      - name: Update in that folder (no /DIR)
+        id: chosen_update
+        continue-on-error: true
+        shell: pwsh
+        run: >
+          .github/scripts/Test-InstallerLifecycle.ps1 -Phase upgrade
+          -Installer $env:STS_DEV_EXE -DriverRecord $env:STS_DEV_RECORD
+          -ExpectVersion $env:STS_VERSION -ExpectExe $env:STS_SERVICE_EXE
+          -InstallDir 'D:\Apps für Ton [lifecycle]\Stream To Speaker' -NoDir
+
+      - name: Uninstall from that folder
+        id: chosen_uninstall
+        continue-on-error: true
+        shell: pwsh
+        run: >
+          .github/scripts/Test-InstallerLifecycle.ps1 -Phase uninstall
+          -InstallDir 'D:\Apps für Ton [lifecycle]\Stream To Speaker'
+
       - name: Install the previous release (${{ steps.prev.outputs.found_version }})
         id: previous
         if: steps.prev.outputs.found == 'true'
@@ -439,7 +505,7 @@ jobs:
         run: .github/scripts/Test-InstallerLifecycle.ps1 -Phase uninstall
 
       # An earlier release in a folder outside Program Files: the update
-      # moves it into Program Files and runs nothing from the old folder.
+      # stays there and runs nothing it finds there.
       - name: Install the previous release in C:\STS [lifecycle]
         id: previous_elsewhere
         if: steps.prev.outputs.found == 'true'
@@ -459,7 +525,7 @@ jobs:
           .github/scripts/Test-InstallerLifecycle.ps1 -Phase plant
           -InstallDir 'C:\STS [lifecycle]'
 
-      - name: Update, which moves it to Program Files
+      - name: Update, which stays in that folder
         id: upgrade_moved
         if: steps.prev.outputs.found == 'true'
         continue-on-error: true
@@ -468,7 +534,20 @@ jobs:
           .github/scripts/Test-InstallerLifecycle.ps1 -Phase upgrade
           -Installer $env:STS_DEV_EXE -DriverRecord $env:STS_DEV_RECORD
           -ExpectVersion $env:STS_VERSION -ExpectExe $env:STS_SERVICE_EXE
-          -EarlierDir 'C:\STS [lifecycle]'
+          -InstallDir 'C:\STS [lifecycle]' -NoDir -EarlierDir 'C:\STS [lifecycle]'
+
+      # The person then chooses Program Files: the update goes there, and
+      # the earlier folder loses only what releases put there.
+      - name: Update into Program Files, which moves it out of that folder
+        id: upgrade_moved_out
+        if: steps.prev.outputs.found == 'true'
+        continue-on-error: true
+        shell: pwsh
+        run: >
+          .github/scripts/Test-InstallerLifecycle.ps1 -Phase upgrade
+          -Installer $env:STS_DEV_EXE -DriverRecord $env:STS_DEV_RECORD
+          -ExpectVersion $env:STS_VERSION -ExpectExe $env:STS_SERVICE_EXE
+          -InstallDir "$env:ProgramFiles\Stream To Speaker" -EarlierDir 'C:\STS [lifecycle]'
 
       - name: Uninstall after the move
         id: uninstall_moved

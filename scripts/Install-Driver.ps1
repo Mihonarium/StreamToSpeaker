@@ -15,6 +15,11 @@
 #     working: this one when no restart is due, else the next run after
 #     the restart.
 #   - The device is created only when there is none.
+#   - With -Reinstall the driver is installed on the device again, also
+#     when the device has this one already: the device restarts in place
+#     (Windows' sound stops for a moment), keeps its sound output, and the
+#     output gets back any default-output role Windows moved elsewhere
+#     meanwhile.
 #   - An output that still carries an early build's cached settings is
 #     rebuilt, and so is a working device when Windows has no Stream To
 #     Speaker output at all although its sound services run: a new device
@@ -42,7 +47,11 @@ param(
     [switch]$AllowTestBuild,
     # No copy of the app runs after this: if Windows plays to the app's
     # output, it goes back to the output it played to before.
-    [switch]$NoAppAfterwards
+    [switch]$NoAppAfterwards,
+    # Install the driver on the device again although it has this one
+    # already (Setup's task "Install the sound driver again", and the app's
+    # button for it).
+    [switch]$Reinstall
 )
 
 $ErrorActionPreference = 'Continue'
@@ -55,9 +64,7 @@ $env:PSModulePath = Join-Path $PSHOME 'Modules'
 # script elevated, so where the log goes follows from where the script is,
 # never from the profile of the user who approved the install: that user's
 # own programs can turn a folder in the profile into a link to anywhere,
-# and an elevated write would follow it. In the install directory (Program
-# Files, which only administrators can change) the log is as protected as
-# the scripts are.
+# and an elevated write would follow it.
 $logDir = Join-Path (Split-Path -Parent $PSScriptRoot) 'logs'
 $logFile = Join-Path $logDir 'install.log'
 $transcribing = $false
@@ -72,14 +79,15 @@ try {
 
 $exitCode = 1
 $line = 'driver-step-result: script-failed restart=0 replaced=0 new-output=0 problem=0 kept-before=0 action=none ' +
-    'extras-removed=0 extras-left=0 was-default=0 is-default=0 sound-moved=0'
+    'extras-removed=0 extras-left=0 was-default=0 is-default=0 sound-moved=0 reinstalled=0'
 try {
     . ([ScriptBlock]::Create([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'InstallerFunctions.ps1'))))
     $StsLogPrefix = '[install-driver] '
     $StsDevcon = Join-Path (Split-Path -Parent $PSScriptRoot) 'driver\devcon.exe'
     Initialize-NativeHelpers
     $result = Invoke-DriverInstall -PackageDir (Join-Path (Split-Path -Parent $PSScriptRoot) 'driver') `
-        -PreviousCertificate $PreviousCertificate -AllowTestBuild:$AllowTestBuild -NoAppAfterwards:$NoAppAfterwards
+        -PreviousCertificate $PreviousCertificate -AllowTestBuild:$AllowTestBuild -NoAppAfterwards:$NoAppAfterwards `
+        -Reinstall:$Reinstall
     $line = Format-DriverResult $result
     $exitCode = $result.ExitCode
 } catch {

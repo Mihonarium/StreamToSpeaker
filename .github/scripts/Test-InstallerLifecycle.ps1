@@ -9,7 +9,7 @@
     record), the Apps & Features entry, shortcuts, start-at-sign-in, the
     test certificate in the machine trust stores, the driver package in the
     driver store, the root-enumerated device (exactly one), the Windows
-    Firewall rule, the rights on the install folder, and a user-data
+    Firewall rule, and a user-data
     sentinel in %APPDATA%\StreamToSpeaker, which no phase may touch
     (uninstall leaves user data in place).
 
@@ -60,12 +60,17 @@
     refuse-server   run -Installer without /ALLOWSERVER: it must refuse
     refuse-test-build  run -Installer (test build) while Windows' record of
                     its start options shows no test signing: it must refuse
-    refuse-dir      run -Installer with /DIR=-InstallDir: it must refuse
     start-audio     start Windows' two sound services, as a PC has them
-    install         run -Installer on a clean machine
+    install         run -Installer on a clean machine (into -InstallDir when
+                    given)
     repair-output   run the app's Repair after the device was removed, and
                     again after it was disabled
+    repair-healthy  run the app's Repair on an install that works, from the
+                    folder it is in: it must finish and leave the device
     repair          delete two installed files, re-run -Installer
+    reinstall       install the sound driver again on purpose: through
+                    Setup's task, Install-Driver.ps1 -Reinstall run by hand,
+                    and the app's --reinstall-driver; the device stays
     running-app     re-run -Installer while the app runs in this account
     other-account   re-run -Installer while the app runs in another account
     tasks           start-at-sign-in through /TASKS (install, then two re-runs)
@@ -75,16 +80,22 @@
                     sound output, and keep the device it made
     previous        run -Installer (an older release, into -InstallDir when
                     given) with lighter checks
-    plant           put a file of the person's and a fake uninstaller (it
-                    writes a marker when run) in the earlier install folder
-    upgrade         run -Installer over the previous install; with
-                    -EarlierDir, check what Setup did with that folder
+    person-file     put a file of the person's in -InstallDir (made when
+                    missing), for Setup to install beside and leave alone
+    plant           the same, and a fake uninstaller (it writes a marker
+                    when run), in the earlier install folder
+    upgrade         run -Installer over the previous install (without /DIR
+                    when -NoDir: it must stay in -InstallDir); with
+                    -EarlierDir, check what Setup did with that folder, as
+                    one it stayed in or, with -InstallDir another folder,
+                    one it moved out of
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
-    [ValidateSet("units", "env", "refuse-server", "refuse-test-build", "refuse-dir", "start-audio", "install", "repair-output", "repair",
-                 "running-app", "other-account", "tasks", "uninstall", "no-audio", "previous", "plant", "upgrade")]
+    [ValidateSet("units", "env", "refuse-server", "refuse-test-build", "start-audio", "install", "repair-output",
+                 "repair-healthy", "repair", "reinstall", "running-app", "other-account", "tasks",
+                 "uninstall", "no-audio", "previous", "person-file", "plant", "upgrade")]
     [string]$Phase,
     # Installer to run.
     [string]$Installer = "",
@@ -94,10 +105,15 @@ param(
     [string]$ExpectVersion = "",
     # The service exe the installer should have put in place (hash compare).
     [string]$ExpectExe = "",
-    # Install folder (/DIR=) for an earlier release, or the folder refuse-dir
-    # asks for; the default folder when empty.
+    # The install folder (/DIR=) Setup is run with and must install in; the
+    # default folder when empty. On a drive the runner doesn't have, the
+    # same folder on the system drive.
     [string]$InstallDir = "",
-    # upgrade: the folder an earlier install was in, which Setup moves from.
+    # Setup runs without /DIR= all the same: an update goes to the folder
+    # the app is in, which must be -InstallDir.
+    [switch]$NoDir,
+    # upgrade: the folder an earlier release was installed in, which the
+    # update keeps.
     [string]$EarlierDir = "",
     # uninstall: delete the installed test certificate file first, as an
     # interrupted earlier update could have.
@@ -113,6 +129,16 @@ $HardwareId = "Root\StreamToSpeaker"
 $UninstallKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{8A6C7F92-3E1B-4A2B-9F1C-77F1B6B2A6E0}_is1"
 $UninstallKeyWow = "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\{8A6C7F92-3E1B-4A2B-9F1C-77F1B6B2A6E0}_is1"
 $InstallerKey = "HKLM:\SOFTWARE\StreamToSpeaker"
+# A folder asked for on a drive the runner doesn't have (D: on a runner
+# with one drive) is the same folder on the system drive.
+foreach ($name in "InstallDir", "EarlierDir") {
+    $dir = Get-Variable -Name $name -ValueOnly
+    if ($dir -and -not (Test-Path -LiteralPath ([IO.Path]::GetPathRoot($dir)))) {
+        $moved = Join-Path $env:SystemDrive ($dir.Substring([IO.Path]::GetPathRoot($dir).Length))
+        Write-Host "::warning::this runner has no drive $([IO.Path]::GetPathRoot($dir)); $dir is $moved here"
+        Set-Variable -Name $name -Value $moved
+    }
+}
 $DefaultAppDir = Join-Path $env:ProgramFiles $AppName
 $ExpectedAppDir = if ($InstallDir) { $InstallDir.TrimEnd("\") } else { $DefaultAppDir }
 $StartMenuDir = Join-Path ([Environment]::GetFolderPath("CommonPrograms")) $AppName
@@ -135,11 +161,9 @@ $WindowsTemp = Join-Path ([Environment]::GetFolderPath("Windows")) "Temp"
 $ProfileTemp = [IO.Path]::GetTempPath()
 $WindowsPowerShell = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
 # Setup's exit codes (installer\StreamToSpeaker.iss): installed, but the
-# sound driver isn't set up; a silent install that needs a restart; a /DIR
-# that isn't Program Files (Inno's "failed to initialize").
+# sound driver isn't set up; a silent install that needs a restart.
 $NotWorkingExitCode = 20
 $RestartExitCode = 3010
-$DirRefusedExitCode = 1
 $AppUserModelID = "StreamToSpeaker.App"
 # The marker the fake uninstaller of phase plant writes when it is run.
 $FakeUninstallerMarker = Join-Path $WorkDir "fake-uninstaller-ran.txt"
@@ -412,7 +436,7 @@ function Invoke-Setup {
     # The runner is Windows Server, which Setup refuses unless told that
     # this is a test.
     if ($Omit -notcontains "ALLOWSERVER") { $setupArgs += "/ALLOWSERVER" }
-    if ($InstallDir) { $setupArgs += "/DIR=`"$InstallDir`"" }
+    if ($InstallDir -and -not $NoDir) { $setupArgs += "/DIR=`"$InstallDir`"" }
     $setupArgs += $Extra
     Write-Host "Running $(Split-Path $exe -Leaf) $($setupArgs -join ' ')"
     $p = Start-Process -FilePath $exe -PassThru -ArgumentList $setupArgs
@@ -666,7 +690,8 @@ function Invoke-Uninstall([string]$label) {
     $registered = "$($k.UninstallString)"
     $command = Split-CommandLine $registered
     $exe = $command.program
-    if (-not (Test-PlainAbsolutePath $exe) -or [IO.Path]::GetDirectoryName($exe) -ine $dir -or
+    $where = [IO.Path]::GetDirectoryName($exe)
+    if (-not (Test-PlainAbsolutePath $exe) -or $where -ine $dir -or
         [IO.Path]::GetFileName($exe) -notmatch '^unins\d{3}\.exe$' -or $command.arguments -notin "", "/LOG") {
         throw "the registered uninstall command is not unins###.exe in $dir, with /LOG or nothing after it: $registered"
     }
@@ -714,15 +739,6 @@ function Assert-FirewallRule([string]$app) {
     Check ($profiles -match "Private" -and $profiles -match "Domain" -and $profiles -notmatch "Public|Any") "firewall rule covers private and work networks only ($profiles)"
 }
 
-# What releases put in their install folder, by name (as
-# scripts\InstallerFunctions.ps1 lists them for moving an earlier install).
-$ReleaseFileNames = @(
-    "stream-to-speaker.exe", "README.md", "LICENSE", "LICENSE-BINARIES.md", "LICENSE-INSTALLER.txt",
-    "unins000.exe", "unins000.dat", "unins000.msg",
-    "driver\StreamToSpeaker.sys", "driver\StreamToSpeaker.inf", "driver\StreamToSpeaker.cat",
-    "driver\StreamToSpeaker.cer", "driver\devcon.exe",
-    "scripts\Pre-Install.ps1", "scripts\Rename-Endpoint.ps1", "scripts\Reset-Install.ps1", "scripts\Diagnose.ps1",
-    "scripts\Uninstall-Driver.ps1", "scripts\Remove-TestCertificate.ps1", "logs\install.log")
 
 # Whether a shortcut carries this AppUserModelID: the .lnk file keeps it in
 # its property store, as UTF-16 text.
@@ -760,6 +776,7 @@ function Assert-Installed {
     Check ($app -eq $ExpectedAppDir) "installed to $ExpectedAppDir ($app)"
 
     $required = @($ExeName, "unins000.exe", "unins000.dat", "driver\StreamToSpeaker.inf", "driver\StreamToSpeaker.sys")
+    if (-not $Full) { $required += @("unins000.exe", "unins000.dat") }
     if ($Full) {
         $required += @(
             "driver\StreamToSpeaker.cat", "driver\devcon.exe",
@@ -955,9 +972,19 @@ function Assert-OutputRepair([string]$from, [uint32]$installedProblem, [string]$
 
 function Assert-Removed([string]$app, [string]$uninstallLog) {
     Check (-not (Test-Path $UninstallKey)) "Apps & Features entry removed"
-    Check (-not (Test-Path -LiteralPath $app)) "install directory removed"
-    if (Test-Path -LiteralPath $app) {
-        Get-ChildItem -LiteralPath $app -Recurse | ForEach-Object { Write-Host "  left behind: $($_.FullName)" }
+    # A file of the person's (phase plant) keeps the folder, with only that
+    # file in it, untouched.
+    $s = Read-State
+    if ($s.plantedDir -and $app -ieq $s.plantedDir) {
+        $left = @(Get-ChildItem -LiteralPath $app -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+        Check (($left -join ',') -eq "notes.txt") "the install directory holds only the person's own file now (holds: $($left -join ', '))"
+        $notes = Join-Path $app "notes.txt"
+        Check ((Test-Path -LiteralPath $notes) -and (Get-Sha256 $notes) -eq $s.planted) "the person's own file is untouched"
+    } else {
+        Check (-not (Test-Path -LiteralPath $app)) "install directory removed"
+        if (Test-Path -LiteralPath $app) {
+            Get-ChildItem -LiteralPath $app -Recurse | ForEach-Object { Write-Host "  left behind: $($_.FullName)" }
+        }
     }
     Check (-not (Test-Path -LiteralPath $StartMenuLink)) "Start menu shortcut removed"
     Check (-not (Test-Path -LiteralPath $StartMenuDir)) "Start menu folder removed"
@@ -1057,17 +1084,84 @@ function Invoke-SetupOverRunningApp([string]$label, [pscredential]$Credential = 
     }
 }
 
-# After an update moved an earlier install out of -EarlierDir: nothing in
-# that folder was run, nothing a release put there is left, and the file the
-# person keeps there is untouched.
-function Assert-EarlierFolder([string]$dir, $outcome) {
+# A file of the person's in -InstallDir (made when missing): Setup installs
+# beside it, and neither an update nor the uninstall may touch it.
+function Write-PersonFile {
+    $null = New-Item -ItemType Directory -Force -Path $InstallDir
+    $notes = Join-Path $InstallDir "notes.txt"
+    Set-Content -LiteralPath $notes -Value "A file of the person's, kept in the install folder." -Encoding ascii
+    $s = Read-State
+    $s.planted = Get-Sha256 $notes
+    $s.plantedDir = $InstallDir.TrimEnd("\")
+    Write-State $s
+    $notes
+}
+
+# What releases put in their install folder, by name (as
+# scripts\InstallerFunctions.ps1 lists them for moving an earlier install).
+$ReleaseFileNames = @(
+    "stream-to-speaker.exe", "README.md", "LICENSE", "LICENSE-BINARIES.md", "LICENSE-INSTALLER.txt",
+    "unins000.exe", "unins000.dat", "unins000.msg",
+    "driver\StreamToSpeaker.sys", "driver\StreamToSpeaker.inf", "driver\StreamToSpeaker.cat",
+    "driver\StreamToSpeaker.cer", "driver\devcon.exe",
+    "scripts\Pre-Install.ps1", "scripts\Rename-Endpoint.ps1", "scripts\Reset-Install.ps1", "scripts\Diagnose.ps1",
+    "scripts\Uninstall-Driver.ps1", "scripts\Remove-TestCertificate.ps1", "logs\install.log")
+
+# After an update of the install in -EarlierDir. When it stayed there:
+# nothing in that folder was run (the uninstaller planted there is Setup's
+# own now), and the file the person keeps there is untouched. When the
+# person chose another folder (-Moved): nothing in the earlier folder was
+# run, nothing a release put there is left, and the person's file is
+# untouched.
+function Assert-EarlierFolder([string]$dir, $outcome, [switch]$Moved) {
     $s = Read-State
     Check (-not (Test-Path -LiteralPath $FakeUninstallerMarker)) "nothing in the earlier folder was run (the uninstaller planted there didn't run)"
-    $left = @($ReleaseFileNames | Where-Object { Test-Path -LiteralPath (Join-Path $dir $_) })
-    Check ($left.Count -eq 0) "the earlier folder holds nothing a release put there (left: $($left -join ', '))"
+    if ($Moved) {
+        $left = @($ReleaseFileNames | Where-Object { Test-Path -LiteralPath (Join-Path $dir $_) })
+        Check ($left.Count -eq 0) "the earlier folder holds nothing a release put there (left: $($left -join ', '))"
+        Check ("$($outcome.log)" -match 'earlier-install-result: not-empty') "Setup says the earlier folder stays because it holds other files"
+    } else {
+        $uninstaller = Join-Path $dir "unins000.exe"
+        Check ((Test-Path -LiteralPath $uninstaller) -and (Get-Sha256 $uninstaller) -ne $s.fake) "the uninstaller planted in $dir is replaced by Setup's own"
+    }
     $notes = Join-Path $dir "notes.txt"
-    Check ((Test-Path -LiteralPath $notes) -and (Get-Sha256 $notes) -eq $s.planted) "the person's own file in the earlier folder is untouched"
-    Check ("$($outcome.log)" -match 'earlier-install-result: not-empty') "Setup says the earlier folder stays because it holds other files"
+    Check ((Test-Path -LiteralPath $notes) -and (Get-Sha256 $notes) -eq $s.planted) "the person's own file in the folder is untouched"
+}
+
+# Runs one of the installed scripts by hand, elevated, as people do; returns
+# its exit code and what it printed.
+function Invoke-InstalledScript([string]$label, [string]$script, [string[]]$Arguments = @()) {
+    $file = Join-Path (Get-AppDir) "scripts\$script"
+    $out = Join-Path $LogDir "$label.txt"
+    $p = Start-Process -FilePath $WindowsPowerShell -PassThru -NoNewWindow -RedirectStandardOutput $out -RedirectStandardError "$out.stderr" `
+        -ArgumentList (@("-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "`"$file`"") + $Arguments)
+    $null = $p.Handle
+    if (-not $p.WaitForExit(10 * 60 * 1000)) {
+        Stop-ProcessTree $p.Id
+        Fail "$script did not finish within 10 minutes"
+        return @{ code = $null; text = (Read-Text $out) }
+    }
+    Write-Host "  $script exit code $($p.ExitCode)"
+    @{ code = $p.ExitCode; text = (Read-Text $out) }
+}
+
+# Runs the installed app with one of its elevated modes (--repair-output,
+# --reinstall-driver) and a new run id, as the app does after Windows'
+# approval; returns the exit code and the run's log.
+function Invoke-AppElevated([string]$mode, [string]$logPrefix) {
+    $app = Get-AppDir
+    $runId = [guid]::NewGuid().ToString("N")
+    $p = Start-Process (Join-Path $app $ExeName) -ArgumentList "$mode $runId" -PassThru
+    $null = $p.Handle
+    if (-not $p.WaitForExit(6 * 60 * 1000)) {
+        Stop-ProcessTree $p.Id
+        Fail "$mode did not finish within 6 minutes"
+        return @{ code = $null; log = "" }
+    }
+    $log = Join-Path $app "logs\$logPrefix-$runId.log"
+    if (Test-Path -LiteralPath $log) { Copy-Item -LiteralPath $log $LogDir -Force }
+    Write-Host "  $mode exit code $($p.ExitCode)"
+    @{ code = $p.ExitCode; log = (Read-Text $log); file = $log }
 }
 
 function Write-PhaseResult {
@@ -1163,22 +1257,6 @@ switch ($Phase) {
             $null = Invoke-Uninstall "refuse-test-build-cleanup"
         }
     }
-    "refuse-dir" {
-        Assert-CleanStart
-        $certsBefore = @(Get-TrustedTestCertificates)
-        $code = Invoke-Setup $Installer "refuse-dir" -TimeoutMinutes 5
-        Check ($code -eq $DirRefusedExitCode) "Setup refused /DIR=$InstallDir before changing anything (exit code $code, expected $DirRefusedExitCode)"
-        Check (-not (Test-Path $UninstallKey)) "nothing installed"
-        Check (-not (Test-Path -LiteralPath $InstallDir)) "no folder $InstallDir"
-        Check (-not (Test-Path -LiteralPath $DefaultAppDir)) "no install folder in Program Files"
-        Check (@(Get-DriverPackages).Count -eq 0) "no driver package"
-        Check (@(Get-OurDevices).Count -eq 0) "no device"
-        Check ((($certsBefore | Sort-Object) -join ',') -eq ((@(Get-TrustedTestCertificates) | Sort-Object) -join ',')) "no certificate trusted"
-        if (Test-Path $UninstallKey) {
-            Write-Host "Setup installed anyway; uninstalling so that the next phases start clean."
-            $null = Invoke-Uninstall "refuse-dir-cleanup"
-        }
-    }
     "start-audio" {
         Write-Host "Before: $(Get-AudioServices)"
         Start-AudioServices
@@ -1187,10 +1265,21 @@ switch ($Phase) {
     "install" {
         Assert-CleanStart
         $audio = Get-AudioServices
-        $outcome = Invoke-CurrentSetup "install"
+        $label = if ($InstallDir) { "install-chosen" } else { "install" }
+        $outcome = Invoke-CurrentSetup $label
         Assert-Installed -Full -Outcome $outcome
         Check ((Get-AudioServices) -eq $audio) "Windows' audio services left alone on a first install ($audio)"
-        Assert-DiagnoseReport "install"
+        Assert-DiagnoseReport $label
+        Assert-Sentinel
+    }
+    "repair-healthy" {
+        # The app's Repair, from the folder the app is in, on an install that
+        # works: it finds its files there, finishes and keeps the device.
+        $before = @(Get-DeviceIdentity)
+        $run = Invoke-AppElevated "--repair-output" "repair-output"
+        Check ($run.code -eq 0) "Repair from $(Get-AppDir) exited with $($run.code) (expected 0)"
+        Check ($run.log.Contains("Repair finished with a working device and active render endpoint")) "Repair ended its log with its result"
+        Check (((Get-DeviceIdentity) -join ';') -eq ($before -join ';')) "the device stays"
         Assert-Sentinel
     }
     "repair-output" {
@@ -1243,6 +1332,42 @@ switch ($Phase) {
         Check (($before -join ';') -eq ($after -join ';')) "the device was kept, not recreated (before: $($before -join '; '); after: $($after -join '; '))"
         Check ((Get-AudioServices) -eq $audio) "Windows' audio services left alone ($audio)"
         Assert-Installed -Full -Outcome $outcome
+        Assert-Sentinel
+    }
+    "reinstall" {
+        # Installing the sound driver again on purpose, where the device
+        # has this one already and works: through Setup's task, by hand,
+        # and from the app. Each time the driver goes onto the same device
+        # again, which keeps its sound output.
+        $before = @(Get-DeviceIdentity)
+        $outcome = Invoke-CurrentSetup "reinstall-setup" -Extra @("/MERGETASKS=reinstalldriver")
+        if ($outcome) {
+            Check ("$($outcome.log)" -match 'driver-step-result: ok .*action=Update .*reinstalled=1') "Setup installed the driver on the device again (action Update, reinstalled)"
+            Check ("$($outcome.log)".Contains("Plan: Update (the device has this driver already, and it was asked to be installed again)")) "because it was asked to"
+        }
+        Check (((Get-DeviceIdentity) -join ';') -eq ($before -join ';')) "the device was kept, not made anew (Setup)"
+        Assert-Installed -Full -Outcome $outcome
+        # A later silent update that names no tasks leaves the driver alone:
+        # the task is not taken again from the last run.
+        $outcome = Invoke-CurrentSetup "reinstall-not-again"
+        if ($outcome) {
+            Check ("$($outcome.log)" -match 'driver-step-result: ok .*action=Keep .*reinstalled=0') "a later update leaves the driver alone (action Keep)"
+        }
+        # Nor does one that names another task: only naming this one asks.
+        $outcome = Invoke-CurrentSetup "reinstall-not-merged" -Extra @("/MERGETASKS=!desktopicon")
+        if ($outcome) {
+            Check ("$($outcome.log)" -match 'driver-step-result: ok .*action=Keep .*reinstalled=0') "an update that names another task leaves the driver alone (action Keep)"
+        }
+        $hand = Invoke-InstalledScript "reinstall-by-hand" "Install-Driver.ps1" @("-Reinstall")
+        Check ($hand.code -eq 0) "Install-Driver.ps1 -Reinstall exited with $($hand.code) (expected 0)"
+        Check ($hand.text -match 'driver-step-result: ok .*action=Update .*reinstalled=1') "run by hand, it installed the driver on the device again"
+        Check (((Get-DeviceIdentity) -join ';') -eq ($before -join ';')) "the device was kept, not made anew (by hand)"
+        $app = Invoke-AppElevated "--reinstall-driver" "reinstall-driver"
+        Check ($app.code -eq 0) "the app's --reinstall-driver exited with $($app.code) (expected 0)"
+        Check ($app.log -match 'driver-step-result: ok .*action=Update .*reinstalled=1') "the app had the driver installed on the device again"
+        Check (((Get-DeviceIdentity) -join ';') -eq ($before -join ';')) "the device was kept, not made anew (the app)"
+        $devs = @(Get-OurDevices)
+        Check ($devs.Count -eq 1 -and [int]$devs[0].ConfigManagerErrorCode -eq 0) "one device, and it works"
         Assert-Sentinel
     }
     "running-app" {
@@ -1338,15 +1463,15 @@ switch ($Phase) {
         Assert-Installed
         Assert-Sentinel
     }
+    "person-file" {
+        $notes = Write-PersonFile
+        Ok "put $notes in $InstallDir"
+    }
     "plant" {
         # What a person (or another program) left in the earlier install's
         # folder: a file of their own, and an uninstaller that isn't the one
         # the release installed; Setup must not run it.
-        $s = Read-State
-        $notes = Join-Path $InstallDir "notes.txt"
-        Set-Content -LiteralPath $notes -Value "A file of the person's, kept in the install folder." -Encoding ascii
-        $s.planted = Get-Sha256 $notes
-        Write-State $s
+        $notes = Write-PersonFile
         if (Test-Path -LiteralPath $FakeUninstallerMarker) { Remove-Item -LiteralPath $FakeUninstallerMarker -Force }
         $fake = Join-Path $WorkDir "fake-unins000.exe"
         $maker = Join-Path $WorkDir "make-fake-uninstaller.ps1"
@@ -1362,12 +1487,15 @@ switch ($Phase) {
         & $WindowsPowerShell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $maker $fake $FakeUninstallerMarker
         if (-not (Test-Path -LiteralPath $fake)) { throw "could not build the fake uninstaller" }
         Copy-Item -LiteralPath $fake -Destination (Join-Path $InstallDir "unins000.exe") -Force
+        $s = Read-State
+        $s.fake = Get-Sha256 $fake
+        Write-State $s
         Ok "planted $notes and a fake unins000.exe in $InstallDir"
     }
     "upgrade" {
         $outcome = Invoke-CurrentSetup "upgrade-$((Get-Date).ToString('HHmmss'))"
         Assert-Installed -Full -Outcome $outcome
-        if ($EarlierDir) { Assert-EarlierFolder $EarlierDir $outcome }
+        if ($EarlierDir) { Assert-EarlierFolder $EarlierDir $outcome -Moved:((Get-AppDir) -ine $EarlierDir.TrimEnd("\")) }
         Assert-Sentinel
     }
 }

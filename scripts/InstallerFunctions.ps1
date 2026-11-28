@@ -376,13 +376,16 @@ function Get-EndpointChanges {
 #          caller gives the new output the default roles the old one held.
 # The device kept is the one Windows plays to (-PreferredDevice), else a
 # working one; devices beyond it are removed in every plan (one output only).
+# -Reinstall: the person asked for the driver to be installed again, so a
+# device that would be kept is updated instead, with the same driver.
 function Get-DriverPlan {
     param(
         [object[]]$Devices = @(),
         [bool]$BoundFilesAreNew,
         [bool]$LegacyEndpointCache,
         [string]$PreferredDevice = '',
-        [bool]$OutputMissing
+        [bool]$OutputMissing,
+        [bool]$Reinstall
     )
     $sorted = @($Devices | Sort-Object @{ Expression = { [int]($_.InstanceId -ne $PreferredDevice) } },
         @{ Expression = { [int]($_.ProblemCode -ne 0) } }, InstanceId)
@@ -397,6 +400,9 @@ function Get-DriverPlan {
     } elseif ($OutputMissing -and $device.ProblemCode -eq 0) {
         $action = 'Rebuild'
         $reason = 'the device works but Windows has no Stream To Speaker sound output'
+    } elseif ($BoundFilesAreNew -and $Reinstall) {
+        $action = 'Update'
+        $reason = 'the device has this driver already, and it was asked to be installed again'
     } elseif ($BoundFilesAreNew -and ($device.ProblemCode -eq 0 -or $StsProblemsReinstallDoesNotFix -contains $device.ProblemCode)) {
         $action = 'Keep'
         $reason = 'the device has this driver already'
@@ -1258,9 +1264,10 @@ $StsEarlierInstallFolders = @('logs', 'scripts', 'driver')
 # earlier folder may be one that programs without administrator rights can
 # change. Such a program could wait until Setup has checked a path and then
 # put a link in the path's place, so that the delete lands on another
-# file: one of this install's, in Program Files. So no file is deleted by
-# its path alone: the file is opened, Windows is asked where the opened
-# file really is, and it is deleted through that same handle. Compiled
+# file: one of this install's, in the folder Setup just installed in. So no
+# file is deleted by its path alone: the file is opened, Windows is asked
+# where the opened file really is, and it is deleted through that same
+# handle. Compiled
 # apart from the helpers of the driver step, and only when an earlier
 # install is moved.
 $StsEarlierFilesSource = @'
@@ -1706,6 +1713,7 @@ function New-DriverResult([string]$Result, [int]$ExitCode) {
         WasDefault    = $false
         IsDefault     = $false
         SoundMoved    = $false
+        Reinstalled   = $false
     }
 }
 
@@ -1729,28 +1737,33 @@ function New-DriverResult([string]$Result, [int]$ExitCode) {
 # (a different driver is loaded until then), NewOutput (the sound output was
 # created now), ExtrasRemoved and ExtrasLeft (other Stream To Speaker
 # devices removed, and still there), WasDefault and IsDefault (Windows
-# played to Stream To Speaker before, and does now, as checked) and
-# SoundMoved (Windows was moved to another output because no copy of the
-# app will run).
+# played to Stream To Speaker before, and does now, as checked), SoundMoved
+# (Windows was moved to another output because no copy of the app will run)
+# and Reinstalled (-Reinstall: the driver was installed on the device again,
+# also where it had this one already).
 #
 # The working driver is never removed before the new package is in the
 # driver store. Earlier packages are deleted only by a run that finds the new
 # driver working with no restart due: this run, or else the next time the
 # step runs after the restart (nothing deletes them in between). Every test
-# certificate is recorded before it is trusted.
+# certificate is recorded before it is trusted. Where Windows played to
+# Stream To Speaker before and doesn't afterwards, the output that stays gets
+# back each role it held (the device restarts while its driver is installed,
+# and Windows may move to another output meanwhile).
 function Invoke-DriverInstall {
     param(
         [Parameter(Mandatory = $true)][string]$PackageDir,
         [string]$PreviousCertificate = '',
         [switch]$AllowTestBuild,
         [switch]$NoAppAfterwards,
+        [switch]$Reinstall,
         [hashtable]$Tools = (New-DriverTools),
         [int]$DeviceAttempts = 15,
         [int]$EndpointAttempts = 30
     )
     $stepArgs = @{
         PackageDir = $PackageDir; PreviousCertificate = $PreviousCertificate; AllowTestBuild = [bool]$AllowTestBuild
-        Tools = $Tools; DeviceAttempts = $DeviceAttempts; EndpointAttempts = $EndpointAttempts
+        Reinstall = [bool]$Reinstall; Tools = $Tools; DeviceAttempts = $DeviceAttempts; EndpointAttempts = $EndpointAttempts
     }
     $result = Invoke-DriverInstallSteps @stepArgs
     if ($NoAppAfterwards -and $result.Result -ne 'test-signing-off') {
@@ -1767,6 +1780,7 @@ function Invoke-DriverInstallSteps {
         [string]$PackageDir,
         [string]$PreviousCertificate,
         [bool]$AllowTestBuild,
+        [bool]$Reinstall,
         [hashtable]$Tools,
         [int]$DeviceAttempts,
         [int]$EndpointAttempts
@@ -1856,7 +1870,7 @@ function Invoke-DriverInstallSteps {
         Write-Step "Windows has no Stream To Speaker sound output$(if (-not $audioRunning) { ', and its sound services (Windows Audio, Windows Audio Endpoint Builder) are not running: none can appear until they run' })."
     }
     $plan = Get-DriverPlan -Devices $devices -BoundFilesAreNew $boundIsNew -LegacyEndpointCache $legacy `
-        -PreferredDevice $preferred -OutputMissing (-not $present.Count -and $audioRunning)
+        -PreferredDevice $preferred -OutputMissing (-not $present.Count -and $audioRunning) -Reinstall $Reinstall
     Write-Step "Plan: $($plan.Action) ($($plan.Reason))."
     $windowsRestart = $false
 
@@ -1998,6 +2012,7 @@ function Invoke-DriverInstallSteps {
         -LoadedHash $loadedHash -PreviousHash $boundFiles['StreamToSpeaker.sys'] -NewHash $newSys
     $result = New-DriverResult 'ok' 0
     $result.Action = $plan.Action
+    $result.Reinstalled = $Reinstall -and $plan.Action -ne 'Keep'
     $result.NewOutput = $plan.Action -eq 'Create' -or $plan.Action -eq 'Rebuild'
     $result.Problem = $device.ProblemCode
     $result.Restart = $restart.Needed -or $windowsRestart
@@ -2075,9 +2090,11 @@ function Invoke-DriverInstallSteps {
         Write-Step "Sound output $($ep.Guid) ($(Format-EndpointName $ep.FriendlyName)): $(if ($changes.Count) { 'setting ' + ($changes -join ', ') } else { 'nothing to change' })"
         if ($changes.Count) { $null = & $Tools.SetEndpoint $ep $changes $StsProductName }
     }
-    if ($removing.Count -and $rolesBefore.Count) {
-        # Removing a device took the roles its output held: the output that
-        # stays gets every role a Stream To Speaker output held before.
+    if ($rolesBefore.Count -and ($removing.Count -or $plan.Action -eq 'Update')) {
+        # Removing a device took the roles its output held, and while a
+        # driver goes onto a device in place the device restarts and Windows
+        # may move to another output: the output that stays gets every role
+        # a Stream To Speaker output held before.
         $held = @(& $Tools.DefaultRoles @($ours | ForEach-Object { $_.Id }))
         foreach ($role in @($rolesBefore | Where-Object { $held -notcontains $_ })) {
             $hr = & $Tools.SetDefault $ours[0].Id $role
@@ -2100,9 +2117,9 @@ function Invoke-DriverInstallSteps {
 # The line the installer reads back from Install-Driver.ps1's output.
 function Format-DriverResult($Result) {
     ('driver-step-result: {0} restart={1} replaced={2} new-output={3} problem={4} kept-before={5} action={6} ' +
-        'extras-removed={7} extras-left={8} was-default={9} is-default={10} sound-moved={11}') -f
+        'extras-removed={7} extras-left={8} was-default={9} is-default={10} sound-moved={11} reinstalled={12}') -f
         $Result.Result, [int][bool]$Result.Restart, [int][bool]$Result.Replaced, [int][bool]$Result.NewOutput,
         [int]$Result.Problem, [int][bool]$Result.KeptBefore, $(if ($Result.Action) { $Result.Action } else { 'none' }),
         [int]$Result.ExtrasRemoved, [int]$Result.ExtrasLeft, [int][bool]$Result.WasDefault, [int][bool]$Result.IsDefault,
-        [int][bool]$Result.SoundMoved
+        [int][bool]$Result.SoundMoved, [int][bool]$Result.Reinstalled
 }

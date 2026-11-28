@@ -1,10 +1,10 @@
 ; -----------------------------------------------------------------------------
 ; Stream To Speaker: Inno Setup script.
 ;
-; Stream To Speaker installs in Program Files and nowhere else: it installs a
-; sound driver and the uninstaller runs its files as administrator, so they
-; must be where only administrators can change them. There is no folder
-; page; a /DIR= that names another folder is refused (exit code 1).
+; The person chooses the install folder (Program Files by default, /DIR= on
+; the command line); an update goes to the folder the app is in, without the
+; folder page. Every step, the uninstaller's included, finds its files by
+; where the app is.
 ;
 ; What Setup does, in order:
 ;   1. Refuses, before it changes anything (exit code 7): Windows Server,
@@ -22,12 +22,16 @@
 ;      in test builds only, the test certificate) and the scripts.
 ;   4. Runs scripts\Install-Driver.ps1, which installs the driver and its
 ;      sound output without disturbing a device that already has this
-;      driver (see that script), and reads back what happened.
+;      driver (see that script), and reads back what happened. The task
+;      "reinstalldriver", offered on an update and off unless asked for
+;      (/MERGETASKS=reinstalldriver in a silent run), installs the driver on
+;      the device again although it has this one already.
 ;   5. Adds a Windows Firewall rule for the app (scripts\Set-FirewallRule.ps1).
 ;   6. Turns "start at sign-in" on or off for the account that ran Setup.
-;   7. When an earlier install was in another folder, removes from it what
-;      releases put there (scripts\Remove-EarlierInstall.ps1); nothing in
-;      that folder is run.
+;   7. When the person chose another folder than the earlier install's,
+;      removes from that folder what releases put there
+;      (scripts\Remove-EarlierInstall.ps1); nothing in it is run, and the
+;      person's own files stay.
 ;   8. Says on its last page what happened, starts the app again for the
 ;      person whose copy it closed, and asks for a restart when the new driver
 ;      needs one. Setup starts the app only as that person, without
@@ -95,12 +99,13 @@ AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}/issues
 AppUpdatesURL={#MyAppURL}/releases
 VersionInfoVersion={#VersionInfoVersion}
-; Always Program Files (see the top of this file): no folder page, no
-; earlier folder reused (an earlier install elsewhere is moved, see [Code]),
-; no network folders.
+; The person chooses the folder, Program Files by default. An update goes
+; to the folder the app is in, without the folder page. No network folders:
+; Setup and the uninstaller run with administrator rights, which usually
+; don't see the person's mapped drives.
 DefaultDirName={autopf}\{#MyAppName}
-DisableDirPage=yes
-UsePreviousAppDir=no
+DisableDirPage=auto
+UsePreviousAppDir=yes
 AllowUNCPath=no
 AllowNetworkDrive=no
 DefaultGroupName={#MyAppName}
@@ -156,11 +161,10 @@ OnlyOnTheseArchitectures=Stream To Speaker can't be installed on this PC. Its so
 FinishedRestartMessage=Windows must restart to finish installing Stream To Speaker's sound driver.%n%nRestart now?
 ConfirmUninstall=Remove %1 from this PC?%n%nIt is closed in every account on this PC. Each account's settings and speakers are kept.
 UninstalledAll=%1's uninstall is finished.%n%nEach account's settings and speakers stay in its AppData\Roaming\StreamToSpeaker folder, and its log in AppData\Local\StreamToSpeaker, so installing it again brings them back. To remove them too, delete those folders.
-UninstalledMost=%1's uninstall is finished, but some of its files couldn't be removed: delete the folder Stream To Speaker in Program Files by hand.%n%nEach account's settings and speakers stay in its AppData\Roaming\StreamToSpeaker folder, and its log in AppData\Local\StreamToSpeaker. To remove them too, delete those folders.
+UninstalledMost=%1's uninstall is finished, but some of its files couldn't be removed: delete them by hand, in the folder it was installed in.%n%nEach account's settings and speakers stay in its AppData\Roaming\StreamToSpeaker folder, and its log in AppData\Local\StreamToSpeaker. To remove them too, delete those folders.
 UninstalledAndNeedsRestart=%1's uninstall is finished. Until Windows restarts, its sound driver stays loaded and its sound output can still show in Windows' list of outputs.%n%nEach account's settings and speakers stay in its AppData\Roaming\StreamToSpeaker folder, and its log in AppData\Local\StreamToSpeaker. To remove them too, delete those folders.%n%nRestart now?
 
 [CustomMessages]
-DirRefused=Stream To Speaker installs only in %1: it installs a sound driver and runs parts of itself as administrator, so its files must be in a folder only administrators can change. Run Setup again without /DIR. Nothing was changed.
 ServerRefused=Stream To Speaker can't be installed on Windows Server: its sound driver runs only on Windows 10 and Windows 11. Nothing was changed.
 TestBuildRefused=This is a test build of Stream To Speaker. Its sound driver runs only on PCs set up for testing drivers (Windows' test-signing mode), and this PC isn't, so the driver couldn't start here.%n%nInstall the release instead, from github.com/Mihonarium/StreamToSpeaker/releases. Nothing was changed.
 CloseInstruction=Close Stream To Speaker to update it?
@@ -184,6 +188,10 @@ NextAfterRestart=After the restart: start Stream To Speaker from the Start menu,
 DoneUpdated=Stream To Speaker is installed.
 DoneStillDefault=Stream To Speaker is installed, and Windows still plays to it.
 DoneLostDefault=Stream To Speaker is installed, but Windows now plays to another output. To play to Stream To Speaker again, select the speaker icon on the taskbar and choose it.
+DoneReinstalled=Stream To Speaker is installed, and Setup installed its sound driver again.
+DoneReinstalledLost=Stream To Speaker is installed and Setup installed its sound driver again, but Windows now plays to another output. To play to Stream To Speaker again, select the speaker icon on the taskbar and choose it.
+ReinstallGroup=Sound driver:
+ReinstallTask=Install the sound driver again, even if it is the one already installed (sound on this PC stops for a moment)
 ExtrasRemoved=Windows showed more than one Stream To Speaker output; Setup removed the extra ones.
 ExtrasLeft=Windows still shows more than one Stream To Speaker output, and only one of them plays: Setup couldn't remove the others. To fix it, uninstall Stream To Speaker, restart the PC and install it again.
 SoundMoved=Setup closed Stream To Speaker and doesn't start it again, so Windows now plays to the sound output it used before.
@@ -219,6 +227,11 @@ UninstallRetry=To remove the rest, restart the PC, install Stream To Speaker aga
 [Tasks]
 Name: "desktopicon";   Description: "Create a desktop shortcut";       GroupDescription: "Shortcuts:"; Flags: unchecked
 Name: "autostart";     Description: "Start {#MyAppName} when I sign in"; GroupDescription: "Startup:";   Flags: unchecked
+; Offered on an update only, and never ticked by itself: Setup unticks it
+; each time, also where an earlier run had it ticked (CurPageChanged), and
+; a silent run does it only when /TASKS or /MERGETASKS names it
+; (ReinstallAsked).
+Name: "reinstalldriver"; Description: "{cm:ReinstallTask}"; GroupDescription: "{cm:ReinstallGroup}"; Flags: unchecked; Check: IsUpgrade
 
 [InstallDelete]
 ; Replaced by Install-Driver.ps1.
@@ -340,6 +353,8 @@ var
   // Stream To Speaker was installed before this run, and where.
   Upgrading: Boolean;
   EarlierDir: String;
+  // The person chose another folder than the earlier install's (set once
+  // the folder is known, in PrepareToInstall).
   Moving: Boolean;
   // The files are in place (Setup can no longer roll back).
   Installed: Boolean;
@@ -365,7 +380,7 @@ var
   // Uninstall: Windows removes a device of ours only when it restarts.
   RemovedAtRestart: Boolean;
   DriverOutcome, DriverProblem: String;
-  DriverRestart, DriverReplaced, DriverNewOutput, DriverKeptBefore: Boolean;
+  DriverRestart, DriverReplaced, DriverNewOutput, DriverKeptBefore, DriverReinstalled: Boolean;
   DriverWasDefault, DriverIsDefault, DriverSoundMoved: Boolean;
   DriverExtrasRemoved, DriverExtrasLeft: Integer;
   FirewallOk, SignInSkipped: Boolean;
@@ -397,19 +412,31 @@ begin
   end;
 end;
 
-// The value of a command-line parameter /Name=value, without quotes.
-function SwitchValue(const Name: String): String;
+// Whether /TASKS or /MERGETASKS on the command line selects Task by name
+// ("Task" or "*Task" in its comma-separated list).
+function SwitchNamesTask(const Task: String): Boolean;
 var
-  I: Integer;
-  P: String;
+  I, Cut: Integer;
+  P, List, Item: String;
 begin
-  Result := '';
+  Result := False;
   for I := 1 to ParamCount do begin
     P := ParamStr(I);
-    if Pos('/' + Uppercase(Name) + '=', Uppercase(P)) = 1 then begin
-      Result := Copy(P, Length(Name) + 3, Length(P));
-      if (Length(Result) >= 2) and (Result[1] = '"') and (Result[Length(Result)] = '"') then
-        Result := Copy(Result, 2, Length(Result) - 2);
+    List := '';
+    if Pos('/TASKS=', Uppercase(P)) = 1 then
+      List := Copy(P, Length('/TASKS=') + 1, Length(P))
+    else if Pos('/MERGETASKS=', Uppercase(P)) = 1 then
+      List := Copy(P, Length('/MERGETASKS=') + 1, Length(P));
+    List := RemoveQuotes(List) + ',';
+    Cut := Pos(',', List);
+    while Cut > 0 do begin
+      Item := Trim(Copy(List, 1, Cut - 1));
+      List := Copy(List, Cut + 1, Length(List));
+      if (CompareText(Item, Task) = 0) or (CompareText(Item, '*' + Task) = 0) then begin
+        Result := True;
+        Exit;
+      end;
+      Cut := Pos(',', List);
     end;
   end;
 end;
@@ -426,15 +453,28 @@ begin
   Result := ExpandConstant('{app}\logs\install.log');
 end;
 
-// The one folder Stream To Speaker installs in.
-function ProgramFilesDir(): String;
-begin
-  Result := ExpandConstant('{commonpf64}\{#MyAppName}');
-end;
-
 function SamePath(const A, B: String): Boolean;
 begin
   Result := CompareText(RemoveBackslashUnlessRoot(A), RemoveBackslashUnlessRoot(B)) = 0;
+end;
+
+// The folder Setup installs in, once it is known (after the folder page, or
+// from /DIR or the earlier install in a silent run).
+function AppDir(): String;
+begin
+  Result := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
+end;
+
+// The person chose another folder than the earlier install's.
+function IsMoving(): Boolean;
+begin
+  Result := (EarlierDir <> '') and not SamePath(EarlierDir, AppDir());
+end;
+
+// For [Tasks]: offered on an update only.
+function IsUpgrade(): Boolean;
+begin
+  Result := Upgrading;
 end;
 
 function UninstallKeyName(): String;
@@ -521,7 +561,7 @@ begin
     Log(ExtractFileName(ScriptPath) + ' could not be started');
 end;
 
-// One of the installed scripts (in Program Files).
+// One of the installed scripts, in the install folder.
 function RunScript(const Script, Params: String; var ResultCode: Integer): Boolean;
 begin
   Result := RunPowerShell(ExpandConstant('{app}\scripts\') + Script, Params, ResultCode);
@@ -549,11 +589,12 @@ begin
   Result := RegAsOriginalUser('query "' + RunKey + '" /v "{#MyAppName}"') = 0;
 end;
 
-// The folders a copy that Setup closes runs from.
+// The folders a copy that Setup closes runs from: the install folder, and
+// the earlier install's when the person chose another one.
 function CopyFolders(): String;
 begin
-  Result := ProgramFilesDir();
-  if Moving then
+  Result := AppDir();
+  if IsMoving() then
     Result := Result + '|' + EarlierDir;
 end;
 
@@ -647,23 +688,14 @@ begin
 end;
 
 function InitializeSetup(): Boolean;
-var
-  Dir: String;
 begin
   Result := True;
   Upgrading := RegKeyExists(HKLM64, UninstallKeyName());
   EarlierDir := '';
   if Upgrading and RegQueryStringValue(HKLM64, UninstallKeyName(), 'Inno Setup: App Path', EarlierDir) then
     EarlierDir := RemoveBackslashUnlessRoot(EarlierDir);
-  Moving := (EarlierDir <> '') and not SamePath(EarlierDir, ProgramFilesDir());
-  if Moving then
-    Log('The earlier install is in ' + EarlierDir + '; Stream To Speaker moves to ' + ProgramFilesDir());
-  Dir := SwitchValue('DIR');
-  if (Dir <> '') and not SamePath(Dir, ProgramFilesDir()) then begin
-    Log('Refusing /DIR=' + Dir + ': Stream To Speaker installs only in ' + ProgramFilesDir());
-    SuppressibleMsgBox(FmtMessage(CustomMessage('DirRefused'), [ProgramFilesDir()]), mbCriticalError, MB_OK, IDOK);
-    Result := False;
-  end;
+  if EarlierDir <> '' then
+    Log('The earlier install is in ' + EarlierDir);
 end;
 
 // Setup starts the app again: it closed the person's own copy, and can
@@ -748,6 +780,10 @@ begin
     Result := FailureText()
   else if not Upgrading then
     Result := CustomMessage('DoneNew')
+  else if DriverReinstalled and DriverWasDefault and not DriverIsDefault and not DriverSoundMoved then
+    Result := CustomMessage('DoneReinstalledLost')
+  else if DriverReinstalled then
+    Result := CustomMessage('DoneReinstalled')
   else if DriverSoundMoved then
     // The line that says so follows (ExtraLines).
     Result := CustomMessage('DoneUpdated')
@@ -785,7 +821,9 @@ begin
   if DriverRestart then begin
     // What happened comes first, then why Windows must restart, then what
     // to do about the app.
-    if DriverOutcome = 'ok' then
+    if (DriverOutcome = 'ok') and DriverReinstalled then
+      Text := CustomMessage('DoneReinstalled') + ExtraLines()
+    else if DriverOutcome = 'ok' then
       Text := CustomMessage('DoneUpdated') + ExtraLines()
     else
       Text := OutcomeText();
@@ -819,11 +857,14 @@ end;
 
 // On an update the "start at sign-in" box shows what is set now for the
 // account that ran Setup (the person may have changed it in the app since),
-// and Setup then does what the box says.
+// and Setup then does what the box says. The box that installs the driver
+// again starts unticked on every update.
 procedure CurPageChanged(CurPageID: Integer);
 begin
   if (CurPageID = wpSelectTasks) and not TasksPageSeen then begin
     TasksPageSeen := True;
+    if Upgrading and not SwitchNamesTask('reinstalldriver') then
+      WizardSelectTasks('!reinstalldriver');
     if Upgrading and not WizardSilent and not RunningAsSystem() and
        not (HasSwitch('TASKS') or HasSwitch('MERGETASKS')) then begin
       if SignInEntryExists() then
@@ -874,6 +915,9 @@ var
   Version: TWindowsVersion;
 begin
   Result := '';
+  Moving := IsMoving();
+  if Moving then
+    Log('The earlier install is in ' + EarlierDir + '; Stream To Speaker goes to ' + AppDir());
   GetWindowsVersionEx(Version);
   if (Version.ProductType <> VER_NT_WORKSTATION) and not HasSwitch('ALLOWSERVER') then
     Result := CustomMessage('ServerRefused')
@@ -881,8 +925,7 @@ begin
     Result := CustomMessage('TestBuildRefused');
     // For whoever tests drivers and reads the log; not on the page.
     Log('On a PC that loads test-signed drivers in another way (a kernel debugger, signature enforcement turned off at boot), run Setup with /ALLOWTESTBUILD.');
-  end else if not SamePath(ExpandConstant('{app}'), ProgramFilesDir()) then
-    Result := FmtMessage(CustomMessage('DirRefused'), [ProgramFilesDir()]);
+  end;
   if Result <> '' then begin
     Log('Setup stops before changing anything: ' + Result);
     Exit;
@@ -925,6 +968,15 @@ begin
     FileCopy(OldCer, ExpandConstant('{tmp}\previous-test-cert.cer'), False);
 end;
 
+// Installing the sound driver again was asked for: ticked on the tasks
+// page, or named by /TASKS or /MERGETASKS in a silent run (a silent run
+// would otherwise take the last run's tasks again).
+function ReinstallAsked(): Boolean;
+begin
+  Result := Upgrading and WizardIsTaskSelected('reinstalldriver') and
+    (not WizardSilent or SwitchNamesTask('reinstalldriver'));
+end;
+
 // No copy of the app runs after Setup: the one it closed belonged to
 // another account (or Setup couldn't tell whose it was), or Setup can't
 // start the person's own again without administrator rights, or it runs
@@ -947,6 +999,10 @@ begin
     Params := ' -PreviousCertificate "' + SavedCer + '"';
   if HasSwitch('ALLOWTESTBUILD') then
     Params := Params + ' -AllowTestBuild';
+  if ReinstallAsked() then begin
+    Params := Params + ' -Reinstall';
+    Log('Installing the sound driver again, as asked.');
+  end;
   if NoAppAfterwards() then begin
     Params := Params + ' -NoAppAfterwards';
     if RunningAsSystem() then
@@ -973,6 +1029,7 @@ begin
   DriverWasDefault := ResultField(DriverResultLine, 'was-default') = '1';
   DriverIsDefault := ResultField(DriverResultLine, 'is-default') = '1';
   DriverSoundMoved := ResultField(DriverResultLine, 'sound-moved') = '1';
+  DriverReinstalled := ResultField(DriverResultLine, 'reinstalled') = '1';
   Log('Driver step: ' + DriverOutcome + ', restart ' + IntToStr(Ord(DriverRestart)) +
       ', problem ' + DriverProblem);
   // The earlier build's .cer goes only once the driver step ran (and so

@@ -1,6 +1,7 @@
-# Removes what an earlier install put in a folder outside Program Files,
-# after Setup has installed Stream To Speaker into Program Files. Setup runs
-# it elevated, from Program Files; nothing in the earlier folder is run.
+# Removes what an earlier install put in its folder, after Setup has
+# installed Stream To Speaker into the other folder the person chose. Setup
+# runs it elevated, from the new install folder; nothing in the earlier
+# folder is run, and the person's own files there stay.
 #
 # Every signed-in account that starts the app at sign-in from the earlier
 # folder starts the new one instead; a desktop shortcut that still starts

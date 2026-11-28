@@ -85,11 +85,15 @@ live — `N` bumps on every shipped binary.
 ```
 
 Output: `installer\out\StreamToSpeakerSetup-<version>.exe`. Needs Inno Setup
-6.3 or later. Setup installs in `C:\Program Files\Stream To Speaker` and
-nowhere else: it installs a driver and the uninstaller runs its files as
-administrator, so they must be where only administrators can change them.
-It has no folder page and refuses a `/DIR=` that names another folder (exit
-code 1). Setup:
+6.3 or later. The person chooses the install folder: `C:\Program
+Files\Stream To Speaker` by default, on the folder page or with `/DIR=`; an
+update goes to the folder the app is in, without the folder page (Inno
+Setup's `UsePreviousAppDir`). The uninstaller lives in that folder too. Every
+step finds its files by where the app is: Setup's and the uninstaller's
+steps run the scripts installed beside the app (only the look for running
+copies runs from Setup's own unpacked copy, before any file is in place),
+the scripts find the driver and devcon from their own folder, and the app's
+Repair runs from the folder its own program is in. Setup:
 
 1. refuses, before changing anything (exit code 7), Windows Server, where the
    driver doesn't run (`/ALLOWSERVER` lets the installer lifecycle test run
@@ -134,20 +138,30 @@ code 1). Setup:
    uninstall. The decisions
    are plain functions in `scripts\InstallerFunctions.ps1`, tested by
    `scripts\tests\*.Tests.ps1` (Windows PowerShell). The same script repairs
-   an installed copy on its own, elevated:
+   an installed copy on its own, elevated, from the install folder:
    `powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\Stream To Speaker\scripts\Install-Driver.ps1"`;
    its last line is `driver-step-result: <result> restart=0|1 ...` and its
    exit code 0 (working), 3010 (working after a restart) or 20-25 (see the
-   script);
+   script). With `-Reinstall` it installs the driver on the device again
+   although the device has this one already (the device restarts in place,
+   keeps its sound output, and gets back any default-output role Windows
+   moved elsewhere meanwhile, as after an update; Windows' sound stops for a
+   moment). Setup offers the same on an update as the task "Install the
+   sound driver again", never ticked by itself (`/MERGETASKS=reinstalldriver`
+   in a silent run; a later silent run that doesn't name it doesn't do it
+   again), and so does the app, at the end of *Can't hear it?* (it runs this
+   script through `stream-to-speaker.exe --reinstall-driver <run id>`, with
+   administrator approval);
 4. adds an inbound Windows Firewall rule for the app on private and work
    networks (`scripts\Set-FirewallRule.ps1`);
 5. writes "start at sign-in" for the account that ran Setup, not the
    administrator who approved it;
-6. when an earlier version was installed in another folder, takes over its
-   uninstall entry, shortcuts and start-at-sign-in entries and removes from
-   that folder, by name, only the files releases put there (nothing in it is
-   run; nothing is deleted through a link or junction); the folder goes when
-   it is empty (`scripts\Remove-EarlierInstall.ps1`).
+6. when the person chose another folder than the earlier install's, takes
+   over its uninstall entry, shortcuts and start-at-sign-in entries and
+   removes from that folder, by name, only the files releases put there
+   (nothing in it is run; nothing is deleted through a link or junction); the
+   folder goes when it is empty (`scripts\Remove-EarlierInstall.ps1`). The
+   person's own files in either folder stay.
 
 The Start-menu entry is always made and carries the AppUserModelID
 `StreamToSpeaker.App`, which the app must use too when it shows Windows
