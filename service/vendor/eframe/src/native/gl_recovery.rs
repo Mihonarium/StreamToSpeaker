@@ -113,6 +113,16 @@ impl DrawHealth {
     }
 }
 
+/// The delay to ask egui for so that a repaint lands no earlier than
+/// `until`, at `now`, with egui predicting frames of `predicted_frame`.
+/// egui takes one predicted frame off every delay it is given, so as not to
+/// overshoot; a retry asked for with the bare wait came a frame early, found
+/// its window still waiting, and was asked for again with no delay at all,
+/// frame after frame.
+pub(crate) fn repaint_delay(until: Instant, now: Instant, predicted_frame: Duration) -> Duration {
+    until.saturating_duration_since(now) + predicted_frame
+}
+
 /// The wait after `failures` failures in a row.
 fn wait_after(failures: u32) -> Duration {
     let doublings = failures.saturating_sub(1).min(16);
@@ -378,6 +388,22 @@ mod tests {
         assert_eq!(health.worked(t0 + ms(700)), Some((3, ms(700))));
         assert_eq!(health, DrawHealth::default());
         assert_eq!(health.attempt(t0 + ms(701)), Attempt::Draw { fresh_surface: false });
+    }
+
+    #[test]
+    fn a_retry_asked_of_egui_lands_no_earlier_than_its_time() {
+        // egui takes one predicted frame off every delay it is given, so as
+        // not to overshoot (egui's context.rs, request_repaint_after).
+        let egui_waits = |delay: Duration, frame: Duration| delay.saturating_sub(frame);
+        let t0 = Instant::now();
+        for frame in [Duration::ZERO, ms(16), ms(33)] {
+            for wait in [ms(0), ms(10), ms(100), ms(2_000)] {
+                let until = t0 + wait;
+                let delay = repaint_delay(until, t0, frame);
+                assert!(t0 + egui_waits(delay, frame) >= until, "a frame of {frame:?}, a wait of {wait:?}");
+                assert!(delay <= wait + frame, "and no more than a frame late");
+            }
+        }
     }
 
     #[test]

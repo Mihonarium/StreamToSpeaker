@@ -74,8 +74,8 @@ use crate::{
 use super::{
     epi_integration, event_loop_context,
     gl_recovery::{
-        needs_drawing, queue_textures, Attempt, BlankFrame, DrawHealth, InjectedFailures, Report,
-        FIRST_SWITCH_PATIENCE,
+        needs_drawing, queue_textures, repaint_delay, Attempt, BlankFrame, DrawHealth,
+        InjectedFailures, Report, FIRST_SWITCH_PATIENCE,
     },
     winit_integration::{create_egui_context, EventResult, UserEvent, WinitApp},
 };
@@ -433,6 +433,11 @@ fn create_surface(
             .display()
             .create_window_surface(gl_config, &surface_attributes)?
     })
+}
+
+/// How long egui expects a frame of the current viewport to take.
+fn predicted_frame(egui_ctx: &egui::Context) -> std::time::Duration {
+    std::time::Duration::try_from_secs_f32(egui_ctx.input(|i| i.predicted_dt)).unwrap_or_default()
 }
 
 /// Whether a frame of this size has pixels to draw (a minimized window on
@@ -1170,6 +1175,13 @@ impl<'app> GlowWinitRunning<'app> {
             // https://github.com/emilk/egui/issues/325
             crate::profile_scope!("minimized_sleep");
             std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        if let Some(at) = retry_at {
+            // Asked of egui too: on Windows a frame run at once for a resize
+            // (`RepaintNow`) has what it returns dropped (run.rs).
+            let delay = repaint_delay(at, now, predicted_frame(&integration.egui_ctx));
+            integration.egui_ctx.request_repaint_after_for(delay, ViewportId::ROOT);
         }
 
         if integration.should_close() {
@@ -1943,7 +1955,8 @@ fn render_immediate_viewport(
     if let Some(until) = retry_at {
         // The root's frames draw the immediate viewports (and the root's
         // window exists even when this one couldn't be made).
-        egui_ctx.request_repaint_after_for(until.saturating_duration_since(now), ViewportId::ROOT);
+        let delay = repaint_delay(until, now, predicted_frame(egui_ctx));
+        egui_ctx.request_repaint_after_for(delay, ViewportId::ROOT);
     }
 
     event_loop_context::with_current_event_loop(|event_loop| {
