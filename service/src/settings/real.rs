@@ -256,16 +256,19 @@ impl AppSettings {
     }
 
     /// The network this PC reaches the connected speaker over, by the name
-    /// the search check gives it, where Windows treats it as public.
+    /// the search check gives it, where Windows treats it as public and the
+    /// speaker is on another part of it: there Setup's rule lets in only
+    /// this PC's own subnets.
     fn public_network_toward_speaker(&self) -> Option<String> {
         let app = &self.app;
-        let IpAddr::V4(ours) = app.local_ip_toward(app.selected_speaker()?.ip).ok()? else {
+        let speaker = app.selected_speaker()?.ip;
+        let IpAddr::V4(ours) = app.local_ip_toward(speaker).ok()? else {
             return None;
         };
         let adapters = app.network_adapters();
         let adapter = adapters.iter().find(|a| a.ipv4.contains(&ours))?;
         let (network, private) = profile_of(&self.networks(), adapter)?;
-        (!private).then_some(network)
+        (!private && beyond_own_subnets(&crate::discovery_net::LanTargets::current(), speaker)).then_some(network)
     }
 
     /// Every speaker the app lists, hidden ones included, as rows.
@@ -1353,6 +1356,13 @@ fn network_name(networks: &[NetworkSeen], adapter: &NetAdapter) -> Option<String
 fn profile_of(networks: &[NetworkSeen], adapter: &NetAdapter) -> Option<(String, bool)> {
     let network = network_on(networks, adapter).filter(|n| n.kind != ConnKind::Other)?;
     Some((network.name.clone().unwrap_or_else(|| adapter.name.clone()), network.private?))
+}
+
+/// Whether Windows Firewall keeps a device at `speaker` out on a public
+/// network: Setup's rule for public networks lets in the addresses of this
+/// PC's own subnets (`lan`), and nothing beyond them.
+pub(super) fn beyond_own_subnets(lan: &crate::discovery_net::LanTargets, speaker: IpAddr) -> bool {
+    matches!(lan.refusal(speaker), Some(crate::discovery_net::Refusal::Elsewhere(_)))
 }
 
 /// The lines of *Check step by step* about where the app looks: each

@@ -929,6 +929,20 @@ fn the_search_check_reads_the_networks_the_panel_knows() {
 }
 
 #[test]
+fn on_a_public_network_only_a_speaker_beyond_this_pcs_own_subnets_is_kept_out() {
+    use super::real::beyond_own_subnets;
+    use crate::discovery_net::LanTargets;
+    let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+    let lan = LanTargets::from_networks([("192.168.1.23".parse().unwrap(), 24), ("10.8.0.2".parse().unwrap(), 16)]);
+    // Setup's rule lets in every address of the PC's own subnets.
+    assert!(!beyond_own_subnets(&lan, ip("192.168.1.50")));
+    assert!(!beyond_own_subnets(&lan, ip("10.8.200.7")));
+    // A speaker routed in from another subnet is still kept out.
+    assert!(beyond_own_subnets(&lan, ip("192.168.2.50")));
+    assert!(beyond_own_subnets(&lan, ip("10.9.0.5")));
+}
+
+#[test]
 fn the_playback_check_names_the_place_before_its_session_starts() {
     use crate::model::{samples, view::view, PortCore};
     let (app, settings, _) = real();

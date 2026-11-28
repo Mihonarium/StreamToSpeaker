@@ -640,7 +640,7 @@ fn the_discovery_check_cautions_about_a_public_network() {
     let port = scripted(|s| s.discovery.lines = vec![FindLine::Profile { network: "HomeNet".into(), private: false }]);
     let mut h = H::new(port.clone(), Box::new(CheckView::new(port)), snap("kitchen-playing"));
     assert!(h.has("Windows treats “HomeNet” as a public network."));
-    assert!(h.shows("Windows Firewall may keep speakers from reaching this PC.") && h.shows("choose Private."));
+    assert!(h.shows("Windows Firewall lets in only devices on this PC’s own part of it: speakers on another part can’t reach this PC.") && h.shows("choose Private."));
     h.click("Open network settings");
     assert_eq!(h.asks(), vec![Asked::Open(Open::NetworkSettings)]);
     assert!(h.acts().is_empty());
@@ -944,7 +944,7 @@ fn cant_hear_says_when_windows_treats_the_speakers_network_as_public() {
     // Under it, what the search check says of the network, and why it
     // matters here: the speaker has to reach this PC for the sound.
     assert!(h.has("Windows treats “HomeNet” as a public network."));
-    assert!(h.shows("Kitchen fetches the sound from this PC, and on a public network Windows Firewall may stop it."));
+    assert!(h.shows("Kitchen fetches the sound from this PC. On a public network, Windows Firewall lets in only devices on this PC’s own part of it, and Kitchen is on another part."));
     assert!(h.shows("open its properties in Windows’ network settings and choose Private, then try Kitchen again."));
     h.click("Open network settings");
     assert_eq!(h.asks(), vec![Asked::Open(Open::NetworkSettings)]);
@@ -975,7 +975,7 @@ fn cant_hear_says_when_an_airplay_speaker_hasnt_reached_this_pc() {
     assert!(h.has("Kitchen hasn’t connected back to this PC.") && h.has("Try Kitchen again"));
     assert!(h.shows("An AirPlay speaker connects back to the PC it plays from"));
     assert!(h.has("Windows treats “HomeNet” as a public network."));
-    assert!(h.shows("On a public network, Windows Firewall may be stopping Kitchen.") && h.shows("then try Kitchen again."));
+    assert!(h.shows("On a public network, Windows Firewall lets in only devices on this PC’s own part of it, and Kitchen is on another part.") && h.shows("then try Kitchen again."));
     assert!(!h.has("This PC can’t tell whether Kitchen is playing.") && !h.shows("Everything this PC can check looks right."));
     assert!(!h.has("Open Windows Security"));
     h.click("Open network settings");

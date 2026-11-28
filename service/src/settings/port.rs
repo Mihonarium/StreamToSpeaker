@@ -256,7 +256,8 @@ pub struct MaView {
     pub token: Option<String>,
     /// Music Assistant isn't connected, and Windows treats this network,
     /// which the app looks on, as public. Windows Firewall, which the app
-    /// doesn't read, may keep Music Assistant from reaching this PC.
+    /// doesn't read, lets in only this PC's own part of it there: from
+    /// another part, Music Assistant can't reach this PC.
     pub public_network: Option<String>,
 }
 
@@ -425,8 +426,9 @@ pub struct PlaybackCheck {
     /// While the speaker isn't asking for the sound and no device was
     /// turned away, or while an AirPlay speaker hasn't reached this PC:
     /// the network this PC reaches the speaker over, where Windows treats
-    /// it as public. Windows Firewall, which the app doesn't read, may
-    /// keep the speaker from reaching this PC there.
+    /// it as public and the speaker is on another part of it than this PC:
+    /// Windows Firewall, which the app doesn't read, lets in only this PC's
+    /// own part there.
     pub public_network: Option<String>,
     /// While the app can't tell whether an AirPlay speaker plays: the
     /// speaker hasn't reached this PC since it was connected, which it
@@ -520,7 +522,7 @@ pub enum FindLine {
     /// Also connected to a VPN; offer to look only on `only`.
     Vpn { vpn: NetworkPlace, only: Adapter },
     /// Windows treats the network as private (fine) or public, where its
-    /// firewall may keep speakers from reaching this PC.
+    /// firewall lets in only this PC's own part of it.
     Profile { network: String, private: bool },
     /// AirPlay discovery couldn't start; the app keeps trying.
     AirPlaySearchFailed,
