@@ -32,6 +32,7 @@ pub fn scenes() -> Vec<Scene> {
         s("view-speaker-needs-password", 1220.0, speaker_needs_password),
         s("view-speaker-not-found", 1120.0, speaker_garage),
         s("view-speaker-homepod-pair", 1220.0, speaker_bedroom),
+        s("view-speaker-pair-waiting", 1100.0, speaker_bedroom_waiting),
         s("view-speaker-sonos-group", 1260.0, speaker_living),
         s("view-speaker-fixed-delay", 1180.0, speaker_den),
         s("view-speaker-sendspin", 1100.0, speaker_desk),
@@ -59,6 +60,7 @@ pub fn scenes() -> Vec<Scene> {
         s("view-missing-nothing", 800.0, missing_nothing),
         s("view-missing-by-hand", 900.0, missing_by_hand),
         s("view-missing-hidden", 980.0, missing_hidden),
+        s("view-missing-pair-waiting", 720.0, missing_pair_waiting),
         s("view-check-step-by-step", 860.0, check),
         s("view-check-step-by-step-public", 860.0, check_public),
         s("view-cant-hear-all-good", 860.0, cant_hear_good),
@@ -213,6 +215,10 @@ fn speaker_bedroom(ui: &mut Ui, _: &mut Stage) {
     speaker_view(ui, "bedroom", "kitchen-playing", Names::Usual, "bedroom", |_| (), |v| v);
 }
 
+fn speaker_bedroom_waiting(ui: &mut Ui, _: &mut Stage) {
+    speaker_view(ui, "bedroom-waiting", "kitchen-pairs", Names::Usual, "bedroom", |_| (), |v| v);
+}
+
 fn speaker_den(ui: &mut Ui, _: &mut Stage) {
     speaker_view(ui, "den", "kitchen-playing", Names::Usual, "den", |_| (), |v| v);
 }
@@ -362,6 +368,15 @@ fn missing_view(ui: &mut Ui, key: &str, f: impl FnOnce(&mut State), tune: impl F
     // state to show is set after.
     scripted.set(f);
     frame(ui, key, &mut v, &snap("kitchen-playing"));
+}
+
+/// A HomePod pair waits for one of its HomePods.
+fn missing_pair_waiting(ui: &mut Ui, _: &mut Stage) {
+    let scripted = Arc::new(ScriptedSettings::with_names(Names::Usual));
+    let p: Arc<dyn SettingsPort> = scripted.clone();
+    let mut v = MissingView::new(p);
+    scripted.set(no_hidden);
+    frame(ui, "missing-pair-waiting", &mut v, &snap("kitchen-pairs"));
 }
 
 fn no_hidden(s: &mut State) {

@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use egui::Ui;
 
+use crate::model::situation::RowState;
 use crate::model::Snapshot;
 use crate::shell::{Ask, ViewBar, ViewContent};
 use crate::ui::button::Button;
@@ -87,11 +88,12 @@ impl ViewContent for MissingView {
         ViewBar { title: w!(self.port.lang(), SpeakerMissing), ..Default::default() }
     }
 
-    fn show(&mut self, ui: &mut Ui, _snap: &Snapshot, _ask: &mut dyn FnMut(Ask)) {
+    fn show(&mut self, ui: &mut Ui, snap: &Snapshot, _ask: &mut dyn FnMut(Ask)) {
         let lang = self.port.lang();
         ui.spacing_mut().item_spacing.y = 8.0;
         let v = self.port.speakers();
         sentence(ui, &w!(lang, SetShowsUpWhen));
+        pairs_waiting(ui, lang, snap);
         // Where the app looks.
         if let Some(n) = &v.networks {
             let looking = looking_words(lang, n);
@@ -299,6 +301,18 @@ impl MissingView {
                 description: self.description.trim().to_string(),
                 name: String::new(),
             });
+        }
+    }
+}
+
+/// Each HomePod pair that waits for one of its HomePods, as its row says:
+/// what that is and what to do, before the rest of the page.
+fn pairs_waiting(ui: &mut Ui, lang: crate::model::text::Lang, snap: &Snapshot) {
+    let list = &snap.panel.list;
+    for row in list.rows.iter().chain(list.more.iter().flat_map(|fold| &fold.rows)) {
+        if let RowState::PairWaiting { found, of } = row.state {
+            let title = w!(lang, SetPairWaiting, speaker = &row.name, found = found, of = of);
+            check_line(ui, Mark2::Info, &title, Some(&w!(lang, SetPairWaitingLine, speaker = &row.name)), |_| ());
         }
     }
 }

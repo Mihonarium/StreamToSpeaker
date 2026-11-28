@@ -661,6 +661,24 @@ fn speaker_missing_adds_by_address_in_place() {
 }
 
 #[test]
+fn speaker_missing_says_what_a_pair_waiting_for_a_homepod_is_and_what_to_do() {
+    let port = scripted(|_| ());
+    let h = H::new(port.clone(), Box::new(MissingView::new(port.clone())), snap("kitchen-pairs"));
+    assert!(h.has("Only 1 of Bedroom’s 2 HomePods is found."));
+    assert!(h.shows("Bedroom is a HomePod pair: two HomePods that play as one.") && h.shows("the other HomePod is plugged in"));
+    assert!(h.shows("ungroup the pair in the Home app"));
+    // Where no pair waits, nothing is said of one.
+    let h = H::new(port.clone(), Box::new(MissingView::new(port)), snap("kitchen-playing"));
+    assert!(!h.shows("HomePod"));
+    // The pair's own page leads there instead of offering a switch that
+    // can't work yet.
+    let mut h = speaker_in("bedroom", "kitchen-pairs", |_| ());
+    assert!(h.has("Search again") && !h.has("Switch to Bedroom") && !h.has("Switch"));
+    h.click("Why?");
+    assert_eq!(h.asks(), vec![Asked::Open(Open::SpeakerMissing)]);
+}
+
+#[test]
 fn the_discovery_check_explains_why_search_is_off() {
     let port = scripted(|_| ());
     let mut scene = snap("kitchen-playing").scene.clone();
@@ -1408,6 +1426,7 @@ pub(in crate::settings) fn say_everything() -> Vec<String> {
     cant_hear_says_why_the_sound_stayed_on_this_pc();
     tone_name_and_speaker_commands();
     a_groups_page_says_which_rooms_play_and_what_the_volume_moves();
+    speaker_missing_says_what_a_pair_waiting_for_a_homepod_is_and_what_to_do();
     the_page_uses_the_panel_delay_commands_and_the_selected_ways_limits();
     // Draw the exact-delay row with a saved change so the reset link is covered too.
     let mut editor = speaker_in("kitchen", "kitchen-least-delay", |_| ());

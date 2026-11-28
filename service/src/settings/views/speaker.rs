@@ -75,11 +75,14 @@ impl ViewContent for SpeakerOptions {
         let name = v.row.name.as_str();
         let row = self.row(snap);
         let missing = row.map_or(matches!(v.row.presence, Presence::NotFound { .. }), |r| r.state == RowState::NotFound);
+        // A pair waiting for one of its HomePods can't be switched to yet:
+        // its page leads where that is explained.
+        let waiting = row.is_some_and(|r| matches!(r.state, RowState::PairWaiting { .. }));
         let here = snap.scene.situation.place_speaker() == Some(&id);
         let can_chime = snap.scene.situation.speaker(&id).is_some_and(|s| s.can_chime);
         let chime = w!(lang, PlayTestChime);
         buttons(ui, |ui| {
-            if missing {
+            if missing || waiting {
                 if page_button(&w!(lang, SetSearchAgain)).show(ui).clicked() { self.port.act(Act::SearchAgain); }
                 // What keeps a speaker from being found: the link its row
                 // has in the panel.
