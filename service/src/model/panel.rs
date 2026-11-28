@@ -448,7 +448,7 @@ impl SpeakerSeen {
     pub(super) fn way_name(&self, lang: Lang, way: WayChoice, with_native: bool) -> String {
         match way {
             WayChoice::Native => match &self.kind {
-                SpeakerKind::Sonos | SpeakerKind::SonosGroup => t!(lang, KindSonos),
+                SpeakerKind::Sonos | SpeakerKind::SonosPair | SpeakerKind::SonosGroup => t!(lang, KindSonos),
                 SpeakerKind::Other { maker: Some(maker) } => maker.clone(),
                 _ => t!(lang, Directly),
             },
@@ -464,7 +464,8 @@ impl SpeakerSeen {
         }
         match self.kind {
             SpeakerKind::SonosGroup => RowIcon::Group,
-            SpeakerKind::HomePodPair => RowIcon::HomePodPair,
+            // A Sonos stereo pair shows the same pair glyph as HomePods.
+            SpeakerKind::HomePodPair | SpeakerKind::SonosPair => RowIcon::HomePodPair,
             SpeakerKind::AppleTv => RowIcon::Tv,
             _ => RowIcon::Speaker,
         }

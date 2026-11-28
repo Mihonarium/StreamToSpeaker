@@ -417,6 +417,7 @@ keys! {
 
     // Rows.
     KindSonos,
+    KindSonosPair,
     KindSonosGroup,
     KindHomePod,
     KindHomePodPair,
@@ -1142,6 +1143,7 @@ pub fn english(key: Key) -> Template {
         OpenShort => text("Open"),
         Reset => text("Reset"),
         KindSonos => text("Sonos"),
+        KindSonosPair => text("Sonos pair"),
         KindSonosGroup => text("Sonos group"),
         KindHomePod => text("HomePod"),
         KindHomePodPair => text("HomePod pair"),

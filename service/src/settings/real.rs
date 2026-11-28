@@ -333,6 +333,7 @@ impl AppSettings {
         }
         match app.discovery.as_deref().and_then(|d| d.find_by_id(id)) {
             Some(r) if r.is_sonos() && r.is_group() => SpeakerKind::SonosGroup,
+            Some(r) if r.is_sonos() && r.stereo_pair => SpeakerKind::SonosPair,
             Some(r) if r.is_sonos() => SpeakerKind::Sonos,
             _ if name.contains(" + ") => SpeakerKind::SonosGroup,
             _ => SpeakerKind::Other { maker: None },
@@ -564,8 +565,8 @@ impl SettingsPort for AppSettings {
         let song_titles = titles.then(|| stored.song_titles.unwrap_or(app.is_forward_now_playing()));
         let tone = self.tone_of(id);
         let connection = match &row.kind {
-            SpeakerKind::Sonos | SpeakerKind::SonosGroup if twin.is_some() => "Sonos / AirPlay",
-            SpeakerKind::Sonos | SpeakerKind::SonosGroup => "UPnP, Sonos",
+            SpeakerKind::Sonos | SpeakerKind::SonosPair | SpeakerKind::SonosGroup if twin.is_some() => "Sonos / AirPlay",
+            SpeakerKind::Sonos | SpeakerKind::SonosPair | SpeakerKind::SonosGroup => "UPnP, Sonos",
             SpeakerKind::Other { .. } => "UPnP",
             SpeakerKind::Sendspin => "Sendspin",
             SpeakerKind::HomePodPair => "AirPlay 2",

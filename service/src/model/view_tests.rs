@@ -108,7 +108,8 @@ fn every_surface_word_is_used() {
         }
     }
     for kind in [super::facts::SpeakerKind::HomePod, super::facts::SpeakerKind::HomePodPair, super::facts::SpeakerKind::AppleTv,
-        super::facts::SpeakerKind::SonosGroup, super::facts::SpeakerKind::Other { maker: None }, super::facts::SpeakerKind::Sendspin] {
+        super::facts::SpeakerKind::SonosGroup, super::facts::SpeakerKind::SonosPair, super::facts::SpeakerKind::Other { maker: None },
+        super::facts::SpeakerKind::Sendspin] {
         crate::settings::words::kind_short(Lang::English, &kind);
     }
     let unused: Vec<_> = USED.with(|used| Key::ALL.iter()

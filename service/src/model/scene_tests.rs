@@ -273,6 +273,17 @@ fn the_tray_tooltip_says_why_the_icon_is_amber_over_this_pc() {
     assert_eq!(by_clock::tray(&s).tooltip, "Stream To Speaker – Kitchen · Not responding. Trying again…");
 }
 
+/// Two speakers that play as one carry the pair glyph: a Sonos stereo
+/// pair as a HomePod pair does.
+#[test]
+fn a_sonos_stereo_pair_shows_the_pair_icon() {
+    let s = scene();
+    let mut pair = seen(id("bedroom"), "Bedroom");
+    pair.kind = SpeakerKind::SonosPair;
+    assert_eq!(speaker_row(&s, &pair).icon, RowIcon::HomePodPair);
+    assert_eq!(speaker_row(&s, &seen(id("den"), "Den")).icon, RowIcon::Speaker);
+}
+
 #[test]
 fn sound_plays_on_kitchen() {
     first_delay(Doing::Playing, "Playing", Sign::Bars, false);

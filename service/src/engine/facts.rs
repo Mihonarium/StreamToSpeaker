@@ -50,6 +50,8 @@ pub(crate) fn speaker_list(app: &App) -> Vec<SpeakerFacts> {
             upnp_id_at.insert(r.ip, SpeakerId::new(&r.stable_id()));
             let kind = if r.is_group() {
                 SpeakerKind::SonosGroup
+            } else if r.is_sonos() && r.stereo_pair {
+                SpeakerKind::SonosPair
             } else if r.is_sonos() {
                 SpeakerKind::Sonos
             } else {

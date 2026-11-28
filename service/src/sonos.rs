@@ -84,6 +84,17 @@ pub struct ZoneMember {
     /// True for bonded units that must not be shown (stereo-pair slave,
     /// Sub, surrounds) — they can't be targeted independently.
     pub invisible: bool,
+    /// Its channel map puts one unit on the left and another on the
+    /// right: the room is a stereo pair.
+    pub stereo_pair: bool,
+}
+
+/// Whether a `ChannelMapSet` ("RINCON_A:LF,LF;RINCON_B:RF,RF", with a
+/// Sub's "…;RINCON_S:SW,SW" possibly after it) is a stereo pair's: a
+/// single speaker with a Sub maps both channels to one unit ("LF,RF").
+fn is_stereo_pair_map(map: &str) -> bool {
+    let channels = |want: &str| map.split(';').any(|unit| unit.rsplit_once(':').is_some_and(|(_, c)| c.trim() == want));
+    channels("LF,LF") && channels("RF,RF")
 }
 
 impl ZoneGroup {
@@ -217,6 +228,7 @@ pub fn parse_zone_group_state(xml: &str) -> Vec<ZoneGroup> {
                 zone_name: zone_name.to_string(),
                 location: location.to_string(),
                 invisible,
+                stereo_pair: m.attribute("ChannelMapSet").is_some_and(is_stereo_pair_map),
             });
         }
         groups.push(ZoneGroup {
@@ -283,6 +295,7 @@ fn label(r: &mut Renderer, uuid: &str, groups: &[ZoneGroup]) {
     for g in groups.iter().filter(|g| g.coordinator_uuid == uuid) {
         if let Some(m) = g.members.iter().find(|m| m.uuid == uuid) {
             r.zone_name = Some(m.zone_name.clone());
+            r.stereo_pair = m.stereo_pair;
         }
         r.group_members = g
             .members
@@ -668,6 +681,7 @@ fn resolve_with(
     // Refresh group annotations from the just-fetched topology.
     if let Some(m) = group.members.iter().find(|m| m.uuid == group.coordinator_uuid) {
         target.zone_name = Some(m.zone_name.clone());
+        target.stereo_pair = m.stereo_pair;
     }
     target.group_members = group
         .members
@@ -822,6 +836,7 @@ mod tests {
                 "http://192.168.1.10:1400/MediaRenderer/GroupRenderingControl/Event".into(),
             ),
             zone_name: None,
+            stereo_pair: false,
             group_members: Vec::new(),
             host_addrs: Vec::new(),
             group_member_addrs: Vec::new(),
@@ -1424,6 +1439,32 @@ mod tests {
         assert_eq!(r.display_name(), "Living Room + Kitchen");
         r.group_members = vec!["Kitchen".into(), "Bedroom".into()];
         assert_eq!(r.display_name(), "Living Room + Kitchen + Bedroom");
+    }
+
+    /// A room whose channel map puts one speaker left and another right is
+    /// a stereo pair; a speaker with a Sub is not.
+    #[test]
+    fn a_stereo_pair_is_told_from_a_speaker_with_a_sub() {
+        let xml = r#"<ZoneGroups>
+<ZoneGroup Coordinator="RINCON_L" ID="RINCON_L:5">
+  <ZoneGroupMember UUID="RINCON_L" Location="http://192.168.1.20:1400/xml/device_description.xml" ZoneName="Bedroom" ChannelMapSet="RINCON_L:LF,LF;RINCON_R:RF,RF"/>
+  <ZoneGroupMember UUID="RINCON_R" Location="http://192.168.1.21:1400/xml/device_description.xml" ZoneName="Bedroom" ChannelMapSet="RINCON_L:LF,LF;RINCON_R:RF,RF" Invisible="1"/>
+</ZoneGroup>
+<ZoneGroup Coordinator="RINCON_F" ID="RINCON_F:2">
+  <ZoneGroupMember UUID="RINCON_F" Location="http://192.168.1.22:1400/xml/device_description.xml" ZoneName="Den" ChannelMapSet="RINCON_F:LF,RF;RINCON_S:SW,SW"/>
+  <ZoneGroupMember UUID="RINCON_S" Location="http://192.168.1.23:1400/xml/device_description.xml" ZoneName="Den" ChannelMapSet="RINCON_F:LF,RF;RINCON_S:SW,SW" Invisible="1"/>
+</ZoneGroup>
+</ZoneGroups>"#;
+        let groups = parse_zone_group_state(xml);
+        let mut renderers = vec![
+            renderer_at("uuid:RINCON_L", "192.168.1.20 - Sonos One - RINCON_L", "192.168.1.20"),
+            renderer_at("uuid:RINCON_F", "192.168.1.22 - Sonos Five - RINCON_F", "192.168.1.22"),
+        ];
+        apply_topology(&mut renderers, &groups, home().reach(), &|_| None, &agreeing(&groups));
+        let rows: Vec<(String, bool)> = renderers.iter().map(|r| (r.display_name(), r.stereo_pair)).collect();
+        assert_eq!(rows, [("Bedroom".to_string(), true), ("Den".to_string(), false)]);
+        assert!(is_stereo_pair_map("RINCON_L:LF,LF;RINCON_R:RF,RF;RINCON_S:SW,SW"));
+        assert!(!is_stereo_pair_map(""));
     }
 
     /// The rooms a scan finds are named by the topology, also a zone that

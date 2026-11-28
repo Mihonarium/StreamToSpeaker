@@ -7135,6 +7135,7 @@ mod tests {
                 group_rendering_control_control_url: None,
                 group_rendering_control_event_url: None,
                 zone_name: None,
+                stereo_pair: false,
                 group_members: Vec::new(),
                 group_member_addrs: Vec::new(),
                 host_addrs: vec![ip],

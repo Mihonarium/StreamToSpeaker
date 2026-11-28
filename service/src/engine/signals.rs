@@ -235,7 +235,7 @@ mod tests {
     }
 
     fn member(uuid: &str, name: &str) -> ZoneMember {
-        ZoneMember { uuid: uuid.into(), zone_name: name.into(), location: String::new(), invisible: false }
+        ZoneMember { uuid: uuid.into(), zone_name: name.into(), location: String::new(), invisible: false, stereo_pair: false }
     }
 
     /// A Sonos room that plays this PC's sound and is taken into another

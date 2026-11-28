@@ -34,7 +34,7 @@ fn airplay(s: &SpeakerFacts) -> bool {
 }
 
 fn upnp(s: &SpeakerFacts) -> bool {
-    matches!(s.kind, SpeakerKind::Sonos | SpeakerKind::SonosGroup | SpeakerKind::Other { .. })
+    matches!(s.kind, SpeakerKind::Sonos | SpeakerKind::SonosPair | SpeakerKind::SonosGroup | SpeakerKind::Other { .. })
 }
 
 /// A pair keeps the UPnP row's place in the list, even when its AirPlay

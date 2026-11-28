@@ -78,6 +78,8 @@ pub struct SpeakerFacts {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SpeakerKind {
     Sonos,
+    /// A Sonos stereo pair: two speakers that play as one room.
+    SonosPair,
     SonosGroup,
     HomePod,
     HomePodPair,

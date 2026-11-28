@@ -52,6 +52,9 @@ pub struct Renderer {
     /// once one is read. A Sonos description's friendlyName is the
     /// device's address and model ("192.168.1.30 - Sonos One - RINCON_…").
     pub zone_name: Option<String>,
+    /// Sonos only: the room is a stereo pair, two speakers that play as
+    /// one (from the zone topology).
+    pub stereo_pair: bool,
     /// Zone names of the OTHER visible members of the group this
     /// renderer coordinates. Empty ⇒ standalone (or non-Sonos). Filled
     /// by `sonos::apply_topology`.
@@ -889,6 +892,7 @@ fn parse_device_description(xml: &str, base_url: &str, ip: IpAddr, urls: Service
         group_rendering_control_control_url: grc_ctrl,
         group_rendering_control_event_url: grc_event,
         zone_name: room_name,
+        stereo_pair: false,
         group_members: Vec::new(),
         group_member_addrs: Vec::new(),
         host_addrs: vec![ip],
@@ -978,6 +982,7 @@ mod tests {
             group_rendering_control_control_url: None,
             group_rendering_control_event_url: None,
             zone_name: None,
+            stereo_pair: false,
             group_members: Vec::new(),
             group_member_addrs: Vec::new(),
             host_addrs: vec![ip],
