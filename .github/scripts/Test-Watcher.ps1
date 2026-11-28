@@ -23,7 +23,16 @@
 
     Where Windows' output was the app's before the give-up, it must be
     another output after it. A runner without the app's sound output, or
-    without any other output, can't show that: the summary says so.
+    without any other output, can't show that: the summary says so. A
+    runner with no sound output at all must get the panel's sentence for
+    that, "This PC has nothing to play on right now."
+
+    The window's buttons are pressed as an assistive tool presses them:
+    UI Automation's Invoke (on the element with the button's name, or the
+    one around it), else the default action Windows' older accessibility
+    interface (MSAA) gives the button. A button neither presses fails its
+    check; a real mouse click then presses it, so that the rest can be
+    checked. The window's UI Automation tree goes to window-tree.txt.
 
     Writes its findings to the step summary and to -Out (the app's log,
     the record, the pictures, verdict.txt). Exits with 1 when a check
@@ -69,8 +78,32 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
+using Accessibility;
 
 namespace WatcherRig {
+    // What an assistive tool that uses MSAA does: the object at a point of
+    // the screen, its name, and its default action (a button's press).
+    public static class Msaa {
+        [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
+        [DllImport("oleacc.dll")] static extern int AccessibleObjectFromPoint(POINT pt, [MarshalAs(UnmanagedType.Interface)] out IAccessible acc, out object child);
+
+        public static string NameAt(int x, int y) {
+            IAccessible acc; object child;
+            if (AccessibleObjectFromPoint(new POINT { X = x, Y = y }, out acc, out child) != 0 || acc == null) return null;
+            try { return acc.get_accName(child); } catch { return null; }
+        }
+
+        public static bool PressAt(int x, int y, string name) {
+            IAccessible acc; object child;
+            if (AccessibleObjectFromPoint(new POINT { X = x, Y = y }, out acc, out child) != 0 || acc == null) return false;
+            try {
+                if (acc.get_accName(child) != name) return false;
+                acc.accDoDefaultAction(child);
+                return true;
+            } catch { return false; }
+        }
+    }
+
     public class Win {
         public IntPtr Handle; public string Class; public string Title; public bool Visible;
         public int Left, Top, Right, Bottom;
@@ -86,6 +119,20 @@ namespace WatcherRig {
         [StructLayout(LayoutKind.Sequential)] struct RECT { public int L, T, R, B; }
         [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
         [DllImport("user32.dll")] static extern IntPtr SendMessageTimeout(IntPtr h, uint msg, IntPtr w, IntPtr l, uint flags, uint ms, out IntPtr result);
+        [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
+        [DllImport("user32.dll")] static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
+        [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+
+        // Screen coordinates in pixels, as UI Automation gives them.
+        public static bool BecomeDpiAware() { return SetProcessDpiAwarenessContext((IntPtr)(-4)); }
+
+        // A person's click: the pointer moves there and the left button
+        // goes down and up.
+        public static void Click(int x, int y) {
+            SetCursorPos(x, y);
+            mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);
+            mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
+        }
 
         // The top-level windows of a process, hidden ones too.
         public static List<Win> Of(uint pid) {
@@ -113,7 +160,8 @@ namespace WatcherRig {
         }
     }
 }
-"@
+"@ -ReferencedAssemblies ([Reflection.Assembly]::LoadWithPartialName("Accessibility").Location)
+$null = [WatcherRig.Native]::BecomeDpiAware()
 
 # ---------------------------------------------------------------------------
 # The app's processes
@@ -220,16 +268,86 @@ function Get-Texts($win) {
     @($all | ForEach-Object { $_.Current.Name } | Where-Object { $_ })
 }
 
-function Invoke-Button($win, [string]$name) {
+# The elements named $name in a window, as UI Automation sees it.
+function Find-Named($win, [string]$name) {
     $root = [System.Windows.Automation.AutomationElement]::FromHandle($win.Handle)
     $cond = New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::NameProperty), $name
-    $b = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
-    if (-not $b) { throw "no '$name' in the window" }
-    $p = $null
-    if ($b.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$p)) { $p.Invoke(); return }
-    if ($b.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$p)) { $p.Expand(); return }
-    if ($b.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$p)) { $p.Toggle(); return }
-    throw "'$name' can't be pressed through UI Automation"
+    @($root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond))
+}
+
+# The middle of an element on the screen; $null when it has no place.
+function Get-Middle($element) {
+    $r = $element.Current.BoundingRectangle
+    if ($r.IsEmpty -or $r.Width -le 0 -or $r.Height -le 0) { return $null }
+    @{ X = [int]($r.X + $r.Width / 2); Y = [int]($r.Y + $r.Height / 2) }
+}
+
+# Press a button of the window as an assistive tool does: UI Automation's
+# Invoke (or, for the details, Expand or Toggle) on the element named
+# $name or one around it; else MSAA's default action of what is at its
+# middle. Returns how it was pressed; $null when neither could.
+function Press-Button($win, [string]$name) {
+    $root = [System.Windows.Automation.AutomationElement]::FromHandle($win.Handle)
+    $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+    $found = Find-Named $win $name
+    foreach ($f in $found) {
+        $e = $f
+        for ($up = 0; $e -and $up -le 2; $up++) {
+            $p = $null
+            $what = "$($e.Current.ControlType.ProgrammaticName) '$($e.Current.Name)' ($($e.Current.ClassName))"
+            if ($e.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$p)) { $p.Invoke(); return "UI Automation's Invoke on $what" }
+            if ($e.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$p)) { $p.Expand(); return "UI Automation's Expand on $what" }
+            if ($e.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$p)) { $p.Toggle(); return "UI Automation's Toggle on $what" }
+            if ($e -eq $root) { break }
+            $e = $walker.GetParent($e)
+        }
+    }
+    foreach ($f in $found) {
+        $m = Get-Middle $f
+        if ($m -and [WatcherRig.Msaa]::PressAt($m.X, $m.Y, $name)) { return "MSAA's default action of '$name' at $($m.X),$($m.Y)" }
+    }
+    $null
+}
+
+# A person's click on the element named $name; whether there was one.
+function Click-Named($win, [string]$name) {
+    foreach ($f in (Find-Named $win $name)) {
+        $m = Get-Middle $f
+        if ($m) {
+            [WatcherRig.Native]::Click($m.X, $m.Y)
+            Say "Clicked '$name' at $($m.X),$($m.Y) (MSAA there: '$([WatcherRig.Msaa]::NameAt($m.X, $m.Y))')"
+            return $true
+        }
+    }
+    $false
+}
+
+# Press $name as an assistive tool does, as a check; when it can't, click it
+# as a person does, so that the rest can be checked.
+function Press-Checked($win, [string]$name) {
+    $how = Press-Button $win $name
+    Check "'$name' can be pressed by an assistive tool" ([bool]$how) $(if ($how) { $how } else { "neither UI Automation nor MSAA pressed it: see window-tree.txt" })
+    if (-not $how -and -not (Click-Named $win $name)) { throw "'$name' has no place on the screen to click" }
+}
+
+# The window's UI Automation tree: each element's control type, name,
+# class, automation id, window handle and patterns.
+function Save-Tree($win, [string]$file) {
+    $lines = New-Object System.Collections.Generic.List[string]
+    $raw = [System.Windows.Automation.TreeWalker]::RawViewWalker
+    $walk = {
+        param($e, [int]$depth)
+        $c = $e.Current
+        $patterns = @($e.GetSupportedPatterns() | ForEach-Object { $_.ProgrammaticName -replace 'PatternIdentifiers\.Pattern', '' })
+        $lines.Add(("{0}{1} '{2}' class={3} id={4} hwnd={5} [{6}]" -f ('  ' * $depth), $c.ControlType.ProgrammaticName, $c.Name, $c.ClassName, $c.AutomationId, $c.NativeWindowHandle, ($patterns -join ',')))
+        $child = $raw.GetFirstChild($e)
+        while ($child) {
+            & $walk $child ($depth + 1)
+            $child = $raw.GetNextSibling($child)
+        }
+    }
+    try { & $walk ([System.Windows.Automation.AutomationElement]::FromHandle($win.Handle)) 0 } catch { $lines.Add("(the tree stopped: $_)") }
+    Set-Content -LiteralPath (Join-Path $Out $file) -Value $lines -Encoding UTF8
 }
 
 function Save-Picture($win, [string]$name) {
@@ -292,14 +410,22 @@ try {
             $texts = Get-Texts $win
             Set-Content -LiteralPath (Join-Path $Out "window-texts.txt") -Value $texts -Encoding UTF8
             Check "it says what happened" ($texts -contains "Stream To Speaker stopped because of an error.") ($texts -join " | ")
-            Check "it says where the sound is" ([bool]($texts | Where-Object { $_ -like "This PC*sound*" })) ($texts -join " | ")
+            if (@(Get-Outputs).Count -eq 0) {
+                Check "on a PC with no sound output, it says there is nothing to play on" ($texts -contains "This PC has nothing to play on right now.") ($texts -join " | ")
+            } else {
+                Check "it says where the sound is" ([bool]($texts | Where-Object { $_ -like "This PC*sound*" })) ($texts -join " | ")
+            }
             Check "it offers to start it again, and to close" (($texts -contains "Start it again") -and ($texts -contains "Close")) ($texts -join " | ")
             Save-Picture $win "window"
+            Save-Tree $win "window-tree.txt"
             try {
-                Invoke-Button $win "Show details"
+                Press-Checked $win "Show details"
                 Start-Sleep -Seconds 1
                 $open = Find-Window $first.Watcher
-                if ($open) { Save-Picture $open "window-details" }
+                if ($open) {
+                    Save-Picture $open "window-details"
+                    Save-Tree $open "window-details-tree.txt"
+                }
                 $details = Get-Texts $open
                 Check "its details name the ends it saw" ([bool]($details | Where-Object { $_ -like "*Exit code*" })) ($details -join " | ")
             } catch {
@@ -308,7 +434,7 @@ try {
 
             # 3. Start it again: a person's start, on this PC.
             $givenUp = Count-InLog "engine: start AfterGivingUp"
-            Invoke-Button (Find-Window $first.Watcher) "Start it again"
+            Press-Checked (Find-Window $first.Watcher) "Start it again"
             $fresh = Wait-For { Get-Apps | Select-Object -First 1 } 20
             Check "Start it again starts the app as a person does" ([bool]($fresh -and $fresh.Line -notlike '* --startup*' -and $fresh.Line -notlike '* --restarted *')) $(if ($fresh) { $fresh.Line } else { "nothing started" })
             $onPc = Wait-For { (Count-InLog "engine: start AfterGivingUp") -gt $givenUp } 60
