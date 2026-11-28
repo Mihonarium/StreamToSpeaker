@@ -33,7 +33,7 @@ pub fn scenes() -> Vec<Scene> {
             size: [super::main_window::WIDTH + 42.0, 0.0], draw: |ui, _| ordinary(ui, $sample, None) });)* };
     }
     windows!("pc-welcome-repair", "pc-welcome-output-turned-off", "kitchen-playing", "pc-plain", "pc-kitchen-didnt-respond", "many-speakers",
-        "many-speakers-far", "many-speakers-notice", "first-speakers", "notice-update", "notice-with-problem", "long-names",
+        "many-speakers-far", "many-speakers-notice", "first-speakers", "notice-update", "notice-with-problem", "kitchen-muted", "long-names",
         "pc-welcome-pick", "pc-welcome-looking", "pc-welcome-none-found", "pc-welcome-busy", "pc-welcome-chime", "kitchen-welcome-done");
     macro_rules! first_run {
         ($($name:literal),*) => { [$(Scene {

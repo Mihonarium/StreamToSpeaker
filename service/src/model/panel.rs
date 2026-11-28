@@ -57,7 +57,10 @@ pub struct VolumeView {
     pub owner: Option<VolumeOwner>,
     pub level: u8,
     pub muted: bool,
+    /// What the place of the number shows: the level, or *Muted*.
     pub number: String,
+    /// The word it shows while muted, so that it keeps one width either way.
+    pub muted_text: String,
     pub limit: Option<u8>,
     pub spoken: String,
     pub mute_spoken: String,
@@ -264,7 +267,8 @@ pub(super) fn place_part(scene: &Scene) -> PlacePart {
         owner,
         level: level.value,
         muted: level.muted,
-        number: t!(lang, VolumeNumber, level = level.value),
+        number: if level.muted { t!(lang, VolumeMuted) } else { t!(lang, VolumeNumber, level = level.value) },
+        muted_text: t!(lang, VolumeMuted),
         limit: level.limit,
         spoken: t!(lang, PlaceVolume, place = &name),
         mute_spoken: if level.muted {

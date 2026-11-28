@@ -782,7 +782,8 @@ fn volume_tracks_the_drag_and_obeys_owner_mute_and_limit() {
                     .into_iter()
                     .collect::<Vec<_>>()
             );
-            let y = get(&f, &v.spoken).rect.center().y;
+            let track = get(&f, &v.spoken).rect;
+            let y = track.center().y;
             let start = pos2(46.0, y);
             h.frame(vec![Event::PointerMoved(start)]);
             let down = h.frame(vec![press(start, true)]);
@@ -802,8 +803,10 @@ fn volume_tracks_the_drag_and_obeys_owner_mute_and_limit() {
                     };
                     assert_eq!(Some(&owner), v.owner.as_ref());
                     assert!(level <= v.limit.unwrap_or(100));
-                    let thumb_x =
-                        ((56.0 + 268.0 * f32::from(level) / 100.0) * scale).round() / scale;
+                    // The thumb's centre runs from 10 points in at each end.
+                    let thumb_x = ((track.left() + 10.0 + (track.width() - 20.0) * f32::from(level) / 100.0) * scale)
+                        .round()
+                        / scale;
                     assert!(
                         drag.circles.contains(&pos2(thumb_x, y)),
                         "{name}: thumb still behind the pointer"
@@ -1196,7 +1199,9 @@ fn the_thumb_stays_clear_of_the_number_and_the_mute_button() {
                 number.rect.left()
             );
             assert!(left - 8.0 >= mute.center().x + 9.0, "{name} at {scale}");
-            assert!(left >= track.left() - 0.5 && right <= track.right() + 0.5, "{name} at {scale}");
+            // The thumb's centre snaps to the nearest pixel.
+            let snap = 0.5 + 0.5 / scale;
+            assert!(left >= track.left() - snap && right <= track.right() + snap, "{name} at {scale}");
         }
     }
 }
@@ -1210,7 +1215,7 @@ fn track_press_thumb_grab_and_pending_readout() {
         let track = get(&f, &v.spoken).rect;
         let at = |value: u8| {
             pos2(
-                ((56.0 + 2.68 * f32::from(value)) * scale).round() / scale,
+                ((track.left() + 10.0 + (track.width() - 20.0) * f32::from(value) / 100.0) * scale).round() / scale,
                 track.center().y,
             )
         };
@@ -1240,21 +1245,31 @@ fn track_press_thumb_grab_and_pending_readout() {
         let grab = p + vec2(3.0, 0.0);
         h.frame(vec![Event::PointerMoved(grab)]);
         assert!(h.frame(vec![press(grab, true)]).out.commands.is_empty());
-        for (delta, level) in [(16.0, 76), (40.0, 85)] {
+        // A drag moves the level by the points moved, at the track's scale
+        // (within a step: the thumb snaps to pixels), and the number and the
+        // thumb follow the level sent.
+        let mut last = 70;
+        for delta in [16.0, 40.0] {
             let f = h.frame(vec![Event::PointerMoved(grab + vec2(delta, 0.0))]);
+            let [Command::SetVolume { level, .. }] = f.out.commands[..] else {
+                panic!("{:?}", f.out.commands)
+            };
+            let expected = 70.0 + delta * 100.0 / (track.width() - 20.0);
+            assert!((f32::from(level) - expected).abs() <= 1.0, "{level} for {expected} at {scale}");
             assert_eq!(f.out.commands, [cmd(level)]);
             check_number(&f, level);
             assert!(f.circles.contains(&at(level)));
+            last = level;
         }
         let f = h.frame(vec![press(grab + vec2(40.0, 0.0), false)]);
         assert!(f.out.commands.is_empty());
-        check_number(&f, 85);
-        for value in [70, 85, 28] {
+        check_number(&f, last);
+        for value in [70, last, 28] {
             let v = h.view.place.volume.as_mut().unwrap();
             v.level = value;
             v.number = value.to_string();
             let f = h.frame(vec![]);
-            check_number(&f, if value == 70 { 85 } else { value });
+            check_number(&f, if value == 70 { last } else { value });
         }
         for (dimmed, owner) in [(false, None), (true, v.owner.clone())] {
             let v = h.view.place.volume.as_mut().unwrap();
@@ -1371,5 +1386,29 @@ fn a_long_list_gives_the_notice_its_line_and_keeps_whole_rows() {
         assert!(parts[1].height() < plain[1].height());
         assert_eq!((plain[1].height() - parts[1].height()) % 40.0, 0.0);
         assert!(parts[3].is_positive());
+    }
+}
+
+#[test]
+fn a_muted_place_says_muted_where_its_number_is_and_the_slider_keeps_its_length() {
+    for scale in SCALES {
+        let mut playing = named("kitchen-playing", scale);
+        let f = playing.settle();
+        let v = playing.view.place.volume.clone().unwrap();
+        let track = get(&f, &v.spoken).rect;
+        let mut muted = named("kitchen-muted", scale);
+        let m = muted.settle();
+        let mv = muted.view.place.volume.clone().unwrap();
+        assert_eq!(mv.number, "Muted");
+        assert_eq!(get(&m, &mv.spoken).rect, track, "the slider moved when muted");
+        let word = m
+            .texts
+            .iter()
+            .find(|t| t.words == "Muted" && t.rect.y_range().contains(track.center().y))
+            .expect("Muted where the number is");
+        assert!(!word.cut, "Muted is cut");
+        assert!(word.rect.left() >= track.right() + 6.0, "Muted runs into the slider at {scale}");
+        assert!(word.rect.right() <= 366.5);
+        assert!(m.texts.iter().all(|t| t.words != v.number || !t.rect.y_range().contains(track.center().y)));
     }
 }

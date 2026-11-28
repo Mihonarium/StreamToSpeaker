@@ -72,6 +72,7 @@ fn view(s: &Scene) -> Panel {
     action(&p.place.state.link);
     if let Some(v) = &p.place.volume {
         check(&v.number);
+        check(&v.muted_text);
         check(&v.spoken);
         check(&v.mute_spoken);
     }
@@ -1476,9 +1477,10 @@ fn outputs_and_volume_belong_to_the_place() {
         v.owner,
         Some(VolumeOwner::PcOutput(s.outputs[0].id.clone()))
     );
+    // Muted: the level stays the slider's, the word takes the number's place.
     assert_eq!(
         (v.level, v.muted, v.limit, v.number.as_str()),
-        (42, true, Some(80), "42")
+        (42, true, Some(80), "Muted")
     );
     assert_eq!(v.mute_spoken, "Unmute This PC");
     let ma = SpeakerId::music_assistant();

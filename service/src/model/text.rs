@@ -521,6 +521,7 @@ keys! {
     // The situation-based panel and the views by the clock.
     ThisPcInSentence,
     VolumeNumber,
+    VolumeMuted,
     PlaceVolume,
     MutePlace,
     UnmutePlace,
@@ -1252,6 +1253,7 @@ pub fn english(key: Key) -> Template {
         NoticeUpdate => text("Version {version} is ready to install."),
         ThisPcInSentence => text("this PC"),
         VolumeNumber => text("{level}"),
+        VolumeMuted => text("Muted"),
         PlaceVolume => text("{place} volume"),
         MutePlace => text("Mute {place}"),
         UnmutePlace => text("Unmute {place}"),
