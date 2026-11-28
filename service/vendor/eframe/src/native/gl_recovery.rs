@@ -109,6 +109,9 @@ pub(crate) fn needs_drawing(
 /// with `EFRAME_FAIL_GL_SWITCH=<f>/<p>` set (two whole numbers of seconds,
 /// 0 < f < p): then every context switch in the last `f` seconds of each
 /// `p` seconds after the first switch fails, as a refusing driver's does.
+/// While they are made up, every frame switches the context, even to the
+/// surface it is current on already, so that they reach every frame: a
+/// window drawn alone would otherwise switch only once.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct InjectedFailures {
     /// How long switches fail, and how often.
@@ -144,6 +147,11 @@ impl InjectedFailures {
             (0 < fail && fail < period).then(|| (Duration::from_secs(fail), Duration::from_secs(period)))
         });
         Self { pattern, start: None }
+    }
+
+    /// Whether refusals are made up at all.
+    pub(crate) fn active(&self) -> bool {
+        self.pattern.is_some()
     }
 
     /// Whether a switch asked for at `now` fails.
@@ -252,7 +260,9 @@ mod tests {
         }
         // Spaces around the numbers are fine.
         let mut f = InjectedFailures::parse(Some(" 1 / 5 "));
+        assert!(f.active());
         assert!(!f.fails_at(t0) && f.fails_at(t0 + ms(4_500)));
+        assert!(!InjectedFailures::parse(Some("8/2")).active());
     }
 
     #[test]

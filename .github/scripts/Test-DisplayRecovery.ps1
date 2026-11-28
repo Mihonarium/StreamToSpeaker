@@ -50,14 +50,20 @@ Add-Type -AssemblyName System.Drawing
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 
 public static class DisplayRig
 {
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT { public int Left, Top, Right, Bottom; }
 
+    public delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
+    [DllImport("user32.dll")]
+    public static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
+    [DllImport("user32.dll")]
+    public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    public static extern IntPtr FindWindowW(string className, string title);
+    public static extern int GetWindowTextW(IntPtr hwnd, StringBuilder text, int count);
     [DllImport("user32.dll")]
     public static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")]
@@ -66,6 +72,26 @@ public static class DisplayRig
     public static extern bool PostMessageW(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")]
     public static extern bool LockWorkStation();
+
+    // The top-level window of process pid titled exactly title, shown or
+    // not; zero when it has none. (Called from C#, so no string turns into
+    // an empty one on the way, as PowerShell's $null does.)
+    public static IntPtr FindOwnWindow(int pid, string title)
+    {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows(delegate (IntPtr hwnd, IntPtr lParam)
+        {
+            uint owner;
+            GetWindowThreadProcessId(hwnd, out owner);
+            if (owner != (uint)pid) { return true; }
+            StringBuilder text = new StringBuilder(256);
+            GetWindowTextW(hwnd, text, text.Capacity);
+            if (text.ToString() != title) { return true; }
+            found = hwnd;
+            return false;
+        }, IntPtr.Zero);
+        return found;
+    }
 
     // WM_SYSCOMMAND with SC_MONITORPOWER to every top-level window: 2 turns
     // the display off, -1 on again.
@@ -92,8 +118,8 @@ function Get-AppLogText {
     }
 }
 
-function Save-Picture([string]$name) {
-    $hwnd = [DisplayRig]::FindWindowW($null, $MainTitle)
+function Save-Picture($proc, [string]$name) {
+    $hwnd = [DisplayRig]::FindOwnWindow($proc.Id, $MainTitle)
     if ($hwnd -eq [IntPtr]::Zero) { Say "  no window to picture"; return }
     $r = New-Object DisplayRig+RECT
     if (-not [DisplayRig]::GetWindowRect($hwnd, [ref]$r)) { Say "  its rectangle can't be read"; return }
@@ -119,19 +145,24 @@ function Test-App([string]$moment, $proc, [switch]$NoPicture) {
     $alive = -not $proc.HasExited
     $panic = $log.Contains("panic at ")
     $ended = $log.Contains("GUI exited with error")
-    $hwnd = [DisplayRig]::FindWindowW($null, $MainTitle)
+    $hwnd = [IntPtr]::Zero
+    if ($alive) { $hwnd = [DisplayRig]::FindOwnWindow($proc.Id, $MainTitle) }
     $shown = ($hwnd -ne [IntPtr]::Zero) -and [DisplayRig]::IsWindowVisible($hwnd)
     $ok = $alive -and (-not $panic) -and (-not $ended) -and $shown
     $what = @()
     if (-not $alive) { $what += "the app ended (exit code $($proc.ExitCode))" }
     if ($panic) { $what += "a panic is in its log" }
     if ($ended) { $what += "its windows ended with an error" }
-    if (-not $shown) { $what += "its window isn't shown" }
+    if ($alive -and $hwnd -eq [IntPtr]::Zero) {
+        $what += "it has no window titled '$MainTitle'"
+    } elseif ($alive -and -not $shown) {
+        $what += "its window '$MainTitle' is hidden"
+    }
     if ($ok) { $what = @("running, its window shown") }
     $line = "run {0}, {1}: {2}" -f $script:Run, $moment, ($what -join "; ")
     Say $line
     $script:Results += [pscustomobject]@{ Run = $script:Run; Moment = $moment; Ok = $ok; What = ($what -join "; ") }
-    if (-not $NoPicture) { Save-Picture ($moment -replace '[^A-Za-z0-9]+', '-') }
+    if (-not $NoPicture) { Save-Picture $proc ($moment -replace '[^A-Za-z0-9]+', '-') }
     $ok
 }
 
@@ -146,12 +177,16 @@ function Start-App([hashtable]$environment) {
     $null = $p.Handle
     Say "run $($script:Run): started the app, pid $($p.Id), arguments: $($argv -join ' ')"
     $deadline = (Get-Date).AddSeconds(90)
+    $state = "never came"
     while ((Get-Date) -lt $deadline -and -not $p.HasExited) {
-        $hwnd = [DisplayRig]::FindWindowW($null, $MainTitle)
-        if ($hwnd -ne [IntPtr]::Zero -and [DisplayRig]::IsWindowVisible($hwnd)) { break }
+        $hwnd = [DisplayRig]::FindOwnWindow($p.Id, $MainTitle)
+        if ($hwnd -ne [IntPtr]::Zero) {
+            $state = "is there, hidden"
+            if ([DisplayRig]::IsWindowVisible($hwnd)) { $state = "is shown"; break }
+        }
         Start-Sleep -Milliseconds 250
     }
-    Say ("run {0}: its window {1} after {2:N1} s" -f $script:Run, $(if ([DisplayRig]::FindWindowW($null, $MainTitle) -ne [IntPtr]::Zero) { "is there" } else { "never came" }), ((Get-Date) - $since).TotalSeconds)
+    Say ("run {0}: its window {1} after {2:N1} s" -f $script:Run, $state, ((Get-Date) - $since).TotalSeconds)
     $p
 }
 
@@ -226,6 +261,15 @@ $refused = ([regex]::Matches($log2, "Couldn't draw viewport")).Count
 $recovered = ([regex]::Matches($log2, "works again, after")).Count
 $madeUp = $log2.Contains("EFRAME_FAIL_GL_SWITCH: every OpenGL context switch fails")
 Say "run 2: refusals made up: $madeUp; windows that couldn't be drawn: $refused; drawn again after failing: $recovered"
+if ($madeUp) {
+    # Refusals that never reached a frame, or windows never drawn again
+    # after one, would make the run above prove nothing.
+    $reached = ($refused -gt 0) -and ($recovered -gt 0)
+    $what = "refusals reached $refused window(s), $recovered drawn again after failing"
+    if (-not $reached) { $what = "the made-up refusals reached $refused window(s) and $recovered were drawn again: the refusal run proves nothing" }
+    Say "run 2, refusals reaching frames: $what"
+    $script:Results += [pscustomobject]@{ Run = 2; Moment = "refusals reaching frames"; Ok = $reached; What = $what }
+}
 
 # Last, as nothing can unlock the session again: lock it with the app running.
 Say "Locking the session"

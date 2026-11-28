@@ -188,7 +188,11 @@ impl GlState {
         let Some(context) = &self.context else {
             return Err(glutin::error::ErrorKind::BadContext.into());
         };
-        if self.current_viewport == Some(viewport_id) && context.is_current() {
+        // Made-up refusals need a real switch on every frame to reach it.
+        if self.current_viewport == Some(viewport_id)
+            && context.is_current()
+            && !self.injected_failures.active()
+        {
             return Ok(());
         }
         self.current_viewport = None;
