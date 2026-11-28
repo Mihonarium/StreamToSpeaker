@@ -966,6 +966,7 @@ mod tests {
     fn a_search_thread_that_cant_start_leaves_the_app_going() {
         // A stack of 128 TiB can't be reserved: Windows and Linux refuse
         // the thread, as when either runs short of memory or threads.
+        assert!(thread::Builder::new().stack_size(1 << 47).spawn(|| ()).is_err(), "this host makes such a thread");
         let builder = thread::Builder::new().stack_size(1 << 47);
         spawn_discovery_on(builder, DiscoveryState::new(), Duration::from_secs(60), Arc::new(|| SearchScope::Paused));
     }

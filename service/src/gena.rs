@@ -732,6 +732,7 @@ mod tests {
     fn a_renewer_that_cant_start_leaves_the_session_going() {
         // A stack of 128 TiB can't be reserved: Windows and Linux refuse
         // the thread, as when either runs short of memory or threads.
+        assert!(thread::Builder::new().stack_size(1 << 47).spawn(|| ()).is_err(), "this host makes such a thread");
         let gena = GenaManager::new("http://127.0.0.1:9/gena".into());
         gena.clone().spawn_renewer_on(thread::Builder::new().stack_size(1 << 47));
         gena.unsubscribe();
