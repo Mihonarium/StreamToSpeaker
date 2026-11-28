@@ -739,6 +739,10 @@ pub struct UpdateState {
 pub struct App {
     /// Resolved-at-startup configuration. Immutable after `new`.
     pub config: AppConfig,
+    /// The port the stream server listens on: `config.bind`'s, or the one
+    /// it took when that wasn't asked for and another program had it (see
+    /// `http_server::start_http_server`).
+    stream_port: std::sync::atomic::AtomicU16,
 
     // ---- Discovery + active session ----
     pub discovery: Option<Arc<DiscoveryState>>,
@@ -1391,6 +1395,7 @@ impl App {
             StreamGate::new(user_config.privacy_mode, streaming_enabled.clone(), is_local_address);
         let catch_up_step = Arc::new(AtomicU32::new(4));
         let app = Arc::new(Self {
+            stream_port: std::sync::atomic::AtomicU16::new(config.bind.port()),
             config,
             discovery,
             airplay_discovery,
@@ -3297,7 +3302,7 @@ impl App {
         // The URLs the speaker calls back on carry the address this PC
         // has on the speaker's network, not the default-route one.
         let local_ip = self.local_ip_toward(r.ip).map_err(|e| e.to_string())?;
-        let (stream_base, callback_url) = local_urls(local_ip, self.config.bind.port());
+        let (stream_base, callback_url) = local_urls(local_ip, self.stream_port());
         let offer = self.stream_offer(&r, settings_id, stream_base);
         let (name, ip, peers) = (r.display_name(), r.ip, r.stream_peers());
         struct ClearDetail<'a>(&'a Mutex<Option<String>>);
@@ -4750,7 +4755,18 @@ impl App {
             return None;
         }
         let key = self.web_access.secret_hex()?;
-        Some(web_access::link(&self.this_pc_address().to_string(), self.config.bind.port(), &key))
+        Some(web_access::link(&self.this_pc_address().to_string(), self.stream_port(), &key))
+    }
+
+    /// The port the stream server listens on, which every address the app
+    /// gives a speaker or shows a person names.
+    pub fn stream_port(&self) -> u16 {
+        self.stream_port.load(Ordering::Acquire)
+    }
+
+    /// The stream server listens on `port`.
+    pub fn set_stream_port(&self, port: u16) {
+        self.stream_port.store(port, Ordering::Release);
     }
 
     /// A separate bearer key for scripts. Rotating it never invalidates a phone link.
@@ -5495,7 +5511,7 @@ impl App {
         };
         if let Some(r) = upnp {
             let Ok(local) = self.local_ip_toward(r.ip) else { return SpeakerSignal::NotResponding };
-            let ours = format!("http://{}/", SocketAddr::new(local, self.config.bind.port()));
+            let ours = format!("http://{}/", SocketAddr::new(local, self.stream_port()));
             let Ok(state) = upnp::get_transport_state(&r.av_transport_control_url) else {
                 return SpeakerSignal::NotResponding;
             };
@@ -5838,7 +5854,7 @@ impl App {
         if let Some((speaker, r)) = upnp {
             let _device = self.wait_for_release(&speaker, Some(&r))?;
             let local = self.local_ip_toward(r.ip)?;
-            let uri = format!("http://{}{}", SocketAddr::new(local, self.config.bind.port()), CHIME_PATH);
+            let uri = format!("http://{}{}", SocketAddr::new(local, self.stream_port()), CHIME_PATH);
             let didl = chime_didl(&uri);
             let avt = &r.av_transport_control_url;
             self.set_chime_level(&speaker, level, &VolumeControl::upnp(&r), || match r.group_volume_control_url() {
@@ -7607,6 +7623,35 @@ mod tests {
         assert_eq!(offered_paths(&probed), ["/wav/stream.wav"]);
         assert_eq!(fake.soap_actions()[before..], ["Stop", "SetAVTransportURI", "Play"]);
         end(session);
+    }
+
+    #[test]
+    fn a_speaker_is_given_the_port_the_stream_server_took() {
+        // No port was asked for and the default one was in use, so the
+        // server took another: the speaker is sent that one, for the stream
+        // and for its events, and so is the phone's link.
+        let (fake, probed) = strict_renderer(
+            Some("http-get:*:audio/wav:*"),
+            &["audio/vnd.wave;codec=1", "audio/wav"],
+            &["ConnectionManager"],
+        );
+        let app = serving_app();
+        let any = SocketAddr::from(([127, 0, 0, 1], 0));
+        let took = crate::http_server::start_http_server(crate::http_server::HttpServerConfig::minimal(any, app.hub.clone()))
+            .unwrap();
+        assert_ne!(took, app.config.bind.port());
+        app.set_stream_port(took);
+        let session = app.start_upnp_manual(&manual_upnp(&fake)).expect("the speaker plays");
+        let (uri, _, head_type) = probed.lock().unwrap().offered[0].clone();
+        assert_eq!(url::Url::parse(&uri).unwrap().port(), Some(took), "{uri}");
+        assert!(!head_type.is_empty(), "the stream answered there");
+        let callbacks: Vec<String> =
+            fake.requests().iter().filter_map(|r| r.header("CALLBACK").map(str::to_string)).collect();
+        assert!(!callbacks.is_empty() && callbacks.iter().all(|c| c.contains(&format!(":{took}/"))), "{callbacks:?}");
+        end(session);
+        app.set_web_ui_enabled(true).unwrap();
+        let link = app.web_link().expect("a link while on");
+        assert!(link.contains(&format!(":{took}/r/")), "{link}");
     }
 
     #[test]

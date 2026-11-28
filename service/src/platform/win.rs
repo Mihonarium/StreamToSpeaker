@@ -154,6 +154,74 @@ fn find_process(mut visit: impl FnMut(u32, &str) -> bool) -> bool {
     }
 }
 
+/// See [`super::tcp_port_holder`].
+pub(super) fn tcp_port_holder(port: u16) -> Option<String> {
+    let pid = tcp_listener_pid(port)?;
+    let mut name = None;
+    find_process(|id, exe| {
+        if id == pid {
+            name = Some(exe.to_string());
+        }
+        id == pid
+    });
+    Some(match name {
+        Some(exe) => format!("{exe} (process {pid})"),
+        None => format!("process {pid}"),
+    })
+}
+
+/// The process listening on TCP `port`, IPv4 or IPv6, as Windows' tables
+/// of listening sockets say.
+fn tcp_listener_pid(port: u16) -> Option<u32> {
+    use windows::Win32::NetworkManagement::IpHelper::{MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID};
+    use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+    // The tables give a port in network byte order, in the low 16 bits.
+    let wanted = u32::from(port.to_be());
+    let v4 = listener_table(u32::from(AF_INET.0)).and_then(|table| {
+        table_rows::<MIB_TCPROW_OWNER_PID>(&table).find(|r| r.dwLocalPort == wanted).map(|r| r.dwOwningPid)
+    });
+    v4.or_else(|| {
+        listener_table(u32::from(AF_INET6.0)).and_then(|table| {
+            table_rows::<MIB_TCP6ROW_OWNER_PID>(&table).find(|r| r.dwLocalPort == wanted).map(|r| r.dwOwningPid)
+        })
+    })
+}
+
+/// Windows' table of listening TCP sockets of address family `family`,
+/// with each one's process: a count, then the rows.
+fn listener_table(family: u32) -> Option<Vec<u8>> {
+    use windows::Win32::Foundation::{BOOL, ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+    use windows::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable, TCP_TABLE_OWNER_PID_LISTENER};
+    let mut size = 0u32;
+    // The table can grow between asking its size and reading it.
+    for _ in 0..3 {
+        let mut table = vec![0u8; size as usize];
+        let buffer = (!table.is_empty()).then(|| table.as_mut_ptr().cast());
+        // SAFETY: `size` is the byte length of `table`; Windows fills it, or
+        // leaves it alone and says the size it needs.
+        let rc = unsafe { GetExtendedTcpTable(buffer, &mut size, BOOL(0), family, TCP_TABLE_OWNER_PID_LISTENER, 0) };
+        if rc == NO_ERROR.0 && !table.is_empty() {
+            return Some(table);
+        }
+        if rc != ERROR_INSUFFICIENT_BUFFER.0 {
+            return None;
+        }
+    }
+    None
+}
+
+/// The rows of a table Windows wrote: a `u32` count, then that many rows
+/// of `T` (aligned to 4 bytes, so they start right after the count), each
+/// read where it lies.
+fn table_rows<T: Copy>(table: &[u8]) -> impl Iterator<Item = T> + '_ {
+    let count = table.get(..4).map_or(0, |b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    table.get(4..).unwrap_or_default().chunks_exact(size_of::<T>()).take(count).map(|row| {
+        // SAFETY: `row` is `size_of::<T>()` bytes Windows wrote as a `T`, a
+        // plain struct of integers, read without assuming its alignment.
+        unsafe { row.as_ptr().cast::<T>().read_unaligned() }
+    })
+}
+
 /// What the worker last saw.
 #[derive(Clone, Default)]
 struct Seen {

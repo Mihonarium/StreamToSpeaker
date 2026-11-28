@@ -77,9 +77,12 @@ struct Cli {
     source: SourceKind,
 
     /// TCP port for the optional web UI / API and for serving the
-    /// audio stream URL the speaker pulls from.
-    #[arg(long, default_value_t = 5901)]
-    port: u16,
+    /// audio stream URL the speaker pulls from. Without it: 5901, or when
+    /// another program uses that, the first free port from 5902 to 5910
+    /// (else one Windows picks). A port given here is used, or the app
+    /// doesn't start.
+    #[arg(long)]
+    port: Option<u16>,
 
     /// Specific WASAPI device name (substring match). Only used for the
     /// wasapi-loopback source.
@@ -224,6 +227,11 @@ impl Cli {
     /// a window.
     fn console(&self) -> bool {
         self.headless || self.one_shot()
+    }
+
+    /// The stream server's port: `--port`'s, else the default one.
+    fn port(&self) -> u16 {
+        self.port.unwrap_or(stream_to_speaker::http_server::DEFAULT_PORT)
     }
 }
 
@@ -771,7 +779,7 @@ fn run(cli: Cli) -> Result<Ran> {
     // /api/* routes check app.web_access at request time, so the GUI can
     // flip the web UI on and off without re-binding the socket. The
     // initial state mirrors --web.
-    let port_chosen = start_http(&app)?;
+    let port_chosen = start_http(&app, cli.port.is_some())?;
     info!("stream server listening on port {}", port_chosen);
     match app.web_link() {
         // The link is the web UI's credential: printed once for a headless
@@ -968,7 +976,7 @@ fn setup_app(cli: &Cli) -> Result<Arc<App>> {
         .bind
         .parse()
         .with_context(|| format!("parsing --bind {}", cli.bind))?;
-    let bind_socket = SocketAddr::new(bind_addr, cli.port);
+    let bind_socket = SocketAddr::new(bind_addr, cli.port());
 
     let ssdp_iface = if cli.no_discovery {
         None
@@ -1001,7 +1009,10 @@ fn setup_app(cli: &Cli) -> Result<Arc<App>> {
 // HTTP server setup
 // -----------------------------------------------------------------------------
 
-fn start_http(app: &Arc<App>) -> Result<u16> {
+/// `port_asked`: the port came from `--port` (see
+/// [`HttpServerConfig::port_asked`]). Every address the app gives out names
+/// the port the server took.
+fn start_http(app: &Arc<App>, port_asked: bool) -> Result<u16> {
     let gena_callback = {
         let transport = app.clone();
         #[cfg(windows)]
@@ -1065,8 +1076,9 @@ fn start_http(app: &Arc<App>) -> Result<u16> {
         Arc::new(move |ip| app2.check_open_stream(ip))
     };
 
-    start_http_server(HttpServerConfig {
+    let port = start_http_server(HttpServerConfig {
         bind: app.config.bind,
+        port_asked,
         hub: app.hub.clone(),
         gena_callback: Some(gena_callback),
         speaker_list: Some(speaker_list),
@@ -1085,7 +1097,9 @@ fn start_http(app: &Arc<App>) -> Result<u16> {
             Arc::new(move |ip| app2.is_speaker_peer(ip))
         }),
         catch_up: Some(app.delay.catch_up()),
-    })
+    })?;
+    app.set_stream_port(port);
+    Ok(port)
 }
 
 // -----------------------------------------------------------------------------
@@ -1123,13 +1137,16 @@ fn cmd_list_speakers(cli: &Cli) -> Result<()> {
 
 /// Print the web UI's link and exit. The key comes from the settings of
 /// the account this runs as (made and saved there if there is none yet),
-/// so it must be the account the app runs under; the address and port are
-/// worked out as a run with the same flags does before it has a speaker.
+/// so it must be the account the app runs under; the address is worked out
+/// as a run with the same flags does before it has a speaker. Without
+/// `--port`, the port is the one the copy that runs took (another program
+/// may have had the default one), else the default.
 /// The link is the web UI's credential: it goes to standard output only,
 /// never to the log.
 fn cmd_web_link(cli: &Cli) -> Result<()> {
     use std::io::Write as _;
     use stream_to_speaker::app;
+    use stream_to_speaker::http_server::{running_port, DEFAULT_PORT};
     use stream_to_speaker::user_config::UserConfig;
     let bind: IpAddr = cli.bind.parse().with_context(|| format!("parsing --bind {}", cli.bind))?;
     let host = app::this_pc_address_from(
@@ -1140,9 +1157,17 @@ fn cmd_web_link(cli: &Cli) -> Result<()> {
         app::default_route_ip,
         app::first_local_ipv4,
     );
+    let port = cli.port.unwrap_or_else(|| {
+        let ask = match bind {
+            IpAddr::V4(a) if a.is_unspecified() => IpAddr::from([127, 0, 0, 1]),
+            IpAddr::V6(a) if a.is_unspecified() => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            other => other,
+        };
+        running_port(ask).unwrap_or(DEFAULT_PORT)
+    });
     let link = stream_to_speaker::web_access::link_from_settings(
         &host.to_string(),
-        cli.port,
+        port,
         UserConfig::load,
         UserConfig::save,
     )
@@ -1579,9 +1604,18 @@ mod tests {
 
     #[test]
     fn port_zero_still_starts() {
-        // It streams to AirPlay and Sendspin speakers; UPnP and the web
-        // link don't use the port really bound yet.
-        assert_eq!(cli(&["--port", "0"]).port, 0);
+        // The server takes a port the system picks, and every address the
+        // app gives out names that one.
+        assert_eq!(cli(&["--port", "0"]).port(), 0);
+    }
+
+    #[test]
+    fn only_a_port_given_on_the_command_line_counts_as_asked_for() {
+        // Asked for: used, or the app doesn't start. Otherwise the server
+        // may take another when the default is in use.
+        assert_eq!(cli(&["--port", "5901"]).port, Some(5901));
+        assert_eq!(cli(&[]).port, None);
+        assert_eq!(cli(&[]).port(), stream_to_speaker::http_server::DEFAULT_PORT);
     }
 
     #[test]

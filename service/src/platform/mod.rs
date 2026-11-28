@@ -26,6 +26,18 @@ pub(crate) mod win;
 #[cfg(windows)]
 pub use win::repair_output;
 
+/// The program listening on TCP `port` on this PC, as Windows names it
+/// (`vncserver.exe (process 3120)`), when that can be known.
+pub fn tcp_port_holder(port: u16) -> Option<String> {
+    #[cfg(windows)]
+    return win::tcp_port_holder(port);
+    #[cfg(not(windows))]
+    {
+        let _ = port;
+        None
+    }
+}
+
 // Compile the same process matching, adapter classification and PCM code on test hosts.
 #[cfg(all(test, not(windows)))]
 #[path = "win/players.rs"]

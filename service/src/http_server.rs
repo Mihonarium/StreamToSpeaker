@@ -364,9 +364,29 @@ impl StreamHub {
     }
 }
 
+/// The stream server's port when none is asked for (`--port`).
+pub const DEFAULT_PORT: u16 = 5901;
+
+/// Where the stream server listens when no port is asked for and
+/// [`DEFAULT_PORT`] can't be had (another program uses it, or Windows keeps
+/// it for something else): the first of these it can bind, else one the
+/// system picks. The same ports in the same order at every start, so the
+/// phone's link stays the same while the default port stays taken.
+const FALLBACK_PORTS: std::ops::RangeInclusive<u16> = 5902..=5910;
+
+/// The ports a copy of the app started without `--port` listens on, in
+/// the order it tries them (before one the system picks).
+pub fn default_ports() -> impl Iterator<Item = u16> {
+    std::iter::once(DEFAULT_PORT).chain(FALLBACK_PORTS)
+}
+
 /// Configuration for the HTTP server.
 pub struct HttpServerConfig {
     pub bind: SocketAddr,
+    /// `bind`'s port was asked for (`--port`): the server listens there or
+    /// doesn't start. Otherwise it may take another (see [`FALLBACK_PORTS`]);
+    /// [`start_http_server`] returns the one it took.
+    pub port_asked: bool,
     pub hub: Arc<StreamHub>,
     pub gena_callback: Option<GenaNotifyCallback>,
     /// If set, exposes `GET /api/speakers` returning a JSON list.
@@ -417,6 +437,7 @@ impl HttpServerConfig {
     pub fn minimal(bind: SocketAddr, hub: Arc<StreamHub>) -> Self {
         Self {
             bind,
+            port_asked: true,
             hub,
             gena_callback: None,
             speaker_list: None,
@@ -480,16 +501,107 @@ const STATUS_PAGE_CSP: &str = "default-src 'none'; script-src 'self'; connect-sr
 // -----------------------------------------------------------------------------
 
 /// Start the HTTP server on a background thread.  Returns the actual port
-/// it bound to.
+/// it bound to (see [`HttpServerConfig::port_asked`]).
 pub fn start_http_server(cfg: HttpServerConfig) -> Result<u16> {
     let bind = cfg.bind;
-    let listener = TcpListener::bind(bind)
-        .map_err(|e| anyhow::anyhow!("HTTP server bind {} failed: {}", bind, e))?;
+    let listener = bind_stream_listener(bind, cfg.port_asked, &|a| TcpListener::bind(a), &crate::platform::tcp_port_holder)?;
     let actual = listener.local_addr().map(|a| a.port()).unwrap_or(bind.port());
     info!("HTTP server listening on {}", actual);
 
     serve_on(listener, cfg, || false)?;
     Ok(actual)
+}
+
+/// A port another program uses, or one Windows keeps for other uses (it
+/// sets ranges aside for Hyper-V and the like, and refuses those).
+fn unavailable(e: &std::io::Error) -> bool {
+    matches!(e.kind(), std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied)
+}
+
+/// The stream server's socket, bound with `try_bind`: on `bind`, or, when
+/// its port wasn't asked for and is [`unavailable`], on the first of
+/// [`FALLBACK_PORTS`] that isn't, else on one the system picks. `holder`
+/// names the program listening on a port, when that can be known.
+fn bind_stream_listener(
+    bind: SocketAddr,
+    asked: bool,
+    try_bind: &dyn Fn(SocketAddr) -> std::io::Result<TcpListener>,
+    holder: &dyn Fn(u16) -> Option<String>,
+) -> Result<TcpListener> {
+    let error = match try_bind(bind) {
+        Ok(listener) => return Ok(listener),
+        Err(e) => e,
+    };
+    let refused = |addr: SocketAddr, asked: bool, e: &std::io::Error| {
+        anyhow::anyhow!("{}", port_refused(addr, asked, e, holder(addr.port()).as_deref()))
+    };
+    if asked || bind.port() == 0 || !unavailable(&error) {
+        return Err(refused(bind, asked, &error));
+    }
+    let took = |listener: TcpListener| {
+        let port = listener.local_addr().map_or(0, |a| a.port());
+        let who = holder(bind.port()).map(|h| format!("in use by {h}: ")).unwrap_or_default();
+        warn!("stream server: port {} can't be used ({}{}); listening on port {} instead", bind.port(), who, error, port);
+        listener
+    };
+    for port in FALLBACK_PORTS.filter(|&p| p != bind.port()) {
+        match try_bind(SocketAddr::new(bind.ip(), port)) {
+            Ok(listener) => return Ok(took(listener)),
+            Err(e) if unavailable(&e) => {}
+            Err(e) => return Err(refused(SocketAddr::new(bind.ip(), port), false, &e)),
+        }
+    }
+    let any = SocketAddr::new(bind.ip(), 0);
+    try_bind(any).map(took).map_err(|e| refused(any, false, &e))
+}
+
+/// Why the stream server can't listen on `addr`, and what to do, for the
+/// message the app doesn't start with. `asked`: the port came from
+/// `--port`; `holder`: the program that listens on it, if known.
+fn port_refused(addr: SocketAddr, asked: bool, error: &std::io::Error, holder: Option<&str>) -> String {
+    let port = addr.port();
+    let which = if asked { format!("Port {port}, which --port asks for,") } else { format!("Port {port}") };
+    match (error.kind(), holder) {
+        (_, Some(program)) if unavailable(error) => format!(
+            "{which} is in use by {program}. Close that program, or choose another port with --port. Details: {error}"
+        ),
+        (std::io::ErrorKind::AddrInUse, None) => format!(
+            "{which} is in use by another program. Close that program, or choose another port with --port. \
+             Details: {error}"
+        ),
+        (std::io::ErrorKind::PermissionDenied, None) => format!(
+            "{which} can't be used: Windows keeps it for other uses (it sets ranges of ports aside for \
+             Hyper-V, for example). Choose another port with --port. Details: {error}"
+        ),
+        _ => format!("HTTP server bind {addr} failed: {error}"),
+    }
+}
+
+/// The port this app's stream server answers on at `ip`, among
+/// [`default_ports`] (a copy started without `--port` listens on one of
+/// them): for `--web-link`, which prints the link of the copy that runs.
+pub fn running_port(ip: IpAddr) -> Option<u16> {
+    running_port_among(ip, default_ports(), Duration::from_millis(300))
+}
+
+/// [`running_port`] among `ports`, waiting at most `wait` for each.
+fn running_port_among(ip: IpAddr, ports: impl IntoIterator<Item = u16>, wait: Duration) -> Option<u16> {
+    ports.into_iter().find(|&port| answers_as_this_app(SocketAddr::new(ip, port), wait))
+}
+
+/// Whether the server at `addr` is this app's: its `/healthz` answers with
+/// this app's `Server` header.
+fn answers_as_this_app(addr: SocketAddr, wait: Duration) -> bool {
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, wait) else { return false };
+    let _ = stream.set_read_timeout(Some(wait));
+    let _ = stream.set_write_timeout(Some(wait));
+    if stream.write_all(b"GET /healthz HTTP/1.0\r\n\r\n").is_err() {
+        return false;
+    }
+    let mut reply = Vec::new();
+    let _ = (&mut stream).take(4096).read_to_end(&mut reply);
+    let reply = String::from_utf8_lossy(&reply);
+    reply.starts_with("HTTP/1.0 200 ") && reply.contains("\r\nServer: stream-to-speaker\r\n")
 }
 
 /// Serve an already bound socket. A scoped server can wake accept after
@@ -3906,5 +4018,104 @@ mod tests {
         assert_eq!(row["id"], "uuid:x');alert(1);//\"><script>alert(2)</script>");
         assert_eq!(row["name"], "<img src=x onerror=alert(3)>");
         assert_eq!(row["active"], true);
+    }
+
+    // ---- the stream port ----------------------------------------------
+
+    /// A bind that refuses the ports in `refused` with `kind` and binds any
+    /// other on loopback (wherever the system puts it), and every port it
+    /// was asked for, in order.
+    fn refusing_bind(
+        refused: &'static [u16],
+        kind: std::io::ErrorKind,
+    ) -> (impl Fn(SocketAddr) -> std::io::Result<TcpListener>, Arc<Mutex<Vec<u16>>>) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let bind = move |addr: SocketAddr| {
+            seen.lock().unwrap().push(addr.port());
+            if refused.contains(&addr.port()) {
+                Err(std::io::Error::from(kind))
+            } else {
+                TcpListener::bind("127.0.0.1:0")
+            }
+        };
+        (bind, asked)
+    }
+
+    fn any_ip(port: u16) -> SocketAddr {
+        SocketAddr::from(([0, 0, 0, 0], port))
+    }
+
+    #[test]
+    fn without_a_port_asked_for_the_server_takes_the_next_free_one() {
+        let nobody = |_: u16| None::<String>;
+        // The default in use: the next one, the same at every start.
+        let (bind, asked) = refusing_bind(&[5901], std::io::ErrorKind::AddrInUse);
+        assert!(bind_stream_listener(any_ip(DEFAULT_PORT), false, &bind, &nobody).is_ok());
+        assert_eq!(*asked.lock().unwrap(), [5901, 5902]);
+        // Ports Windows keeps for other uses are passed over the same way.
+        let (bind, asked) = refusing_bind(&[5901, 5902, 5903], std::io::ErrorKind::PermissionDenied);
+        assert!(bind_stream_listener(any_ip(DEFAULT_PORT), false, &bind, &nobody).is_ok());
+        assert_eq!(*asked.lock().unwrap(), [5901, 5902, 5903, 5904]);
+        // All of them taken: one the system picks.
+        const ALL: &[u16] = &[5901, 5902, 5903, 5904, 5905, 5906, 5907, 5908, 5909, 5910];
+        let (bind, asked) = refusing_bind(ALL, std::io::ErrorKind::AddrInUse);
+        assert!(bind_stream_listener(any_ip(DEFAULT_PORT), false, &bind, &nobody).is_ok());
+        let tried = asked.lock().unwrap().clone();
+        assert_eq!(tried, ALL.iter().copied().chain([0]).collect::<Vec<_>>());
+        assert_eq!(default_ports().collect::<Vec<_>>(), ALL);
+    }
+
+    #[test]
+    fn a_port_asked_for_is_used_or_the_app_says_what_has_it() {
+        let (bind, asked) = refusing_bind(&[5901], std::io::ErrorKind::AddrInUse);
+        let vnc = |port: u16| (port == 5901).then(|| "vncserver.exe (process 3120)".to_string());
+        let said = bind_stream_listener(any_ip(5901), true, &bind, &vnc).unwrap_err().to_string();
+        assert_eq!(*asked.lock().unwrap(), [5901], "no other port is tried");
+        assert!(
+            said.starts_with(
+                "Port 5901, which --port asks for, is in use by vncserver.exe (process 3120). Close that \
+                 program, or choose another port with --port. Details: "
+            ),
+            "{said}"
+        );
+        // When Windows doesn't say which program has it.
+        let said = bind_stream_listener(any_ip(5901), true, &bind, &|_| None).unwrap_err().to_string();
+        assert!(said.starts_with("Port 5901, which --port asks for, is in use by another program."), "{said}");
+        // A port Windows keeps for other uses.
+        let (bind, _) = refusing_bind(&[5950], std::io::ErrorKind::PermissionDenied);
+        let said = bind_stream_listener(any_ip(5950), true, &bind, &|_| None).unwrap_err().to_string();
+        assert!(
+            said.starts_with("Port 5950, which --port asks for, can't be used: Windows keeps it for other uses"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn an_address_this_pc_lacks_is_no_reason_to_try_other_ports() {
+        let (bind, asked) = refusing_bind(&[5901], std::io::ErrorKind::AddrNotAvailable);
+        let at = SocketAddr::from(([192, 0, 2, 7], 5901));
+        let said = bind_stream_listener(at, false, &bind, &|_| None).unwrap_err().to_string();
+        assert_eq!(*asked.lock().unwrap(), [5901]);
+        assert!(said.starts_with("HTTP server bind 192.0.2.7:5901 failed"), "{said}");
+    }
+
+    #[test]
+    fn the_port_a_running_copy_took_is_found_by_asking_it() {
+        // Another program answers on one port, though not as this app; the
+        // app's server answers on another.
+        let stranger = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stranger_port = stranger.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut s in stranger.incoming().flatten() {
+                let _ = s.write_all(b"HTTP/1.0 200 OK\r\nServer: something-else\r\n\r\nok");
+            }
+        });
+        let (ours, _hub) = minimal();
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let ip = IpAddr::from([127, 0, 0, 1]);
+        let wait = Duration::from_secs(2);
+        assert_eq!(running_port_among(ip, [closed, stranger_port, ours], wait), Some(ours));
+        assert_eq!(running_port_among(ip, [closed, stranger_port], wait), None);
     }
 }
