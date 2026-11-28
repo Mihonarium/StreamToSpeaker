@@ -18,6 +18,7 @@ mod endpoint_refresh;
 mod hotkeys;
 pub(crate) use hotkeys::windows_key_down;
 mod install;
+pub(crate) use install::running_install_dir;
 mod network;
 mod pnp;
 mod pass;

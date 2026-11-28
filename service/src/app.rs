@@ -753,6 +753,30 @@ pub struct UpdateState {
     pub last: Option<(UpdateOutcome, u64)>,
 }
 
+/// The app's side of updating in place.
+struct UpdateHost(Arc<App>);
+
+impl crate::update_install::Host for UpdateHost {
+    fn current(&self) -> Option<semver::Version> {
+        update_check::current_version()
+    }
+
+    /// The answer counts as a check: About and the banner show it.
+    fn release_seen(&self, rel: &ReleaseInfo) {
+        let Some(current) = update_check::current_version() else { return };
+        let outcome = self.0.remember_release(rel, &current);
+        self.0.update.lock().unwrap().last = Some((outcome, now_unix()));
+    }
+
+    fn closing_for_update(&self, on: bool) {
+        self.0.set_closed_for_update(on);
+    }
+
+    fn quitting(&self) -> bool {
+        self.0.is_shutting_down()
+    }
+}
+
 pub struct App {
     /// Resolved-at-startup configuration. Immutable after `new`.
     pub config: AppConfig,
@@ -845,6 +869,8 @@ pub struct App {
     on_quit: OnceLock<Box<dyn Fn(crate::model::Surface) + Send + Sync>>,
     /// Update-check state; see `update_check` and [`App::spawn_update_checker`].
     pub update: Mutex<UpdateState>,
+    /// *Update now* and *Install*: see `update_install`.
+    pub update_install: crate::update_install::Pipeline,
 
     // ---- Rescan feedback ----
     /// True while a manual SSDP rescan thread is in flight. Cleared
@@ -1451,6 +1477,7 @@ impl App {
             quit_hook_finished: AtomicBool::new(false),
             on_quit: OnceLock::new(),
             update: Mutex::new(UpdateState::default()),
+            update_install: crate::update_install::Pipeline::new(crate::update_install::Parts::this_pc()),
             rescan_in_flight: Arc::new(AtomicBool::new(false)),
             last_rescan_finished_unix: Arc::new(AtomicI64::new(0)),
             last_rescan_count: Arc::new(AtomicUsize::new(0)),
@@ -1672,15 +1699,82 @@ impl App {
                 .update_latest_url
                 .clone()
                 .unwrap_or_else(|| update_check::RELEASES_PAGE.to_string()),
-            installer_url: None,
+            installer: None,
         })
     }
 
     /// "Skip this version": never offer `tag` again (a later one still shows).
     pub fn skip_update(&self, tag: &str) {
-        let mut uc = self.user_config.lock().unwrap();
-        uc.update_skipped_tag = Some(tag.to_string());
-        uc.save();
+        {
+            let mut uc = self.user_config.lock().unwrap();
+            uc.update_skipped_tag = Some(tag.to_string());
+            uc.save();
+        }
+        self.update_install.clear_stop();
+    }
+
+    /// The version *Update now* offers now, as people read it.
+    pub fn offered_update(&self) -> Option<String> {
+        let checked = match &self.update.lock().unwrap().last {
+            Some((UpdateOutcome::Available(r), _)) => Some(r.tag.clone()),
+            _ => None,
+        };
+        checked.or_else(|| self.update_banner().map(|r| r.tag)).map(|t| t.trim_start_matches('v').to_string())
+    }
+
+    /// Whether *Update now* installs here (see `update_install`).
+    pub fn installs_here(&self) -> bool {
+        self.update_install.installs_here()
+    }
+
+    /// *Update now*: download Setup and have it checked. `false` when this
+    /// app doesn't update in place, or a try is under way.
+    pub fn update_now(self: &Arc<Self>) -> bool {
+        let wanted = self.offered_update();
+        self.update_install.update_now(Arc::new(UpdateHost(self.clone())), wanted)
+    }
+
+    /// *Install*: start the checked Setup.
+    pub fn install_update(self: &Arc<Self>) {
+        self.update_install.install(Arc::new(UpdateHost(self.clone())));
+    }
+
+    /// *Cancel* beside the download or the checked Setup.
+    pub fn cancel_update(&self) {
+        self.update_install.cancel();
+    }
+
+    /// Note, before Setup starts, that it is to close the app for an
+    /// update, so that the next start is one after an update (the engine
+    /// reads the note, which its `Release` command writes too); withdraw it
+    /// when Setup ended and the app still runs. Written at once: Setup may
+    /// end the app without warning.
+    fn set_closed_for_update(&self, on: bool) {
+        let mut cfg = self.user_config.lock().unwrap();
+        cfg.closed_for_update = on;
+        if let Err(e) = cfg.try_save() {
+            warn!("update: couldn't save that the app closes for an update: {e}");
+        }
+    }
+
+    /// Keep GitHub's answer about the newest release: the banner's cache and
+    /// the check's outcome.
+    fn remember_release(&self, rel: &ReleaseInfo, current: &semver::Version) -> UpdateOutcome {
+        let now = now_unix();
+        {
+            let mut uc = self.user_config.lock().unwrap();
+            uc.update_last_check_unix = Some(now);
+            uc.update_latest_tag = Some(rel.tag.clone());
+            uc.update_latest_url = Some(rel.url.clone());
+            uc.save();
+        }
+        if update_check::is_newer(&rel.version, current) {
+            log::info!("update available: {} (this is v{}) — {}", rel.tag, crate::display_version(), rel.url);
+            UpdateOutcome::Available(rel.clone())
+        } else {
+            log::info!("update check: v{} is the latest release", crate::display_version());
+            UpdateOutcome::UpToDate
+        }
     }
 
     /// The × of the panel's line about the newer version: that line stays
@@ -1768,27 +1862,7 @@ impl App {
         let result = update_check::fetch_latest_release();
         let now = now_unix();
         let outcome = match result {
-            Ok(rel) => {
-                {
-                    let mut uc = self.user_config.lock().unwrap();
-                    uc.update_last_check_unix = Some(now);
-                    uc.update_latest_tag = Some(rel.tag.clone());
-                    uc.update_latest_url = Some(rel.url.clone());
-                    uc.save();
-                }
-                if update_check::is_newer(&rel.version, &current) {
-                    log::info!(
-                        "update available: {} (this is v{}) — {}",
-                        rel.tag,
-                        crate::display_version(),
-                        rel.url
-                    );
-                    UpdateOutcome::Available(rel)
-                } else {
-                    log::info!("update check: v{} is the latest release", crate::display_version());
-                    UpdateOutcome::UpToDate
-                }
-            }
+            Ok(rel) => self.remember_release(&rel, &current),
             Err(e) => {
                 // Stamp the attempt so an offline machine retries once a
                 // day, not every hour; the cached latest (if any) still
@@ -1827,6 +1901,10 @@ impl App {
         std::thread::Builder::new()
             .name("stream-to-speaker-update-check".into())
             .spawn(move || {
+                // Downloads of earlier runs go; whether updates install in
+                // place is looked at once (it reads the app's signature).
+                app.update_install.clean_up();
+                app.update_install.look(&UpdateHost(app.clone()));
                 if !app.sleep_unless_shutdown(update_check::STARTUP_DELAY) {
                     return;
                 }
@@ -1852,6 +1930,7 @@ impl App {
             }
             st.checking = true;
         }
+        self.update_install.clear_stop();
         let app = self.clone();
         let spawned = std::thread::Builder::new()
             .name("stream-to-speaker-update-check-manual".into())

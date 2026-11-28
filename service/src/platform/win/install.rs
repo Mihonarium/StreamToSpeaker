@@ -127,6 +127,18 @@ pub(super) fn protected_app() -> Result<PathBuf> {
     Ok(app)
 }
 
+/// The folder Setup recorded for the app (`InstallLocation` of its
+/// uninstall entry), when the running exe is the one installed there: the
+/// folder an update in place goes to.
+pub(crate) fn running_install_dir() -> Result<PathBuf> {
+    let app = machine_path(UNINSTALL, "InstallLocation")?;
+    ensure!(
+        resolved(&std::env::current_exe()?)? == app.join(EXE),
+        "This executable is outside the registered install"
+    );
+    Ok(app)
+}
+
 pub(super) fn installed_path(app: &Path, relative: &str) -> Result<PathBuf> {
     let path = app.join(relative);
     ensure!(resolved(&path)? == path, "Unexpected target for {relative}");

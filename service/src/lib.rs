@@ -33,6 +33,7 @@ pub mod settings_file;
 pub mod lenient_json;
 pub mod secret_store;
 pub mod update_check;
+pub mod update_install;
 pub mod stream_gate;
 pub mod web_access;
 pub mod ui;

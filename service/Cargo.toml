@@ -199,6 +199,15 @@ features = [
     "Win32_System_JobObjects",
     # DPAPI (CryptProtectData) for the secrets stored in config.json.
     "Win32_Security_Cryptography",
+    # WinVerifyTrust: an update's Setup runs only with a signature Windows
+    # accepts, from this project's publisher (src/update_install). The
+    # signer's certificate is read from the verification's own state, whose
+    # helpers need the catalog and SIP types.
+    "Win32_Security_WinTrust",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
+    # FormatMessageW: Windows' words for WinHTTP's errors.
+    "Win32_System_Diagnostics_Debug",
     # MultiByteToWideChar: config.json saved in the ANSI code page.
     "Win32_Globalization",
     "Win32_System_LibraryLoader",
