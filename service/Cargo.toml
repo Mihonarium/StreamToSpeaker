@@ -253,3 +253,10 @@ opt-level = 1
 # vendor/eframe/src/native/glow_integration.rs (see its module comment).
 [patch.crates-io]
 eframe = { path = "vendor/eframe" }
+
+# mdns-sd 0.13.11 with two fixes to how it reads a message, which any device
+# on the network can send it: a name whose compression pointers go round
+# (the daemon looped, eating memory) and a host-info record cut short (a
+# read past the end, a panic). See the comments in vendor/mdns-sd.
+[patch.crates-io.mdns-sd]
+path = "vendor/mdns-sd"
