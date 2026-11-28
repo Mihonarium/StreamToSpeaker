@@ -249,6 +249,12 @@ Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; \
     Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
+; The app's watcher first (the same program, started with --watch): it
+; starts the app again after an end it wasn't told of.
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; \
+    Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ""Get-CimInstance Win32_Process | Where-Object {{ $_.Name -eq '{#MyAppExeName}' -and $_.CommandLine -like '* --watch *' } | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }"""; \
+    Flags: runhidden waituntilterminated; RunOnceId: "StopWatchers"
+
 ; Kill any running instance before yanking the driver out from under it.
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM {#MyAppExeName}"; \
     Flags: runhidden; RunOnceId: "KillService"
@@ -329,6 +335,22 @@ begin
     Log('Driver binary changed (' + PriorDriverHash + ' -> ' + NewHash + '); a restart is needed to load it.');
 end;
 
+// The app's watcher is the same program, started with --watch: it starts
+// the app again after an end it wasn't told of, and it holds the program
+// file. Setup ends it before the app, so that ending the app can't bring
+// it back; a watcher can also run alone, showing its window after the app
+// stopped.
+procedure StopWatchers();
+var
+  ResultCode: Integer;
+begin
+  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+       '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_Process | ' +
+       'Where-Object { $_.Name -eq ''stream-to-speaker.exe'' -and $_.CommandLine -like ''* --watch *'' } | ' +
+       'ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"',
+       '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
 // Detects a running Stream To Speaker process via its named
 // singleton mutex. Offers the user an explicit "Close it for me"
 // choice instead of the default Inno-Setup "please close it
@@ -339,14 +361,17 @@ var
   Attempts: Integer;
 begin
   Result := True;
-  if not CheckForMutexes('Global\StreamToSpeaker.Singleton') then
-    Exit; // Not running, nothing to do.
+  if not CheckForMutexes('Global\StreamToSpeaker.Singleton') then begin
+    StopWatchers();
+    Exit; // Not running, nothing else to do.
+  end;
   case MsgBox('Stream To Speaker is currently running.' + #13#10 + #13#10 +
               'It must close before the installer can update the driver and binaries.' + #13#10 + #13#10 +
               'Close it now?',
               mbConfirmation, MB_YESNO) of
     IDYES:
     begin
+      StopWatchers();
       // Force-close via taskkill /F. We skip the graceful
       // (WM_CLOSE) path because the GUI handles WM_CLOSE by
       // popping its "Quit or minimise to tray?" modal — which
