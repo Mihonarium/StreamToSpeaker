@@ -48,6 +48,9 @@ mod network;
 #[cfg(all(test, not(windows)))]
 #[path = "win/pass.rs"]
 mod pass;
+#[cfg(all(test, not(windows)))]
+#[path = "win/endpoint_refresh.rs"]
+mod endpoint_refresh;
 
 /// One of Windows' sound outputs, with Windows' own names.
 #[derive(Clone, Debug, PartialEq, Eq)]

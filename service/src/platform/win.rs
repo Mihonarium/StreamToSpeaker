@@ -14,6 +14,7 @@
 #![cfg(windows)]
 
 mod desk;
+mod endpoint_refresh;
 mod hotkeys;
 pub(crate) use hotkeys::windows_key_down;
 mod install;
@@ -26,7 +27,7 @@ pub use repair::repair_output;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender};
@@ -292,13 +293,25 @@ impl Shared {
     }
 }
 
-/// The Core Audio objects of one active output, kept while it stays.
+/// The Core Audio objects of one active output, kept while it stays and
+/// opened again as [`endpoint_refresh::reopen_due`] says.
 struct Endpoint {
     ours: bool,
     info: OutputInfo,
     volume: Option<IAudioEndpointVolume>,
     meter: Option<IAudioMeterInformation>,
     sessions: Option<IAudioSessionManager2>,
+    /// When they were opened, or last tried again.
+    opened: Instant,
+    /// A call on one of them failed since.
+    failed: bool,
+}
+
+impl Endpoint {
+    /// Windows didn't make one of them.
+    fn missing(&self) -> bool {
+        self.volume.is_none() || self.meter.is_none() || self.sessions.is_none()
+    }
 }
 
 struct Worker {
@@ -335,7 +348,12 @@ impl Worker {
                     let _ = reply.send(name);
                 }
                 Ok(Job::SetVolume(id, level, muted, reply)) => {
-                    let r = self.set_volume(&id, level, muted);
+                    let mut r = self.set_volume(&id, level, muted);
+                    // Its volume object may be one Windows' audio service
+                    // dropped when it restarted: once more on a new one.
+                    if r.is_err() && self.reopen(&id) {
+                        r = self.set_volume(&id, level, muted);
+                    }
                     self.look(shared);
                     let _ = reply.send(r);
                 }
@@ -350,6 +368,15 @@ impl Worker {
         let mut seen = Seen::default();
         // SAFETY: calls on Core Audio objects this thread created.
         unsafe {
+            // An enumerator that can't list the outputs any more is made
+            // again (Windows' audio services restarted under it).
+            let active = match self.try_render_ids(DEVICE_STATE_ACTIVE) {
+                Some(active) => active,
+                None => {
+                    self.renew_enumerator();
+                    self.render_ids(DEVICE_STATE_ACTIVE)
+                }
+            };
             seen.default = self
                 .enumerator
                 .GetDefaultAudioEndpoint(eRender, eConsole)
@@ -357,11 +384,15 @@ impl Worker {
                 .and_then(|d| device_id(&d));
             seen.multimedia = self.enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia).ok().and_then(|d| device_id(&d));
             seen.calls = self.enumerator.GetDefaultAudioEndpoint(eRender, eCommunications).ok().and_then(|d| device_id(&d));
-            let active = self.render_ids(DEVICE_STATE_ACTIVE);
             self.endpoints.retain(|id, _| active.iter().any(|(a, _)| a == id));
             let looking_for_ours = !self.endpoints.values().any(|e| e.ours);
+            let now = Instant::now();
             for (id, device) in active {
-                if let Some(endpoint) = self.endpoints.get_mut(&id) {
+                let kept = self
+                    .endpoints
+                    .get_mut(&id)
+                    .filter(|e| !endpoint_refresh::reopen_due(e.opened, now, e.failed, e.missing()));
+                if let Some(endpoint) = kept {
                     // The PnP parent can appear after Core Audio first lists the endpoint.
                     if looking_for_ours {
                         if let Some(info) = endpoint_info(&id, &device) { endpoint.info = info; }
@@ -370,30 +401,45 @@ impl Worker {
                     if endpoint.ours && endpoint.volume.is_none() {
                         endpoint.volume = device.Activate(CLSCTX_ALL, None).ok();
                     }
-                } else if let Some(endpoint) = open_endpoint(&id, &device) {
-                    self.endpoints.insert(id, endpoint);
+                    continue;
+                }
+                match open_endpoint(&id, &device) {
+                    Some(endpoint) => {
+                        self.endpoints.insert(id, endpoint);
+                    }
+                    // Listed but not described this time: what was kept
+                    // stays until the next try.
+                    None => {
+                        if let Some(e) = self.endpoints.get_mut(&id) {
+                            e.opened = now;
+                            e.failed = false;
+                        }
+                    }
                 }
             }
-            for (id, e) in &self.endpoints {
+            for (id, e) in self.endpoints.iter_mut() {
                 seen.outputs.push(e.info.clone());
                 if e.ours {
                     seen.ours = Some(id.clone());
                 }
                 if let Some(v) = &e.volume {
-                    let muted = v.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                    let muted = v.GetMute();
                     let level = if e.ours {
                         v.GetMasterVolumeLevel()
-                            .ok()
                             .map(|db| crate::volume_sync::millibels_to_sonos((db * 100.0).round() as i32) as u8)
                     } else {
-                        v.GetMasterVolumeLevelScalar().ok().map(|s| (s * 100.0).round().clamp(0.0, 100.0) as u8)
+                        v.GetMasterVolumeLevelScalar().map(|s| (s * 100.0).round().clamp(0.0, 100.0) as u8)
                     };
-                    if let Some(level) = level {
+                    e.failed |= muted.is_err() || level.is_err();
+                    let muted = muted.map(|b| b.as_bool()).unwrap_or(false);
+                    if let Ok(level) = level {
                         seen.levels.insert(id.clone(), (level, muted));
                     }
                 }
                 if let Some(m) = &e.meter {
-                    seen.peaks.insert(id.clone(), m.GetPeakValue().unwrap_or(0.0));
+                    let peak = m.GetPeakValue();
+                    e.failed |= peak.is_err();
+                    seen.peaks.insert(id.clone(), peak.unwrap_or(0.0));
                 }
             }
             if seen.ours.is_none() {
@@ -403,7 +449,11 @@ impl Worker {
                 self.endpoints.iter().filter_map(|(id, e)| e.sessions.clone().map(|m| (id.clone(), m))).collect();
             let mut sessions = Vec::new();
             for (id, manager) in &managers {
-                self.sessions_on(id, manager, &mut sessions);
+                if !self.sessions_on(id, manager, &mut sessions) {
+                    if let Some(e) = self.endpoints.get_mut(id) {
+                        e.failed = true;
+                    }
+                }
             }
             seen.sessions = sessions;
         }
@@ -439,21 +489,64 @@ impl Worker {
     /// # Safety
     /// On this worker's thread only.
     unsafe fn render_ids(&self, state: DEVICE_STATE) -> Vec<(PcOutputId, IMMDevice)> {
-        let Ok(all) = self.enumerator.EnumAudioEndpoints(eRender, state) else { return Vec::new() };
-        let count = all.GetCount().unwrap_or(0);
-        (0..count)
-            .filter_map(|i| all.Item(i).ok())
-            .filter_map(|d| device_id(&d).map(|id| (id, d)))
-            .collect()
+        self.try_render_ids(state).unwrap_or_default()
     }
 
-    /// The apps that have an active session on `id`, with their peaks.
+    /// [`Self::render_ids`], or `None` when the enumerator can't list them.
     ///
     /// # Safety
     /// On this worker's thread only.
-    unsafe fn sessions_on(&mut self, id: &PcOutputId, manager: &IAudioSessionManager2, out: &mut Vec<AppAudio>) {
-        let Ok(list) = manager.GetSessionEnumerator() else { return };
-        for i in 0..list.GetCount().unwrap_or(0) {
+    unsafe fn try_render_ids(&self, state: DEVICE_STATE) -> Option<Vec<(PcOutputId, IMMDevice)>> {
+        let all = self.enumerator.EnumAudioEndpoints(eRender, state).ok()?;
+        let count = all.GetCount().ok()?;
+        Some(
+            (0..count)
+                .filter_map(|i| all.Item(i).ok())
+                .filter_map(|d| device_id(&d).map(|id| (id, d)))
+                .collect(),
+        )
+    }
+
+    /// A new enumerator in place of one that can't list the outputs; the
+    /// old one stays when Windows can't make one either.
+    fn renew_enumerator(&mut self) {
+        // SAFETY: made on this worker's thread, which is in its apartment.
+        match unsafe { CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) } {
+            Ok(fresh) => {
+                info!("Windows audio: the list of outputs couldn't be read; asking Windows again");
+                self.enumerator = fresh;
+            }
+            Err(e) => debug!("Windows audio: no new enumerator yet: {e}"),
+        }
+    }
+
+    /// Open `id`'s Core Audio objects again now; whether that worked.
+    fn reopen(&mut self, id: &PcOutputId) -> bool {
+        // SAFETY: the enumerator and the device belong to this worker's thread.
+        let fresh = unsafe {
+            self.enumerator
+                .GetDevice(&windows::core::HSTRING::from(id.as_str()))
+                .ok()
+                .and_then(|device| open_endpoint(id, &device))
+        };
+        match fresh {
+            Some(endpoint) => {
+                self.endpoints.insert(id.clone(), endpoint);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The apps that have an active session on `id`, with their peaks;
+    /// whether the session list could be read.
+    ///
+    /// # Safety
+    /// On this worker's thread only.
+    unsafe fn sessions_on(&mut self, id: &PcOutputId, manager: &IAudioSessionManager2, out: &mut Vec<AppAudio>) -> bool {
+        let Ok(list) = manager.GetSessionEnumerator() else { return false };
+        let Ok(count) = list.GetCount() else { return false };
+        for i in 0..count {
             let Ok(session) = list.GetSession(i) else { continue };
             if session.GetState().map(|s| s != AudioSessionStateActive).unwrap_or(true) {
                 continue;
@@ -469,6 +562,7 @@ impl Worker {
             };
             out.push(AppAudio { app, key, output: id.clone(), peak, system_sounds });
         }
+        true
     }
 
     fn set_volume(&self, id: &PcOutputId, level: u8, muted: bool) -> Result<(), String> {
@@ -551,6 +645,8 @@ unsafe fn open_endpoint(id: &PcOutputId, device: &IMMDevice) -> Option<Endpoint>
         meter: device.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None).ok(),
         sessions: device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None).ok(),
         info,
+        opened: Instant::now(),
+        failed: false,
     })
 }
 
