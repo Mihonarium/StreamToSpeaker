@@ -1161,6 +1161,9 @@ const RELEARNED: &[&[&str]] = &[
     // The AirPlay 1 opener that worked for a speaker when it wasn't the
     // usual one (see `airplay::session::Opener`).
     &["speaker_settings", "*", "airplay_opener"],
+    // The name a speaker was last listed under: written whenever it is
+    // listed.
+    &["speaker_settings", "*", "seen_name"],
 ];
 
 /// Whether `path` is one of [`RELEARNED`].

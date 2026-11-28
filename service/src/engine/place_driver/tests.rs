@@ -786,7 +786,8 @@ fn a_room_taken_into_a_group_says_so_and_can_play_again_once_it_leaves() {
     leader.group_members = vec!["Den".into()];
     leader.group_member_ids = vec![DEN.into()];
     found.replace(vec![leader]);
-    r.advance(1_500);
+    // The list is read again, and the look at the start is over.
+    r.advance(3_010);
     r.windows.app_plays("Music", OURS, Some(0.5));
     r.windows.player("Music", Some(Status::Playing));
     r.driver.look();

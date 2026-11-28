@@ -155,7 +155,8 @@ fn absent_speakers_follow_their_network_except_for_the_place_and_name() {
     assert!(scene.speakers.iter().all(|s| s.ways.is_empty()));
     assert_eq!(scene.speakers[0].name, "Room home");
     assert_eq!(scene.speakers[0].last_used, Some(8));
-    assert_eq!(scene.speakers[1].name, "named");
+    // Never listed with a name: the word for it, never its id.
+    assert_eq!(scene.speakers[1].name, "Speaker");
     // Startup grace ends. The rules can now move off the old network's place.
     r.advance(place::numbers::AFTER_WAKE_MS + 1);
     assert_eq!(
