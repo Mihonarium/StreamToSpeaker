@@ -108,6 +108,9 @@ pub struct ScanMemory {
     /// The Sonos systems the last scan read, each with the unit its zone
     /// topology came from.
     pub(crate) topology_sources: Mutex<Vec<crate::sonos::TopologySource>>,
+    /// Where a unit sends this PC its events, for reading a topology the
+    /// unit won't give when asked; the app sets it.
+    topology_events: Mutex<Option<crate::sonos::EventsTo>>,
 }
 
 impl ScanMemory {
@@ -115,6 +118,16 @@ impl ScanMemory {
         self.self_reports.clear();
         self.reported.clear();
         self.topology_sources.lock().unwrap().clear();
+    }
+
+    /// From now on, a unit that won't give its topology when asked is read
+    /// from the event it sends to `to`.
+    pub fn send_topology_events_to(&self, to: crate::sonos::EventsTo) {
+        *self.topology_events.lock().unwrap() = Some(to);
+    }
+
+    pub(crate) fn topology_events(&self) -> Option<crate::sonos::EventsTo> {
+        self.topology_events.lock().unwrap().clone()
     }
 }
 

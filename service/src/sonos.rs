@@ -134,6 +134,107 @@ pub fn topology_event_url(control_url: &str) -> Option<String> {
     control_url.strip_suffix("/Control").map(|base| format!("{base}/Event"))
 }
 
+/// Where a unit at an address sends this PC its events: the callback URL
+/// toward it, if this PC has an address the unit can reach.
+pub type EventsTo = std::sync::Arc<dyn Fn(std::net::IpAddr) -> Option<String> + Send + Sync>;
+
+/// How long a unit's topology event is waited for: a unit sends it as soon
+/// as it is subscribed to.
+const EVENT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Reads of a topology by its event that wait for that event, by the SID
+/// of their subscription: the groups once the event is in.
+#[derive(Default)]
+struct EventReads {
+    waiting: std::sync::Mutex<Vec<(String, Option<Vec<ZoneGroup>>)>>,
+    came: std::sync::Condvar,
+}
+
+fn event_reads() -> &'static EventReads {
+    static READS: std::sync::OnceLock<EventReads> = std::sync::OnceLock::new();
+    READS.get_or_init(EventReads::default)
+}
+
+/// The groups the topology at `control_url` carries in its event, for a
+/// unit that answers but refuses GetZoneGroupState (large systems do):
+/// subscribe to its topology events with `callback`, take the event it
+/// sends on subscribing, which holds the whole ZoneGroupState, and end the
+/// subscription. The event counts only as the HTTP server admits any: on
+/// this subscription, from the unit's own address.
+pub fn zone_groups_by_event(control_url: &str, callback: &str, wait: std::time::Duration) -> anyhow::Result<Vec<ZoneGroup>> {
+    let event_url = topology_event_url(control_url).ok_or_else(|| anyhow::anyhow!("no topology event URL"))?;
+    let reads = event_reads();
+    let sid = crate::gena::subscribe_once(&event_url, callback, |sid| reads.waiting.lock().unwrap().push((sid.to_string(), None)))?;
+    let deadline = std::time::Instant::now() + wait;
+    let mut waiting = reads.waiting.lock().unwrap();
+    let groups = loop {
+        let at = waiting.iter().position(|(s, _)| *s == sid);
+        if let Some(i) = at.filter(|&i| waiting[i].1.is_some()) {
+            break waiting.remove(i).1;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            if let Some(i) = at {
+                waiting.remove(i);
+            }
+            break None;
+        }
+        waiting = reads.came.wait_timeout(waiting, deadline - now).unwrap().0;
+    };
+    drop(waiting);
+    crate::gena::end_subscription(&event_url, &sid);
+    groups.ok_or_else(|| anyhow::anyhow!("no topology event within {} s", wait.as_secs()))
+}
+
+/// A topology event on a subscription [`zone_groups_by_event`] made: handed
+/// to the read that waits for it. Whether it was one.
+pub fn event_for_read(sid: &str, groups: &[ZoneGroup]) -> bool {
+    let reads = event_reads();
+    let mut waiting = reads.waiting.lock().unwrap();
+    let Some(read) = waiting.iter_mut().find(|(s, _)| s == sid) else { return false };
+    read.1.get_or_insert_with(|| groups.to_vec());
+    drop(waiting);
+    reads.came.notify_all();
+    true
+}
+
+/// Whether GetZoneGroupState failed at a unit that answered: it refused
+/// the action, or answered without a topology. One that didn't answer
+/// isn't asked again another way.
+fn answered(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<upnp::ActionError>().map_or(true, |a| matches!(a.failure, upnp::Failure::Refused { .. }))
+}
+
+/// The topology at `url`: what `ask` (GetZoneGroupState) gives, else, from
+/// a unit that answered but gave none, what `by_event` reads from its
+/// event (see [`zone_groups_by_event`]).
+fn topology_or_event(url: &str, ask: &TopologyFn<'_>, by_event: Option<&TopologyFn<'_>>) -> anyhow::Result<Vec<ZoneGroup>> {
+    let asked = ask(url);
+    let Some(by_event) = by_event else { return asked };
+    let why = match &asked {
+        Ok(groups) if !groups.is_empty() => None,
+        Ok(_) => Some("no groups".to_string()),
+        Err(e) if answered(e) => Some(format!("{e:#}")),
+        Err(_) => None,
+    };
+    let Some(why) = why else { return asked };
+    match by_event(url) {
+        Ok(groups) => {
+            info!("Sonos topology of {} read from its event ({})", shown(url), why);
+            Ok(groups)
+        }
+        Err(e) => Err(anyhow::anyhow!("{why}; by its event: {e:#}")),
+    }
+}
+
+/// The topology at a unit's control URL, read by its event through
+/// `events_to` (see [`zone_groups_by_event`]).
+fn read_by_event(url: &str, events_to: &EventsTo) -> anyhow::Result<Vec<ZoneGroup>> {
+    let unit = location_host_addr(url).ok_or_else(|| anyhow::anyhow!("no unit address"))?;
+    let callback = events_to(unit).ok_or_else(|| anyhow::anyhow!("no address of this PC toward the unit"))?;
+    zone_groups_by_event(url, &callback, EVENT_WAIT)
+}
+
 /// Parse the (already entity-decoded) ZoneGroupState XML document.
 ///
 /// Shape (current firmware wraps it in `<ZoneGroupState><ZoneGroups>`,
@@ -440,7 +541,10 @@ pub fn apply_topology<'g>(
 /// Sonos-free networks; fails open on any error.
 pub fn annotate_with_topology(renderers: &mut Vec<Renderer>, reach: Reach<'_>, memory: &crate::ssdp::ScanMemory) {
     let describe = |location: &str| describe_device(location, Some(reach.reported));
-    let sources = annotate_with(renderers, reach, &memory.self_reports, &|url| fetch_zone_groups(url), &describe);
+    let by_event = memory.topology_events().map(|to| move |url: &str| read_by_event(url, &to));
+    let by_event = by_event.as_ref().map(|f| f as &TopologyFn<'_>);
+    let topology = |url: &str| topology_or_event(url, &|url| fetch_zone_groups(url), by_event);
+    let sources = annotate_with(renderers, reach, &memory.self_reports, &topology, &describe);
     *memory.topology_sources.lock().unwrap() = sources;
 }
 
@@ -691,13 +795,18 @@ impl SelfReports {
 /// requests are; otherwise the speaker is used as it is. For a speaker
 /// added by address (`reach` None) the coordinator is followed wherever
 /// the topology puts it, since its group may be wherever it is.
+/// A speaker that refuses GetZoneGroupState is asked by its event, through
+/// `events_to`, as discovery asks it.
 pub fn resolve_group_coordinator(
     renderer: Renderer,
     lookup: &dyn Fn(&str) -> Option<Renderer>,
     reach: Option<Reach<'_>>,
+    events_to: Option<EventsTo>,
 ) -> Renderer {
     let describe = |location: &str| describe_device(location, reach.map(|r| r.reported));
-    resolve_with(renderer, lookup, reach, &|url| fetch_zone_groups(url), &describe)
+    let by_event = events_to.map(|to| move |url: &str| read_by_event(url, &to));
+    let by_event = by_event.as_ref().map(|f| f as &TopologyFn<'_>);
+    resolve_with(renderer, lookup, reach, &|url| topology_or_event(url, &|url| fetch_zone_groups(url), by_event), &describe)
 }
 
 fn resolve_with(
@@ -1413,6 +1522,49 @@ mod tests {
             assert_eq!(rows, ["Living Room + Kitchen", "Office + Den"], "reversed: {reversed}");
             assert_eq!(sources.len(), 2, "one source per system");
         }
+    }
+
+    /// A Sonos that refuses GetZoneGroupState, as large systems do, is
+    /// read from the topology event it sends on subscribing, for its
+    /// system and for its own word; one that doesn't answer at all isn't
+    /// subscribed to.
+    #[test]
+    fn a_system_that_refuses_its_group_list_is_read_from_its_event() {
+        fn failing(failure: fn() -> upnp::Failure) -> impl Fn(&str) -> anyhow::Result<Vec<ZoneGroup>> + Sync {
+            move |_| Err(upnp::ActionError { action: "GetZoneGroupState", failure: failure() }.into())
+        }
+        let refused = failing(|| upnp::Failure::Refused { status: "HTTP 501 Not Implemented".into(), fault: None });
+        let silent = failing(|| upnp::Failure::NoAnswer(crate::device_http::HttpError::NoAnswer(std::time::Duration::from_secs(15))));
+        let subscribed = std::sync::Mutex::new(Vec::new());
+        let by_event = |url: &str| {
+            subscribed.lock().unwrap().push(url.to_string());
+            Ok(parse_zone_group_state(SAMPLE))
+        };
+        let list = || {
+            vec![
+                renderer_at("uuid:RINCON_AAA", "Living Room - Sonos One", "192.168.1.10"),
+                renderer_at("uuid:RINCON_BBB", "Kitchen - Sonos One", "192.168.1.11"),
+                renderer_at("uuid:RINCON_CCC", "Bedroom - Sonos One", "192.168.1.12"),
+            ]
+        };
+        let rows = |renderers: &[Renderer]| renderers.iter().map(|r| r.display_name()).collect::<Vec<_>>();
+
+        let mut renderers = list();
+        let topology = |url: &str| topology_or_event(url, &refused, Some(&by_event));
+        let sources = annotate_with(&mut renderers, home().reach(), &SelfReports::default(), &topology, &|_| None);
+        assert_eq!(rows(&renderers), ["Living Room + Kitchen", "Bedroom"], "Kitchen said it plays in the group");
+        assert_eq!(sources.len(), 1);
+        assert_eq!(
+            *subscribed.lock().unwrap(),
+            ["http://192.168.1.10:1400/ZoneGroupTopology/Control", "http://192.168.1.11:1400/ZoneGroupTopology/Control"]
+        );
+
+        subscribed.lock().unwrap().clear();
+        let mut renderers = list();
+        let topology = |url: &str| topology_or_event(url, &silent, Some(&by_event));
+        let sources = annotate_with(&mut renderers, home().reach(), &SelfReports::default(), &topology, &|_| None);
+        assert_eq!(rows(&renderers), ["Living Room - Sonos One", "Kitchen - Sonos One", "Bedroom - Sonos One"]);
+        assert!(sources.is_empty() && subscribed.lock().unwrap().is_empty());
     }
 
     #[test]

@@ -330,6 +330,34 @@ impl GenaManager {
     }
 }
 
+/// How long a subscription for one event asks to last: it ends as soon as
+/// that event is in (see [`subscribe_once`]).
+const ONE_EVENT_SECS: u64 = 60;
+
+/// SUBSCRIBE to `event_url` for the event its publisher sends on
+/// subscribing, which carries every evented value. `named` learns the SID
+/// before a NOTIFY on it can be admitted, so the event can't arrive before
+/// anyone waits for it. End the subscription with [`end_subscription`].
+pub(crate) fn subscribe_once(event_url: &str, callback_url: &str, named: impl FnOnce(&str)) -> Result<String> {
+    let reg = registry();
+    let token = reg.begin_subscribe(publisher_addresses(event_url));
+    let result = http_subscribe(event_url, callback_url, ONE_EVENT_SECS);
+    if let Ok((sid, _)) = &result {
+        named(sid);
+    }
+    reg.finish_subscribe(token, result.as_ref().ok().map(|(sid, _)| sid.as_str()));
+    result.map(|(sid, _)| sid)
+}
+
+/// End a subscription [`subscribe_once`] made: NOTIFYs on it are refused
+/// from now on.
+pub(crate) fn end_subscription(event_url: &str, sid: &str) {
+    registry().remove(sid);
+    if let Err(e) = http_unsubscribe(event_url, sid) {
+        debug!("GENA unsubscribe of {} failed: {:#}", sid, e);
+    }
+}
+
 /// Parse a NOTIFY body for volume/mute changes. Handles both shapes we
 /// subscribe to:
 ///

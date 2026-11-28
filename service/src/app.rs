@@ -1572,6 +1572,16 @@ impl App {
         }
         app.delay_watch_cut_outs();
         app.delay.catch_up().set_at_once(app.user_config.lock().unwrap().delay_at_once);
+        // A Sonos that won't give its groups is read from the event it
+        // sends this PC on subscribing: here is where that event reaches.
+        if let Some(d) = app.discovery.as_ref() {
+            let weak = Arc::downgrade(&app);
+            let port = app.config.bind.port();
+            d.memory().send_topology_events_to(Arc::new(move |unit| {
+                let app = weak.upgrade()?;
+                app.local_ip_toward(unit).ok().map(|local| local_urls(local, port).1)
+            }));
+        }
         app
     }
 
@@ -3295,7 +3305,8 @@ impl App {
             let d = discovery.clone();
             let lan = crate::discovery_net::LanTargets::current();
             let reach = crate::discovery_net::Reach { lan: &lan, reported: &discovery.memory().reported };
-            crate::sonos::resolve_group_coordinator(new_r, &move |cid| d.find_by_id(cid), Some(reach))
+            let events_to = discovery.memory().topology_events();
+            crate::sonos::resolve_group_coordinator(new_r, &move |cid| d.find_by_id(cid), Some(reach), events_to)
         };
         let settings_id = new_r.stable_id();
         let (session, device) = self.start_upnp_session(new_r, &settings_id)?;
@@ -3419,7 +3430,10 @@ impl App {
         // group may sit wherever it does (another subnet, a VLAN, this
         // PC), so the coordinator is followed wherever its topology says.
         let r = match self.discovery.clone() {
-            Some(d) => crate::sonos::resolve_group_coordinator(r, &move |cid| d.find_by_id(cid), None),
+            Some(d) => {
+                let events_to = d.memory().topology_events();
+                crate::sonos::resolve_group_coordinator(r, &move |cid| d.find_by_id(cid), None, events_to)
+            }
             None => r,
         };
         let redirected = r.udn != own_udn;
@@ -5501,6 +5515,11 @@ impl App {
             debug!("topology event outside an admitted NOTIFY: ignored");
             return;
         };
+        // The event of a subscription made to read a unit that won't give
+        // its groups when asked: it is that read's.
+        if crate::sonos::event_for_read(&sid, &groups) {
+            return;
+        }
         let playing = match self.session.lock().unwrap().as_ref() {
             Some(ActiveSession::Upnp(s)) if s.topology.as_ref().and_then(|t| t.sid()).as_deref() == Some(sid.as_str()) => {
                 s.renderer.udn.as_deref().map(|u| u.trim_start_matches("uuid:").to_string())
@@ -7562,6 +7581,68 @@ mod tests {
         let watch = app.topology_watch.lock().unwrap();
         assert!(watch.last_search.is_some() || watch.search_pending);
         drop(watch);
+        app.request_shutdown();
+        let _ = std::net::TcpStream::connect(bind);
+        server.join().unwrap();
+    }
+
+    /// A Sonos that refuses GetZoneGroupState, as large systems do, is read
+    /// before sound goes to it from the event it sends on subscribing: the
+    /// event reaches the app's own HTTP server, is the read's, and the
+    /// subscription ends at once, after which its events are turned away.
+    #[test]
+    fn a_sonos_that_refuses_its_group_list_is_read_from_its_event() {
+        use crate::fake_renderer::{FakeRenderer, Reply};
+        use std::io::{Read as _, Write as _};
+        /// An event to the app at `to`, as a Sonos sends it: the answer's
+        /// status line.
+        fn event(to: std::net::SocketAddr, sid: &str, topology: &str) -> String {
+            let escaped = topology.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+            let body = format!(
+                "<e:propertyset xmlns:e=\"urn:schemas-upnp-org:event-1-0\"><e:property><ZoneGroupState>{escaped}</ZoneGroupState></e:property></e:propertyset>"
+            );
+            let mut conn = std::net::TcpStream::connect(to).unwrap();
+            write!(
+                conn,
+                "NOTIFY /gena HTTP/1.1\r\nHOST: {to}\r\nCONTENT-TYPE: text/xml\r\nNT: upnp:event\r\nNTS: upnp:propchange\r\nSID: {sid}\r\nSEQ: 0\r\nCONTENT-LENGTH: {}\r\nCONNECTION: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            let mut answer = String::new();
+            let _ = conn.read_to_string(&mut answer);
+            answer.lines().next().unwrap_or_default().to_string()
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bind = listener.local_addr().unwrap();
+        // A Sonos that refuses the action and sends its event as soon as it
+        // is subscribed to.
+        let fake = FakeRenderer::start(move |req| match req.method.as_str() {
+            "SUBSCRIBE" => {
+                std::thread::spawn(move || event(bind, "uuid:one-event-1", TOGETHER));
+                Reply::raw("HTTP/1.1 200 OK\r\nSID: uuid:one-event-1\r\nTIMEOUT: Second-60\r\nContent-Length: 0\r\n\r\n".to_string())
+            }
+            "UNSUBSCRIBE" => Reply::ok(""),
+            _ => Reply::status(501, "Not Implemented", &[], ""),
+        });
+        let discovery = crate::ssdp::DiscoveryState::new();
+        let config = AppConfig { bind, advertise_ip: Some("127.0.0.1".parse().unwrap()), ..App::test_config() };
+        let app = App::with_settings(config, UserConfig::in_memory(), Some(discovery.clone()), None);
+        let mut server = crate::http_server::HttpServerConfig::minimal(bind, app.hub.clone());
+        let heard = app.clone();
+        server.gena_callback = Some(Arc::new(move |_path: &str, body: &str| {
+            if let Some(groups) = crate::sonos::parse_topology_notify(body) {
+                heard.note_topology(groups);
+            }
+        }));
+        let stopped = app.clone();
+        let server = crate::http_server::serve_on(listener, server, move || stopped.is_shutting_down()).unwrap();
+
+        let living = Renderer { udn: Some("uuid:RINCON_L".into()), ..sonos_on(&fake) };
+        let living = crate::sonos::resolve_group_coordinator(living, &|_| None, None, discovery.memory().topology_events());
+        assert_eq!(living.display_name(), "Living Room + Kitchen");
+        let asked: Vec<String> = fake.requests().iter().map(|r| r.method.clone()).collect();
+        assert_eq!(asked, ["POST", "SUBSCRIBE", "UNSUBSCRIBE"]);
+        assert!(event(bind, "uuid:one-event-1", APART).contains(" 412"));
         app.request_shutdown();
         let _ = std::net::TcpStream::connect(bind);
         server.join().unwrap();
