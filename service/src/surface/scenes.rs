@@ -16,11 +16,17 @@ use crate::{
 };
 use egui::{vec2, Rect, Sense, Ui};
 const SIZE: [f32; 2] = [WIDTH + 2.0 * (MARGIN + RULE), 0.0];
+/// The long lists open on a display that leaves the panel 640 points, as
+/// a panel opens: scrolled to the place, the focus ring not yet shown.
 fn draw(ui: &mut Ui, stage: &mut Stage, sample: &str, forced: Option<(Target, Force)>) {
     let p = panel(&samples::named(sample));
     let t = Theme::of(ui.ctx());
     let mut state = PanelUi::default();
-    state.more_open = sample == "fold-open";
+    let long = sample.starts_with("many-speakers");
+    if long {
+        state.focus_place();
+        crate::ui::look::set_focus_visible(ui.ctx(), false);
+    }
     let origin = ui.cursor().min;
     let frame = rect(
         origin,
@@ -40,16 +46,7 @@ fn draw(ui: &mut Ui, stage: &mut Stage, sample: &str, forced: Option<(Target, Fo
         .rounding(GAP)
         .shadow(t.shadow())
         .show(&mut child, |u| {
-            show(
-                u,
-                &p,
-                &mut state,
-                if sample == "many-speakers" {
-                    640.0
-                } else {
-                    f32::INFINITY
-                },
-            )
+            show(u, &p, &mut state, if long { 640.0 } else { f32::INFINITY })
         });
     if let Some((target, force)) = forced {
         let name = target.name(&p);
@@ -136,7 +133,10 @@ macro_rules! looks {
             name:concat!("flyout-look-",$name),size:SIZE,
             draw:|ui,stage| {
                 let target=Target::$target;
-                let sample=if matches!(target,Target::NoteButton|Target::Close) {"pc-kitchen-stopped-responding"} else {"kitchen-playing"};
+                let sample=match target {
+                    Target::NoteButton|Target::Close => "pc-kitchen-stopped-responding",
+                    _ => "kitchen-playing",
+                };
                 draw(ui,stage,sample,Some((target,Force::$force)));
             }
         }),*]

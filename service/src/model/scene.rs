@@ -6,7 +6,7 @@ use super::facts::{
     Applies, DelayRange, DelaySteps, NetworkSeen, PcOutput, Progress, SearchFacts, SpeakerDelay, SpeakerKind,
     VolumeFacts,
 };
-use super::situation::{ConnKind, RowState, Situation, Spot, WayChoice};
+use super::situation::{RowState, Situation, Spot, WayChoice};
 use super::state::{PcOutputId, SpeakerId};
 use super::text::{t, Lang};
 
@@ -28,9 +28,6 @@ pub struct Scene {
     pub progress: Progress,
     pub steps: DelaySteps,
     pub search: SearchFacts,
-    /// The kind of the network the app looks for speakers on; `None` while
-    /// there are several or none.
-    pub network: Option<ConnKind>,
     /// This PC's network connections, with the names Windows has for them.
     pub networks: Vec<NetworkSeen>,
     pub repair: RepairNow,
@@ -49,6 +46,7 @@ pub struct SpeakerSeen {
     pub airplay: Option<WayChoice>,
     /// The identity the speaker uses for its AirPlay password.
     pub airplay_id: Option<SpeakerId>,
+    /// Played on from this PC before (the tray menu lists these first).
     pub used_here: bool,
     pub last_used: Option<u64>,
     /// Shown only to distinguish two rows with the same name.

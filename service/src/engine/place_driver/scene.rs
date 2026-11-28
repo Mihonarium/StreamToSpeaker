@@ -8,7 +8,7 @@ use crate::model::facts::{
 };
 pub(super) const CANT_FIND_AFTER_MS: u64 = 10_000;
 use crate::model::scene::{Scene, SpeakerSeen, WaySeen};
-use crate::model::situation::{ConnKind, SpeakerNow};
+use crate::model::situation::SpeakerNow;
 use crate::model::text::t;
 use world::{Ids, Observation};
 
@@ -95,12 +95,6 @@ impl PlaceDriver {
                 SearchPhase::NoneFound
             };
         }
-        let mut kinds = w
-            .connections
-            .iter()
-            .map(|c| c.kind)
-            .filter(|k| *k != ConnKind::Other);
-        let network = kinds.next().filter(|_| kinds.next().is_none());
         let scene = Scene {
             lang: self.lang,
             start_at_sign_in: matches!(situation.first_run, Some(crate::model::situation::FirstRunStep::Three { .. })) && crate::autostart::is_enabled(),
@@ -115,7 +109,6 @@ impl PlaceDriver {
             progress,
             steps: DelaySteps::default(),
             search,
-            network,
             networks: obs.networks,
             repair: self.core.repair_note(w),
         };

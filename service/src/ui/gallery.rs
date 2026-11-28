@@ -361,7 +361,6 @@ fn rows(ui: &mut Ui, st: &mut Stage) {
                     problem: Some(Problem { text: "Couldn't connect — no answer.", tone: Tone::Red, button: Some("Try again") }),
                     ..PlaceRow::new(Icon::Tv, "Den TV", "Apple TV · about 2 s delay")
                 },
-                PlaceRow { status: Status::Expand { open: false }, ..PlaceRow::new(Icon::List, "More speakers (12)", "Never used from this PC") },
             ];
             for r in &list {
                 let _ = r.show(ui);

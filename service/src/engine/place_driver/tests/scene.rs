@@ -349,7 +349,6 @@ fn windows_outputs_and_networks_follow_the_observation() {
             .collect::<Vec<_>>(),
         [output(SPEAKERS), output(HEADPHONES)]
     );
-    assert_eq!(scene.network, Some(ConnKind::WiFi));
     // Each network comes with its name, its adapter and what Windows
     // treats it as, for the pages that say where the app looks.
     assert_eq!(
@@ -367,12 +366,7 @@ fn windows_outputs_and_networks_follow_the_observation() {
         conn("wire", ConnKind::Wired),
         conn("vpn", ConnKind::Other),
     ]);
-    assert_eq!(r.driver.scene().network, Some(ConnKind::Wired));
-    r.windows.connect_to(vec![
-        conn("one", ConnKind::WiFi),
-        conn("two", ConnKind::WiFi),
-    ]);
-    assert_eq!(r.driver.scene().network, None);
+    assert_eq!(r.driver.scene().networks.iter().map(|n| n.kind).collect::<Vec<_>>(), [ConnKind::Wired, ConnKind::Other]);
     let mut cafe = conn("cafe", ConnKind::WiFi);
     cafe.name = Some("Cafe".into());
     cafe.adapter = Some("ad-1".into());

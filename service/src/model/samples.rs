@@ -89,7 +89,6 @@ pub fn scene() -> Scene {
         progress: Progress::Settled,
         steps: DelaySteps::default(),
         search: SearchFacts::default(),
-        network: None,
         networks: Vec::new(),
         repair: RepairNow::NotAsked,
     }
@@ -187,9 +186,9 @@ fn home() -> Scene {
             },
         })
         .collect();
-    s.network = Some(ConnKind::WiFi);
     s
 }
+
 
 fn row_state(s: &mut Scene, id: &SpeakerId, state: RowState) {
     s.situation
@@ -441,11 +440,11 @@ pub fn named(name: &str) -> Scene {
             on_pc(&mut s);
             s.situation.doing = Doing::NothingToPlayOn;
         }
-        "fold-closed" | "fold-open" | "first-speakers" | "many-speakers" => {
+        "twelve-speakers" | "first-speakers" | "many-speakers" | "many-speakers-far" => {
             let (count, used) = match name {
                 "first-speakers" => (6, 0),
-                "many-speakers" => (14, 14),
-                _ => (12, 7),
+                "twelve-speakers" => (12, 7),
+                _ => (14, 14),
             };
             on_pc(&mut s);
             for index in s.speakers.len()..count {
@@ -456,7 +455,12 @@ pub fn named(name: &str) -> Scene {
                 sp.used_here = i < used;
             }
             if used == 0 {
+                // Nothing used from this PC yet: nothing remembered either.
                 row_state(&mut s, &id("garage"), RowState::Plain);
+            }
+            if name == "many-speakers-far" {
+                // The place far down the list.
+                on_speaker(&mut s, id("Room 12"));
             }
         }
         "looking" | "none-found" => {
@@ -624,10 +628,10 @@ macro_rules! with_sample_names {
             "repair-worked",
             "pc-outputs-open",
             "pc-no-output",
-            "fold-closed",
-            "fold-open",
+            "twelve-speakers",
             "first-speakers",
             "many-speakers",
+            "many-speakers-far",
             "looking",
             "none-found",
             "music-assistant-playing",

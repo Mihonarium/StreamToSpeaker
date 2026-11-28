@@ -24,7 +24,7 @@ fn check_question(q: &QuestionView, check: &impl Fn(&str)) {
     check_act(&q.no, check);
 }
 
-// Walk the actual display and accessibility fields, including folded rows.
+// Walk the actual display and accessibility fields.
 fn view(s: &Scene) -> Panel {
     let p = panel(s);
     let twins: Vec<_> = s
@@ -84,19 +84,11 @@ fn view(s: &Scene) -> Panel {
         check(&o.name);
         check(&o.tooltip);
     }
-    if let Some(f) = &p.list.more {
-        check(&f.label);
-    }
     if let Some(line) = &p.list.search {
         check(&line.text);
         action(&line.link);
     }
-    for row in p
-        .list
-        .rows
-        .iter()
-        .chain(p.list.more.iter().flat_map(|f| &f.rows))
-    {
+    for row in &p.list.rows {
         check(&row.name);
         optional(&row.text);
         action(&row.link);
@@ -1260,7 +1252,7 @@ fn rows_show_the_state_and_its_actions() {
 }
 
 #[test]
-fn names_folds_and_search() {
+fn every_speaker_has_its_row_in_one_order_and_search() {
     let mut s = pc();
     let mut twin = seen(id("twin"), "Kitchen");
     twin.address = Some("192.168.1.8".into());
@@ -1272,38 +1264,30 @@ fn names_folds_and_search() {
     assert_eq!(by_clock::tray(&s).menu[4].label, rows[1].name);
     s.speakers.pop();
     assert_eq!(view(&s).list.rows[0].name, "Kitchen");
-    for i in 1..UNFOLDED_ROWS {
+    // Fourteen speakers, half of them never used from this PC: every one
+    // has its row, in the app's order, behind no click.
+    for i in 1..14 {
         let name = format!("Room {i}");
         let mut sp = seen(id(&name), &name);
-        sp.used_here = false;
+        sp.used_here = i % 2 == 0;
         s.speakers.push(sp);
     }
-    let list = view(&s).list;
-    assert_eq!(list.rows.len(), 1);
-    assert_eq!(list.more.unwrap().label, "More speakers (7)");
-    s.speakers[0].used_here = false;
-    s.speakers.truncate(6);
-    let list = view(&s).list;
-    assert!(list.rows.is_empty());
-    assert_eq!(
-        list.more.unwrap().label,
-        "Speakers found on this network (6)"
-    );
-    s.network = Some(ConnKind::Wired);
-    assert_eq!(
-        view(&s).list.more.unwrap().label,
-        "Speakers found on this network (6)"
-    );
-    s.network = Some(ConnKind::WiFi);
-    assert_eq!(
-        view(&s).list.more.unwrap().label,
-        "Speakers found on this Wi-Fi (6)"
-    );
+    let names = |s: &Scene| view(s).list.rows.iter().map(|r| r.name.clone()).collect::<Vec<_>>();
+    let all: Vec<String> = s.speakers.iter().map(|sp| sp.name.clone()).collect();
+    assert_eq!(names(&s), all);
+    // A speaker used for the first time keeps its row where it was.
+    s.speakers[5].used_here = true;
+    assert_eq!(names(&s), all);
+    // None used yet (an office, a friend's home): still every row, with
+    // no caption over them.
+    for sp in &mut s.speakers {
+        sp.used_here = false;
+    }
+    assert_eq!(names(&s), all);
+    // While one connects, it stays where it is too.
     s.situation.spot = Spot::Speaker(kitchen());
-    s.situation.picking = Some(pick(s.speakers[1].id.clone()));
-    let list = view(&s).list;
-    assert_eq!(list.rows.len(), 2);
-    assert_eq!(list.more.unwrap().rows.len(), 4);
+    s.situation.picking = Some(pick(s.speakers[3].id.clone()));
+    assert_eq!(names(&s), all);
     s.speakers.clear();
     s.situation.picking = None;
     on_pc(&mut s);
@@ -1631,7 +1615,7 @@ pub(super) fn check_all_scenes() {
     figures_ways_and_a_press();
     delay_limits_fixed_progress_and_dimmed_states();
     rows_show_the_state_and_its_actions();
-    names_folds_and_search();
+    every_speaker_has_its_row_in_one_order_and_search();
     outputs_and_volume_belong_to_the_place();
     no_speaker_chosen_names_the_list_in_the_panel_and_the_icon_in_the_popup();
     popup_words_and_actions();

@@ -40,8 +40,7 @@ impl SpeakerOptions {
     }
 
     fn row<'a>(&self, snap: &'a Snapshot) -> Option<&'a Row> {
-        let list = &snap.panel.list;
-        list.rows.iter().chain(list.more.iter().flat_map(|fold| &fold.rows))
+        snap.panel.list.rows.iter()
             .find(|r| r.place.speaker().is_some_and(|id| id.as_str() == self.id))
     }
 

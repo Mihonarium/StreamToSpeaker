@@ -4,8 +4,6 @@ use super::command::{Command, DelayStep, Open, VolumeOwner};
 use super::facts::press;
 use super::facts::{Applies, Progress, SearchPhase, SpeakerDelay, SpeakerKind};
 use super::notes;
-/// Beyond this many rows, speakers never used from this PC fold away.
-pub const UNFOLDED_ROWS: usize = 8;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowIcon {
     Pc,
@@ -20,7 +18,7 @@ pub enum RowIcon {
 
 use super::scene::{RepairNow, Scene, SpeakerSeen, WaySeen};
 use super::situation::{
-    Ahead, Away, Cause, ConnKind, Doing, Picking, RowState, Spot, Standing, SwitchBy, WayChoice,
+    Ahead, Away, Cause, Doing, Picking, RowState, Spot, Standing, SwitchBy, WayChoice,
 };
 use super::state::{Place, SpeakerId};
 use super::text::{t, Lang, Number};
@@ -90,11 +88,12 @@ impl Act {
         self
     }
 }
+/// This PC, then every speaker, in the order the app lists them: none is
+/// ever folded away behind a click.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListPart {
     pub this_pc: PcRow,
     pub rows: Vec<Row>,
-    pub more: Option<Fold>,
     pub search: Option<SearchLine>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,11 +128,6 @@ pub struct Row {
     pub tooltip: Option<String>,
     pub gear: Act,
     pub spoken: String,
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Fold {
-    pub label: String,
-    pub rows: Vec<Row>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchLine {
@@ -565,51 +559,13 @@ pub(crate) fn speaker_row(scene: &Scene, speaker: &SpeakerSeen) -> Row {
     }
 }
 
+/// Every speaker gets its row, in the app's order, which doesn't change
+/// when one is used for the first time.
 fn list(scene: &Scene) -> ListPart {
-    let lang = scene.lang;
-    let all_new = scene.speakers.iter().all(|s| !s.used_here);
-    let crowded = scene.speakers.len() >= UNFOLDED_ROWS;
-    let mut rows = Vec::new();
-    let mut folded = Vec::new();
-    for s in &scene.speakers {
-        let row = speaker_row(scene, s);
-        let picking = scene
-            .situation
-            .picking
-            .as_ref()
-            .is_some_and(|p| p.speaker == s.id);
-        if (all_new || crowded)
-            && !s.used_here
-            && !row.marked
-            && !picking
-            && row.state != RowState::Connecting
-        {
-            folded.push(row);
-        } else {
-            rows.push(row);
-        }
-    }
-    let more = (!folded.is_empty()).then(|| {
-        let count = folded.len();
-        let wifi = scene.network == Some(ConnKind::WiFi);
-        let label = if !all_new {
-            t!(lang, RowMoreSpeakers, count = count)
-        } else if wifi {
-            t!(lang, FoundOnWifi, count = count)
-        } else {
-            t!(lang, FoundOnNetwork, count = count)
-        };
-        Fold {
-            label,
-            rows: folded,
-        }
-    });
-    let search = if scene.speakers.is_empty() { search_line(scene) } else { None };
     ListPart {
         this_pc: pc_row(scene),
-        rows,
-        more,
-        search,
+        rows: scene.speakers.iter().map(|s| speaker_row(scene, s)).collect(),
+        search: if scene.speakers.is_empty() { search_line(scene) } else { None },
     }
 }
 
@@ -690,12 +646,7 @@ fn about(scene: &Scene, list: &ListPart) -> About {
         }
         return delay_about(scene, id);
     }
-    if list
-        .rows
-        .iter()
-        .chain(list.more.iter().flat_map(|f| &f.rows))
-        .any(|row| row.command.is_some())
-    {
+    if list.rows.iter().any(|row| row.command.is_some()) {
         About::Line {
             text: if sit.only_some_apps { t!(lang, ClickSpeakerApps) } else { t!(lang, ClickSpeaker) },
             link: None,

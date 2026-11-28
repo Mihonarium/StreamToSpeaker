@@ -63,8 +63,7 @@ pub struct SpeakerFacts {
     /// Its network address, shown only when two entries share a name.
     pub address: String,
     pub presence: Presence,
-    /// Played on from this PC before; speakers never used fold away on a
-    /// crowded network.
+    /// Played on from this PC before (the tray menu lists these first).
     pub used_here: bool,
     pub hidden: bool,
     /// The same speaker reached another way (a Sonos speaker by its own

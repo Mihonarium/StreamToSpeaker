@@ -1737,7 +1737,9 @@ fn welcome_pages_and_their_controls() {
     let mut scene = engine.snapshot().scene.clone();
     for speaker in &mut scene.speakers { speaker.used_here = false; }
     engine.publish(scene);
-    assert!(engine.snapshot().panel.list.rows.is_empty());
+    // None used from this PC yet: the panel lists every speaker all the
+    // same, as the welcome does.
+    assert_eq!(engine.snapshot().panel.list.rows.len(), engine.snapshot().scene.speakers.len());
     let mut h = welcome_page(engine.snapshot());
     ordered(&h, &["Where should this PC’s sound play?", "Click a speaker to hear a short chime on it.", "Bedroom", "Kitchen", "Office", "Looking for more speakers…", "Speaker missing?", "Settings"]);
     assert!(!h.view.has_back() && !h.has("This PC") && !h.has("Can’t hear it?"));

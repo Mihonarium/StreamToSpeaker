@@ -17,15 +17,14 @@ use egui::{vec2, Color32, Rect, Response, Sense, Ui, WidgetInfo, WidgetType};
 /// Presentation state retained by the open panel.
 #[derive(Clone, Debug, Default)]
 pub struct PanelUi {
-    /// Show the speakers inside the fold.
-    pub more_open: bool,
     pub(super) keyboard: list::Keyboard,
     /// Last volume requested while waiting for the model to acknowledge it.
     pub(super) pending: Option<(VolumeOwner, u8)>,
 }
 
 impl PanelUi {
-    /// On the next frame, focus the current place (or This PC when none is marked).
+    /// As the panel opens: on the next frame, focus the current place (or
+    /// This PC when none is marked) and scroll the list to it.
     pub fn focus_place(&mut self) {
         self.keyboard.focus_place();
     }
@@ -36,7 +35,7 @@ impl PanelUi {
 pub struct Control {
     pub rect: Rect,
     pub name: String,
-    /// Disabled actions, the fold and the slider have no fixed command.
+    /// Disabled actions and the slider have no fixed command.
     pub command: Option<Command>,
     pub enabled: bool,
 }
@@ -141,10 +140,10 @@ pub(super) fn hit(ui: &mut Ui, r: Rect, enabled: bool) -> Response {
 }
 
 /// The panel at full height and with its list scrolled down to its minimum.
-pub fn heights(ui: &Ui, panel: &Panel, state: &PanelUi) -> (f32, f32) {
-    let full = list::height(&panel.list, state.more_open);
+pub fn heights(ui: &Ui, panel: &Panel, _state: &PanelUi) -> (f32, f32) {
+    let full = list::height(&panel.list);
     let fixed = PLACE + about::Layout::new(ui, &panel.about, &Theme::of(ui.ctx())).height() + FOOT + 3.0 * RULE;
-    (fixed + full, fixed + full.min(ROW + MIN_SCROLL + 2.0 * TIGHT))
+    (fixed + full, fixed + full.min(list::least()))
 }
 
 /// Draw the same delay rows inside a page that already supplies the side margins.
@@ -157,20 +156,23 @@ pub(crate) fn page_delay(ui: &mut Ui, about: &crate::model::panel::About) -> Vec
     out.commands
 }
 
-/// Draw at the cursor. Only the speaker list scrolls under a height limit.
+/// Draw at the cursor. Only the speaker list scrolls under a height limit:
+/// where it scrolls, it shows whole rows, and what is left over goes to the
+/// part about the place.
 pub fn show(ui: &mut Ui, panel: &Panel, state: &mut PanelUi, max_height: f32) -> Drawn {
     crate::ui::look::follow_input(ui.ctx());
     let t = Theme::of(ui.ctx());
     let detail = about::Layout::new(ui, &panel.about, &t);
-    let full_list = list::height(&panel.list, state.more_open);
+    let full_list = list::height(&panel.list);
     let fixed = PLACE + detail.height() + FOOT + 3.0 * RULE;
-    let shown = full_list.min(
-        (max_height - fixed)
-            .floor()
-            .max(ROW + MIN_SCROLL + 2.0 * TIGHT),
-    );
-    let heights = [PLACE, shown, detail.height(), FOOT];
-    let (outer, _) = ui.allocate_exact_size(vec2(WIDTH, fixed + shown), Sense::hover());
+    let room = (max_height - fixed).floor().max(list::least());
+    let shown = list::fit(&panel.list, room);
+    let spare = if full_list > room { room - shown } else { 0.0 };
+    // The list scrolls to the place when the panel opens, once its height
+    // is known (a panel by the clock is first measured without a limit).
+    let reveal = max_height.is_finite() && std::mem::take(&mut state.keyboard.reveal);
+    let heights = [PLACE, shown, detail.height() + spare, FOOT];
+    let (outer, _) = ui.allocate_exact_size(vec2(WIDTH, fixed + shown + spare), Sense::hover());
     let mut out = Drawn {
         commands: vec![],
         natural_height: fixed + full_list,
@@ -204,7 +206,7 @@ pub fn show(ui: &mut Ui, panel: &Panel, state: &mut PanelUi, max_height: f32) ->
         );
         match i {
             0 => place::draw(&mut part, r, &panel.place, state, &t, &mut out),
-            1 => list::draw(&mut part, r, &panel.list, state, &t, &mut out),
+            1 => list::draw(&mut part, r, &panel.list, state, reveal, &t, &mut out),
             2 => detail.draw(&mut part, r, &t, &mut out),
             _ => links::footer(&mut part, r, &panel.links, &t, &mut out),
         }

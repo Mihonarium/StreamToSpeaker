@@ -17,6 +17,9 @@ struct Text {
     words: String,
     rect: Rect,
     rows: Vec<String>,
+    /// Each row where it is drawn: a link can follow a paragraph's last,
+    /// shorter row.
+    row_rects: Vec<Rect>,
     cut: bool,
 }
 struct Frame {
@@ -41,6 +44,7 @@ fn collect(shape: &Shape, texts: &mut Vec<Text>, circles: &mut Vec<Pos2>) {
             words: t.galley.text().into(),
             rect: Rect::from_min_size(t.pos, t.galley.size()),
             rows: t.galley.rows.iter().map(|r| r.text()).collect(),
+            row_rects: t.galley.rows.iter().map(|r| r.rect.translate(t.pos.to_vec2())).collect(),
             cut: t.galley.elided,
         }),
         Shape::Circle(c) if (3.0..=5.0).contains(&c.radius) => circles.push(c.center),
@@ -58,15 +62,14 @@ impl Window {
                 None => stream_to_speaker::fonts::definitions(&[], &mut |_| None).0,
             })
             .clone();
-        let mut state = PanelUi::default();
-        state.more_open = s.name == "fold-open";
         Self {
             ctx: preview::context(fonts, Mode::Light),
             view: panel(&s.scene),
             scale,
-            state,
+            state: PanelUi::default(),
             frame: 0,
-            cap: f32::INFINITY,
+            // The long lists as on a display that leaves them 640 points.
+            cap: if s.name.starts_with("many-speakers") { 640.0 } else { f32::INFINITY },
         }
     }
     fn frame(&mut self, events: Vec<Event>) -> Frame {
@@ -92,10 +95,12 @@ impl Window {
             .collect();
         let mut circles = vec![];
         let mut texts = vec![];
-        let shapes: Vec<_> = output.shapes.into_iter().map(|s| s.shape).collect();
-        for shape in &shapes {
-            collect(shape, &mut texts, &mut circles);
+        // What can be seen: a row scrolled out of the list's view is drawn,
+        // clipped away.
+        for s in output.shapes.iter().filter(|s| s.clip_rect.intersects(s.shape.visual_bounding_rect())) {
+            collect(&s.shape, &mut texts, &mut circles);
         }
+        let shapes: Vec<_> = output.shapes.into_iter().map(|s| s.shape).collect();
         Frame {
             out: drawn.unwrap(),
             texts,
@@ -158,18 +163,30 @@ fn small_diff(a: f32, b: f32) -> bool {
     (a - b).abs() <= 1.0
 }
 
+/// The parts drawn, in order.
+fn parts(f: &Frame) -> Vec<Rect> {
+    f.out.parts.into_iter().filter(|r| r.is_positive()).collect()
+}
 #[test]
 fn part_heights_and_dividers() {
     each(|name, h| {
         let f = h.settle();
-        let [place, list, about, links] = f.out.parts;
+        let [place, _, about, links] = f.out.parts;
         assert_eq!(place.height(), 116.0, "{name}");
         assert_eq!(links.height(), 44.0, "{name}");
-        assert_eq!(about.height(), 192.0, "{name} at {}", h.scale);
-        for (a, b) in [(place, list), (list, about), (about, links)] {
-            assert_eq!(a.bottom() + 1.0, b.top(), "{name}");
+        if h.cap.is_finite() {
+            // Whole rows where the list scrolls: the rest goes to the part
+            // about the place.
+            assert!((192.0..232.0).contains(&about.height()), "{name} at {}", h.scale);
+        } else {
+            assert_eq!(about.height(), 192.0, "{name} at {}", h.scale);
+        }
+        let parts = parts(&f);
+        for pair in parts.windows(2) {
+            assert_eq!(pair[0].bottom() + 1.0, pair[1].top(), "{name}");
         }
         let divider = stream_to_speaker::ui::theme::Theme::of(&h.ctx).c.divider;
+        let pixel = |y: f32| (y * h.scale).round() / h.scale;
         let rules: Vec<_> = f
             .shapes
             .iter()
@@ -177,22 +194,27 @@ fn part_heights_and_dividers() {
                 Shape::Rect(r) if r.fill == divider && r.rect.width() > WIDTH - 1.0 => Some(r.rect),
                 _ => None,
             })
+            .filter(|r| parts.iter().any(|p| (r.top() - pixel(p.bottom())).abs() < 0.001))
             .collect();
-        assert_eq!(rules.len(), 3, "{name} at {}", h.scale);
-        for (rule, part) in rules.iter().zip(&f.out.parts) {
-            let pixel = |y: f32| (y * h.scale).round() / h.scale;
+        assert_eq!(rules.len(), parts.len() - 1, "{name} at {}", h.scale);
+        for (rule, part) in rules.iter().zip(&parts) {
             assert!((rule.top() - pixel(part.bottom())).abs() < 0.001);
             assert!((rule.bottom() - pixel(part.bottom() + 1.0)).abs() < 0.001);
         }
-        for r in f.out.parts {
+        for r in &parts {
             assert_eq!(r.width(), 382.0);
         }
-        assert_eq!(links.bottom() - place.top(), f.out.natural_height, "{name}");
+        if h.cap.is_finite() {
+            assert_eq!(links.bottom() - place.top(), h.cap, "{name}");
+            assert!(f.out.natural_height > h.cap, "{name}");
+        } else {
+            assert_eq!(links.bottom() - place.top(), f.out.natural_height, "{name}");
+        }
     });
 }
 
 // Enumerate independently of the renderer, including disabled actions and twins.
-fn expected(p: &Panel, open: bool, tab: bool) -> Vec<(String, bool, Option<Command>)> {
+fn expected(p: &Panel, tab: bool) -> Vec<(String, bool, Option<Command>)> {
     let mut v = vec![];
     let action = |a: &Act, enabled| {
         (
@@ -248,16 +270,6 @@ fn expected(p: &Panel, open: bool, tab: bool) -> Vec<(String, bool, Option<Comma
     for r in &p.list.rows {
         row(&mut v, r);
     }
-    if let Some(m) = &p.list.more {
-        if !tab {
-            v.push((m.label.clone(), true, None));
-        }
-        if open {
-            for r in &m.rows {
-                row(&mut v, r);
-            }
-        }
-    }
     if let Some(a) = p.list.search.as_ref().and_then(|s| s.link.as_ref()) {
         v.push(action(a, true));
     }
@@ -302,9 +314,14 @@ fn expected(p: &Panel, open: bool, tab: bool) -> Vec<(String, bool, Option<Comma
 fn every_hit_target_sends_its_own_command() {
     each(|name, h| {
         let f = h.settle();
-        let expected = expected(&h.view, h.state.more_open, false);
+        let expected = expected(&h.view, false);
+        // A long list shows the rows that fit; the others are reached by
+        // scrolling (`every_speaker_is_reached_by_scrolling_alone`).
+        let expected: Vec<_> = expected
+            .into_iter()
+            .filter(|(label, ..)| !h.cap.is_finite() || f.out.controls.iter().any(|c| &c.name == label))
+            .collect();
         assert_eq!(f.out.controls.len(), expected.len(), "{name}");
-        let open = h.state.more_open;
         for (c, (label, enabled, cmd)) in f.out.controls.iter().zip(expected) {
             assert_eq!(
                 (&c.name, c.enabled, &c.command),
@@ -334,10 +351,6 @@ fn every_hit_target_sends_its_own_command() {
                 "{name}, {label} at {:?}",
                 c.rect
             );
-            if open != h.state.more_open {
-                h.state.more_open = open;
-                h.settle();
-            }
         }
     });
 }
@@ -376,18 +389,9 @@ fn control_columns_and_amount_rows() {
         for r in &pc.outputs {
             plate(get(&f, &r.name).rect);
         }
-        for r in p.list.rows.iter().chain(
-            p.list
-                .more
-                .iter()
-                .filter(|_| h.state.more_open)
-                .flat_map(|m| &m.rows),
-        ) {
+        for r in p.list.rows.iter().filter(|r| f.out.controls.iter().any(|c| c.name == r.spoken)) {
             plate(get(&f, &r.spoken).rect);
             side(get(&f, &r.gear.label).rect);
-        }
-        if let Some(m) = &p.list.more {
-            plate(get(&f, &m.label).rect);
         }
         let b = buttons(p, &f);
         match &p.about {
@@ -507,9 +511,14 @@ fn clean(f: &Frame, p: &Panel, name: &str, orphans: bool) {
             }
         }
         for u in &f.texts[i + 1..] {
-            let overlap = t.rect.intersect(u.rect);
+            let overlaps = t.row_rects.iter().any(|a| {
+                u.row_rects.iter().any(|b| {
+                    let overlap = a.intersect(*b);
+                    overlap.width() > 1.0 && overlap.height() > 1.0
+                })
+            });
             assert!(
-                overlap.width() <= 1.0 || overlap.height() <= 1.0,
+                !overlaps,
                 "{name}: {:?} {:?} overlaps {:?} {:?}",
                 t.words,
                 t.rect,
@@ -650,12 +659,6 @@ fn lengthen(p: &mut Panel) {
     for r in &mut p.list.rows {
         longer_row(r);
     }
-    if let Some(m) = &mut p.list.more {
-        longer(&mut m.label);
-        for r in &mut m.rows {
-            longer_row(r);
-        }
-    }
     if let Some(s) = &mut p.list.search {
         longer(&mut s.text);
         if let Some(a) = &mut s.link {
@@ -793,23 +796,83 @@ fn volume_tracks_the_drag_and_obeys_owner_mute_and_limit() {
     }
 }
 #[test]
-fn opening_the_fold_exposes_working_rows() {
-    for scale in SCALES {
-        let mut h = named("fold-closed", scale);
-        let m = h.view.list.more.clone().unwrap();
-        let f = h.settle();
-        assert!(f.out.controls.iter().all(|c| c.name != m.rows[0].spoken));
-        assert!(h.click(get(&f, &m.label).rect.center()).is_empty());
-        assert!(h.state.more_open);
-        let f = h.settle();
-        for r in m.rows {
-            assert_eq!(
-                h.click(get(&f, &r.spoken).rect.center()),
-                vec![r.command.unwrap()]
-            );
+fn every_speaker_is_reached_by_scrolling_alone() {
+    for name in ["many-speakers", "twelve-speakers"] {
+        for scale in SCALES {
+            let mut h = named(name, scale);
+            h.cap = 640.0;
+            let f = h.settle();
+            let list = f.out.parts[1];
+            let rows = h.view.list.rows.clone();
+            // No caption or row of its own stands for some of them.
+            assert_eq!(rows.len(), samples::named(name).speakers.len());
+            let mut reached = std::collections::BTreeSet::new();
+            h.frame(vec![Event::PointerMoved(list.center())]);
+            for _ in 0..12 {
+                let f = h.frame(vec![]);
+                for r in &rows {
+                    // Its whole row in view, where a click works.
+                    if let Some(c) = f.out.controls.iter().find(|c| c.name == r.spoken) {
+                        if list.contains_rect(c.rect) && (c.rect.height() - 36.0).abs() < 0.5 {
+                            reached.insert(r.spoken.clone());
+                        }
+                    }
+                }
+                h.frame(vec![Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, -60.0),
+                    modifiers: Modifiers::NONE,
+                }]);
+            }
+            assert_eq!(reached.len(), rows.len(), "{name} at {scale}: {reached:?}");
+            // The last row, scrolled to, plays when clicked.
+            let f = h.settle();
+            let last = rows.last().unwrap();
+            assert_eq!(h.click(get(&f, &last.spoken).rect.center()), vec![last.command.clone().unwrap()]);
         }
-        assert!(h.click(get(&f, &m.label).rect.center()).is_empty());
-        assert!(!h.state.more_open);
+    }
+}
+#[test]
+fn a_long_list_opens_on_whole_rows_and_scrolled_to_the_place() {
+    for scale in SCALES {
+        // A row's plate, whole; a row cut at the edge where the list
+        // scrolls has a smaller one (its hit target is clipped there).
+        let whole = |c: &Control| (c.rect.height() - 36.0).abs() < 0.5;
+        // At the top: whole rows, none cut.
+        let mut h = named("many-speakers", scale);
+        h.cap = 640.0;
+        let f = h.settle();
+        let visible: Vec<_> = f.out.controls.iter().filter(|c| h.view.list.rows.iter().any(|r| r.spoken == c.name)).collect();
+        assert!(visible.len() >= 4, "{visible:?}");
+        for c in &visible {
+            assert!(whole(c), "{} cut at {:?}", c.name, c.rect);
+        }
+        // The place far down the list: as the panel opens, its row is in
+        // view, with the row after it, and no row is cut.
+        let mut h = named("many-speakers-far", scale);
+        h.cap = 640.0;
+        h.state.focus_place();
+        let f = h.settle();
+        let list = f.out.parts[1];
+        let rows = &h.view.list.rows;
+        let i = rows.iter().position(|r| r.marked).unwrap();
+        for r in &rows[i..=i + 1] {
+            let c = get(&f, &r.spoken);
+            assert!(list.contains_rect(c.rect) && whole(c), "{} at {:?} not in {list:?}", r.name, c.rect);
+        }
+        for c in f.out.controls.iter().filter(|c| rows.iter().any(|r| r.spoken == c.name)) {
+            assert!(whole(c), "{} cut at {:?}", c.name, c.rect);
+        }
+        // Measured first without a limit, as a panel by the clock is, the
+        // list still scrolls to the place once it has one.
+        let mut h = named("many-speakers-far", scale);
+        h.state.focus_place();
+        h.cap = f32::INFINITY;
+        h.settle();
+        h.cap = 640.0;
+        let f = h.settle();
+        let marked = rows.iter().find(|r| r.marked).unwrap();
+        assert!(f.out.parts[1].contains_rect(get(&f, &marked.spoken).rect), "scale {scale}");
     }
 }
 #[test]
@@ -820,7 +883,11 @@ fn short_window_pins_pc_and_scrolls_to_the_last_speaker() {
         let f = h.settle();
         let parts = f.out.parts;
         assert_eq!(parts[3].bottom() - parts[0].top(), 640.0);
-        assert_eq!((parts[2].height(), parts[3].height()), (192.0, 44.0));
+        // Whole rows show; what is left goes to the part about the place.
+        let spare = parts[2].height() - 192.0;
+        assert!((0.0..40.0).contains(&spare), "{spare}");
+        assert_eq!((parts[1].height() - 52.0) % 40.0, 0.0);
+        assert_eq!(parts[3].height(), 44.0);
         assert!(f.out.natural_height > 640.0);
         let pc = get(&f, &h.view.list.this_pc.name).rect;
         assert_eq!(pc.top() - parts[1].top(), 8.0);
@@ -854,8 +921,9 @@ fn short_window_pins_pc_and_scrolls_to_the_last_speaker() {
             .controls
             .iter()
             .any(|c| c.name == h.view.list.rows[0].spoken));
+        // On the smallest display, This PC and two whole rows.
         h.cap = 300.0;
-        assert_eq!(h.settle().out.parts[1].height(), 152.0);
+        assert_eq!(h.settle().out.parts[1].height(), 132.0);
     }
 }
 #[test]
@@ -880,10 +948,7 @@ fn tab_reaches_an_action_and_space_and_enter_activate_it() {
 #[test]
 fn tab_visits_the_enabled_controls_in_reading_order() {
     each(|name, h| {
-        if name == "many-speakers" {
-            h.cap = 640.0;
-        }
-        let order = expected(&h.view, h.state.more_open, true);
+        let order = expected(&h.view, true);
         h.settle();
         for (label, _, _) in order.into_iter().filter(|(_, enabled, _)| *enabled) {
             let key = |pressed| Event::Key {
@@ -995,22 +1060,18 @@ fn row_navigation_type_ahead_and_activation() {
     h.tab_to(&v.spoken, Modifiers::SHIFT);
     h.tab_to(&rows.last().unwrap().spoken, Modifiers::NONE);
 
-    let mut h = named("fold-closed", 1.0);
-    let fold = h.view.list.more.clone().unwrap();
+    // In a long list, End reaches the last speaker itself, and Enter plays
+    // there: no row stands for others.
+    let mut h = named("twelve-speakers", 1.0);
+    h.cap = 640.0;
     h.state.focus_place();
     h.settle();
-    let f = h.key(Key::End, Modifiers::NONE);
-    h.at(&f, &fold.label);
-    for (key, open) in [(Key::Enter, true), (Key::Space, false)] {
-        assert!(h.key(key, Modifiers::NONE).out.commands.is_empty());
-        assert_eq!(h.state.more_open, open);
-        let f = h.frame(vec![]);
-        h.at(&f, &fold.label);
-        assert_eq!(
-            f.out.controls.iter().any(|c| c.name == fold.rows[0].spoken),
-            open
-        );
-    }
+    let last = h.view.list.rows.last().unwrap().clone();
+    h.key(Key::End, Modifiers::NONE);
+    let f = h.settle();
+    h.at(&f, &last.spoken);
+    assert!(f.out.parts[1].contains_rect(get(&f, &last.spoken).rect));
+    assert_eq!(h.key(Key::Enter, Modifiers::NONE).out.commands, [last.command.unwrap()]);
 }
 
 #[test]
@@ -1200,3 +1261,4 @@ fn pointing_at_offices_words_leaves_its_gear_at_rest() {
         .iter()
         .any(|s| matches!(s, Shape::Rect(r) if r.rect == gear)));
 }
+

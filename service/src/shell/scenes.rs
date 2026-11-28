@@ -32,7 +32,8 @@ pub fn scenes() -> Vec<Scene> {
         ($($sample:literal),*) => { $(scenes.push(Scene { name: concat!("window-", $sample),
             size: [super::main_window::WIDTH + 42.0, 0.0], draw: |ui, _| ordinary(ui, $sample, None) });)* };
     }
-    windows!("pc-welcome-repair", "pc-welcome-output-turned-off", "kitchen-playing", "pc-plain", "pc-kitchen-didnt-respond", "many-speakers", "long-names",
+    windows!("pc-welcome-repair", "pc-welcome-output-turned-off", "kitchen-playing", "pc-plain", "pc-kitchen-didnt-respond", "many-speakers",
+        "many-speakers-far", "first-speakers", "long-names",
         "pc-welcome-pick", "pc-welcome-looking", "pc-welcome-none-found", "pc-welcome-busy", "pc-welcome-chime", "kitchen-welcome-done");
     macro_rules! first_run {
         ($($name:literal),*) => { [$(Scene {
@@ -109,7 +110,7 @@ fn ordinary(ui: &mut Ui, sample: &str, page: Option<crate::model::Open>) {
                 p.hline(x-5.0..=x+5.0,cy,egui::Stroke::new(1.0_f32,t.c.text));
                 p.rect_stroke(Rect::from_center_size(egui::pos2(x+46.0,cy),Vec2::splat(9.0)),0.0,egui::Stroke::new(1.0_f32,t.c.text_disabled));
                 crate::ui::icon::Icon::Close.paint(p,Rect::from_center_size(egui::pos2(x+92.0,cy),Vec2::splat(16.0)),t.c.text);
-                let cap = if sample == "many-speakers" { 620.0 } else { 1024.0 };
+                let cap = if sample.starts_with("many-speakers") { 620.0 } else { 1024.0 };
                 let body = if window.welcome.is_some() {
                     ui.ctx().data(|d| d.get_temp::<f32>(page_state.with("height"))).unwrap_or(500.0)
                 } else { window.natural_height(ui, &snap, true) }.min(cap);
