@@ -11,10 +11,12 @@
 //! path (tests, and people who redirect it, rely on that), else the folder
 //! Windows reports, else the variable as it is.
 //!
-//! Versions before this one let the window's framework keep its state in a
-//! folder of its own, `%APPDATA%\Stream To Speaker\data\app.ron`;
-//! [`move_old_window_state`] moves that file here and removes the folders
-//! it leaves empty.
+//! Earlier versions let the window's framework keep its state in a folder
+//! of its own, named after a window's title: `%APPDATA%\Stream To
+//! Speaker\data\app.ron`, and in the first builds of the current windows
+//! `%APPDATA%\Stream To Speaker (background)\data\app.ron` (after the
+//! hidden window that holds the others). [`move_old_window_state`] moves
+//! such a file here and removes the folders it leaves empty.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -25,9 +27,10 @@ pub const APP_FOLDER: &str = "StreamToSpeaker";
 /// What the window remembers, in the local folder.
 pub const WINDOW_STATE_FILE: &str = "window-state.ron";
 
-/// The folder older versions' window framework created in the roaming
-/// base folder (named after the window's title), and its file.
-const OLD_WINDOW_FOLDER: &str = "Stream To Speaker";
+/// The folders earlier versions' window framework created in the roaming
+/// base folder (named after a window's title), the newer first, and their
+/// file.
+const OLD_WINDOW_FOLDERS: [&str; 2] = ["Stream To Speaker (background)", "Stream To Speaker"];
 const OLD_WINDOW_DATA: &str = "data";
 const OLD_WINDOW_FILE: &str = "app.ron";
 
@@ -97,21 +100,34 @@ pub enum OldWindowState {
     Kept,
 }
 
-/// Move the window state older versions kept in
-/// `<roaming>\Stream To Speaker\data\app.ron` to `new_file`, or delete it
+/// Move the window state earlier versions kept in
+/// `<roaming>\<old folder>\data\app.ron` to `new_file`, or delete it
 /// when `new_file` already exists (that one is kept); then remove `data`
-/// and `Stream To Speaker`, each only if it is empty and a real folder
-/// (not a link or a junction). Nothing is deleted recursively and nothing
-/// else is touched. Every step is best effort: a failure is logged and
-/// the rest goes on.
+/// and the old folder, each only if it is empty and a real folder (not a
+/// link or a junction). The newer old folder goes first, so its file is
+/// the one kept when both have one. Nothing is deleted recursively and
+/// nothing else is touched. Every step is best effort: a failure is
+/// logged and the rest goes on. What happened to the first old file found
+/// is returned.
 ///
-/// An older version started afterwards creates the old folder again; the
+/// An older version started afterwards creates its old folder again; the
 /// next start of this version moves it again.
 pub fn move_old_window_state(roaming: &Path, new_file: &Path) -> OldWindowState {
-    let old_folder = roaming.join(OLD_WINDOW_FOLDER);
+    let mut outcome = OldWindowState::None;
+    for name in OLD_WINDOW_FOLDERS {
+        let this = move_old_folder(&roaming.join(name), new_file);
+        if outcome == OldWindowState::None {
+            outcome = this;
+        }
+    }
+    outcome
+}
+
+/// [`move_old_window_state`] for one old folder.
+fn move_old_folder(old_folder: &Path, new_file: &Path) -> OldWindowState {
     let data = old_folder.join(OLD_WINDOW_DATA);
     // A link or junction on the way leads somewhere else: leave it all.
-    if !is_real_folder_at(&old_folder) {
+    if !is_real_folder_at(old_folder) {
         return OldWindowState::None;
     }
     let mut outcome = OldWindowState::None;
@@ -119,7 +135,7 @@ pub fn move_old_window_state(roaming: &Path, new_file: &Path) -> OldWindowState 
         outcome = take_old_file(&data.join(OLD_WINDOW_FILE), new_file);
         remove_if_empty(&data);
     }
-    remove_if_empty(&old_folder);
+    remove_if_empty(old_folder);
     outcome
 }
 
@@ -295,6 +311,16 @@ mod tests {
         fn old_folder(&self) -> PathBuf {
             self.roaming().join("Stream To Speaker")
         }
+        /// The folder the first builds of the current windows left, named
+        /// after the hidden window that holds the others.
+        fn background_folder(&self) -> PathBuf {
+            self.roaming().join("Stream To Speaker (background)")
+        }
+        fn write_background(&self, body: &str) {
+            let file = self.background_folder().join("data").join("app.ron");
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, body).unwrap();
+        }
         fn old_file(&self) -> PathBuf {
             self.old_folder().join("data").join("app.ron")
         }
@@ -327,6 +353,26 @@ mod tests {
         // A second start finds nothing to do.
         assert_eq!(p.run(), OldWindowState::None);
         assert_eq!(std::fs::read_to_string(p.new_file()).unwrap(), "(zoom: 1.5)");
+    }
+
+    #[test]
+    fn the_state_the_hidden_windows_folder_holds_is_moved_and_the_folder_removed() {
+        let p = Profile::new("background");
+        p.write_background("(zoom: 1.25)");
+        assert_eq!(p.run(), OldWindowState::Moved);
+        assert_eq!(std::fs::read_to_string(p.new_file()).unwrap(), "(zoom: 1.25)");
+        assert!(!p.background_folder().exists(), "the stray folder is gone");
+        assert_eq!(p.run(), OldWindowState::None);
+    }
+
+    #[test]
+    fn with_both_old_folders_the_newer_ones_state_is_kept() {
+        let p = Profile::new("two-old");
+        p.write_old("older");
+        p.write_background("newer");
+        assert_eq!(p.run(), OldWindowState::Moved);
+        assert_eq!(std::fs::read_to_string(p.new_file()).unwrap(), "newer");
+        assert!(!p.old_folder().exists() && !p.background_folder().exists());
     }
 
     #[test]
