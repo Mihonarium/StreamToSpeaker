@@ -172,7 +172,18 @@ pub struct SpeakerView {
     pub song_titles: Option<bool>,
     /// *Show as*: the name in this app; `None` where it can't be renamed.
     pub show_as: Option<String>,
+    /// Devices allowed for this speaker: each gets this PC's sound
+    /// whenever the speaker plays. In the order they were allowed.
+    pub allowed: Vec<Allowed>,
     pub details: Details,
+}
+
+/// A device allowed for a speaker.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Allowed {
+    /// Its name, when the search knew one.
+    pub name: Option<String>,
+    pub address: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -274,7 +285,10 @@ pub struct Refused {
     pub address: String,
     /// When it asked.
     pub at: Seen,
-    /// The speaker whose group it belongs to: it can be allowed for it.
+    /// The speaker it asked beside, which it can be allowed for (its id
+    /// and name): the one the app played on when it asked, where that
+    /// speaker fetches the sound itself (Sonos and other UPnP speakers).
+    /// A device allowed for it since is no longer listed as refused.
     pub group_of: Option<(String, String)>,
 }
 
@@ -410,11 +424,14 @@ pub struct PlaybackCheck {
     pub windows: Link<WindowsSends>,
     pub connected: Link<()>,
     pub taking: Link<Taking>,
-    /// While the speaker isn't asking for the sound: a device that asked
-    /// for it during this connection and that privacy turned away. The app
-    /// can't tell whether it plays the speaker's sound, so the check only
-    /// says what happened; a device is allowed on the speaker's page.
-    pub turned_away: Option<TurnedAway>,
+    /// While a speaker that fetches the sound itself (Sonos and other UPnP
+    /// speakers) is connected, whether it takes the sound or not: the
+    /// devices that asked for the sound today during this connection and
+    /// that privacy turned away, newest first. One may play part of the
+    /// speaker's sound (its sub, a room grouped with it), or all of it;
+    /// the app can't tell, so the check says what happened and the person
+    /// decides. Each says whether it was allowed for the speaker since.
+    pub turned_away: Vec<TurnedAway>,
     /// While the speaker isn't asking for the sound and no device was
     /// turned away, or while an AirPlay speaker hasn't reached this PC:
     /// the network this PC reaches the speaker over, where Windows treats
@@ -475,6 +492,10 @@ pub enum Taking {
 pub struct TurnedAway {
     pub device: Option<String>,
     pub address: String,
+    /// When it asked.
+    pub at: Seen,
+    /// Allowed for the speaker since: it may fetch the sound now.
+    pub allowed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -687,7 +708,15 @@ pub enum Act {
     CancelMaPairing,
     // Privacy & remote
     OnlyPlaying(bool),
+    /// Let a refused device get the sound whenever `speaker` (the id of
+    /// the page that lists it) plays; from Lab's list of devices refused
+    /// beside no speaker (`speaker` empty), for the rest of this run.
     Allow {
+        address: String,
+        speaker: String,
+    },
+    /// Refuse a device allowed for `speaker` again.
+    StopAllowing {
         address: String,
         speaker: String,
     },

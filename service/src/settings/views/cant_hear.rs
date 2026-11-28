@@ -15,6 +15,7 @@ use crate::ui::button::Button;
 use crate::ui::text::{Para, Tone};
 use crate::ui::theme::size;
 
+use super::devices::{self, AllowedClick, Device};
 use super::parts::{buttons, gap, sentence};
 use crate::settings::port::*;
 use crate::settings::widgets::{check_line, Found};
@@ -35,6 +36,11 @@ impl CantHearView {
     pub fn for_speaker(port: Arc<dyn SettingsPort>, target: Option<SpeakerId>) -> Self {
         CantHearView { port, target }
     }
+}
+
+/// The check's buttons.
+fn standard(label: &str) -> Button<'_> {
+    Button::standard(label)
 }
 
 /// Whose level the place's is: a speaker's own, or the level this PC sends
@@ -202,6 +208,35 @@ impl ViewContent for CantHearView {
                     }
                 }
             };
+            // The devices privacy turned away during this connection, each
+            // in its own line: one still refused with the way to allow it
+            // for the speaker, one allowed since with what to do if it
+            // stays silent and the way to take that back, in the same
+            // place. `retry`: offer to try the speaker again there, where
+            // the step has no such button of its own.
+            let turned_away = |ui: &mut Ui, ask: &mut dyn FnMut(Ask), retry: bool| {
+                let Some(id) = &id else { return };
+                for (i, t) in c.turned_away.iter().enumerate() {
+                    if i > 0 {
+                        ui.add_space(6.0);
+                    }
+                    let device = Device { name: t.device.as_deref(), address: &t.address };
+                    let target = || id.as_str().to_owned();
+                    if !t.allowed {
+                        if devices::refused(ui, lang, device, t.at, &speaker, standard) {
+                            self.port.act(Act::Allow { address: t.address.clone(), speaker: target() });
+                        }
+                    } else {
+                        let detail = w!(lang, SetAllowedLine, speaker = &speaker);
+                        let again = w!(lang, TrySpeakerAgain, speaker = &speaker);
+                        match devices::allowed(ui, lang, device, &speaker, Some(&detail), standard, retry.then_some(again.as_str())) {
+                            AllowedClick::First => ask(Ask::Command(Command::Reconnect(id.clone()))),
+                            AllowedClick::StopAllowing => self.port.act(Act::StopAllowing { address: t.address.clone(), speaker: target() }),
+                            AllowedClick::Nothing => {}
+                        }
+                    }
+                }
+            };
             match r {
                 Ok(Taking::CantTell) | Err(Taking::CantTell) => {
                     let again = |ui: &mut Ui, ask: &mut dyn FnMut(Ask)| {
@@ -246,7 +281,21 @@ impl ViewContent for CantHearView {
                         check_line(ui, Found::Unknown, &w!(lang, SetCheckCantTell, speaker = &speaker), Some(&w!(lang, SetCheckCantTellLine)), |ui| again(ui, ask));
                     }
                 }
-                Ok(_) => check_line(ui, Found::Good, &w!(lang, SetCheckTaking, speaker = &speaker), None, |_| ()),
+                Ok(_) => {
+                    // A device still refused may be part of the speaker
+                    // (its sub, a room grouped with it) that stays silent:
+                    // said under the step, which holds, so the check goes
+                    // on, but nothing is all right yet.
+                    if c.turned_away.iter().any(|t| !t.allowed) {
+                        all_good = false;
+                    }
+                    check_line(ui, Found::Good, &w!(lang, SetCheckTaking, speaker = &speaker), None, |ui| {
+                        if !c.turned_away.is_empty() {
+                            ui.add_space(6.0);
+                            turned_away(ui, ask, true);
+                        }
+                    });
+                }
                 Err(Taking::NotAsking { .. }) if id.as_ref().is_some_and(SpeakerId::is_music_assistant) => {
                     // Music Assistant's server is connected and hasn't
                     // started this PC's sound: the panel's note, and its
@@ -264,6 +313,31 @@ impl ViewContent for CantHearView {
                     // own ways make.
                     let airplay = id.as_ref().and_then(|id| Some((id, snap.scene.speaker(id)?.airplay_way()?)));
                     check_line(ui, Found::Bad, &w!(lang, SetCheckNotAsking, speaker = &speaker), None, |ui| {
+                        // What the app knows that may be why, under the
+                        // step it belongs to, each with its way out; then
+                        // the step's own ways out, which those lines'
+                        // "try again" point to.
+                        let why = !c.turned_away.is_empty() || c.public_network.is_some();
+                        if why {
+                            ui.add_space(6.0);
+                        }
+                        // Devices that asked for the sound and were turned
+                        // away: one may be what plays the speaker's sound.
+                        turned_away(ui, ask, false);
+                        if let Some(network) = &c.public_network {
+                            // No device reached the app for the sound, on
+                            // a network Windows treats as public: what the
+                            // search check says of it, and why it matters
+                            // for this step.
+                            check_line(ui, Found::Warning, &w!(lang, SetFindPublic, network = network), Some(&w!(lang, SetCheckPublicLine, speaker = &speaker)), |ui| {
+                                if Button::standard(&w!(lang, SetOpenNetworkSettings)).show(ui).clicked() {
+                                    ask(Ask::Open(crate::model::command::Open::NetworkSettings));
+                                }
+                            });
+                        }
+                        if why {
+                            ui.add_space(8.0);
+                        }
                         buttons(ui, |ui| {
                             reconnect(ui, ask);
                             if *two_ways && Button::standard(&w!(lang, SwitchByWay, speaker = &speaker, way = &w!(lang, KindAirPlay)))
@@ -274,41 +348,6 @@ impl ViewContent for CantHearView {
                                 }
                             }
                         });
-                        // What the app knows that may be why, under the
-                        // step it belongs to.
-                        if let Some(network) = &c.public_network {
-                            // No device reached the app for the sound, on
-                            // a network Windows treats as public: what the
-                            // search check says of it, and why it matters
-                            // for this step.
-                            ui.add_space(8.0);
-                            check_line(ui, Found::Warning, &w!(lang, SetFindPublic, network = network), Some(&w!(lang, SetCheckPublicLine, speaker = &speaker)), |ui| {
-                                if Button::standard(&w!(lang, SetOpenNetworkSettings)).show(ui).clicked() {
-                                    ask(Ask::Open(crate::model::command::Open::NetworkSettings));
-                                }
-                            });
-                        }
-                        if let Some(away) = &c.turned_away {
-                            // A device privacy turned away while nothing
-                            // fetches the sound. Whether it plays the
-                            // speaker's sound, the app can't tell: the
-                            // page says what happened and allows nothing
-                            // itself. The speaker's page lists the refused
-                            // devices.
-                            let title = match &away.device {
-                                Some(device) => w!(lang, SetCheckRefused, device = device, address = &away.address),
-                                None => w!(lang, SetCheckRefusedUnnamed, address = &away.address),
-                            };
-                            ui.add_space(8.0);
-                            check_line(ui, Found::Info, &title, Some(&w!(lang, SetCheckRefusedLine, speaker = &speaker)), |ui| {
-                                if let Some(id) = &id {
-                                    if Button::standard(&w!(lang, SetOpenSpeakerSettings, speaker = &speaker))
-                                        .max_width(ui.max_rect().width()).show(ui).clicked() {
-                                        ask(Ask::Open(crate::model::command::Open::SpeakerSettings(id.clone())));
-                                    }
-                                }
-                            });
-                        }
                     });
                 }
                 Err(Taking::Paused) => {

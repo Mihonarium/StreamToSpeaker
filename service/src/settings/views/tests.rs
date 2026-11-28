@@ -393,8 +393,10 @@ fn tone_name_and_speaker_commands() {
     h.click("Reset tone");
     assert_eq!(h.acts(), vec![Act::Tone("kitchen".into(), ToneAct::Flat)]);
     h.click("More tone controls…"); assert!(h.has("31 Hz"));
-    h.click("Allow");
+    h.click("Allow Kitchen Sub");
     assert_eq!(h.acts(), vec![Act::Allow { address: "192.168.1.51".into(), speaker: "kitchen".into() }]);
+    h.click("Stop allowing Kitchen Sub");
+    assert_eq!(h.acts(), vec![Act::StopAllowing { address: "192.168.1.51".into(), speaker: "kitchen".into() }]);
     h.flip("Show song titles on Kitchen");
     assert_eq!(h.acts(), vec![Act::SongTitles("kitchen".into(), false)]);
     let label = h.find("Name in this app").unwrap();
@@ -406,6 +408,45 @@ fn tone_name_and_speaker_commands() {
     h.click("Hide from the list"); assert_eq!(h.acts(), vec![Act::HideSpeaker("kitchen".into())]);
     let mut h = speaker_in("den", "pc-den-needs-code", |_| ());
     h.click("Enter code…"); assert_eq!(h.asks(), vec![Asked::Open(Open::Pair(sid("den")))]);
+}
+
+#[test]
+fn a_speakers_page_lists_its_refused_and_allowed_devices_in_the_checks_words() {
+    let mut h = speaker("kitchen");
+    // Refused beside Kitchen: said as Can't hear it? says it, with what
+    // allowing does and the button.
+    assert!(h.has(REFUSED_SUB) && h.shows("allow it: it then gets the sound whenever Kitchen plays."));
+    // Lab's refusal (beside no speaker) isn't Kitchen's.
+    assert!(!h.shows("192.168.1.77"));
+    let place = h.find(REFUSED_SUB).unwrap().top();
+    h.click("Allow Kitchen Sub");
+    assert_eq!(h.acts(), vec![Act::Allow { address: "192.168.1.51".into(), speaker: "kitchen".into() }]);
+    // Allowed: listed so, in the same place, with the way to take it back.
+    assert!(h.has(ALLOWED_SUB) && !h.has(REFUSED_SUB));
+    assert!((h.find(ALLOWED_SUB).unwrap().top() - place).abs() < 1.0);
+    assert!(!h.shows("within seconds"), "what to do next is said where it was allowed");
+    h.click("Stop allowing Kitchen Sub");
+    assert_eq!(h.acts(), vec![Act::StopAllowing { address: "192.168.1.51".into(), speaker: "kitchen".into() }]);
+    assert!(h.has(REFUSED_SUB) && !h.has(ALLOWED_SUB));
+    // One refused on an earlier day says its day; another speaker's
+    // refusal is on that speaker's page only.
+    let set = |s: &mut State| {
+        let refused = s.privacy.refused.as_mut().unwrap();
+        let kitchen = || Some(("kitchen".to_string(), "Kitchen".to_string()));
+        refused.push(Refused { name: None, address: "192.168.1.53".into(), at: Seen::Yesterday(crate::model::text::LocalTime::new(22, 10)), group_of: kitchen() });
+        refused.push(Refused { name: None, address: "192.168.1.54".into(), at: Seen::On(Date { day: 3, month: 10 }), group_of: kitchen() });
+        refused.push(Refused { name: None, address: "192.168.1.60".into(), at: at(21, 30), group_of: Some(("office".into(), "Office".into())) });
+    };
+    let h = speaker_in("kitchen", "kitchen-playing", set);
+    assert!(h.has("Stream To Speaker refused a device at 192.168.1.53, which asked for the sound yesterday at 22:10."));
+    assert!(h.has("Stream To Speaker refused a device at 192.168.1.54, which asked for the sound on 3 October."));
+    assert!(h.has("Allow 192.168.1.53") && h.has("Allow 192.168.1.54") && !h.shows("192.168.1.60"));
+    let h = speaker_in("office", "kitchen-playing", set);
+    assert!(h.has("Stream To Speaker refused a device at 192.168.1.60, which asked for the sound at 21:30."));
+    assert!(h.shows("whenever Office plays") && !h.shows("192.168.1.51") && !h.shows("192.168.1.53"));
+    // Nothing asked: nothing said.
+    let h = speaker_in("kitchen", "kitchen-playing", |s| s.privacy.refused = Some(Vec::new()));
+    assert!(!h.shows("Stream To Speaker refused") && !h.shows("is allowed"));
 }
 
 #[test]
@@ -933,40 +974,139 @@ fn cant_hear_says_when_an_airplay_speaker_hasnt_reached_this_pc() {
     assert!(!h.shows("connected back") && h.shows("Everything this PC can check looks right."));
 }
 
+/// A device that asked for the sound at `at` and was refused.
+fn turned_away(device: Option<&str>, address: &str, at: Seen) -> TurnedAway {
+    TurnedAway { device: device.map(String::from), address: address.into(), at, allowed: false }
+}
+
+fn at(h: u8, m: u8) -> Seen {
+    Seen::Today(crate::model::text::LocalTime::new(h, m))
+}
+
+const REFUSED_SUB: &str = "Stream To Speaker refused Kitchen Sub (192.168.1.51), which asked for the sound at 20:40.";
+const ALLOWED_SUB: &str = "Kitchen Sub (192.168.1.51) is allowed: it gets this PC’s sound whenever Kitchen plays.";
+
 #[test]
-fn cant_hear_says_which_device_privacy_turned_away_and_allows_nothing() {
-    let away = |device: Option<&str>| {
-        let device = device.map(String::from);
-        scripted(move |s| {
-            s.playback.taking = Some(Err(Taking::NotAsking { two_ways: false }));
-            s.playback.turned_away = Some(TurnedAway { device, address: "192.168.1.51".into() });
-            s.playback.volume = None;
-        })
-    };
-    let port = away(Some("Kitchen Sub"));
-    let mut h = H::new(port.clone(), Box::new(CantHearView::new(port)), snap("kitchen-playing"));
-    // The broken step stays the speaker's, with its ways out.
+fn cant_hear_allows_a_refused_device_for_the_speaker_and_says_so_in_place() {
+    let port = scripted(|s| {
+        s.playback.taking = Some(Err(Taking::NotAsking { two_ways: false }));
+        s.playback.turned_away = vec![turned_away(Some("Kitchen Sub"), "192.168.1.51", at(20, 40))];
+        s.playback.volume = None;
+    });
+    let mut h = H::new(port.clone(), Box::new(CantHearView::new(port.clone())), snap("kitchen-playing"));
+    // The broken step stays the speaker's, with its way out.
     assert!(h.has("Kitchen accepted the connection but isn’t asking for the sound.") && h.has("Try Kitchen again"));
     assert!(h.shows("It checks no further than the first broken step.") && !h.shows("is taking the sound") && !h.shows("volume"));
-    // The device is named with its address, and the page allows nothing:
-    // its button opens the speaker's page, which lists the refused ones.
-    assert!(h.has("Stream To Speaker refused Kitchen Sub (192.168.1.51), which asked for the sound."));
-    assert!(h.shows("It lets only the speaker you picked listen. If that device is yours and plays together with Kitchen, allow it in Kitchen’s settings."));
-    assert!(!h.has("Allow") && !h.has("Allow it"));
-    h.click("Open Kitchen’s settings");
-    assert_eq!(h.asks(), vec![Asked::Open(Open::SpeakerSettings(sid("kitchen")))]);
-    assert_eq!(h.acts(), vec![]);
-    // A device the search doesn't know goes by its address.
-    let port = away(None);
-    let h = H::new(port.clone(), Box::new(CantHearView::new(port)), snap("kitchen-playing"));
-    assert!(h.has("Stream To Speaker refused a device at 192.168.1.51, which asked for the sound."));
+    // Before the click: which device asked, with its address and when;
+    // that the app refused it, and why; what allowing it does. The button
+    // says what it does to which device.
+    assert!(h.has(REFUSED_SUB));
+    assert!(h.has("It gives this PC’s sound only to the speaker you picked. If that device is part of Kitchen, such as its sub, \
+        the other speaker of a pair or a room grouped with it, allow it: it then gets the sound whenever Kitchen plays."));
+    // What may be why comes before the step's own way out, which it
+    // points to.
+    assert!(h.find(REFUSED_SUB).unwrap().top() < h.find("Try Kitchen again").unwrap().top());
+    let line = h.find(REFUSED_SUB).unwrap();
+    h.click("Allow Kitchen Sub");
+    assert_eq!(h.acts(), vec![Act::Allow { address: "192.168.1.51".into(), speaker: "kitchen".into() }]);
+    assert_eq!(h.asks(), vec![]);
+    // At once, in the same place: that it is allowed and what that does,
+    // what to do if it stays silent, and how to take it back.
+    assert!(h.has(ALLOWED_SUB) && !h.has(REFUSED_SUB) && !h.has("Allow Kitchen Sub"));
+    assert!((h.find(ALLOWED_SUB).unwrap().top() - line.top()).abs() < 1.0);
+    assert!(h.has("Some devices ask for the sound again by themselves within seconds. If it stays silent, try Kitchen again. \
+        You can stop allowing it here or in Kitchen’s settings."));
+    // The step's own button is the one that tries Kitchen again.
+    assert_eq!(h.texts.iter().filter(|t| t.text == "Try Kitchen again").count(), 1);
+    assert!(h.find(ALLOWED_SUB).unwrap().top() < h.find("Try Kitchen again").unwrap().top());
+    // Kitchen's page lists it among the devices allowed for Kitchen.
+    assert_eq!(port.speaker("kitchen").unwrap().allowed, vec![Allowed { name: Some("Kitchen Sub".into()), address: "192.168.1.51".into() }]);
+    // Taken back right there, it is refused again, as before the click.
+    h.click("Stop allowing Kitchen Sub");
+    assert_eq!(h.acts(), vec![Act::StopAllowing { address: "192.168.1.51".into(), speaker: "kitchen".into() }]);
+    assert!(h.has(REFUSED_SUB) && h.has("Allow Kitchen Sub") && !h.has(ALLOWED_SUB));
+    assert!(port.speaker("kitchen").unwrap().allowed.is_empty());
+
+    // A device the search doesn't know goes by its address, on its button
+    // too.
+    let port = scripted(|s| {
+        s.playback.taking = Some(Err(Taking::NotAsking { two_ways: false }));
+        s.playback.turned_away = vec![turned_away(None, "192.168.1.77", at(21, 12))];
+        s.playback.volume = None;
+    });
+    let mut h = H::new(port.clone(), Box::new(CantHearView::new(port)), snap("kitchen-playing"));
+    assert!(h.has("Stream To Speaker refused a device at 192.168.1.77, which asked for the sound at 21:12."));
+    h.click("Allow 192.168.1.77");
+    assert_eq!(h.acts(), vec![Act::Allow { address: "192.168.1.77".into(), speaker: "kitchen".into() }]);
+    assert!(h.has("The device at 192.168.1.77 is allowed: it gets this PC’s sound whenever Kitchen plays.") && h.has("Stop allowing 192.168.1.77"));
+
     // Without one, the step has nothing to say about privacy.
     let port = scripted(|s| {
         s.playback.taking = Some(Err(Taking::NotAsking { two_ways: false }));
         s.playback.volume = None;
     });
     let h = H::new(port.clone(), Box::new(CantHearView::new(port)), snap("kitchen-playing"));
-    assert!(!h.shows("refused") && !h.shows("listen"));
+    assert!(!h.shows("refused") && !h.shows("allow"));
+}
+
+#[test]
+fn cant_hear_says_a_refused_device_while_the_speaker_takes_the_sound() {
+    // Kitchen plays, and a device that asked beside it was refused: it may
+    // be part of Kitchen that stays silent. Said under the step, which
+    // holds; the check goes on, and doesn't say all looks right.
+    let port = scripted(|s| s.playback.turned_away = vec![turned_away(Some("Kitchen Sub"), "192.168.1.51", at(20, 40))]);
+    let mut h = H::new(port.clone(), Box::new(CantHearView::new(port)), snap("kitchen-playing"));
+    assert!(h.has("Kitchen is taking the sound.") && h.has(REFUSED_SUB) && h.has("Kitchen’s volume."));
+    assert!(h.find("Kitchen is taking the sound.").unwrap().top() < h.find(REFUSED_SUB).unwrap().top());
+    assert!(h.find(REFUSED_SUB).unwrap().top() < h.find("Kitchen’s volume.").unwrap().top());
+    assert!(!h.shows("Everything this PC can check looks right.") && !h.shows("first broken step"));
+    h.click("Allow Kitchen Sub");
+    assert_eq!(h.acts(), vec![Act::Allow { address: "192.168.1.51".into(), speaker: "kitchen".into() }]);
+    // Allowed: the step has no button to try Kitchen again, so the line
+    // has it, beside the way back, on one line.
+    assert!(h.has(ALLOWED_SUB));
+    let again = h.find("Try Kitchen again").unwrap();
+    let back = h.texts.iter().find(|t| t.text.starts_with("Stop allowing")).unwrap().rect;
+    assert!((again.top() - back.top()).abs() < 1.0 && again.right() < back.left());
+    assert!(h.shows("Everything this PC can check looks right."));
+    h.click("Try Kitchen again");
+    assert_eq!(h.asks(), vec![Asked::Command(Command::Reconnect(sid("kitchen")))]);
+    // A speaker that can't say whether it plays (AirPlay) has no such
+    // devices: no device fetches its sound.
+    let port = scripted(|s| s.playback.taking = Some(Ok(Taking::CantTell)));
+    let h = H::new(port.clone(), Box::new(CantHearView::new(port)), snap("kitchen-playing"));
+    assert!(!h.shows("refused"));
+}
+
+#[test]
+fn cant_hear_gives_each_refused_device_its_own_line_and_button() {
+    let port = scripted(|s| {
+        s.playback.taking = Some(Err(Taking::NotAsking { two_ways: false }));
+        s.playback.volume = None;
+        s.playback.turned_away = vec![
+            turned_away(None, "192.168.1.78", at(21, 30)),
+            turned_away(None, "192.168.1.77", at(21, 12)),
+            turned_away(Some("Kitchen Sub"), "192.168.1.51", at(20, 40)),
+        ];
+    });
+    let mut h = H::new(port.clone(), Box::new(CantHearView::new(port)), snap("kitchen-playing"));
+    let newest = "Stream To Speaker refused a device at 192.168.1.78, which asked for the sound at 21:30.";
+    let second = "Stream To Speaker refused a device at 192.168.1.77, which asked for the sound at 21:12.";
+    assert!(h.has(newest) && h.has(second) && h.has(REFUSED_SUB));
+    for label in ["Allow 192.168.1.78", "Allow 192.168.1.77", "Allow Kitchen Sub"] {
+        assert!(h.has(label), "{label}");
+    }
+    // Newest first, each with its own button, and each stays in its place.
+    let top = |h: &H, t: &str| h.find(t).unwrap().top();
+    assert!(top(&h, newest) < top(&h, second) && top(&h, second) < top(&h, REFUSED_SUB));
+    let place = top(&h, second);
+    h.click("Allow 192.168.1.77");
+    assert_eq!(h.acts(), vec![Act::Allow { address: "192.168.1.77".into(), speaker: "kitchen".into() }]);
+    let allowed = "The device at 192.168.1.77 is allowed: it gets this PC’s sound whenever Kitchen plays.";
+    assert!(h.has(newest) && h.has(allowed) && h.has(REFUSED_SUB) && !h.has(second));
+    assert!((top(&h, allowed) - place).abs() < 1.0);
+    assert!(top(&h, newest) < top(&h, allowed) && top(&h, allowed) < top(&h, REFUSED_SUB));
+    assert!(h.has("Allow 192.168.1.78") && h.has("Allow Kitchen Sub"));
 }
 
 #[test]
@@ -1179,6 +1319,15 @@ fn every_view_holds_at_the_panels_width_at_200_percent_with_longer_words_and_lon
                     k.status = [crate::platform::KeyStatus::Taken, crate::platform::KeyStatus::Rejected, crate::platform::KeyStatus::Registered];
                 }
                 s.ma.paused = true;
+                // Devices that asked for Kitchen's sound, with long names
+                // on their buttons.
+                let long = crate::settings::scripted::LONG_NAME;
+                s.playback.turned_away = vec![
+                    turned_away(Some(long), "192.168.1.51", at(20, 40)),
+                    TurnedAway { allowed: true, ..turned_away(None, "fe80::1c2b:3a4d:5e6f:7081", Seen::On(Date { day: 3, month: 10 })) },
+                ];
+                s.privacy.refused.as_mut().unwrap()[0].name = Some(long.into());
+                s.pages[0].allowed.push(Allowed { name: Some(crate::settings::scripted::CHINESE_NAME.into()), address: "192.168.1.52".into() });
             });
             for (what, view) in every_view(port.clone()) {
                 // The add-address search starts again when the view opens:
@@ -1223,7 +1372,10 @@ pub(in crate::settings) fn say_everything() -> Vec<String> {
     reset_and_remove_only_act_after_confirmation();
     a_busy_chime_asks_in_the_page_before_playing();
     the_discovery_check_explains_why_search_is_off();
-    cant_hear_says_which_device_privacy_turned_away_and_allows_nothing();
+    cant_hear_allows_a_refused_device_for_the_speaker_and_says_so_in_place();
+    cant_hear_says_a_refused_device_while_the_speaker_takes_the_sound();
+    cant_hear_gives_each_refused_device_its_own_line_and_button();
+    a_speakers_page_lists_its_refused_and_allowed_devices_in_the_checks_words();
     cant_hear_says_when_an_airplay_speaker_hasnt_reached_this_pc();
     cant_hear_says_why_the_sound_stayed_on_this_pc();
     tone_name_and_speaker_commands();
@@ -1259,6 +1411,9 @@ pub(in crate::settings) fn say_everything() -> Vec<String> {
             s.playback.volume = Some(Err(Volume::Zero));
             s.playback.taking = Some(Err(Taking::NotAsking { two_ways: true }));
             s.playback.public_network = Some("HomeNet".into());
+            // Lab's list of devices refused beside no speaker, with one the
+            // search knows.
+            s.privacy.refused.as_mut().unwrap()[1].name = Some("Guest Room TV".into());
             s.speakers.networks.as_mut().unwrap().looking = Looking::AdapterOff { adapter: "Wi-Fi".into() };
             s.discovery.lines = vec![
                 FindLine::Profile { network: "HomeNet".into(), private: false },
@@ -1277,7 +1432,10 @@ pub(in crate::settings) fn say_everything() -> Vec<String> {
             s.ma.offer = None;
             s.about.updates.state = UpdateState::NeverChecked;
             s.playback.taking = Some(Err(Taking::NotAsking { two_ways: false }));
-            s.playback.turned_away = Some(TurnedAway { device: Some("Kitchen Sub".into()), address: "192.168.1.51".into() });
+            s.playback.turned_away = vec![
+                turned_away(Some("Kitchen Sub"), "192.168.1.51", at(20, 40)),
+                TurnedAway { allowed: true, ..turned_away(None, "192.168.1.77", Seen::On(Date { day: 3, month: 10 })) },
+            ];
             s.playback.playing = Some(Ok(Some("Chrome".into())));
             s.playback.windows = Some(Err(WindowsSends::AppElsewhere { app: "Chrome".into(), output: "Speakers".into() }));
             s.general.shortcuts.as_mut().unwrap().on = true;

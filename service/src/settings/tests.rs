@@ -707,6 +707,29 @@ fn the_real_app_lists_refused_devices_and_allows_one() {
 }
 
 #[test]
+fn a_speakers_page_lists_the_devices_allowed_for_it_and_takes_one_back() {
+    let (app, port, _) = real();
+    let den = app.add_manual_speaker(crate::manual_speakers::ManualKind::Upnp, "Den", "http://192.0.2.31:49152/desc.xml", "").unwrap();
+    let garage = with_speaker(&app);
+    // Allowed for Den, as kept from an earlier run: listed on Den's page,
+    // in the order they were allowed, and on no other.
+    app.allow_for(&den, "192.0.2.51".parse().unwrap(), Some("Den Sub".into()));
+    app.allow_for(&den, "192.0.2.52".parse().unwrap(), None);
+    let listed = |id: &str| port.speaker(id).unwrap().allowed;
+    let sub = Allowed { name: Some("Den Sub".into()), address: "192.0.2.51".into() };
+    let other = Allowed { name: None, address: "192.0.2.52".into() };
+    assert_eq!(listed(&den), vec![sub.clone(), other.clone()]);
+    assert!(listed(&garage).is_empty());
+    // Taken back from Den's page, and only from there: no longer kept,
+    // and the other stays.
+    port.act(Act::StopAllowing { address: "192.0.2.51".into(), speaker: garage.clone() });
+    assert_eq!(listed(&den), vec![sub, other.clone()]);
+    port.act(Act::StopAllowing { address: "192.0.2.51".into(), speaker: den.clone() });
+    assert_eq!(listed(&den), vec![other]);
+    assert_eq!(app.allowed_for(&den).len(), 1);
+}
+
+#[test]
 fn the_search_check_names_each_network_and_what_windows_treats_it_as() {
     use super::real::find_lines;
     use crate::discovery_net::{NetAdapter, Resolved};

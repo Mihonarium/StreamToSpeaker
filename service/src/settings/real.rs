@@ -201,28 +201,68 @@ impl AppSettings {
         self.app.engine_view().map(|view| view.scene.networks.clone()).unwrap_or_default()
     }
 
-    /// A device that asked for the sound during the present connection to
-    /// `speaker` and that privacy still refuses.
-    fn refused_now(&self, speaker: &crate::model::SpeakerId) -> Option<crate::app::RefusedDevice> {
+    /// The speaker a refused device is listed beside and can be allowed
+    /// for, as the panel names it: the one the app was connected to when
+    /// the device asked, where that speaker fetches the sound itself (by
+    /// UPnP). Beside an AirPlay, Sendspin or Music Assistant connection,
+    /// or none, no device fetches the speaker's sound: such a refusal is
+    /// listed beside no speaker.
+    fn beside(&self, r: &crate::app::RefusedDevice) -> Option<crate::model::SpeakerId> {
+        r.speaker.as_deref().filter(|_| r.upnp).map(|id| crate::engine::place_driver::speaker_for_pick(&self.app, id))
+    }
+
+    /// Whether the device refused in `r` was allowed since for the
+    /// speaker it asked beside.
+    fn allowed_since(&self, r: &crate::app::RefusedDevice) -> bool {
+        r.upnp && r.speaker.as_deref().is_some_and(|id| self.app.allowed_for(id).iter().any(|d| d.address == r.address))
+    }
+
+    fn seen_of(&self, at: std::time::SystemTime) -> Seen {
+        self.seen(at.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0))
+    }
+
+    /// The devices that asked for the sound today during the present
+    /// connection to `speaker` and that privacy turned away, newest first,
+    /// each with whether it was allowed since. One that last asked on an
+    /// earlier day isn't said beside today's silence: the speaker's page
+    /// lists it, with its day. None while any device may listen.
+    fn turned_away_now(&self, speaker: &crate::model::SpeakerId) -> Vec<TurnedAway> {
         let app = &self.app;
         if !app.is_privacy_mode() {
-            return None;
+            return Vec::new();
         }
         let session = app.session_number();
-        app.recently_refused().into_iter().find(|r| {
-            r.session == session && r.speaker.as_deref().is_some_and(|id| crate::engine::place_driver::speaker_for_pick(app, id) == *speaker)
+        app.recently_refused()
+            .into_iter()
+            .filter(|r| r.session == session && self.beside(r).as_ref() == Some(speaker))
+            .map(|r| {
+                let address = r.address.to_string();
+                TurnedAway { allowed: self.allowed_since(&r), at: self.seen_of(r.at), device: (r.name != address).then_some(r.name), address }
+            })
+            .filter(|t| matches!(t.at, Seen::Today(_)))
+            .collect()
+    }
+
+    /// The refusal of `address` listed beside `speaker` (beside none, for
+    /// an empty one).
+    fn refusal(&self, address: IpAddr, speaker: &str) -> Option<crate::app::RefusedDevice> {
+        let address = crate::stream_gate::canonical_ip(address);
+        self.app.recently_refused().into_iter().find(|r| {
+            r.address == address && self.beside(r).as_ref().map_or("", |id| id.as_str()) == speaker
         })
     }
 
-    /// Whether `address` asked for the sound and was refused while the app
-    /// was connected to `speaker` (to no speaker, for an empty one).
-    fn was_refused(&self, address: IpAddr, speaker: &str) -> bool {
+    /// The devices allowed for the speaker whose page is `id`: those kept
+    /// under any id the panel shows as that speaker.
+    fn allowed_on_page(&self, id: &str) -> Vec<(String, crate::user_config::AllowedDevice)> {
         let app = &self.app;
-        let address = crate::stream_gate::canonical_ip(address);
-        app.recently_refused().iter().any(|r| {
-            let beside = r.speaker.as_deref().map(|id| crate::engine::place_driver::speaker_for_pick(app, id));
-            r.address == address && beside.as_ref().map_or("", |id| id.as_str()) == speaker
-        })
+        let mut kept: Vec<(String, Vec<crate::user_config::AllowedDevice>)> =
+            app.user_config.lock().unwrap().allowed_devices.iter().map(|(key, list)| (key.clone(), list.clone())).collect();
+        kept.sort_by(|a, b| a.0.cmp(&b.0));
+        kept.into_iter()
+            .filter(|(key, _)| key == id || crate::engine::place_driver::speaker_for_pick(app, key).as_str() == id)
+            .flat_map(|(key, list)| list.into_iter().map(move |d| (key.clone(), d)))
+            .collect()
     }
 
     /// The network this PC reaches the connected speaker over, by the name
@@ -544,6 +584,7 @@ impl SettingsPort for AppSettings {
             tone: Some((tone.bands_db[0], tone.bands_db[crate::equalizer::EQ_BANDS - 1])),
             song_titles,
             show_as: Some(stored.show_as.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| shown_name.clone())),
+            allowed: self.allowed_on_page(id).into_iter().map(|(_, d)| Allowed { name: d.name, address: d.address.to_string() }).collect(),
         })
     }
 
@@ -623,16 +664,21 @@ impl SettingsPort for AppSettings {
             refused: Some(
                 app.recently_refused()
                     .into_iter()
-                    .map(|r| {
-                        let unix = r.at.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-                        let at = self.seen(unix);
+                    .filter_map(|r| {
+                        // A device allowed since for the speaker it asked
+                        // beside is listed with that speaker's allowed ones.
+                        let beside = self.beside(&r);
+                        if beside.is_some() && self.allowed_since(&r) {
+                            return None;
+                        }
+                        let at = self.seen_of(r.at);
                         let address = r.address.to_string();
-                        let group_of = r.speaker.map(|id| {
-                            let id = crate::engine::place_driver::speaker_for_pick(app, &id).as_str().to_owned();
+                        let group_of = beside.map(|id| {
+                            let id = id.as_str().to_owned();
                             let name = app.speaker_name(&id).unwrap_or_else(|| id.clone());
                             (id, name)
                         });
-                        Refused { name: (r.name != address).then_some(r.name), address, at, group_of }
+                        Some(Refused { name: (r.name != address).then_some(r.name), address, at, group_of })
                     })
                     .collect(),
             ),
@@ -718,7 +764,7 @@ impl SettingsPort for AppSettings {
             windows: None,
             connected: None,
             taking: None,
-            turned_away: None,
+            turned_away: Vec::new(),
             public_network: None,
             not_reached: false,
             volume: None,
@@ -787,20 +833,19 @@ impl SettingsPort for AppSettings {
         let taking = match kind {
             _ if paused => Err(Taking::Paused),
             Some(Kind::Upnp) => {
+                // The devices privacy turned away during this connection,
+                // whether the speaker takes the sound or not: one may play
+                // part of it (its sub, a room grouped with it), or all of
+                // it. Whether one does, the app can't tell.
+                c.turned_away = self.turned_away_now(id);
                 if app.subscriber_count() > 0 {
                     Ok(Taking::Yes)
                 } else {
-                    // Nothing fetches the sound. A device privacy turned
-                    // away is said beside that; whether it plays the
-                    // speaker's sound, the app can't tell.
-                    c.turned_away = self.refused_now(id).map(|refused| {
-                        let address = refused.address.to_string();
-                        TurnedAway { device: (refused.name != address).then_some(refused.name), address }
-                    });
-                    // With no device turned away either, Windows Firewall
-                    // may be what keeps the speaker out: it is stricter on
-                    // a network Windows treats as public.
-                    if c.turned_away.is_none() {
+                    // Nothing fetches the sound. With no device turned
+                    // away either, nothing reached this PC for it: Windows
+                    // Firewall may be what keeps the speaker out, as it is
+                    // stricter on a network Windows treats as public.
+                    if c.turned_away.is_empty() {
                         c.public_network = self.public_network_toward_speaker();
                     }
                     // The speaker can be reached by AirPlay as well.
@@ -1025,12 +1070,27 @@ impl SettingsPort for AppSettings {
             }
             Act::Allow { address, speaker } => match address.parse::<IpAddr>() {
                 // Only a device that asked for the sound and was refused
-                // is allowed, from the page that lists it: its speaker's,
-                // or Privacy for one that asked beside no speaker.
-                Ok(ip) if self.was_refused(ip, &speaker) => app.allow_device(ip),
-                Ok(_) => log::warn!("settings: {address} wasn't refused beside {speaker:?}: not allowed"),
+                // is allowed, from a page that lists it: for the speaker
+                // it asked beside, or, from Lab's list of those refused
+                // beside no speaker, for this run.
+                Ok(ip) => match self.refusal(ip, &speaker) {
+                    Some(_) if speaker.is_empty() => app.allow_device(ip),
+                    Some(r) => {
+                        let name = (r.name != r.address.to_string()).then_some(r.name);
+                        app.allow_for(r.speaker.as_deref().unwrap_or_default(), ip, name);
+                    }
+                    None => log::warn!("settings: {address} wasn't refused beside {speaker:?}: not allowed"),
+                },
                 Err(_) => log::warn!("settings: can't allow {address}: not an address"),
             },
+            Act::StopAllowing { address, speaker } => {
+                let ip = address.parse::<IpAddr>().ok().map(crate::stream_gate::canonical_ip);
+                for (key, d) in self.allowed_on_page(&speaker) {
+                    if Some(d.address) == ip {
+                        app.stop_allowing(&key, d.address);
+                    }
+                }
+            }
             Act::StartAtSignIn(on) => {
                 let r = crate::autostart::set_enabled(on);
                 self.inner.lock().unwrap().sign_in_problem = r.err();

@@ -10,6 +10,7 @@
 
 mod about;
 mod cant_hear;
+mod devices;
 mod first_run;
 pub(crate) use first_run::FirstRunPage;
 mod missing;

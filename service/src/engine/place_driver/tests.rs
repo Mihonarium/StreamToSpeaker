@@ -1003,14 +1003,15 @@ fn the_playback_check_says_when_windows_treats_the_speakers_network_as_public() 
     r.app.set_privacy_mode(true);
     assert!(r.app.check_stream_client("192.0.2.77".parse().unwrap()).is_err());
     let c = settings.playback_check();
-    assert!(c.turned_away.is_some());
+    assert_eq!(c.turned_away.len(), 1);
     assert_eq!(c.public_network, None);
 }
 
 #[test]
-fn the_playback_check_says_which_device_privacy_turned_away_while_nobody_fetches_the_sound() {
+fn a_device_allowed_from_the_playback_check_gets_the_sound_whenever_its_speaker_plays() {
     use crate::model::{view::view, PortCore};
-    use crate::settings::{real::AppSettings, port::{Act, SettingsPort, Taking, TurnedAway}};
+    use crate::settings::{real::AppSettings, port::{Act, Allowed, Seen, SettingsPort, Taking}};
+    use crate::user_config::AllowedDevice;
     let fake = FakeRenderer::start(answer);
     let mut r = Rig::new(&fake, UserConfig::in_memory());
     r.playing();
@@ -1018,51 +1019,85 @@ fn the_playback_check_says_which_device_privacy_turned_away_while_nobody_fetches
     let settings = AppSettings::new(r.app.clone());
     let port = Arc::new(PortCore::new(view(r.driver.scene(), None, false, 1)));
     r.app.engine_port.set(Arc::downgrade(&port)).unwrap();
-    // What the step finds, and the device it says was turned away.
+    // What the step finds, and the devices it says were turned away, each
+    // with whether it is allowed since.
     let found = || {
         let c = settings.playback_check();
         assert_eq!(c.taking, Some(Err(Taking::NotAsking { two_ways: false })));
-        c.turned_away.map(|away| {
+        c.turned_away.into_iter().map(|away| {
             assert_eq!(away.device, None, "the search doesn't know these devices");
-            away.address
-        })
+            (away.address, away.allowed)
+        }).collect::<Vec<_>>()
     };
+    let said = |list: &[(&str, bool)]| list.iter().map(|(a, allowed)| (a.to_string(), *allowed)).collect::<Vec<_>>();
     // The speaker accepted the connection and nothing fetches the sound.
-    assert_eq!(found(), None);
+    assert_eq!(found(), said(&[]));
     // Another device asks and privacy turns it away: the step says so.
     let other: std::net::IpAddr = "192.0.2.77".parse().unwrap();
     assert!(r.app.check_stream_client(other).is_err());
-    assert_eq!(found().as_deref(), Some("192.0.2.77"));
-    // Only a device that was refused can be allowed, and from the page
-    // of the speaker it asked beside.
+    assert_eq!(found(), said(&[("192.0.2.77", false)]));
+    // Only a device that was refused can be allowed, and only for the
+    // speaker it asked beside: not for another, nor for this run from
+    // Lab's list of devices refused beside no speaker.
     settings.act(Act::Allow { address: "192.0.2.99".into(), speaker: DEN.into() });
     assert!(!r.app.is_speaker_peer("192.0.2.99".parse().unwrap()));
     settings.act(Act::Allow { address: "192.0.2.77".into(), speaker: "uuid:another".into() });
+    settings.act(Act::Allow { address: "192.0.2.77".into(), speaker: String::new() });
     assert!(!r.app.is_speaker_peer(other));
-    assert_eq!(found().as_deref(), Some("192.0.2.77"));
-    // Allowed there, it may fetch the sound and is said no more.
+    assert_eq!(found(), said(&[("192.0.2.77", false)]));
+    // Allowed for Den, it may fetch the sound at once. The step says it is
+    // allowed, in its place; Den's page lists it, kept with Den's
+    // settings, and the list of refused devices no longer does.
     settings.act(Act::Allow { address: "192.0.2.77".into(), speaker: DEN.into() });
-    assert!(r.app.is_speaker_peer(other));
-    assert_eq!(found(), None);
-    // With any device let to listen, an earlier refusal explains nothing.
+    assert!(r.app.is_speaker_peer(other) && r.app.check_stream_client(other).is_ok());
+    assert_eq!(found(), said(&[("192.0.2.77", true)]));
+    assert_eq!(settings.speaker(DEN).unwrap().allowed, vec![Allowed { name: None, address: "192.0.2.77".into() }]);
+    assert_eq!(r.app.allowed_for(DEN), vec![AllowedDevice { address: other, name: None }]);
+    assert!(settings.privacy().refused.unwrap().is_empty());
+    // With any device let to listen, a refusal explains nothing.
     let another: std::net::IpAddr = "192.0.2.78".parse().unwrap();
     assert!(r.app.check_stream_client(another).is_err());
-    assert_eq!(found().as_deref(), Some("192.0.2.78"));
+    assert_eq!(found(), said(&[("192.0.2.78", false), ("192.0.2.77", true)]));
     r.app.set_privacy_mode(false);
-    assert_eq!(found(), None);
+    assert_eq!(found(), said(&[]));
     r.app.set_privacy_mode(true);
-    assert_eq!(found().as_deref(), Some("192.0.2.78"));
-    assert_eq!(settings.playback_check().turned_away, Some(TurnedAway { device: None, address: "192.0.2.78".into() }));
-    // A refusal belongs to the connection it happened in: once the
-    // speaker is picked anew, it isn't said beside the new connection's
-    // silence.
+    assert_eq!(found(), said(&[("192.0.2.78", false), ("192.0.2.77", true)]));
+    // A device that last asked on an earlier day isn't said beside today's
+    // silence; Den's page lists it, with its day.
+    let earlier: std::net::IpAddr = "192.0.2.79".parse().unwrap();
+    assert!(r.app.check_stream_client(earlier).is_err());
+    assert_eq!(found(), said(&[("192.0.2.79", false), ("192.0.2.78", false), ("192.0.2.77", true)]));
+    r.app.backdate_refusal(earlier, Duration::from_secs(25 * 3600));
+    assert_eq!(found(), said(&[("192.0.2.78", false), ("192.0.2.77", true)]));
+    let listed = settings.privacy().refused.unwrap().into_iter().find(|x| x.address == "192.0.2.79").unwrap();
+    assert!(matches!(listed.at, Seen::Yesterday(_) | Seen::On(_)), "{listed:?}");
+    assert_eq!(listed.group_of.map(|(id, _)| id).as_deref(), Some(DEN));
+    // Whenever Den plays, and only then: with the sound on this PC it is
+    // refused; Den's next connection lets it in again. A refusal belongs
+    // to the connection it happened in: it isn't said beside the new
+    // connection's silence.
     r.send(Command::StayOnThisPc);
     r.settle();
+    assert!(!r.app.is_speaker_peer(other));
     r.pick();
     r.settle();
     r.driver.look();
     port.publish(view(r.driver.scene(), None, false, 2));
-    assert_eq!(found(), None);
+    assert!(r.app.is_speaker_peer(other));
+    assert_eq!(found(), said(&[]));
+    // Taken back on Den's page: refused again at once, and no longer kept.
+    settings.act(Act::StopAllowing { address: "192.0.2.77".into(), speaker: DEN.into() });
+    assert!(!r.app.is_speaker_peer(other));
+    assert!(settings.speaker(DEN).unwrap().allowed.is_empty());
+    assert!(r.app.allowed_for(DEN).is_empty());
+    // Den's settings reset while it plays: a device allowed for it is
+    // refused at once too, as its page no longer lists it.
+    settings.act(Act::Allow { address: "192.0.2.77".into(), speaker: DEN.into() });
+    assert!(r.app.is_speaker_peer(other));
+    r.send(Command::ResetSpeaker(id()));
+    r.settle();
+    assert!(!r.app.is_speaker_peer(other));
+    assert!(settings.speaker(DEN).unwrap().allowed.is_empty());
 }
 
 #[test]

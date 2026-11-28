@@ -25,7 +25,7 @@ const WIDTH: f32 = crate::surface::panel::WIDTH;
 pub fn scenes() -> Vec<Scene> {
     let s = |name, h: f32, draw| Scene { name, size: [WIDTH + 2.0 * MARGIN, h], draw };
     vec![
-        s("view-speaker-sonos-playing", 1180.0, speaker_kitchen),
+        s("view-speaker-sonos-playing", 1300.0, speaker_kitchen),
         s("view-speaker-office", 1220.0, speaker_office),
         s("view-speaker-office-sonos", 1220.0, speaker_office_short),
         s("view-speaker-needs-code", 1080.0, speaker_needs_code),
@@ -34,15 +34,16 @@ pub fn scenes() -> Vec<Scene> {
         s("view-speaker-homepod-pair", 1220.0, speaker_bedroom),
         s("view-speaker-fixed-delay", 1180.0, speaker_den),
         s("view-speaker-sendspin", 1100.0, speaker_desk),
-        s("view-speaker-all-bands", 1700.0, speaker_bands),
+        s("view-speaker-all-bands", 1740.0, speaker_bands),
         s("view-speaker-details", 1500.0, speaker_details),
-        s("view-speaker-amount", 1180.0, speaker_exact_delay),
-        s("view-speaker-busy-chime", 1320.0, speaker_busy),
-        s("view-speaker-long-name", 1300.0, speaker_long),
-        s("view-speaker-chinese-name", 1300.0, speaker_chinese),
+        s("view-speaker-amount", 1340.0, speaker_exact_delay),
+        s("view-speaker-busy-chime", 1450.0, speaker_busy),
+        s("view-speaker-long-name", 1420.0, speaker_long),
+        s("view-speaker-chinese-name", 1380.0, speaker_chinese),
         s("view-settings-all-off", 1040.0, settings_start),
         s("view-settings-all-on", 1590.0, settings_open),
         s("view-speaker-refused", 1380.0, speaker_kitchen),
+        s("view-speaker-allowed", 1600.0, speaker_allowed),
         s("view-settings-update-ready", 1080.0, settings_update),
         s("view-settings-shortcut-taken", 1080.0, settings_taken),
         s("apps-settings", 0.0, apps_settings),
@@ -76,7 +77,11 @@ pub fn scenes() -> Vec<Scene> {
         s("view-cant-hear-input-lost", 560.0, cant_hear_input_lost),
         s("view-cant-hear-music-assistant", 700.0, cant_hear_music_assistant),
         s("view-cant-hear-music-assistant-not-connected", 640.0, cant_hear_music_assistant_away),
-        s("view-cant-hear-refused", 760.0, cant_hear_refused),
+        s("view-cant-hear-refused", 860.0, cant_hear_refused),
+        s("view-cant-hear-allowed", 860.0, cant_hear_allowed),
+        s("view-cant-hear-refused-while-playing", 900.0, cant_hear_refused_while_playing),
+        s("view-cant-hear-allowed-while-playing", 900.0, cant_hear_allowed_while_playing),
+        s("view-cant-hear-refused-several", 1100.0, cant_hear_refused_several),
         s("view-cant-hear-paused", 760.0, cant_hear_paused),
         s("view-cant-hear-volume-zero", 760.0, cant_hear_zero),
         s("view-cant-hear-on-this-pc", 360.0, cant_hear_pc),
@@ -582,12 +587,76 @@ fn cant_hear_music_assistant(ui: &mut Ui, _: &mut Stage) {
     });
 }
 
+/// Kitchen Sub, which asked for the sound at 20:40 and was refused.
+fn kitchen_sub(allowed: bool) -> TurnedAway {
+    TurnedAway { device: Some("Kitchen Sub".into()), address: "192.168.1.51".into(), at: Seen::Today(LocalTime::new(20, 40)), allowed }
+}
+
+/// Kitchen accepted the connection and nothing fetches the sound; Kitchen
+/// Sub asked for it and was refused (`allowed`: and was allowed since).
+fn not_asking_refused(s: &mut State, allowed: bool) {
+    s.playback.taking = Some(Err(Taking::NotAsking { two_ways: false }));
+    s.playback.turned_away = vec![kitchen_sub(allowed)];
+    s.playback.volume = None;
+    if allowed {
+        s.pages[0].allowed.push(Allowed { name: Some("Kitchen Sub".into()), address: "192.168.1.51".into() });
+    }
+}
+
+/// Before the click: who asked, when, why it was refused, what allowing
+/// does, and the button.
 fn cant_hear_refused(ui: &mut Ui, _: &mut Stage) {
-    cant_hear(ui, "cant-hear-refused", "kitchen-playing", |s| {
-        s.playback.taking = Some(Err(Taking::NotAsking { two_ways: false }));
-        s.playback.turned_away = Some(TurnedAway { device: Some("Kitchen Sub".into()), address: "192.168.1.51".into() });
-        s.playback.volume = None;
+    cant_hear(ui, "cant-hear-refused", "kitchen-playing", |s| not_asking_refused(s, false));
+}
+
+/// After the click, in the same place: allowed, what to do if it stays
+/// silent, and the way to take it back.
+fn cant_hear_allowed(ui: &mut Ui, _: &mut Stage) {
+    cant_hear(ui, "cant-hear-allowed", "kitchen-playing", |s| not_asking_refused(s, true));
+}
+
+/// Kitchen takes the sound, and its sub, which asked for it too, was
+/// refused: it stays silent.
+fn cant_hear_refused_while_playing(ui: &mut Ui, _: &mut Stage) {
+    cant_hear(ui, "cant-hear-refused-playing", "kitchen-playing", |s| s.playback.turned_away = vec![kitchen_sub(false)]);
+}
+
+/// The same after the click: with no button of the step's own, the line
+/// offers to try Kitchen again.
+fn cant_hear_allowed_while_playing(ui: &mut Ui, _: &mut Stage) {
+    cant_hear(ui, "cant-hear-allowed-playing", "kitchen-playing", |s| {
+        s.playback.turned_away = vec![kitchen_sub(true)];
+        s.pages[0].allowed.push(Allowed { name: Some("Kitchen Sub".into()), address: "192.168.1.51".into() });
     });
+}
+
+/// Several devices turned away today during one connection, each with its
+/// line and button, newest first: one the search doesn't know, and Kitchen
+/// Sub, allowed since.
+fn cant_hear_refused_several(ui: &mut Ui, _: &mut Stage) {
+    cant_hear(ui, "cant-hear-refused-several", "kitchen-playing", |s| {
+        not_asking_refused(s, true);
+        s.playback.turned_away.insert(0, TurnedAway {
+            device: None,
+            address: "192.168.1.77".into(),
+            at: Seen::Today(LocalTime::new(21, 12)),
+            allowed: false,
+        });
+    });
+}
+
+/// Kitchen's page with Kitchen Sub allowed, and a device that was refused
+/// yesterday.
+fn speaker_allowed(ui: &mut Ui, _: &mut Stage) {
+    speaker_view(ui, "allowed", "kitchen-playing", Names::Usual, "kitchen", |s| {
+        s.pages[0].allowed.push(Allowed { name: Some("Kitchen Sub".into()), address: "192.168.1.51".into() });
+        s.privacy.refused.as_mut().unwrap().push(Refused {
+            name: None,
+            address: "192.168.1.53".into(),
+            at: Seen::Yesterday(LocalTime::new(22, 10)),
+            group_of: Some(("kitchen".into(), "Kitchen".into())),
+        });
+    }, |v| v);
 }
 
 fn cant_hear_paused(ui: &mut Ui, _: &mut Stage) {

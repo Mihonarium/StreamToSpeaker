@@ -13,6 +13,7 @@ use crate::settings::{exact_delay::ExactDelay, port::*, words::w, widgets, PageS
 use crate::shell::{Ask, ViewBar, ViewContent, WindowContent};
 use crate::ui::theme::{size, Theme};
 
+use super::devices::{self, Device};
 use super::parts::{page_button, page_link, buttons, edit_field, gap, plain, sentence, slider_line, switch_line, thin};
 
 pub struct SpeakerOptions {
@@ -181,9 +182,7 @@ impl ViewContent for SpeakerOptions {
             widgets::note(ui, &w!(lang, SetTitlesLine, speaker = name));
             gap(ui);
         }
-        for r in self.port.privacy().refused.iter().flatten().filter(|r| r.group_of.as_ref().is_some_and(|(id, _)| id == &self.id)) {
-            super::settings_list::refused(ui, self.port.as_ref(), r);
-        }
+        self.devices(ui, lang, name, &v.allowed);
         if let Some(value) = &v.show_as {
             let label = w!(lang, SetNameInApp);
             ui.horizontal(|ui| {
@@ -266,6 +265,30 @@ impl WindowContent for ConfirmSettings {
 }
 
 impl SpeakerOptions {
+    /// The devices that asked for this speaker's sound, only when there are
+    /// any, in the words of *Can't hear it?*: those privacy refused, each
+    /// with what allowing it does and the button, then those allowed, each
+    /// with the way to take that back.
+    fn devices(&self, ui: &mut Ui, lang: Lang, name: &str, allowed: &[Allowed]) {
+        let privacy = self.port.privacy();
+        let refused: Vec<&Refused> = privacy.refused.iter().flatten().filter(|r| r.group_of.as_ref().is_some_and(|(id, _)| id == &self.id)).collect();
+        for r in &refused {
+            let device = Device { name: r.name.as_deref(), address: &r.address };
+            if devices::refused(ui, lang, device, r.at, name, page_button) {
+                self.port.act(Act::Allow { address: r.address.clone(), speaker: self.id.clone() });
+            }
+        }
+        for a in allowed {
+            let device = Device { name: a.name.as_deref(), address: &a.address };
+            if devices::allowed(ui, lang, device, name, None, page_button, None) == devices::AllowedClick::StopAllowing {
+                self.port.act(Act::StopAllowing { address: a.address.clone(), speaker: self.id.clone() });
+            }
+        }
+        if !refused.is_empty() || !allowed.is_empty() {
+            gap(ui);
+        }
+    }
+
     fn tone_part(&mut self, ui: &mut Ui, lang: Lang, name: &str, bass: f32, treble: f32) {
         for (label, value, act) in [(w!(lang, SetBass), bass, ToneAct::Bass as fn(f32) -> ToneAct), (w!(lang, SetTreble), treble, ToneAct::Treble)] {
             if let Some(db) = slider_line(ui, &label, &crate::settings::common::speaker_db(lang, value), value, -12.0..=12.0, 0.5, &spoken_db(lang, &label, value)) {

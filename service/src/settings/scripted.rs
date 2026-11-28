@@ -134,7 +134,15 @@ impl SettingsPort for ScriptedSettings {
         self.state.lock().unwrap().ma.clone()
     }
     fn privacy(&self) -> PrivacyView {
-        self.state.lock().unwrap().privacy.clone()
+        let s = self.state.lock().unwrap();
+        let mut privacy = s.privacy.clone();
+        // As the real app lists them: a device allowed since for the
+        // speaker it asked beside is listed with that speaker's allowed
+        // ones, not as refused.
+        if let Some(refused) = &mut privacy.refused {
+            refused.retain(|r| !allowed_beside(&s, r));
+        }
+        privacy
     }
     fn about(&self) -> AboutView {
         self.state.lock().unwrap().about.clone()
@@ -196,6 +204,14 @@ impl SettingsPort for ScriptedSettings {
         apply(&mut self.state.lock().unwrap(), &act);
         self.acts.lock().unwrap().push(act);
     }
+}
+
+/// Whether the device refused in `r` is allowed for the speaker it asked
+/// beside.
+fn allowed_beside(s: &State, r: &Refused) -> bool {
+    r.group_of.as_ref().is_some_and(|(id, _)| {
+        s.pages.iter().any(|p| p.row.id == *id && p.allowed.iter().any(|a| a.address == r.address))
+    })
 }
 
 /// What an act changes in the scripted app.
@@ -289,9 +305,36 @@ fn apply(s: &mut State, act: &Act) {
         Act::AllowPairingAgain => s.ma.paused = false,
         Act::AppearsAs(n) => s.ma.appears_as = n.clone(),
         Act::OnlyPlaying(on) => s.privacy.only_playing = *on,
-        Act::Allow { address, .. } => {
+        // From Lab's list of devices refused beside no speaker: for this
+        // run, and off the list.
+        Act::Allow { address, speaker } if speaker.is_empty() => {
             if let Some(r) = &mut s.privacy.refused {
                 r.retain(|x| &x.address != address);
+            }
+        }
+        // For a speaker: on its page's list, and said allowed where it was
+        // said refused.
+        Act::Allow { address, speaker } => {
+            let refused = s.privacy.refused.iter().flatten()
+                .find(|r| &r.address == address && r.group_of.as_ref().is_some_and(|(id, _)| id == speaker))
+                .map(|r| r.name.clone())
+                .or_else(|| s.playback.turned_away.iter().find(|t| &t.address == address).map(|t| t.device.clone()));
+            let Some(name) = refused else { return };
+            if let Some(p) = s.pages.iter_mut().find(|p| &p.row.id == speaker) {
+                if !p.allowed.iter().any(|a| &a.address == address) {
+                    p.allowed.push(Allowed { name, address: address.clone() });
+                }
+            }
+            for t in s.playback.turned_away.iter_mut().filter(|t| &t.address == address) {
+                t.allowed = true;
+            }
+        }
+        Act::StopAllowing { address, speaker } => {
+            if let Some(p) = s.pages.iter_mut().find(|p| &p.row.id == speaker) {
+                p.allowed.retain(|a| &a.address != address);
+            }
+            for t in s.playback.turned_away.iter_mut().filter(|t| &t.address == address) {
+                t.allowed = false;
             }
         }
         Act::Phone(on) => {
@@ -348,6 +391,7 @@ fn page(row: SpeakerRow, model: Option<&str>) -> SpeakerView {
         tone: Some((0.0, 0.0)),
         song_titles: None,
         show_as: Some(name),
+        allowed: Vec::new(),
         details: Details { model: model.map(Into::into), ..Default::default() },
     }
 }
@@ -492,7 +536,7 @@ pub fn example() -> State {
             windows: Some(Ok(WindowsSends::ToUs)),
             connected: Some(Ok(())),
             taking: Some(Ok(Taking::Yes)),
-            turned_away: None,
+            turned_away: Vec::new(),
             public_network: None,
             not_reached: false,
             volume: Some(Ok(Volume::Level(32))),

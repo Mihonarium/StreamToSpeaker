@@ -5812,6 +5812,16 @@ impl App {
         self.refused.lock().unwrap().clone()
     }
 
+    /// Make the refusal of `address` `by` older, for tests of what the
+    /// pages say of a refusal of an earlier day.
+    #[cfg(test)]
+    pub(crate) fn backdate_refusal(&self, address: IpAddr, by: Duration) {
+        let address = canonical_ip(address);
+        for r in self.refused.lock().unwrap().iter_mut().filter(|r| r.address == address) {
+            r.at -= by;
+        }
+    }
+
     // Devices allowed for a speaker are kept in `UserConfig::allowed_devices`
     // and admitted by the stream gate beside that speaker's grants. Allowing
     // one, taking that back and making a session's grant each hold the
