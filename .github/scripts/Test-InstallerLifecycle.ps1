@@ -776,7 +776,6 @@ function Assert-Installed {
     Check ($app -eq $ExpectedAppDir) "installed to $ExpectedAppDir ($app)"
 
     $required = @($ExeName, "unins000.exe", "unins000.dat", "driver\StreamToSpeaker.inf", "driver\StreamToSpeaker.sys")
-    if (-not $Full) { $required += @("unins000.exe", "unins000.dat") }
     if ($Full) {
         $required += @(
             "driver\StreamToSpeaker.cat", "driver\devcon.exe",
