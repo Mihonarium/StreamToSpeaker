@@ -661,6 +661,9 @@ pub(crate) const SUPERSEDED: &str = "superseded by a newer choice";
 const ERROR_BANNER_TTL: Duration = Duration::from_secs(8);
 /// Start of the notice shown when a speaker is picked mid-connect.
 const STILL_CONNECTING_PREFIX: &str = "Still connecting to ";
+/// How long the donation line waits after the app first played on a
+/// speaker, in days.
+const DONATION_FIRST_WAIT_DAYS: u64 = 14;
 
 /// Transport-agnostic display info for the bound speaker (UPnP, AirPlay 1
 /// or AirPlay 2), used by the GUI status banner and the tray label.
@@ -1575,21 +1578,26 @@ impl App {
         }
     }
 
-    /// Whether to show the donation prompt: hidden until the stored
-    /// deadline passes. Shown on first launch (no stored value).
+    /// Whether the donation line is due: two weeks after the app first
+    /// played on a speaker (see [`Self::start_donation_wait`]), then a
+    /// month after the line was closed.
     pub fn should_show_donation_prompt(&self) -> bool {
         let uc = self.user_config.lock().unwrap();
         // Never ask someone who hasn't got it working yet: no saved
         // speaker means they are still setting up (or it failed for
-        // them), and a donation strip above the onboarding card would
-        // be asking for money before delivering anything.
-        if uc.last_speaker_id.is_none() {
+        // them), and asking for money before delivering anything puts
+        // people off.
+        uc.last_speaker_id.is_some() && uc.donation_prompt_hidden_until.is_some_and(|t| now_unix() >= t)
+    }
+
+    /// The app plays on a speaker: if it never did before, the donation
+    /// line waits two weeks from now. Saved with the caller's save.
+    fn start_donation_wait(uc: &mut crate::user_config::UserConfig) -> bool {
+        if uc.donation_prompt_hidden_until.is_some() {
             return false;
         }
-        match uc.donation_prompt_hidden_until {
-            None => true,
-            Some(t) => now_unix() >= t,
-        }
+        uc.donation_prompt_hidden_until = Some(now_unix() + DONATION_FIRST_WAIT_DAYS * 24 * 60 * 60);
+        true
     }
 
     /// Hide the donation prompt for `days`, persisted immediately.
@@ -1617,8 +1625,9 @@ impl App {
         self.update.lock().unwrap().clone()
     }
 
-    /// The newer release the banner should offer right now, if any. Works
-    /// off the cached last result so it is correct from the first frame.
+    /// The newer release on offer, if any: newer than this version and not
+    /// skipped. Works off the cached last result so it is correct from the
+    /// first frame. Hiding the panel's line about it doesn't hide it here.
     pub fn update_banner(&self) -> Option<ReleaseInfo> {
         let current = update_check::current_version()?;
         let uc = self.user_config.lock().unwrap();
@@ -1627,7 +1636,7 @@ impl App {
             &current,
             tag,
             uc.update_skipped_tag.as_deref(),
-            uc.update_banner_hidden_until,
+            None,
             now_unix(),
         )?;
         Some(ReleaseInfo {
@@ -1648,10 +1657,57 @@ impl App {
         uc.save();
     }
 
-    /// "Later": hide the banner for `days`.
+    /// The × of the panel's line about the newer version: that line stays
+    /// hidden for `days`, for this version only (a newer one shows at once).
     pub fn snooze_update_banner(&self, days: u64) {
         let mut uc = self.user_config.lock().unwrap();
         uc.update_banner_hidden_until = Some(now_unix() + days * 24 * 60 * 60);
+        uc.update_banner_hidden_tag = uc.update_latest_tag.clone();
+        uc.save();
+    }
+
+    /// Whether *Update now* installs a newer version here. Until it does,
+    /// About and the panel's line open its download page instead.
+    pub fn update_installs_here(&self) -> bool {
+        false
+    }
+
+    /// The newer version for the panel's line: on offer, while the update
+    /// checks are on and its line isn't hidden.
+    pub fn update_offer(&self) -> Option<crate::model::facts::UpdateOffer> {
+        if !self.is_check_for_updates() {
+            return None;
+        }
+        let release = self.update_banner()?;
+        let hidden = {
+            let uc = self.user_config.lock().unwrap();
+            update_line_hidden(uc.update_banner_hidden_until, uc.update_banner_hidden_tag.as_deref(), &release.tag, now_unix())
+        };
+        (!hidden).then(|| crate::model::facts::UpdateOffer {
+            version: release.tag.trim_start_matches('v').to_string(),
+            installs_here: self.update_installs_here(),
+        })
+    }
+
+    /// The version the app was updated to, until the panel's line about it
+    /// is closed or its release notes opened.
+    pub fn updated_to(&self) -> Option<String> {
+        let version = crate::display_version();
+        let uc = self.user_config.lock().unwrap();
+        let before = uc.last_version_seen.as_deref()?;
+        let parse = |v: &str| semver::Version::parse(v.trim_start_matches('v'));
+        let newer = match (parse(version), parse(before)) {
+            (Ok(now), Ok(before)) => now > before,
+            _ => before != version,
+        };
+        newer.then(|| version.to_string())
+    }
+
+    /// The panel's line about the update was closed, or its release notes
+    /// opened: it doesn't show again for this version.
+    pub fn version_seen(&self) {
+        let mut uc = self.user_config.lock().unwrap();
+        uc.last_version_seen = Some(crate::display_version().to_string());
         uc.save();
     }
 
@@ -3122,7 +3178,8 @@ impl App {
         // launch must not connect to it by itself.)
         if crate::engine::cancel::binding().is_none() && !is_newcomer && !crate::airplay::discovery::is_instance_id(&actual_id) {
             let mut uc = self.user_config.lock().unwrap();
-            if uc.last_speaker_id.as_deref() != Some(actual_id.as_str()) {
+            let waits = Self::start_donation_wait(&mut uc);
+            if uc.last_speaker_id.as_deref() != Some(actual_id.as_str()) || waits {
                 uc.last_speaker_id = Some(actual_id.clone());
                 uc.save();
             }
@@ -6765,6 +6822,13 @@ pub fn pick_ssdp_iface(advertise_ip: Option<IpAddr>, bind: &str) -> Option<std::
 #[allow(dead_code)]
 const _: u32 = DEFAULT_QUIESCENT_AFTER_PACKETS;
 
+/// Whether the panel's line about release `tag` is hidden at `now`: its ×
+/// hides it until `until`, for the release it was clicked for (`for_tag`;
+/// `None`: for any).
+fn update_line_hidden(until: Option<u64>, for_tag: Option<&str>, tag: &str, now: u64) -> bool {
+    until.is_some_and(|t| now < t) && for_tag.is_none_or(|hidden| hidden == tag)
+}
+
 /// Seconds since the Unix epoch, saturating to 0 if the system clock is
 /// before 1970 (which would only happen on a badly misconfigured box).
 fn now_unix() -> u64 {
@@ -6778,6 +6842,40 @@ fn now_unix() -> u64 {
 mod tests {
     use super::*;
     use anyhow::anyhow;
+
+    #[test]
+    fn the_line_about_a_newer_version_hides_for_a_week_and_for_that_version() {
+        let hidden = update_line_hidden;
+        let week = 7 * 24 * 60 * 60;
+        // Its ×: hidden for a week, then it shows again.
+        assert!(hidden(Some(1000 + week), Some("v0.2.1"), "v0.2.1", 1000));
+        assert!(!hidden(Some(1000 + week), Some("v0.2.1"), "v0.2.1", 1000 + week));
+        // A newer version shows at once.
+        assert!(!hidden(Some(1000 + week), Some("v0.2.1"), "v0.2.2", 1000));
+        // Hidden before the line named its version: whatever the version.
+        assert!(hidden(Some(1000 + week), None, "v0.2.2", 1000));
+        assert!(!hidden(None, None, "v0.2.1", 1000));
+    }
+
+    #[test]
+    fn the_donation_line_waits_two_weeks_from_the_first_play_on_a_speaker() {
+        let app = App::for_tests();
+        {
+            let mut uc = app.user_config.lock().unwrap();
+            assert!(App::start_donation_wait(&mut uc));
+            let until = uc.donation_prompt_hidden_until.unwrap();
+            assert!(until.abs_diff(now_unix() + 14 * 24 * 60 * 60) < 60);
+            // Only the first time: a later play doesn't move it.
+            assert!(!App::start_donation_wait(&mut uc));
+            uc.last_speaker_id = Some("uuid:RINCON_TEST".into());
+        }
+        assert!(!app.should_show_donation_prompt());
+        app.user_config.lock().unwrap().donation_prompt_hidden_until = Some(now_unix() - 1);
+        assert!(app.should_show_donation_prompt());
+        // Never before the app has played on a speaker.
+        app.user_config.lock().unwrap().last_speaker_id = None;
+        assert!(!app.should_show_donation_prompt());
+    }
 
     #[test]
     fn finishing_pairing_without_a_waiting_request_respects_later_picks() {

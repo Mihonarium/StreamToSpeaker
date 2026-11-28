@@ -4,7 +4,7 @@ use super::*;
 use crate::delay::{self, DelayChoice, DelayStatus};
 use crate::engine::facts::delay_range;
 use crate::model::facts::{
-    DelaySteps, Level, Progress, SearchFacts, SearchPhase, SpeakerDelay, SpeakerKind, VolumeFacts,
+    DelaySteps, Level, NoticeFacts, Progress, SearchFacts, SearchPhase, SpeakerDelay, SpeakerKind, VolumeFacts,
 };
 pub(super) const CANT_FIND_AFTER_MS: u64 = 10_000;
 use crate::model::scene::{Scene, SpeakerSeen, WaySeen};
@@ -95,6 +95,9 @@ impl PlaceDriver {
                 SearchPhase::NoneFound
             };
         }
+        // Before the scene: its fields below hold the settings' lock until
+        // the scene is made, and these facts take that lock too.
+        let notices = self.notices();
         let scene = Scene {
             lang: self.lang,
             start_at_sign_in: matches!(situation.first_run, Some(crate::model::situation::FirstRunStep::Three { .. })) && crate::autostart::is_enabled(),
@@ -111,8 +114,24 @@ impl PlaceDriver {
             search,
             networks: obs.networks,
             repair: self.core.repair_note(w),
+            notices,
         };
         (scene, obs.ours)
+    }
+
+    /// What the notice line can say now.
+    fn notices(&self) -> NoticeFacts {
+        let app = &self.app;
+        NoticeFacts {
+            adapter_off: match app.current_discovery_scope() {
+                crate::discovery_net::Resolved::Paused { name } => Some(name),
+                _ => None,
+            },
+            lab_on: app.lab_on(),
+            update: app.update_offer(),
+            updated_to: app.updated_to(),
+            donation_due: app.should_show_donation_prompt(),
+        }
     }
 
     fn scene_row(

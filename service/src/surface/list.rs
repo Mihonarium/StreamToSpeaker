@@ -582,7 +582,7 @@ impl ChimePicker {
             question(ui, &failure.speaker);
         }
         let tab = (!rows.is_empty()).then(|| self.keyboard.tab_row(ui, &entries));
-        let mut out = Drawn { commands: Vec::new(), controls: Vec::new(), parts: [Rect::NOTHING; 4], natural_height: 0.0 };
+        let mut out = Drawn { commands: Vec::new(), controls: Vec::new(), parts: [Rect::NOTHING; 5], natural_height: 0.0 };
         for ((row, entry), speaker) in rows.iter().zip(entries).zip(&scene.speakers) {
             let id = entry.id(ui.id());
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());

@@ -51,7 +51,10 @@ pub enum Command {
     HideFromList(SpeakerId),
     /// Let a refused device fetch the sound (the notice line's *Allow*).
     AllowDevice { key: String },
+    /// Every Lab setting back to its default (the notice line's link).
     TurnOffLab,
+    /// The × of the notice line: that line goes (for a while, for the
+    /// newer version's line and the donation line).
     DismissNotice(NoticeKind),
     /// Open a window, page or dialog, ours or Windows'.
     Open(Open),
@@ -197,7 +200,15 @@ pub enum Open {
     AddByAddress,
     /// The code or password dialog of a speaker.
     Pair(SpeakerId),
+    /// The release notes of the version that runs.
     WhatsNew,
+    /// The page with the newer version's installer, as About's *Open the
+    /// download page* opens it.
+    DownloadPage,
+    /// The newer version, downloaded and installed here, as About's
+    /// *Update now* does it.
+    Update,
+    /// The page that takes donations.
     Donate,
     /// Windows: Sound settings.
     SoundSettings,

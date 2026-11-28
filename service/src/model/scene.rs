@@ -3,8 +3,8 @@
 use std::borrow::Cow;
 
 use super::facts::{
-    Applies, DelayRange, DelaySteps, NetworkSeen, PcOutput, Progress, SearchFacts, SpeakerDelay, SpeakerKind,
-    VolumeFacts,
+    Applies, DelayRange, DelaySteps, NetworkSeen, NoticeFacts, PcOutput, Progress, SearchFacts, SpeakerDelay,
+    SpeakerKind, VolumeFacts,
 };
 use super::situation::{RowState, Situation, Spot, WayChoice};
 use super::state::{PcOutputId, SpeakerId};
@@ -31,6 +31,8 @@ pub struct Scene {
     /// This PC's network connections, with the names Windows has for them.
     pub networks: Vec<NetworkSeen>,
     pub repair: RepairNow,
+    /// What the notice line can say.
+    pub notices: NoticeFacts,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

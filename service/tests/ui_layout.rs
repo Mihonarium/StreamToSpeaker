@@ -13,10 +13,10 @@ use stream_to_speaker::ui::delay::{DelayAction, DelayControl, DelayFigure, Delay
 use stream_to_speaker::ui::icon::Icon;
 use stream_to_speaker::ui::inputs::{DropDown, Switch};
 use stream_to_speaker::ui::menu::MenuItem;
-use stream_to_speaker::ui::notice::{info_bar, notice_line, BarKind, InfoBar, Notice};
+use stream_to_speaker::ui::notice::{info_bar, BarKind, InfoBar};
 use stream_to_speaker::ui::preview;
 use stream_to_speaker::ui::row::{PlaceRow, Problem, RowAction, RowStyle, Status};
-use stream_to_speaker::ui::text::{Mark, Tone};
+use stream_to_speaker::ui::text::Tone;
 use stream_to_speaker::ui::theme::{Mode, Theme};
 
 /// The width inside the 360-point panel's top (16 points each side), a
@@ -46,6 +46,9 @@ struct Text {
     text: String,
     rect: Rect,
     words_per_row: Vec<usize>,
+    /// Each row where it is drawn: a link can follow a paragraph's last,
+    /// shorter row.
+    row_rects: Vec<Rect>,
 }
 
 struct Drawn {
@@ -100,6 +103,7 @@ fn collect(shape: &Shape, d: &mut Drawn) {
                 text: t.galley.text().to_string(),
                 rect: Rect::from_min_size(t.pos, t.galley.size()),
                 words_per_row,
+                row_rects: t.galley.rows.iter().map(|r| r.rect.translate(t.pos.to_vec2())).collect(),
             });
         }
         Shape::Rect(r) if r.fill != Color32::TRANSPARENT => d.fills.push((r.rect, r.fill)),
@@ -115,8 +119,14 @@ fn assert_clean(d: &Drawn, what: &str) {
         assert!(a.rect.left() >= left - 0.5 && a.rect.right() <= right + 0.5, "{what}: {:?} runs past the part ({:?})", a.text, d.used);
         for b in &d.texts[i + 1..] {
             let x = a.rect.intersect(b.rect);
+            let rows_meet = a.row_rects.iter().any(|ra| {
+                b.row_rects.iter().any(|rb| {
+                    let o = ra.intersect(*rb);
+                    o.width() > 1.0 && o.height() > 1.0
+                })
+            });
             assert!(
-                !(a.rect.intersects(b.rect) && x.width() > 1.0 && x.height() > 1.0),
+                !(rows_meet && x.width() > 1.0 && x.height() > 1.0),
                 "{what}: {:?} at {:?} overlaps {:?} at {:?}",
                 a.text,
                 a.rect,
@@ -506,16 +516,33 @@ fn a_click_on_a_row_chooses_it() {
 
 #[test]
 fn notices_and_bars_wrap_cleanly_in_the_panel_and_in_dialogs() {
-    let longest = "Stream To Speaker is free. Donations pay for signing its sound driver.";
-    let panel = 360.0 - 2.0;
+    use stream_to_speaker::model::{panel::panel, samples};
+    use stream_to_speaker::surface::{grid, panel::{show, PanelUi}};
     let lab = "They can stop a speaker from playing. While any of them differs from its default, the panel says \"Lab settings are on\".";
     for scale in SCALES {
-        for text in [longest.to_string(), longer(longest)] {
-            let d = draw(panel, scale, |ui| {
-                let n = Notice { mark: Mark::Warning, lead: "Not looking for speakers:", text: &text, actions: &["Settings", "What's new"], dismissable: true };
-                let _ = notice_line(ui, &n);
-            });
-            assert_clean(&d, "notice");
+        // The panel's notice line, each of them, also with words a third
+        // longer: its words and its link stay in its part and clear of
+        // each other, and of the × after them.
+        for sample in ["notice-update", "notice-update-here", "notice-updated", "notice-donation", "notice-lab", "notice-not-looking-listed"] {
+            let base = panel(&samples::named(sample));
+            let words = base.notice.as_ref().unwrap().text.clone();
+            for text in [words.clone(), longer(&words)] {
+                let mut p = base.clone();
+                p.notice.as_mut().unwrap().text = text;
+                let mut part = Rect::NOTHING;
+                let mut d = draw(grid::WIDTH, scale, |ui| {
+                    part = show(ui, &p, &mut PanelUi::default(), f32::INFINITY).parts[3];
+                });
+                d.texts.retain(|t| part.intersects(t.rect));
+                assert_eq!(d.texts.len(), 2, "{sample}: the words and the link");
+                d.used = part;
+                assert_clean(&d, sample);
+                let end = part.left() + if p.notice.as_ref().unwrap().close.is_some() { grid::END } else { grid::RIGHT };
+                for t in &d.texts {
+                    assert!(part.contains_rect(t.rect), "{sample}: {:?} runs out of its line", t.text);
+                    assert!(t.rect.right() <= end + 0.5, "{sample}: {:?} runs under the ×", t.text);
+                }
+            }
         }
         for width in [360.0, SETTINGS_CONTENT] {
             for text in [lab.to_string(), longer(lab)] {

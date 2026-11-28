@@ -137,6 +137,33 @@ pub enum SearchPhase {
     /// Nothing found after 10 seconds.
     NoneFound,
 }
+/// What the notice line above the panel's links can say, as facts. The
+/// panel shows the first that applies.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NoticeFacts {
+    /// The network adapter the app is set to look for speakers on isn't
+    /// connected, so the app isn't looking: the adapter's name.
+    pub adapter_off: Option<String>,
+    /// A Lab setting differs from its default.
+    pub lab_on: bool,
+    /// A newer version is on offer and its line isn't hidden.
+    pub update: Option<UpdateOffer>,
+    /// The version the app was updated to, until its line is closed or its
+    /// release notes opened.
+    pub updated_to: Option<String>,
+    /// The line about donations is due: two weeks after the app first
+    /// played on a speaker, then at most once a month.
+    pub donation_due: bool,
+}
+
+/// A newer version than the one that runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateOffer {
+    pub version: String,
+    /// *Update now* installs it here; otherwise its download page opens.
+    pub installs_here: bool,
+}
+
 /// Volume levels the Now card may show; the state decides whose.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VolumeFacts {

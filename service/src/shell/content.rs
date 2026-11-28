@@ -100,6 +100,19 @@ impl Contents for SettingsContents {
                 self.port.act(Act::Donate);
                 None
             }
+            // The notice line's links do what About's buttons do.
+            Open::WhatsNew => {
+                self.port.act(Act::ReleaseNotes);
+                None
+            }
+            Open::DownloadPage => {
+                self.port.act(Act::WhatsNew);
+                None
+            }
+            Open::Update => {
+                self.port.act(Act::UpdateNow);
+                None
+            }
             Open::ReportProblem => self.dialog(Dialog::Report(Default::default())),
             Open::SoundSettings => {
                 (self.open_windows_page)(WindowsPage::Sound);
@@ -250,13 +263,14 @@ mod tests {
             (Open::CantHear(None), "Can’t hear it?"),
             (Open::SpeakerMissing, "Speaker missing?"),
             (Open::AddByAddress, "Speaker missing?"),
-            (Open::WhatsNew, "About"),
         ] {
             let view = views.view(&open, &playing).unwrap_or_else(|| panic!("{open:?}: no view"));
             assert_eq!(view.bar(&playing).title, title, "{open:?}");
             assert!(c.open(&open, &playing, true).is_none(), "{open:?}: no window");
         }
-        assert!(views.view(&Open::Donate, &playing).is_none());
+        for open in [Open::Donate, Open::WhatsNew, Open::DownloadPage, Open::Update] {
+            assert!(views.view(&open, &playing).is_none(), "{open:?}");
+        }
     }
 
     #[test]
@@ -312,6 +326,12 @@ mod tests {
         assert!(s.take_acts().is_empty());
         assert!(c.open(&Open::Donate, &snap("kitchen-playing"), true).is_none());
         assert_eq!(s.take_acts(), vec![Act::Donate]);
+        // The notice line's links: the version's notes, and what About's
+        // buttons do for a newer version.
+        for (open, act) in [(Open::WhatsNew, Act::ReleaseNotes), (Open::DownloadPage, Act::WhatsNew), (Open::Update, Act::UpdateNow)] {
+            assert!(c.open(&open, &snap("notice-update"), true).is_none());
+            assert_eq!(s.take_acts(), vec![act]);
+        }
         assert!(c.open(&Open::ReportProblem, &snap("restart-needed"), true).is_some());
         OPENED.lock().unwrap().clear();
         let pages = vec![WindowsPage::Sound, WindowsPage::VolumeMixer, WindowsPage::Network, WindowsPage::Security];

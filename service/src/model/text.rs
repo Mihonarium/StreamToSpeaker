@@ -674,6 +674,16 @@ keys! {
     IconByClock,
     QuitTheApp,
 
+    // The notice line.
+    NoticeNotLooking,
+    ChooseWhereToLook,
+    NoticeLab,
+    NoticeUpdated,
+    NoticeDonate,
+    Donate,
+    HideForAWeek,
+    HideForAMonth,
+
     // Settings: the panel's views and the dialogs.
     SetNavAbout,
     SetChimeTip,
@@ -1394,6 +1404,16 @@ pub fn english(key: Key) -> Template {
         AppStillRunning => text("The app is still running"),
         IconByClock => text("Its icon is by the clock, or under the ^ arrow there."),
         QuitTheApp => text("Quit the app"),
+
+        // The notice line.
+        NoticeNotLooking => text("Not looking for speakers: {adapter} isn’t connected."),
+        ChooseWhereToLook => text("Choose where to look"),
+        NoticeLab => text("Lab settings are on."),
+        NoticeUpdated => text("Updated to {version}."),
+        NoticeDonate => text("Stream To Speaker is free. Donations pay for signing its sound driver."),
+        Donate => text("Donate"),
+        HideForAWeek => text("Hide for a week"),
+        HideForAMonth => text("Hide for a month"),
 
         // Settings: the panel's views and the dialogs.
         SetNavAbout => text("About"),

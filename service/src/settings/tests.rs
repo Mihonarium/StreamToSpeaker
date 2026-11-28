@@ -573,7 +573,7 @@ fn the_check_finds_a_muted_speaker_before_it_reads_the_level() {
 #[test]
 fn every_link_the_app_opens_is_one_it_can_open() {
     let (_, port, desk) = real();
-    for act in [Act::OpenApiHelp, Act::WhatsNew, Act::UpdateNow, Act::Donate, Act::LicenceAndSource, Act::OpenIssue(String::new())] {
+    for act in [Act::OpenApiHelp, Act::WhatsNew, Act::UpdateNow, Act::ReleaseNotes, Act::Donate, Act::LicenceAndSource, Act::OpenIssue(String::new())] {
         let before = desk.opened.lock().unwrap().len();
         port.act(act.clone());
         // The test desktop fails on an address the real one would refuse to open.

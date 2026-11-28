@@ -208,7 +208,7 @@ impl Colors {
 pub mod size {
     /// Second lines of rows, hints, the panel's head.
     pub const CAPTION: f32 = 12.0;
-    /// The notice line, the list heading, notes under the delay buttons.
+    /// Headings of a menu or a card, notes under the delay buttons.
     pub const SMALL: f32 = 12.5;
     /// The Now card's second line, the panel's footer, info bars.
     pub const SECONDARY: f32 = 13.0;

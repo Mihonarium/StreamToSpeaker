@@ -268,9 +268,14 @@ pub struct UserConfig {
     /// hidden until a *different* newer release appears.
     #[serde(default)]
     pub update_skipped_tag: Option<String>,
-    /// "Later" on the update banner: hidden until this unix time.
+    /// The × of the panel's line about a newer version: that line is
+    /// hidden until this unix time...
     #[serde(default)]
     pub update_banner_hidden_until: Option<u64>,
+    /// ...for this release only (a newer one shows at once). `None`: for
+    /// any release (a value from before the panel had the line).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_banner_hidden_tag: Option<String>,
     /// Sendspin (Music Assistant) identities, pairing records and
     /// settings — see `sendspin::store`. The identities and pairing
     /// records are stored sealed in the file's `protected` section.
@@ -1107,6 +1112,7 @@ const SETTING_LABELS: &[(&str, &str, bool)] = &[
     ("update_latest_url", "Check for updates", true),
     ("update_skipped_tag", "Check for updates", true),
     ("update_banner_hidden_until", "Check for updates", true),
+    ("update_banner_hidden_tag", "Check for updates", true),
     // Two switches shown apart (*Look for Sendspin speakers*, *Offer this
     // PC to Music Assistant*) and the pairings: no one name of the views
     // covers them all.

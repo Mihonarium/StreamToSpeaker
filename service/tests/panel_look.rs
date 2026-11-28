@@ -163,7 +163,7 @@ fn small_diff(a: f32, b: f32) -> bool {
     (a - b).abs() <= 1.0
 }
 
-/// The parts drawn, in order.
+/// The parts drawn, in order: the notice line's only while there is one.
 fn parts(f: &Frame) -> Vec<Rect> {
     f.out.parts.into_iter().filter(|r| r.is_positive()).collect()
 }
@@ -171,7 +171,7 @@ fn parts(f: &Frame) -> Vec<Rect> {
 fn part_heights_and_dividers() {
     each(|name, h| {
         let f = h.settle();
-        let [place, _, about, links] = f.out.parts;
+        let [place, _, about, notice, links] = f.out.parts;
         assert_eq!(place.height(), 116.0, "{name}");
         assert_eq!(links.height(), 44.0, "{name}");
         if h.cap.is_finite() {
@@ -180,6 +180,11 @@ fn part_heights_and_dividers() {
             assert!((192.0..232.0).contains(&about.height()), "{name} at {}", h.scale);
         } else {
             assert_eq!(about.height(), 192.0, "{name} at {}", h.scale);
+        }
+        // One line, or two where its words need them.
+        assert_eq!(notice.is_positive(), h.view.notice.is_some(), "{name}");
+        if notice.is_positive() {
+            assert!([44.0, 62.0, 80.0].contains(&notice.height()), "{name}: {}", notice.height());
         }
         let parts = parts(&f);
         for pair in parts.windows(2) {
@@ -305,6 +310,12 @@ fn expected(p: &Panel, tab: bool) -> Vec<(String, bool, Option<Command>)> {
         About::Line { link: Some(a), .. } => v.push(action(a, true)),
         _ => {}
     }
+    if let Some(n) = &p.notice {
+        v.push(action(&n.link, true));
+        if let Some(a) = &n.close {
+            v.push(action(a, true));
+        }
+    }
     for a in &p.links {
         v.push(action(a, true));
     }
@@ -393,6 +404,19 @@ fn control_columns_and_amount_rows() {
             plate(get(&f, &r.spoken).rect);
             side(get(&f, &r.gear.label).rect);
         }
+        if let Some(n) = &p.notice {
+            // The link on the text column or after the words; the × on the
+            // action column, on the first line's axis.
+            let link = get(&f, spoken(&n.link)).rect;
+            let line = f.out.parts[3];
+            assert!(link.left() >= 45.5 && link.right() <= line.left() + 366.5, "{name} {link:?}");
+            if let Some(a) = &n.close {
+                let close = get(&f, spoken(a)).rect;
+                side(close);
+                assert!(link.right() <= close.left(), "{name}: the link runs under the ×");
+                assert!((close.center().y - (line.top() + 22.0)).abs() <= 1.0, "{name}");
+            }
+        }
         let b = buttons(p, &f);
         match &p.about {
             About::Delay(_) => {
@@ -456,8 +480,12 @@ fn text_runs_share_the_grid() {
             .iter()
             .filter(|t| {
                 !b.iter().any(|r| r.contains(t.rect.center()))
-                    && !(f.out.parts[3].contains(t.rect.center())
+                    && !(f.out.parts[4].contains(t.rect.center())
                         && t.words == h.view.links[1].label)
+                    // The notice line's link follows its words, on their
+                    // last line where it fits.
+                    && !(f.out.parts[3].contains(t.rect.center())
+                        && h.view.notice.as_ref().is_some_and(|n| t.words == n.link.label))
             })
             .collect();
         fragments.sort_by(|a, b| a.rect.left().total_cmp(&b.rect.left()));
@@ -485,7 +513,7 @@ fn text_runs_share_the_grid() {
     });
 }
 fn clean(f: &Frame, p: &Panel, name: &str, orphans: bool) {
-    let bounds = f.out.parts[0].union(f.out.parts[3]);
+    let bounds = f.out.parts[0].union(f.out.parts[4]);
     let buttons = buttons(p, f);
     let ways_label = match &p.about {
         About::Delay(DelayControls {
@@ -658,6 +686,13 @@ fn lengthen(p: &mut Panel) {
     }
     for r in &mut p.list.rows {
         longer_row(r);
+    }
+    if let Some(n) = &mut p.notice {
+        longer(&mut n.text);
+        longer_act(&mut n.link);
+        if let Some(a) = &mut n.close {
+            longer_act(a);
+        }
     }
     if let Some(s) = &mut p.list.search {
         longer(&mut s.text);
@@ -882,12 +917,13 @@ fn short_window_pins_pc_and_scrolls_to_the_last_speaker() {
         h.cap = 640.0;
         let f = h.settle();
         let parts = f.out.parts;
-        assert_eq!(parts[3].bottom() - parts[0].top(), 640.0);
+        assert_eq!(parts[4].bottom() - parts[0].top(), 640.0);
         // Whole rows show; what is left goes to the part about the place.
         let spare = parts[2].height() - 192.0;
         assert!((0.0..40.0).contains(&spare), "{spare}");
         assert_eq!((parts[1].height() - 52.0) % 40.0, 0.0);
-        assert_eq!(parts[3].height(), 44.0);
+        assert!(!parts[3].is_positive());
+        assert_eq!(parts[4].height(), 44.0);
         assert!(f.out.natural_height > 640.0);
         let pc = get(&f, &h.view.list.this_pc.name).rect;
         assert_eq!(pc.top() - parts[1].top(), 8.0);
@@ -1262,3 +1298,78 @@ fn pointing_at_offices_words_leaves_its_gear_at_rest() {
         .any(|s| matches!(s, Shape::Rect(r) if r.rect == gear)));
 }
 
+#[test]
+fn a_notice_that_comes_while_the_pointer_is_on_the_panel_waits_until_it_leaves() {
+    for scale in SCALES {
+        let mut h = named("kitchen-playing", scale);
+        let before = h.settle();
+        let line = panel(&samples::named("notice-update")).notice;
+        // The pointer on the list, aiming at a row.
+        let at = before.out.parts[1].center();
+        h.frame(vec![Event::PointerMoved(at)]);
+        h.view.notice = line.clone();
+        for _ in 0..3 {
+            let f = h.frame(vec![]);
+            assert!(!f.out.parts[3].is_positive());
+            for c in &before.out.controls {
+                assert_eq!(get(&f, &c.name).rect, c.rect, "{} moved", c.name);
+            }
+        }
+        // It leaves the panel: the line shows, the panel taller by it.
+        h.frame(vec![Event::PointerGone]);
+        let f = h.settle();
+        let shown = f.out.parts[3];
+        assert!(shown.is_positive());
+        assert_eq!(f.out.natural_height, before.out.natural_height + shown.height() + 1.0);
+        assert!(f.out.controls.iter().any(|c| c.name == spoken(&line.as_ref().unwrap().link)));
+        // A panel that opens takes the line as it is, wherever the pointer is.
+        let mut h = named("kitchen-playing", scale);
+        h.view.notice = line.clone();
+        h.state.focus_place();
+        let f = h.frame(vec![Event::PointerMoved(at)]);
+        assert_eq!(f.out.parts[3].height(), shown.height());
+    }
+}
+
+#[test]
+fn a_closed_notice_leaves_its_place_empty_until_the_pointer_leaves() {
+    for scale in SCALES {
+        let mut h = named("notice-update", scale);
+        let before = h.settle();
+        let n = h.view.notice.clone().unwrap();
+        let close = get(&before, spoken(n.close.as_ref().unwrap())).rect.center();
+        assert_eq!(h.click(close), [Command::DismissNotice(n.kind)]);
+        // The model has no line now; the pointer is still on its ×.
+        h.view.notice = None;
+        let f = h.settle();
+        assert_eq!(f.out.parts[3], before.out.parts[3]);
+        assert!(f.out.controls.iter().all(|c| c.name != spoken(&n.link)));
+        for c in before.out.controls.iter().filter(|c| f.out.parts[3].intersect(c.rect).area() <= 0.0) {
+            assert_eq!(get(&f, &c.name).rect, c.rect, "{} moved", c.name);
+        }
+        // Once the pointer is elsewhere, the panel is shorter by the line.
+        h.frame(vec![Event::PointerGone]);
+        let f = h.settle();
+        assert!(!f.out.parts[3].is_positive());
+        assert_eq!(f.out.natural_height, before.out.natural_height - before.out.parts[3].height() - 1.0);
+    }
+}
+
+#[test]
+fn a_long_list_gives_the_notice_its_line_and_keeps_whole_rows() {
+    for scale in SCALES {
+        let mut plain = named("many-speakers", scale);
+        plain.cap = 640.0;
+        let plain = plain.settle().out.parts;
+        let mut h = named("many-speakers-notice", scale);
+        h.cap = 640.0;
+        let f = h.settle();
+        let parts = f.out.parts;
+        // The panel stays at the display's limit; the list gives up its
+        // place for the line, a row at a time.
+        assert_eq!(parts[4].bottom() - parts[0].top(), 640.0);
+        assert!(parts[1].height() < plain[1].height());
+        assert_eq!((plain[1].height() - parts[1].height()) % 40.0, 0.0);
+        assert!(parts[3].is_positive());
+    }
+}

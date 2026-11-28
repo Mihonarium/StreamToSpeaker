@@ -131,6 +131,11 @@ fn view(s: &Scene) -> Panel {
             optional(&d.line);
         }
     }
+    if let Some(n) = &p.notice {
+        check(&n.text);
+        check_act(&n.link, &check);
+        action(&n.close);
+    }
     for act in &p.links {
         check_act(act, &check);
     }
@@ -1308,6 +1313,94 @@ fn every_speaker_has_its_row_in_one_order_and_search() {
 }
 
 #[test]
+fn the_notice_line_says_one_thing_in_order() {
+    let mut s = scene();
+    assert_eq!(view(&s).notice, None);
+    s.notices = NoticeFacts {
+        adapter_off: Some("Wi-Fi".into()),
+        lab_on: true,
+        update: Some(offer(false)),
+        updated_to: Some("0.2.0".into()),
+        donation_due: true,
+    };
+    use super::command::NoticeKind as K;
+    for (kind, text, link, close) in [
+        (K::AdapterOff, "Not looking for speakers: Wi-Fi isn’t connected.", ("Choose where to look", Command::Open(Open::SpeakerMissing)), None),
+        (K::LabOn, "Lab settings are on.", ("Reset everything in Lab", Command::TurnOffLab), None),
+        (K::UpdateReady, "Version 0.2.1 is available.", ("Open the download page", Command::Open(Open::DownloadPage)), Some("Hide for a week")),
+        (K::Updated, "Updated to 0.2.0.", ("What’s new", Command::Open(Open::WhatsNew)), Some("Close")),
+        (K::Donation, "Stream To Speaker is free. Donations pay for signing its sound driver.", ("Donate", Command::Open(Open::Donate)), Some("Hide for a month")),
+    ] {
+        // One line at a time: the first that applies.
+        let n = view(&s).notice.unwrap();
+        assert_eq!((n.kind, n.text.as_str()), (kind, text));
+        assert_button(Some(&n.link), Some(link));
+        assert_button(n.close.as_ref(), close.map(|label| (label, Command::DismissNotice(kind))));
+        match kind {
+            K::AdapterOff => s.notices.adapter_off = None,
+            K::LabOn => s.notices.lab_on = false,
+            K::UpdateReady => s.notices.update = None,
+            K::Updated => s.notices.updated_to = None,
+            _ => s.notices.donation_due = false,
+        }
+    }
+    assert_eq!(view(&s).notice, None);
+    // Where the app installs the update itself, the link does that, as
+    // About's button does.
+    s.notices.update = Some(offer(true));
+    assert_button(Some(&view(&s).notice.unwrap().link), Some(("Update now", Command::Open(Open::Update))));
+}
+
+#[test]
+fn the_donation_line_waits_while_a_problem_shows_and_during_first_run() {
+    use super::command::NoticeKind as K;
+    for sample in [
+        "pc-kitchen-stopped-responding",
+        "kitchen-not-responding-trying",
+        "kitchen-away",
+        "pc-kitchen-didnt-respond",
+        "repair-needed",
+        "repair-running",
+        "none-found",
+    ] {
+        let mut s = named(sample);
+        s.notices.donation_due = true;
+        assert_eq!(view(&s).notice, None, "{sample}");
+        // The other lines don't wait.
+        s.notices.updated_to = Some("0.2.1".into());
+        assert_eq!(view(&s).notice.map(|n| n.kind), Some(K::Updated), "{sample}");
+    }
+    let mut s = named("kitchen-nothing-playing");
+    s.notices.donation_due = true;
+    assert_eq!(view(&s).notice.map(|n| n.kind), Some(K::Donation));
+    s.situation.first_run = Some(FirstRunStep::One);
+    assert_eq!(view(&s).notice, None);
+}
+
+#[test]
+fn while_the_app_isnt_looking_the_list_claims_no_search_and_it_is_said_once() {
+    use super::command::NoticeKind as K;
+    let mut s = named("none-found");
+    assert!(view(&s).list.search.is_some());
+    s.notices.adapter_off = Some("Wi-Fi".into());
+    s.notices.donation_due = true;
+    // Nothing listed: the line under the list says why, and the notice
+    // line doesn't say it again (nor ask for donations meanwhile).
+    let p = view(&s);
+    assert_eq!(p.list.search, None);
+    let About::Line { text, link } = &p.about else { panic!("{:?}", p.about) };
+    assert_eq!(text, "Not looking for speakers: Wi-Fi isn’t connected.");
+    assert_button(link.as_ref(), Some(("Choose where to look", Command::Open(Open::SpeakerMissing))));
+    assert_eq!(p.notice, None);
+    // With speakers listed (added by address, say), the notice line says it.
+    let mut s = named("pc-plain");
+    s.notices.adapter_off = Some("Wi-Fi".into());
+    let p = view(&s);
+    assert_eq!(p.about, About::Line { text: "Click a speaker to play this PC’s sound on it.".into(), link: None });
+    assert_eq!(p.notice.map(|n| n.kind), Some(K::AdapterOff));
+}
+
+#[test]
 fn an_output_goes_by_its_own_name_until_another_output_shares_it() {
     let mut s = scene();
     s.outputs.push(output("Headphones", OutputKind::Headphones));
@@ -1616,6 +1709,7 @@ pub(super) fn check_all_scenes() {
     delay_limits_fixed_progress_and_dimmed_states();
     rows_show_the_state_and_its_actions();
     every_speaker_has_its_row_in_one_order_and_search();
+    the_notice_line_says_one_thing_in_order();
     outputs_and_volume_belong_to_the_place();
     no_speaker_chosen_names_the_list_in_the_panel_and_the_icon_in_the_popup();
     popup_words_and_actions();

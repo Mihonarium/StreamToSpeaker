@@ -90,6 +90,8 @@ enum Target {
     Link,
     NoteButton,
     Close,
+    NoticeLink,
+    NoticeClose,
 }
 impl Target {
     fn name(self, p: &Panel) -> &str {
@@ -123,6 +125,8 @@ impl Target {
                     .unwrap(),
                 )
             }
+            Self::NoticeLink => name(&p.notice.as_ref().unwrap().link),
+            Self::NoticeClose => &p.notice.as_ref().unwrap().close.as_ref().unwrap().label,
         }
     }
 }
@@ -135,6 +139,7 @@ macro_rules! looks {
                 let target=Target::$target;
                 let sample=match target {
                     Target::NoteButton|Target::Close => "pc-kitchen-stopped-responding",
+                    Target::NoticeLink|Target::NoticeClose => "notice-update",
                     _ => "kitchen-playing",
                 };
                 draw(ui,stage,sample,Some((target,Force::$force)));
@@ -162,10 +167,13 @@ pub fn scenes() -> Vec<Scene> {
         "link-pointed"=>(Link,Hover),
         "note-button-pointed"=>(NoteButton,Hover),
         "close-pointed"=>(Close,Hover),
+        "notice-link-pointed"=>(NoticeLink,Hover),
+        "notice-close-pointed"=>(NoticeClose,Hover),
         "focus-row"=>(Office,Focus),
         "focus-amount"=>(Amount,Focus),
         "focus-link"=>(Link,Focus),
         "focus-gear"=>(Gear,Focus),
+        "focus-notice-close"=>(NoticeClose,Focus),
     });
     all
 }

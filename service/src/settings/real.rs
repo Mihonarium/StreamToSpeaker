@@ -725,7 +725,7 @@ impl SettingsPort for AppSettings {
         AboutView {
             version: crate::display_version().to_string(),
             show_lab: app.user_config.lock().unwrap().show_lab,
-            updates: Updates { daily: (!dev).then(|| app.is_check_for_updates()), state, installs_here: false },
+            updates: Updates { daily: (!dev).then(|| app.is_check_for_updates()), state, installs_here: app.update_installs_here() },
         }
     }
 
@@ -1185,6 +1185,13 @@ impl SettingsPort for AppSettings {
                 if let Some(r) = app.update_banner() {
                     app.skip_update(&r.tag);
                 }
+            }
+            Act::ReleaseNotes => {
+                // A release's page; a build that isn't a release has none.
+                let url = crate::release_version()
+                    .map(|v| format!("{REPOSITORY}/releases/tag/v{v}"))
+                    .unwrap_or_else(|| crate::update_check::RELEASES_PAGE.to_string());
+                self.desktop.open_url(&url);
             }
             Act::Donate => self.desktop.open_url(DONATE),
             Act::LicenceAndSource => self.desktop.open_url(REPOSITORY),

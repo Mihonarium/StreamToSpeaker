@@ -91,6 +91,7 @@ pub fn scene() -> Scene {
         search: SearchFacts::default(),
         networks: Vec::new(),
         repair: RepairNow::NotAsked,
+        notices: NoticeFacts::default(),
     }
 }
 pub fn on_pc(s: &mut Scene) {
@@ -189,6 +190,13 @@ fn home() -> Scene {
     s
 }
 
+/// A newer version on offer, as the samples have it.
+pub fn offer(installs_here: bool) -> UpdateOffer {
+    UpdateOffer {
+        version: "0.2.1".into(),
+        installs_here,
+    }
+}
 
 fn row_state(s: &mut Scene, id: &SpeakerId, state: RowState) {
     s.situation
@@ -440,7 +448,7 @@ pub fn named(name: &str) -> Scene {
             on_pc(&mut s);
             s.situation.doing = Doing::NothingToPlayOn;
         }
-        "twelve-speakers" | "first-speakers" | "many-speakers" | "many-speakers-far" => {
+        "twelve-speakers" | "first-speakers" | "many-speakers" | "many-speakers-far" | "many-speakers-notice" => {
             let (count, used) = match name {
                 "first-speakers" => (6, 0),
                 "twelve-speakers" => (12, 7),
@@ -458,10 +466,33 @@ pub fn named(name: &str) -> Scene {
                 // Nothing used from this PC yet: nothing remembered either.
                 row_state(&mut s, &id("garage"), RowState::Plain);
             }
-            if name == "many-speakers-far" {
+            match name {
                 // The place far down the list.
-                on_speaker(&mut s, id("Room 12"));
+                "many-speakers-far" => on_speaker(&mut s, id("Room 12")),
+                "many-speakers-notice" => s.notices.update = Some(offer(false)),
+                _ => {}
             }
+        }
+        "notice-update" => s.notices.update = Some(offer(false)),
+        "notice-update-here" => s.notices.update = Some(offer(true)),
+        "notice-updated" => s.notices.updated_to = Some("0.2.1".into()),
+        "notice-donation" => s.notices.donation_due = true,
+        "notice-lab" => s.notices.lab_on = true,
+        "notice-not-looking" => {
+            on_pc(&mut s);
+            s.speakers.clear();
+            s.situation.speakers.clear();
+            s.search.phase = SearchPhase::NoneFound;
+            s.notices.adapter_off = Some("Wi-Fi".into());
+        }
+        // Speakers listed all the same (added by address, say).
+        "notice-not-looking-listed" => {
+            on_pc(&mut s);
+            s.notices.adapter_off = Some("Wi-Fi".into());
+        }
+        "notice-with-problem" => {
+            s = named("pc-kitchen-stopped-responding");
+            s.notices.update = Some(offer(false));
         }
         "looking" | "none-found" => {
             on_pc(&mut s);
@@ -632,6 +663,15 @@ macro_rules! with_sample_names {
             "first-speakers",
             "many-speakers",
             "many-speakers-far",
+            "many-speakers-notice",
+            "notice-update",
+            "notice-update-here",
+            "notice-updated",
+            "notice-donation",
+            "notice-lab",
+            "notice-not-looking",
+            "notice-not-looking-listed",
+            "notice-with-problem",
             "looking",
             "none-found",
             "music-assistant-playing",

@@ -761,6 +761,8 @@ pub enum Act {
     CancelInstall,
     WhatsNew,
     SkipVersion,
+    /// The release notes of the version that runs.
+    ReleaseNotes,
     Donate,
     LicenceAndSource,
     // Lab
