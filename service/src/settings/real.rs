@@ -714,7 +714,7 @@ impl SettingsPort for AppSettings {
         let app = &self.app;
         let dev = crate::release_version().is_none();
         let st = app.update_state();
-        let state = if dev {
+        let checked = if dev {
             UpdateState::DevBuild
         } else if st.checking {
             UpdateState::Checking
@@ -732,10 +732,17 @@ impl SettingsPort for AppSettings {
                 },
             }
         };
+        let (progress, stop) = app.update_install.view();
+        let speaker = || {
+            let view = app.engine_view()?;
+            let id = view.scene.situation.place_speaker()?;
+            Some(view.scene.speaker_name(id))
+        };
+        let (state, stopped) = update_view(checked, progress, stop, speaker);
         AboutView {
             version: crate::display_version().to_string(),
             show_lab: app.user_config.lock().unwrap().show_lab,
-            updates: Updates { daily: (!dev).then(|| app.is_check_for_updates()), state, installs_here: app.update_installs_here() },
+            updates: Updates { daily: (!dev).then(|| app.is_check_for_updates()), state, installs_here: app.installs_here(), stopped },
         }
     }
 
@@ -1187,10 +1194,17 @@ impl SettingsPort for AppSettings {
             Act::Unmute => app.set_speaker_muted(false),
             Act::DailyUpdateCheck(on) => app.set_check_for_updates(on),
             Act::CheckNow => app.check_for_updates_now(),
+            // An app that doesn't update in place opens the page that has
+            // the update, as its button says.
+            Act::UpdateNow if app.installs_here() => {
+                app.update_now();
+            }
             Act::WhatsNew | Act::UpdateNow => {
                 let url = app.update_banner().map(|r| r.url).unwrap_or_else(|| crate::update_check::RELEASES_PAGE.to_string());
                 self.desktop.open_url(&url);
             }
+            Act::Install => app.install_update(),
+            Act::CancelInstall => app.cancel_update(),
             Act::SkipVersion => {
                 if let Some(r) = app.update_banner() {
                     app.skip_update(&r.tag);
@@ -1263,11 +1277,49 @@ impl SettingsPort for AppSettings {
             // Controls the real app's views leave out.
             Act::Language(_)
             | Act::OpenMusicAssistant
-            | Act::Install
-            | Act::CancelInstall
             | Act::CancelPassword(_) => log::debug!("settings: {described} isn't offered by this version"),
         }
     }
+}
+
+/// What About says about updates: a download or a Setup under way stands
+/// before what the last check found; a download Windows doesn't accept as
+/// this project's is a state of its own; any other reason a try stopped is
+/// said with the state it left. `speaker`: where the sound plays now, when
+/// a speaker is the place.
+pub(crate) fn update_view(
+    checked: UpdateState,
+    progress: crate::update_install::Progress,
+    stop: Option<crate::update_install::Stop>,
+    speaker: impl FnOnce() -> Option<String>,
+) -> (UpdateState, Option<UpdateStopped>) {
+    use crate::update_install::{Progress, Stop};
+    let state = match progress {
+        Progress::Downloading => UpdateState::Downloading,
+        Progress::Ready { version } => UpdateState::ReadyToInstall { version, speaker: speaker() },
+        Progress::SetupOpen { version } => UpdateState::SetupOpen { version },
+        Progress::Idle if stop == Some(Stop::NotSigned) => UpdateState::NotSigned,
+        Progress::Idle => checked,
+    };
+    let stopped = stop.and_then(|s| {
+        Some(match s {
+            Stop::Unreachable(why) => UpdateStopped::Unreachable { why },
+            Stop::OtherHost(host) => UpdateStopped::OtherHost { host },
+            Stop::BrokeOff => UpdateStopped::BrokeOff,
+            Stop::DiskFull { drive, needed } => UpdateStopped::DiskFull { drive, mb: needed.div_ceil(1024 * 1024) },
+            Stop::CantSave(why) => UpdateStopped::CantSave { why },
+            Stop::Withdrawn(version) => UpdateStopped::Withdrawn { version },
+            Stop::NoSetup(version) => UpdateStopped::NoSetup { version },
+            Stop::Damaged => UpdateStopped::Damaged,
+            Stop::CouldntCheck(why) => UpdateStopped::CouldntCheck { why },
+            Stop::WrongVersion(version) => UpdateStopped::WrongVersion { version },
+            Stop::SetupDidntStart(why) => UpdateStopped::SetupDidntStart { why },
+            Stop::SetupCancelled => UpdateStopped::SetupCancelled,
+            Stop::SetupFailed(code) => UpdateStopped::SetupFailed { code },
+            Stop::NotSigned | Stop::Cancelled => return None,
+        })
+    });
+    (state, stopped)
 }
 
 /// The check's last step. Mute comes first: a muted speaker is silent at

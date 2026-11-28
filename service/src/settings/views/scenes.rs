@@ -94,6 +94,14 @@ pub fn scenes() -> Vec<Scene> {
         s("view-music-assistant-elsewhere-port-in-use", 1400.0, ma_elsewhere_port_in_use),
         s("view-about", 880.0, about),
         s("view-about-up-to-date", 760.0, about_latest),
+        s("view-about-update-offered", 900.0, about_update_offered),
+        s("view-about-update-downloading", 820.0, about_update_downloading),
+        s("view-about-update-ready", 900.0, about_update_ready),
+        s("view-about-update-ready-on-this-pc", 880.0, about_update_ready_pc),
+        s("view-about-update-setup-open", 860.0, about_update_setup_open),
+        s("view-about-update-setup-cancelled", 940.0, about_update_cancelled),
+        s("view-about-update-broke-off", 860.0, about_update_broke_off),
+        s("view-about-update-not-signed", 820.0, about_update_not_signed),
         s("view-lab", 1300.0, lab),
     ]
 }
@@ -763,6 +771,52 @@ fn about_latest(ui: &mut Ui, _: &mut Stage) {
         s.about.updates.state = UpdateState::UpToDate { at: Seen::Today(LocalTime::new(9, 12)) };
     }));
     frame(ui, "about-latest", &mut v, &snap("kitchen-playing"));
+}
+
+/// About on an app that updates in place, in the state `f` sets.
+fn about_update(ui: &mut Ui, key: &str, f: impl FnOnce(&mut State)) {
+    let mut v = super::AboutView::new(port(Names::Usual, |s| {
+        s.about.updates.installs_here = true;
+        f(s);
+    }));
+    frame(ui, key, &mut v, &snap("kitchen-playing"));
+}
+
+fn about_update_offered(ui: &mut Ui, _: &mut Stage) {
+    about_update(ui, "about-update-offered", |_| ());
+}
+
+fn about_update_downloading(ui: &mut Ui, _: &mut Stage) {
+    about_update(ui, "about-update-downloading", |s| s.about.updates.state = UpdateState::Downloading);
+}
+
+fn about_update_ready(ui: &mut Ui, _: &mut Stage) {
+    about_update(ui, "about-update-ready", |s| {
+        s.about.updates.state = UpdateState::ReadyToInstall { version: "0.2.1".into(), speaker: Some("Kitchen".into()) }
+    });
+}
+
+fn about_update_ready_pc(ui: &mut Ui, _: &mut Stage) {
+    about_update(ui, "about-update-ready-pc", |s| s.about.updates.state = UpdateState::ReadyToInstall { version: "0.2.1".into(), speaker: None });
+}
+
+fn about_update_setup_open(ui: &mut Ui, _: &mut Stage) {
+    about_update(ui, "about-update-setup-open", |s| s.about.updates.state = UpdateState::SetupOpen { version: "0.2.1".into() });
+}
+
+fn about_update_cancelled(ui: &mut Ui, _: &mut Stage) {
+    about_update(ui, "about-update-cancelled", |s| {
+        s.about.updates.state = UpdateState::ReadyToInstall { version: "0.2.1".into(), speaker: Some("Kitchen".into()) };
+        s.about.updates.stopped = Some(UpdateStopped::SetupCancelled);
+    });
+}
+
+fn about_update_broke_off(ui: &mut Ui, _: &mut Stage) {
+    about_update(ui, "about-update-broke-off", |s| s.about.updates.stopped = Some(UpdateStopped::BrokeOff));
+}
+
+fn about_update_not_signed(ui: &mut Ui, _: &mut Stage) {
+    about_update(ui, "about-update-not-signed", |s| s.about.updates.state = UpdateState::NotSigned);
 }
 
 fn lab(ui: &mut Ui, _: &mut Stage) {

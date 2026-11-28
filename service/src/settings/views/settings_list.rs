@@ -85,7 +85,13 @@ impl ViewContent for SettingsView {
                 (w!(lang, SetUpdateAvailable, version = version), w!(lang, SetOpenDownloadPage), Act::WhatsNew)
             };
             if control_line(ui, &line, None, |ui| page_button(&label).show(ui).clicked()) {
+                let here = act == Act::UpdateNow;
                 self.port.act(act);
+                // About shows the download as it goes, and asks before Setup
+                // runs.
+                if here {
+                    ask(Ask::View(Box::new(AboutView::new(self.port.clone()))));
+                }
             }
             gap(ui);
         }

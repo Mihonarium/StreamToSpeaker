@@ -53,14 +53,38 @@ impl ViewContent for AboutView {
     }
 }
 
+/// Why the last try stopped, as About says it.
+fn stopped(lang: crate::model::text::Lang, s: &UpdateStopped) -> String {
+    match s {
+        UpdateStopped::Unreachable { why } => w!(lang, SetUpdateUnreachable, why = why),
+        UpdateStopped::OtherHost { host } => w!(lang, SetUpdateOtherHost, host = host),
+        UpdateStopped::BrokeOff => w!(lang, SetUpdateBrokeOff),
+        UpdateStopped::DiskFull { drive, mb } => w!(lang, SetUpdateDiskFull, drive = drive, mb = *mb),
+        UpdateStopped::CantSave { why } => w!(lang, SetUpdateCantSave, why = why),
+        UpdateStopped::Withdrawn { version } => w!(lang, SetUpdateWithdrawn, version = version),
+        UpdateStopped::NoSetup { version } => w!(lang, SetUpdateNoSetup, version = version),
+        UpdateStopped::Damaged => w!(lang, SetUpdateDamaged),
+        UpdateStopped::CouldntCheck { why } => w!(lang, SetUpdateCouldntCheck, why = why),
+        UpdateStopped::WrongVersion { version } => w!(lang, SetUpdateWrongVersion, version = version),
+        UpdateStopped::SetupDidntStart { why } => w!(lang, SetSetupDidntStart, why = why),
+        UpdateStopped::SetupCancelled => w!(lang, SetSetupCancelled),
+        // As digits, not grouped as a count is.
+        UpdateStopped::SetupFailed { code } => w!(lang, SetSetupFailed, code = &code.to_string()),
+    }
+}
+
 /// Where the update check stands and what can be done.
 fn updates(ui: &mut Ui, lang: crate::model::text::Lang, u: &Updates, port: &dyn SettingsPort) {
     let checked = |at: &Option<Seen>| at.map(|s| w!(lang, SetCheckedAt, when = &words::seen(lang, s)));
+    let stop = u.stopped.as_ref().map(|s| stopped(lang, s));
     let (title, line): (String, Option<String>) = match &u.state {
         UpdateState::DevBuild => (w!(lang, SetDevBuild), None),
         UpdateState::NeverChecked => (w!(lang, SetNotChecked), None),
         UpdateState::Checking => (w!(lang, SetChecking), None),
         UpdateState::UpToDate { at } => (w!(lang, SetUpToDate), checked(&Some(*at))),
+        // After a try that stopped, the sentence says why, and *Update now*
+        // tries again.
+        UpdateState::Available { version, .. } if u.installs_here && stop.is_some() => (w!(lang, SetUpdateAvailable, version = version), None),
         UpdateState::Available { version, at } if u.installs_here => {
             let how = w!(lang, SetUpdateHow);
             (w!(lang, NoticeUpdate, version = version), Some(checked(at).map_or(how.clone(), |c| format!("{c} {how}"))))
@@ -69,6 +93,7 @@ fn updates(ui: &mut Ui, lang: crate::model::text::Lang, u: &Updates, port: &dyn 
         UpdateState::Available { version, at } => (w!(lang, SetUpdateAvailable, version = version), checked(at)),
         UpdateState::Failed { why } => (w!(lang, SetUpdateFailed), Some(why.clone())),
         UpdateState::Downloading => (w!(lang, SetDownloading), None),
+        // What happens to the sound stands above the button that does it.
         UpdateState::ReadyToInstall { version, speaker } => (
             w!(lang, NoticeUpdate, version = version),
             Some(match speaker {
@@ -77,10 +102,19 @@ fn updates(ui: &mut Ui, lang: crate::model::text::Lang, u: &Updates, port: &dyn 
             }),
         ),
         UpdateState::NotSigned => (w!(lang, SetNotSigned), None),
+        // Setup has its own window and its own Cancel.
+        UpdateState::SetupOpen { version } => (w!(lang, SetSetupOpen, version = version), Some(w!(lang, SetClosesForSetupPc))),
     };
     plain(ui, &title);
+    if let Some(s) = &stop {
+        sentence(ui, s);
+    }
     if let Some(l) = &line {
         sentence(ui, l);
+    }
+    // No empty row where there is nothing to click.
+    if matches!(u.state, UpdateState::DevBuild | UpdateState::Checking | UpdateState::SetupOpen { .. }) {
+        return;
     }
     super::parts::buttons(ui, |ui| match &u.state {
         UpdateState::Available { .. } => {
@@ -106,7 +140,13 @@ fn updates(ui: &mut Ui, lang: crate::model::text::Lang, u: &Updates, port: &dyn 
                 port.act(Act::CancelInstall);
             }
         }
-        UpdateState::DevBuild | UpdateState::Checking | UpdateState::Downloading => {}
+        // Stops the download; nothing of it is kept.
+        UpdateState::Downloading => {
+            if page_button(&w!(lang, SetCancel)).show(ui).clicked() {
+                port.act(Act::CancelInstall);
+            }
+        }
+        UpdateState::DevBuild | UpdateState::Checking | UpdateState::SetupOpen { .. } => {}
         _ => {
             if page_button(&w!(lang, SetCheckNow)).accessible_name(w!(lang, SetCheckUpdatesNow)).show(ui).clicked() {
                 port.act(Act::CheckNow);

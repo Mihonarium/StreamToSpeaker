@@ -448,7 +448,8 @@ fn every_sentence_of_the_settings_block_is_said_and_none_is_left_unfilled() {
         }
     }
     for expected in ["Set", "Use the default: 150 ms", "Try Kitchen again", "Switch to Kitchen by AirPlay", "Use “Steadier”",
-        "Ask for a new code", "Stream To Speaker closes while Setup runs, and your sound plays on this PC meanwhile. When Setup is done, it plays on Kitchen again."] {
+        "Ask for a new code",
+        "Setup closes Stream To Speaker to install the update and starts it again when it’s done. The sound stops for a moment during the update and then goes on at Kitchen."] {
         assert!(drawn.iter().any(|t| t == expected), "missing {expected:?}");
     }
     for t in &drawn {
@@ -650,6 +651,41 @@ fn every_link_the_app_opens_is_one_it_can_open() {
     assert!(page.ends_with("/TECHNICAL.md"), "{page}");
     let heading = include_str!("../../../TECHNICAL.md").lines().filter_map(|l| l.strip_prefix("## ")).find(|h| h.to_lowercase().replace(' ', "-") == place);
     assert!(heading.is_some(), "TECHNICAL.md has no heading for #{place}");
+}
+
+#[test]
+fn about_shows_a_download_or_setup_under_way_before_what_the_check_found() {
+    use super::real::update_view;
+    use crate::update_install::{Progress, Stop};
+    let checked = || UpdateState::Available { version: "0.2.1".into(), at: None };
+    let kitchen = || Some("Kitchen".to_string());
+    let ready = || Progress::Ready { version: "0.2.1".into() };
+    assert_eq!(update_view(checked(), Progress::Idle, None, kitchen), (checked(), None));
+    assert_eq!(update_view(checked(), Progress::Downloading, None, kitchen), (UpdateState::Downloading, None));
+    assert_eq!(
+        update_view(checked(), ready(), Some(Stop::SetupCancelled), kitchen),
+        (UpdateState::ReadyToInstall { version: "0.2.1".into(), speaker: kitchen() }, Some(UpdateStopped::SetupCancelled))
+    );
+    assert_eq!(update_view(checked(), ready(), None, || None).0, UpdateState::ReadyToInstall { version: "0.2.1".into(), speaker: None });
+    assert_eq!(
+        update_view(checked(), Progress::SetupOpen { version: "0.2.1".into() }, None, kitchen).0,
+        UpdateState::SetupOpen { version: "0.2.1".into() }
+    );
+    // A signature Windows refuses is a state of its own; a cancelled try
+    // says nothing.
+    assert_eq!(update_view(checked(), Progress::Idle, Some(Stop::NotSigned), kitchen), (UpdateState::NotSigned, None));
+    assert_eq!(update_view(checked(), Progress::Idle, Some(Stop::Cancelled), kitchen), (checked(), None));
+    // The space needed, in MB rounded up.
+    assert_eq!(
+        update_view(checked(), Progress::Idle, Some(Stop::DiskFull { drive: "C:".into(), needed: 40 * 1024 * 1024 + 1 }), kitchen).1,
+        Some(UpdateStopped::DiskFull { drive: "C:".into(), mb: 41 })
+    );
+    // This app, a development build, doesn't update in place: its Update
+    // now opens the download page.
+    let (_, port, desk) = real();
+    assert!(!port.about().updates.installs_here);
+    port.act(Act::UpdateNow);
+    assert_eq!(desk.opened.lock().unwrap().len(), 1);
 }
 
 #[test]

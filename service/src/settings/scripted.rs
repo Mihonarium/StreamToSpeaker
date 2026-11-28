@@ -519,6 +519,7 @@ pub fn example() -> State {
                 daily: Some(true),
                 state: UpdateState::Available { version: "0.2.1".into(), at: Some(Seen::Today(LocalTime::new(9, 12))) },
                 installs_here: false,
+                stopped: None,
             },
         },
         lab: LabView {

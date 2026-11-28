@@ -350,6 +350,42 @@ pub struct Updates {
     /// *Update now* downloads and checks the installer here; otherwise the
     /// release page opens.
     pub installs_here: bool,
+    /// Why the last *Update now* or *Install* didn't get further, said
+    /// with the state it left (until the next try or check).
+    pub stopped: Option<UpdateStopped>,
+}
+
+/// Why *Update now* or *Install* didn't get further.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateStopped {
+    /// GitHub couldn't be reached, or answered with an error (Windows'
+    /// words for it, or the HTTP status).
+    Unreachable { why: String },
+    /// GitHub sent the download from a host this app doesn't download from.
+    OtherHost { host: String },
+    /// The download broke off before it was complete; nothing of it is kept.
+    BrokeOff,
+    /// Too little free space on the drive the download goes to.
+    DiskFull { drive: String, mb: u64 },
+    /// The download couldn't be saved.
+    CantSave { why: String },
+    /// That version is no longer the newest release.
+    Withdrawn { version: String },
+    /// The release lists no Setup the app can download.
+    NoSetup { version: String },
+    /// What arrived isn't the file the release lists; it was deleted.
+    Damaged,
+    /// Windows couldn't finish checking the signature; the file wasn't run.
+    CouldntCheck { why: String },
+    /// The signed file isn't Setup for that version.
+    WrongVersion { version: String },
+    /// Setup couldn't be started.
+    SetupDidntStart { why: String },
+    /// Setup ended before changing anything: Windows' approval wasn't
+    /// given, or Setup was cancelled.
+    SetupCancelled,
+    /// Setup ended with this exit code, and the app wasn't updated.
+    SetupFailed { code: u32 },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -376,6 +412,11 @@ pub enum UpdateState {
     },
     /// The download isn't signed by this project.
     NotSigned,
+    /// *Install* started Setup and it hasn't ended: Windows asks for
+    /// approval, or Setup shows its pages. Setup closes the app to install.
+    SetupOpen {
+        version: String,
+    },
 }
 
 // -------------------------------------------------------------------------
