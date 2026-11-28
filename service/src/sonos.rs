@@ -406,55 +406,78 @@ pub fn apply_topology<'g>(
     }
 }
 
-/// Discovery-time entry point. One topology, from the first of up to three
-/// Sonos in the list whose topology URL is a device address `reach` allows that
-/// answers, says which renderers might be hidden. Each renderer it would hide
-/// is then asked for its own topology, at its own address: it is hidden only if
-/// that agrees, and named from that answer when it gave one (see
-/// [`apply_topology`]). The other rows are named from the one topology, so
+/// Discovery-time entry point. A Sonos system's topology, from a Sonos in the
+/// list whose topology URL is a device address `reach` allows, says which
+/// renderers might be hidden; each system on the network serves only its own
+/// (an S1 and an S2 system, two households), so one is read for every system
+/// a Sonos in the list belongs to. Each renderer they would hide is then
+/// asked for its own topology, at its own address: it is hidden only if that
+/// agrees, and named from that answer when it gave one (see
+/// [`apply_topology`]). The other rows are named from the topologies read, so
 /// their labels can come from another device. `memory` keeps each unit's last
-/// answer for the scans where its query fails. No-op for Sonos-free networks;
-/// fails open on any error.
-pub fn annotate_with_topology(renderers: &mut Vec<Renderer>, reach: Reach<'_>, memory: &SelfReports) {
+/// answer for the scans where its query fails, and the units whose topology
+/// was read (see [`crate::ssdp::ScanMemory::topology_sources`]). No-op for
+/// Sonos-free networks; fails open on any error.
+pub fn annotate_with_topology(renderers: &mut Vec<Renderer>, reach: Reach<'_>, memory: &crate::ssdp::ScanMemory) {
     let describe = |location: &str| describe_device(location, Some(reach.reported));
-    annotate_with(renderers, reach, memory, &|url| fetch_zone_groups(url), &describe);
+    let sources = annotate_with(renderers, reach, &memory.self_reports, &|url| fetch_zone_groups(url), &describe);
+    *memory.topology_sources.lock().unwrap() = sources;
 }
 
-/// Topology sources tried per scan before the list is left as it is.
+/// Failed topology asks in a row after which a scan reads no more.
 const TOPOLOGY_SOURCES_TRIED: usize = 3;
+/// Most Sonos systems read per scan.
+const MAX_SYSTEMS: usize = 4;
 /// Most renderers asked for their own topology at once.
 const PARALLEL_ASKS: usize = 8;
 
+/// A topology read this scan: the control URL it came from, that unit's
+/// address, and its groups.
+type Read = (String, std::net::IpAddr, Vec<ZoneGroup>);
+
+/// Fold the topology of every Sonos system in `renderers` into the list;
+/// the units the topologies were read from (one per system).
 fn annotate_with(
     renderers: &mut Vec<Renderer>,
     reach: Reach<'_>,
     memory: &SelfReports,
     topology: &TopologyFn<'_>,
     describe: &DescribeFn<'_>,
-) {
-    let sources = renderers
-        .iter()
-        .filter_map(|r| {
-            let url = r.zone_group_topology_control_url.as_deref()?;
-            reach.allows(url, || topology_url_of(r)).then_some(url)
-        })
-        .take(TOPOLOGY_SOURCES_TRIED);
-    let mut found = None;
-    for url in sources {
+) -> Vec<(String, std::net::IpAddr)> {
+    // A Sonos that no topology read so far names belongs to a system not
+    // read yet: it is asked next.
+    let mut read: Vec<Read> = Vec::new();
+    let mut failed = 0;
+    for r in renderers.iter() {
+        if read.len() == MAX_SYSTEMS || failed == TOPOLOGY_SOURCES_TRIED {
+            break;
+        }
+        let Some(url) = r.zone_group_topology_control_url.as_deref() else { continue };
+        let named = r.udn.as_deref().is_some_and(|udn| read.iter().any(|(_, _, g)| standing(g, bare_uuid(udn)).is_some()));
+        if named || !reach.allows(url, || topology_url_of(r)) {
+            continue;
+        }
         match topology(url) {
             Ok(groups) if !groups.is_empty() => {
-                found = Some((url.to_string(), groups));
-                break;
+                failed = 0;
+                read.push((url.to_string(), r.ip, groups));
             }
-            Ok(_) => debug!("Sonos topology from {} is empty or unreadable", shown(url)),
-            Err(e) => debug!("Sonos topology query to {} failed: {:#}", shown(url), e),
+            Ok(_) => {
+                failed += 1;
+                debug!("Sonos topology from {} is empty or unreadable", shown(url));
+            }
+            Err(e) => {
+                failed += 1;
+                debug!("Sonos topology query to {} failed: {:#}", shown(url), e);
+            }
         }
     }
-    let Some((source, groups)) = found else {
+    if read.is_empty() {
         debug!("no Sonos topology this scan (list left as-is)");
-        return;
-    };
-    let (source, groups) = (source.as_str(), groups.as_slice());
+        return Vec::new();
+    }
+    let groups: Vec<ZoneGroup> = read.iter().flat_map(|(_, _, g)| g.iter().cloned()).collect();
+    let (read, groups) = (read.as_slice(), groups.as_slice());
 
     // The renderers this topology would hide, and the topologies they
     // serve themselves.
@@ -475,8 +498,8 @@ fn annotate_with(
                 .map(|&r| {
                     std::thread::Builder::new()
                         .name("stream-to-speaker-sonos-ask".into())
-                        .spawn_scoped(s, move || own_answer(r, reach, source, groups, topology))
-                        .map_err(|_| own_answer(r, reach, source, groups, topology))
+                        .spawn_scoped(s, move || own_answer(r, reach, read, topology))
+                        .map_err(|_| own_answer(r, reach, read, topology))
                 })
                 .collect();
             for (&r, ask) in chunk.iter().zip(asks) {
@@ -503,21 +526,20 @@ fn annotate_with(
         let key = unit_key(r)?;
         Some(OwnWord { report: *words.get(&key)?, topology: fresh.get(&key).map(|own| &**own) })
     });
+    read.iter().map(|(url, ip, _)| (url.clone(), *ip)).collect()
 }
 
 /// The topology `r` serves at its own topology URL; None if it can't be
-/// asked or doesn't answer. `source` and `groups` are this scan's
-/// topology and where it came from (a renderer's own answer when the URL
-/// is its own).
+/// asked or doesn't answer. `read` holds this scan's topologies and where
+/// they came from (a renderer's own answer when the URL is its own).
 fn own_answer<'g>(
     r: &Renderer,
     reach: Reach<'_>,
-    source: &str,
-    groups: &'g [ZoneGroup],
+    read: &'g [Read],
     topology: &TopologyFn<'_>,
 ) -> Option<Cow<'g, [ZoneGroup]>> {
     let url = r.zone_group_topology_control_url.as_deref()?;
-    if url == source {
+    if let Some((_, _, groups)) = read.iter().find(|(source, _, _)| source == url) {
         return Some(Cow::Borrowed(groups));
     }
     if !reach.allows(url, || topology_url_of(r)) {
@@ -1295,6 +1317,45 @@ mod tests {
         memory.settle(vec![(Some(real.clone()), Some(Hidden))], &[real.clone()]);
         memory.clear();
         assert!(memory.settle(vec![(Some(real.clone()), None)], &[real.clone()]).is_empty());
+    }
+
+    /// Two Sonos systems on one network (an S1 and an S2 system, or two
+    /// households) each serve only their own topology. Both are read,
+    /// whichever answers the search first: each system's grouped rooms
+    /// and bonded speakers collapse into its own groups.
+    #[test]
+    fn every_sonos_system_on_the_network_is_read() {
+        const FIRST: &str = r#"<ZoneGroups><ZoneGroup Coordinator="RINCON_L">
+<ZoneGroupMember UUID="RINCON_L" Location="http://192.168.1.10:1400/xml/device_description.xml" ZoneName="Living Room">
+  <Satellite UUID="RINCON_S" Location="http://192.168.1.13:1400/xml/device_description.xml" ZoneName="Living Room" Invisible="1"/>
+</ZoneGroupMember>
+<ZoneGroupMember UUID="RINCON_K" Location="http://192.168.1.11:1400/xml/device_description.xml" ZoneName="Kitchen"/>
+</ZoneGroup></ZoneGroups>"#;
+        const SECOND: &str = r#"<ZoneGroups><ZoneGroup Coordinator="RINCON_O">
+<ZoneGroupMember UUID="RINCON_O" Location="http://192.168.1.20:1400/xml/device_description.xml" ZoneName="Office"/>
+<ZoneGroupMember UUID="RINCON_D" Location="http://192.168.1.21:1400/xml/device_description.xml" ZoneName="Den"/>
+</ZoneGroup></ZoneGroups>"#;
+        let topology = |url: &str| {
+            let first = ["192.168.1.10:", "192.168.1.11:", "192.168.1.13:"].iter().any(|ip| url.contains(ip));
+            Ok(parse_zone_group_state(if first { FIRST } else { SECOND }))
+        };
+        for reversed in [false, true] {
+            let mut renderers = vec![
+                renderer_at("uuid:RINCON_L", "Living Room", "192.168.1.10"),
+                renderer_at("uuid:RINCON_K", "Kitchen", "192.168.1.11"),
+                renderer_at("uuid:RINCON_S", "Sub", "192.168.1.13"),
+                renderer_at("uuid:RINCON_O", "Office", "192.168.1.20"),
+                renderer_at("uuid:RINCON_D", "Den", "192.168.1.21"),
+            ];
+            if reversed {
+                renderers.reverse();
+            }
+            let sources = annotate_with(&mut renderers, home().reach(), &SelfReports::default(), &topology, &|_| None);
+            let mut rows: Vec<String> = renderers.iter().map(|r| r.display_name()).collect();
+            rows.sort();
+            assert_eq!(rows, ["Living Room + Kitchen", "Office + Den"], "reversed: {reversed}");
+            assert_eq!(sources.len(), 2, "one source per system");
+        }
     }
 
     #[test]

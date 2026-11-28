@@ -105,12 +105,16 @@ pub struct ScanMemory {
     pub(crate) self_reports: crate::sonos::SelfReports,
     /// The targets and devices whose refusal is already in the log.
     pub(crate) reported: Reported,
+    /// The Sonos units the last scan read a zone topology from, one per
+    /// Sonos system: their topology control URL and address.
+    pub(crate) topology_sources: Mutex<Vec<(String, IpAddr)>>,
 }
 
 impl ScanMemory {
     fn clear(&self) {
         self.self_reports.clear();
         self.reported.clear();
+        self.topology_sources.lock().unwrap().clear();
     }
 }
 
@@ -622,7 +626,7 @@ fn collect_renderers(sockets: Vec<UdpSocket>, timeout: Duration, memory: &ScanMe
 
     // Sonos: fold zone-group topology in — hides bonded/grouped members,
     // annotates group coordinators. No-op without Sonos devices.
-    crate::sonos::annotate_with_topology(&mut renderers, reach, &memory.self_reports);
+    crate::sonos::annotate_with_topology(&mut renderers, reach, memory);
 
     Ok(renderers)
 }
