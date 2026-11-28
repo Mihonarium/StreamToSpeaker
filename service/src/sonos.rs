@@ -1409,19 +1409,36 @@ mod tests {
         ];
         apply_topology(&mut renderers, &groups, home().reach(), &|_| None, &agreeing(&groups));
         let rows: Vec<String> = renderers.iter().map(|r| r.display_name()).collect();
-        assert_eq!(rows, vec!["Salón + Küche", "Emma’s Room + 2"]);
+        assert_eq!(rows, vec!["Salón + Küche", "Emma’s Room + Детская + 寝室"]);
         assert_eq!(renderers[1].group_members, vec!["Детская", "寝室"]);
     }
 
+    /// A zone by its room, a group by every room that plays.
     #[test]
     fn display_name_formats() {
-        let mut r = renderer("uuid:RINCON_AAA", "Living Room - Sonos One");
-        assert_eq!(r.display_name(), "Living Room - Sonos One");
+        let mut r = renderer("uuid:RINCON_AAA", "192.168.1.10 - Sonos One - RINCON_AAA");
+        assert_eq!(r.display_name(), "192.168.1.10 - Sonos One - RINCON_AAA");
         r.zone_name = Some("Living Room".into());
+        assert_eq!(r.display_name(), "Living Room");
         r.group_members = vec!["Kitchen".into()];
         assert_eq!(r.display_name(), "Living Room + Kitchen");
         r.group_members = vec!["Kitchen".into(), "Bedroom".into()];
-        assert_eq!(r.display_name(), "Living Room + 2");
+        assert_eq!(r.display_name(), "Living Room + Kitchen + Bedroom");
+    }
+
+    /// The rooms a scan finds are named by the topology, also a zone that
+    /// is alone: its stereo pair's second speaker and its home-theatre
+    /// satellites are not rooms.
+    #[test]
+    fn every_zone_is_named_by_its_room() {
+        let groups = parse_zone_group_state(SAMPLE);
+        let mut renderers = vec![
+            renderer("uuid:RINCON_AAA", "192.168.1.10 - Sonos One - RINCON_AAA"),
+            renderer("uuid:RINCON_CCC", "192.168.1.12 - Sonos One - RINCON_CCC"),
+        ];
+        apply_topology(&mut renderers, &groups, home().reach(), &|_| None, &agreeing(&groups));
+        let rows: Vec<String> = renderers.iter().map(|r| r.display_name()).collect();
+        assert_eq!(rows, ["Living Room + Kitchen", "Bedroom"]);
     }
 
     #[test]

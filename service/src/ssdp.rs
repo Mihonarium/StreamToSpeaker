@@ -47,8 +47,10 @@ pub struct Renderer {
     pub group_rendering_control_control_url: Option<String>,
     /// Sonos only: GroupRenderingControl event URL (GroupVolume NOTIFYs).
     pub group_rendering_control_event_url: Option<String>,
-    /// Room name from zone topology ("Living Room") — cleaner than the
-    /// device-description friendlyName for group display. Sonos only.
+    /// Sonos only: the room's name ("Living Room"), as the Sonos app shows
+    /// it: the description's `roomName`, then the zone topology's name
+    /// once one is read. A Sonos description's friendlyName is the
+    /// device's address and model ("192.168.1.30 - Sonos One - RINCON_…").
     pub zone_name: Option<String>,
     /// Zone names of the OTHER visible members of the group this
     /// renderer coordinates. Empty ⇒ standalone (or non-Sonos). Filled
@@ -385,20 +387,16 @@ impl Renderer {
         !self.group_members.is_empty()
     }
 
-    /// Name to show the user. Standalone speakers keep their device
-    /// friendlyName; group coordinators use the Sonos convention —
-    /// "Living Room + Kitchen" for a pair, "Living Room + 2" beyond.
+    /// Name to show the user: a Sonos zone by its room ("Kitchen", also a
+    /// stereo pair or a home-theatre set), a Sonos group by every room
+    /// that plays ("Living Room + Kitchen + Patio"), any other speaker by
+    /// its device friendlyName.
     pub fn display_name(&self) -> String {
-        let name = if !self.is_group() {
-            self.friendly_name.clone()
-        } else {
-            let base = self.zone_name.as_deref().unwrap_or(&self.friendly_name);
-            if self.group_members.len() == 1 {
-                format!("{} + {}", base, self.group_members[0])
-            } else {
-                format!("{} + {}", base, self.group_members.len())
-            }
-        };
+        let base = self.zone_name.as_deref().filter(|n| !n.trim().is_empty()).unwrap_or(&self.friendly_name);
+        let name = std::iter::once(base)
+            .chain(self.group_members.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(" + ");
         if self.udn_conflict {
             // Another device claims the same identity: tell them apart.
             format!("{} ({})", name, self.ip)
@@ -748,6 +746,15 @@ fn parse_device_description(xml: &str, base_url: &str, ip: IpAddr, urls: Service
         .and_then(|n| n.text())
         .map(|s| s.trim().to_string());
 
+    // A Sonos names its room on the root device (used below only when the
+    // device has Sonos zone grouping).
+    let room_name = device
+        .children()
+        .find(|n| n.tag_name().name() == "roomName")
+        .and_then(|n| n.text())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     let udn = device
         .descendants()
         .find(|n| n.tag_name().name() == "UDN")
@@ -866,6 +873,7 @@ fn parse_device_description(xml: &str, base_url: &str, ip: IpAddr, urls: Service
     let av_ctrl = av_ctrl.ok_or_else(|| anyhow!("no usable AVTransport controlURL in {:?}", friendly_name))?;
     let rc_ctrl = rc_ctrl.ok_or_else(|| anyhow!("no usable RenderingControl controlURL in {:?}", friendly_name))?;
     let rc_event = rc_event.ok_or_else(|| anyhow!("no usable RenderingControl eventSubURL in {:?}", friendly_name))?;
+    let room_name = room_name.filter(|_| zgt_ctrl.is_some());
 
     Ok(Renderer {
         friendly_name,
@@ -880,7 +888,7 @@ fn parse_device_description(xml: &str, base_url: &str, ip: IpAddr, urls: Service
         zone_group_topology_control_url: zgt_ctrl,
         group_rendering_control_control_url: grc_ctrl,
         group_rendering_control_event_url: grc_event,
-        zone_name: None,
+        zone_name: room_name,
         group_members: Vec::new(),
         group_member_addrs: Vec::new(),
         host_addrs: vec![ip],
@@ -1098,10 +1106,40 @@ mod tests {
         g.group_members = vec!["Küche".into(), "Детская".into()];
         state.replace(vec![g, r("Bad Ems", "uuid:B", "192.168.1.11")]);
         for q in ["Küche", "küche", "KÜCHE", "salón", "SALÓN", "детская", "ДЕТСКАЯ"] {
-            assert_eq!(state.find(q).map(|x| x.display_name()).as_deref(), Some("Salón + 2"), "{q}");
+            assert_eq!(state.find(q).map(|x| x.display_name()).as_deref(), Some("Salón + Küche + Детская"), "{q}");
         }
         assert_eq!(state.find("BAD").map(|x| x.friendly_name).as_deref(), Some("Bad Ems"));
         assert!(state.find("Köln").is_none());
+    }
+
+    /// A Sonos is listed by its room, as the Sonos app shows it: its
+    /// description's friendlyName is its address, model and identity.
+    #[test]
+    fn a_sonos_is_named_by_its_room() {
+        let xml = r#"<?xml version="1.0"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0"><device>
+<friendlyName>192.168.1.30 - Sonos Play:1 - RINCON_B8E9372C898401400</friendlyName><modelName>Sonos Play:1</modelName>
+<UDN>uuid:RINCON_B8E9372C898401400</UDN><roomName>Kitchen</roomName><displayName>Play:1</displayName>
+<serviceList>
+<service><serviceType>urn:schemas-upnp-org:service:ZoneGroupTopology:1</serviceType><controlURL>/ZoneGroupTopology/Control</controlURL><eventSubURL>/ZoneGroupTopology/Event</eventSubURL></service>
+</serviceList>
+<deviceList><device><friendlyName>Kitchen - Sonos Play:1 Media Renderer - RINCON_B8E9372C898401400</friendlyName><serviceList>
+<service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType><controlURL>/MediaRenderer/AVTransport/Control</controlURL><eventSubURL>/MediaRenderer/AVTransport/Event</eventSubURL></service>
+<service><serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType><controlURL>/MediaRenderer/RenderingControl/Control</controlURL><eventSubURL>/MediaRenderer/RenderingControl/Event</eventSubURL></service>
+</serviceList></device></deviceList>
+</device></root>"#;
+        let ip: IpAddr = "192.168.1.30".parse().unwrap();
+        let base = "http://192.168.1.30:1400";
+        let sonos = parse_device_description(xml, base, ip, ServiceUrls::OnItsHost(None)).unwrap();
+        assert_eq!(sonos.display_name(), "Kitchen");
+        // A stereo pair or a home-theatre set is one zone, named the same.
+        let mut zone = sonos.clone();
+        zone.zone_name = Some("Living Room".into());
+        assert_eq!(zone.display_name(), "Living Room");
+        // A device without Sonos grouping keeps its friendlyName.
+        let other = xml.replace("service:ZoneGroupTopology:1", "service:Other:1");
+        let other = parse_device_description(&other, base, ip, ServiceUrls::OnItsHost(None)).unwrap();
+        assert_eq!(other.display_name(), "192.168.1.30 - Sonos Play:1 - RINCON_B8E9372C898401400");
     }
 
     #[test]

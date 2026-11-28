@@ -122,8 +122,8 @@ impl ActiveSession {
 
     pub fn friendly_name(&self) -> String {
         match self {
-            // display_name shows "Living Room + Kitchen" when streaming
-            // to a Sonos group (identical to friendly_name otherwise).
+            // A Sonos by its room, or every room of its group ("Living
+            // Room + Kitchen"); any other renderer by its friendlyName.
             ActiveSession::Upnp(s) => s.renderer.display_name(),
             ActiveSession::AirPlay(s) => s.renderer.friendly_name.clone(),
             ActiveSession::AirPlay2(s) => s.renderer.friendly_name.clone(),
