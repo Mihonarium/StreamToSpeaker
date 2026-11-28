@@ -1,4 +1,5 @@
-//! Run the installed app with administrator approval and restore its render endpoint.
+//! Run the app with administrator approval and restore its render endpoint,
+//! with the files beside the app's own program, wherever it is installed.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -90,7 +91,13 @@ fn launch(app: &Path, run_id: &str) -> io::Result<OwnedHandle> {
 }
 
 pub(super) fn run(approved: &mut dyn FnMut()) -> RepairExit {
-    let Ok(app) = install::protected_app() else { return RepairExit::Failed };
+    let app = match install::app_with(install::REPAIR_FILES) {
+        Ok(app) => app,
+        Err(e) => {
+            log::warn!("Output repair can't find its files: {e:#}");
+            return RepairExit::Failed;
+        }
+    };
     let run_id = format!("{:032x}", rand::random::<u128>());
     let process = match launch(&app, &run_id) {
         Ok(handle) => handle,
@@ -157,12 +164,11 @@ fn tool_job() -> io::Result<OwnedHandle> {
 
 fn restore_output(run_id: &str) -> Result<i32> {
     ensure!(run_id.len() == 32 && run_id.bytes().all(|b| b.is_ascii_hexdigit()), "Invalid repair run id");
-    let app = install::protected_app()?;
+    let app = install::app_with(install::REPAIR_FILES)?;
     // SAFETY: this call checks membership of the current process token.
     ensure!(unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() } != 0, "Repair needs administrator approval");
-    std::fs::create_dir_all(app.join("logs"))?;
-    let folder = install::installed_path(&app, "logs")?;
-    install::check_permissions(&folder)?;
+    let folder = app.join("logs");
+    std::fs::create_dir_all(&folder)?;
     let mut log = File::create_new(folder.join(format!("repair-output-{run_id}.log")))?;
     writeln!(log, "Repair {run_id} started")?;
     match restore(&app, &mut log) {
@@ -221,10 +227,10 @@ fn restore(app: &Path, log: &mut File) -> Result<Restored> {
     let _lock = repair_lock()?;
     let system = system_directory()?;
     let pnputil = system.join("pnputil.exe");
-    let inf = install::installed_path(app, r"driver\StreamToSpeaker.inf")?;
+    let inf = app.join(r"driver\StreamToSpeaker.inf");
     tool(log, DriverTool::PnpUtil, &system, &pnputil, &["/add-driver".as_ref(), inf.as_os_str(), "/install".as_ref()])?;
     let devices = pnp::devices()?;
-    let devcon = install::installed_path(app, r"driver\devcon.exe")?;
+    let devcon = app.join(r"driver\devcon.exe");
     if devices.is_empty() {
         tool(log, DriverTool::DevCon, &system, &devcon, &["install".as_ref(), inf.as_os_str(), pnp::HARDWARE_ID.as_ref()])?;
     }
