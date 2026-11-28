@@ -285,7 +285,7 @@ pub fn doable(cmd: &Command) -> bool {
 pub fn done_here(view: &View, cmd: &Command) -> bool {
     let asks_first = |k: &super::state::SpeakerId| {
         let list = &view.panel.list;
-        list.rows.iter().chain(list.more.iter().flat_map(|f| &f.rows)).any(|row| {
+        list.rows.iter().any(|row| {
             row.place.speaker().as_ref() == Some(k) && matches!(row.state, RowState::PlayingElse | RowState::MayBeInUse)
         })
     };
@@ -405,8 +405,7 @@ impl<'a> Page<'a> {
             busy: false,
             spoken: pc.tooltip.clone().unwrap_or_else(|| pc.name.clone()),
         }];
-        let folded = panel.list.more.iter().flat_map(|fold| &fold.rows);
-        places.extend(panel.list.rows.iter().chain(folded).map(entry));
+        places.extend(panel.list.rows.iter().map(entry));
         let search = match &panel.list.search {
             Some(s) => Some(Search { text: s.text.clone(), offers: self.offers(s.link.iter()) }),
             None => None,
@@ -638,12 +637,13 @@ mod tests {
     }
 
     #[test]
-    fn every_speaker_is_listed_including_those_the_panel_folds() {
-        for sample in ["fold-closed", "many-speakers"] {
+    fn every_speaker_is_listed() {
+        for sample in ["twelve-speakers", "many-speakers"] {
             let v = view(samples::named(sample), None, false, 1);
-            let folded = v.panel.list.more.as_ref().map_or(0, |f| f.rows.len());
             let s = status(&v);
-            assert_eq!(s.places.len(), 1 + v.panel.list.rows.len() + folded, "{sample}");
+            // More speakers than a short list holds, and each is there.
+            assert!(v.panel.list.rows.len() >= 12, "{sample}: {}", v.panel.list.rows.len());
+            assert_eq!(s.places.len(), 1 + v.panel.list.rows.len(), "{sample}");
         }
     }
 
