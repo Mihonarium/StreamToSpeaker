@@ -134,11 +134,23 @@ pub(crate) fn queue_textures(pending: &mut egui::TexturesDelta, newer: egui::Tex
     }
 }
 
+/// How long the first context switch, the one the app makes as it starts,
+/// is tried before starting fails: the painter can't be made without it,
+/// and a start at sign-in or as a display wakes is a likely moment for the
+/// driver to refuse.
+pub(crate) const FIRST_SWITCH_PATIENCE: Duration = Duration::from_secs(10);
+
 /// Driver refusals made up, for trying all this on a machine whose driver
-/// never refuses. Only a build with debug assertions makes them, and only
-/// with `EFRAME_FAIL_GL_SWITCH=<f>/<p>` set (two whole numbers of seconds,
-/// 0 < f < p): then every context switch in the last `f` seconds of each
-/// `p` seconds after the first switch fails, as a refusing driver's does.
+/// never refuses. Only a build with debug assertions makes them:
+///
+/// - with `EFRAME_FAIL_GL_SWITCH=<f>/<p>` (two whole numbers of seconds,
+///   0 < f < p): in the last `f` seconds of every `p` seconds after the
+///   first switch, every other context switch fails, and the frame drawn
+///   after each one between them isn't shown, as when `SwapBuffers` is
+///   refused;
+/// - with `EFRAME_FAIL_FIRST_GL_SWITCHES=<n>`: the first `n` context
+///   switches fail, the one the app makes as it starts among them.
+///
 /// While they are made up, every frame switches the context, even to the
 /// surface it is current on already, so that they reach every frame: a
 /// window drawn alone would otherwise switch only once.
@@ -146,52 +158,87 @@ pub(crate) fn queue_textures(pending: &mut egui::TexturesDelta, newer: egui::Tex
 pub(crate) struct InjectedFailures {
     /// How long switches fail, and how often.
     pattern: Option<(Duration, Duration)>,
-    /// When the first switch was asked for.
+    /// When the first switch after the `first` ones was asked for.
     start: Option<Instant>,
+    /// Switches still to fail from the start.
+    first: u32,
+    /// The last switch in a failing stretch was refused.
+    refused_last: bool,
+    /// The frame drawn after the last switch isn't to be shown.
+    refuse_frame: bool,
 }
 
 impl InjectedFailures {
     /// From the environment, in a build with debug assertions; none otherwise.
     pub(crate) fn from_env() -> Self {
-        let value = if cfg!(debug_assertions) {
-            std::env::var("EFRAME_FAIL_GL_SWITCH").ok()
-        } else {
-            None
+        let read = |name: &str| {
+            if cfg!(debug_assertions) {
+                std::env::var(name).ok()
+            } else {
+                None
+            }
         };
-        let failures = Self::parse(value.as_deref());
+        let failures = Self::parse(
+            read("EFRAME_FAIL_GL_SWITCH").as_deref(),
+            read("EFRAME_FAIL_FIRST_GL_SWITCHES").as_deref(),
+        );
         if let Some((fail, period)) = failures.pattern {
             log::warn!(
-                "EFRAME_FAIL_GL_SWITCH: every OpenGL context switch fails for {}s of every {}s",
+                "EFRAME_FAIL_GL_SWITCH: for {}s of every {}s every other OpenGL context switch fails, and the frames between aren't shown",
                 fail.as_secs(),
                 period.as_secs()
+            );
+        }
+        if failures.first > 0 {
+            log::warn!(
+                "EFRAME_FAIL_FIRST_GL_SWITCHES: the first {} OpenGL context switches fail",
+                failures.first
             );
         }
         failures
     }
 
-    /// From a value of `EFRAME_FAIL_GL_SWITCH`: none unless it is well formed.
-    pub(crate) fn parse(value: Option<&str>) -> Self {
-        let pattern = value.and_then(|v| {
+    /// From the values of `EFRAME_FAIL_GL_SWITCH` and
+    /// `EFRAME_FAIL_FIRST_GL_SWITCHES`: none unless well formed.
+    pub(crate) fn parse(pattern: Option<&str>, first: Option<&str>) -> Self {
+        let pattern = pattern.and_then(|v| {
             let (fail, period) = v.trim().split_once('/')?;
             let (fail, period) = (fail.trim().parse::<u64>().ok()?, period.trim().parse::<u64>().ok()?);
             (0 < fail && fail < period).then(|| (Duration::from_secs(fail), Duration::from_secs(period)))
         });
-        Self { pattern, start: None }
+        let first = first.and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0);
+        Self { pattern, first, ..Self::default() }
     }
 
     /// Whether refusals are made up at all.
     pub(crate) fn active(&self) -> bool {
-        self.pattern.is_some()
+        self.pattern.is_some() || self.first > 0
     }
 
     /// Whether a switch asked for at `now` fails.
-    pub(crate) fn fails_at(&mut self, now: Instant) -> bool {
+    pub(crate) fn switch_fails(&mut self, now: Instant) -> bool {
+        self.refuse_frame = false;
+        if self.first > 0 {
+            self.first -= 1;
+            return true;
+        }
         let Some((fail, period)) = self.pattern else {
             return false;
         };
         let start = *self.start.get_or_insert(now);
         let into = now.saturating_duration_since(start).as_millis() % period.as_millis();
-        into >= period.as_millis() - fail.as_millis()
+        if into < period.as_millis() - fail.as_millis() {
+            self.refused_last = false;
+            return false;
+        }
+        self.refused_last = !self.refused_last;
+        self.refuse_frame = !self.refused_last;
+        self.refused_last
+    }
+
+    /// Whether the frame drawn after the last switch isn't shown.
+    pub(crate) fn swap_fails(&mut self) -> bool {
+        std::mem::take(&mut self.refuse_frame)
     }
 }
 
@@ -399,23 +446,59 @@ mod tests {
     #[test]
     fn made_up_refusals_follow_their_pattern_and_need_a_well_formed_value() {
         let t0 = Instant::now();
-        let mut f = InjectedFailures::parse(Some("2/8"));
-        // The first switch starts the clock and works.
-        assert!(!f.fails_at(t0));
-        assert!(!f.fails_at(t0 + ms(5_999)));
-        assert!(f.fails_at(t0 + ms(6_000)));
-        assert!(f.fails_at(t0 + ms(7_999)));
-        assert!(!f.fails_at(t0 + ms(8_000)));
-        assert!(f.fails_at(t0 + ms(14_500)));
+        let mut f = InjectedFailures::parse(Some("2/8"), None);
+        // The first switch starts the clock and works; so does every one in
+        // the first 6 s of each 8.
+        assert!(!f.switch_fails(t0));
+        assert!(!f.switch_fails(t0 + ms(5_999)));
+        // In the last 2 s: every other switch fails.
+        assert!(f.switch_fails(t0 + ms(6_000)));
+        assert!(!f.switch_fails(t0 + ms(6_500)));
+        assert!(f.switch_fails(t0 + ms(7_999)));
+        assert!(!f.switch_fails(t0 + ms(8_000)));
+        assert!(f.switch_fails(t0 + ms(14_500)));
         for bad in [None, Some(""), Some("2"), Some("8/2"), Some("0/8"), Some("2/2"), Some("a/8"), Some("2/8/9")] {
-            let mut f = InjectedFailures::parse(bad);
-            assert!((0..20).all(|s| !f.fails_at(t0 + Duration::from_secs(s))), "{bad:?}");
+            let mut f = InjectedFailures::parse(bad, None);
+            assert!(!f.active(), "{bad:?}");
+            assert!((0..20).all(|s| !f.switch_fails(t0 + Duration::from_secs(s))), "{bad:?}");
         }
         // Spaces around the numbers are fine.
-        let mut f = InjectedFailures::parse(Some(" 1 / 5 "));
+        let mut f = InjectedFailures::parse(Some(" 1 / 5 "), None);
         assert!(f.active());
-        assert!(!f.fails_at(t0) && f.fails_at(t0 + ms(4_500)));
-        assert!(!InjectedFailures::parse(Some("8/2")).active());
+        assert!(!f.switch_fails(t0) && f.switch_fails(t0 + ms(4_500)));
+    }
+
+    #[test]
+    fn a_switch_that_works_in_a_failing_stretch_has_its_frame_refused() {
+        let t0 = Instant::now();
+        let mut f = InjectedFailures::parse(Some("2/8"), None);
+        assert!(!f.switch_fails(t0));
+        assert!(!f.swap_fails(), "outside a failing stretch frames are shown");
+        assert!(f.switch_fails(t0 + ms(6_100)));
+        assert!(!f.swap_fails(), "no frame after a refused switch");
+        assert!(!f.switch_fails(t0 + ms(6_200)));
+        assert!(f.swap_fails(), "the frame after a switch that worked");
+        assert!(!f.swap_fails(), "once");
+        assert!(!f.switch_fails(t0 + ms(8_100)));
+        assert!(!f.swap_fails());
+    }
+
+    #[test]
+    fn the_first_switches_can_be_refused_the_one_at_start_among_them() {
+        let t0 = Instant::now();
+        let mut f = InjectedFailures::parse(None, Some("3"));
+        assert!(f.active());
+        assert_eq!((0..5).map(|n| f.switch_fails(t0 + ms(n * 100))).collect::<Vec<_>>(), [true, true, true, false, false]);
+        assert!(!f.swap_fails());
+        for bad in [Some(""), Some("x"), Some("-1"), Some("0")] {
+            assert!(!InjectedFailures::parse(None, bad).active(), "{bad:?}");
+        }
+        // Both at once: the first ones fail, then the pattern from the
+        // first switch that works.
+        let mut f = InjectedFailures::parse(Some("2/8"), Some("1"));
+        assert!(f.switch_fails(t0));
+        assert!(!f.switch_fails(t0 + ms(100)));
+        assert!(f.switch_fails(t0 + ms(6_200)));
     }
 
     #[test]
@@ -424,7 +507,8 @@ mod tests {
         // reads it.
         if std::env::var_os("EFRAME_FAIL_GL_SWITCH").is_none() {
             let mut f = InjectedFailures::from_env();
-            assert!((0..20).all(|s| !f.fails_at(Instant::now() + Duration::from_secs(s))));
+            assert!(!f.active());
+            assert!((0..20).all(|s| !f.switch_fails(Instant::now() + Duration::from_secs(s))));
         }
     }
 }

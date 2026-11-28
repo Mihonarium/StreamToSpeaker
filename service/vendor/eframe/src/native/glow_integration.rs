@@ -27,6 +27,8 @@
 //! - The context is made not current before the surface it is current on is
 //!   dropped: a device context must not be released while a rendering context
 //!   is current on it (Microsoft's "Rendering Context Functions").
+//! - The first switch, as the app starts, is tried again for a while before
+//!   starting fails: the painter can't be made without it.
 //! - A resize makes no context switch on Windows, where WGL surfaces follow
 //!   their window's size by themselves.
 //! - A window that showed only its clear colour, at this size, is not drawn
@@ -68,7 +70,10 @@ use crate::{
 
 use super::{
     epi_integration, event_loop_context,
-    gl_recovery::{needs_drawing, queue_textures, Attempt, BlankFrame, DrawHealth, InjectedFailures},
+    gl_recovery::{
+        needs_drawing, queue_textures, Attempt, BlankFrame, DrawHealth, InjectedFailures,
+        FIRST_SWITCH_PATIENCE,
+    },
     winit_integration::{create_egui_context, EventResult, UserEvent, WinitApp},
 };
 
@@ -199,7 +204,7 @@ impl GlState {
             return Ok(());
         }
         self.current_viewport = None;
-        if self.injected_failures.fails_at(Instant::now()) {
+        if self.injected_failures.switch_fails(Instant::now()) {
             // As a refusing driver leaves it: current on nothing.
             let _ = context.make_not_current_in_place();
             return Err(glutin::error::ErrorKind::Misc.into());
@@ -208,6 +213,21 @@ impl GlState {
         context.make_current(gl_surface)?;
         self.current_viewport = Some(viewport_id);
         Ok(())
+    }
+
+    /// Show the frame drawn into `gl_surface`.
+    fn swap(
+        &mut self,
+        gl_surface: &glutin::surface::Surface<glutin::surface::WindowSurface>,
+    ) -> glutin::error::Result<()> {
+        let Some(context) = &self.context else {
+            return Err(glutin::error::ErrorKind::BadContext.into());
+        };
+        if self.injected_failures.swap_fails() {
+            return Err(glutin::error::ErrorKind::Misc.into());
+        }
+        crate::profile_scope!("swap_buffers");
+        gl_surface.swap_buffers(context)
     }
 
     /// Whether the context is current on `viewport_id`'s surface.
@@ -233,6 +253,12 @@ impl GlState {
     }
 }
 
+/// What failed when a window couldn't be drawn, for the log (the display
+/// recovery run counts these).
+const SWITCH_FAILED: &str = "the OpenGL context couldn't be made current on its window";
+const FRAME_NOT_SHOWN: &str = "its frame couldn't be shown";
+const SURFACE_FAILED: &str = "a surface for its window couldn't be made";
+
 impl Viewport {
     /// Get the context current on this window's surface for a frame drawn at
     /// `now`: unless its drawing failed lately and the next try isn't due
@@ -257,7 +283,7 @@ impl Viewport {
                 log::debug!("Making a new surface for viewport {viewport_id:?}");
                 match create_surface(gl_config, window) {
                     Ok(gl_surface) => self.gl_surface = Some(gl_surface),
-                    Err(err) => return Err(self.failed(viewport_id, now, &err)),
+                    Err(err) => return Err(self.failed(viewport_id, now, SURFACE_FAILED, &err)),
                 }
             }
         }
@@ -265,7 +291,7 @@ impl Viewport {
             Some(gl_surface) => gl.make_current(viewport_id, gl_surface),
             None => Err(glutin::error::ErrorKind::BadSurface.into()),
         };
-        switched.map_err(|err| self.failed(viewport_id, now, &err))
+        switched.map_err(|err| self.failed(viewport_id, now, SWITCH_FAILED, &err))
     }
 
     /// After a frame was drawn: whether it reached the window (`shown`), and
@@ -297,22 +323,29 @@ impl Viewport {
             }
             Err(err) => {
                 self.blank = None;
-                Some(self.failed(viewport_id, now, &err))
+                Some(self.failed(viewport_id, now, FRAME_NOT_SHOWN, &err))
             }
         }
     }
 
-    /// A try to draw this window failed: when to try again.
-    fn failed(&mut self, viewport_id: ViewportId, now: Instant, err: &dyn std::fmt::Display) -> Instant {
+    /// A try to draw this window failed (`what` failed, with `err`): when to
+    /// try again.
+    fn failed(
+        &mut self,
+        viewport_id: ViewportId,
+        now: Instant,
+        what: &str,
+        err: &dyn std::fmt::Display,
+    ) -> Instant {
         let (until, first) = self.draw.failed(now);
         let title = self.builder.title.as_deref().unwrap_or("");
         let wait = until.saturating_duration_since(now);
         if first {
             log::warn!(
-                "Couldn't draw viewport {viewport_id:?} ({title:?}): {err}. Its window keeps its last frame; the next try is in {wait:?}."
+                "Couldn't draw viewport {viewport_id:?} ({title:?}): {what} ({err}). Its window keeps its last frame; the next try is in {wait:?}."
             );
         } else {
-            log::debug!("Couldn't draw viewport {viewport_id:?} ({title:?}) again: {err}. The next try is in {wait:?}.");
+            log::debug!("Couldn't draw viewport {viewport_id:?} ({title:?}) again: {what} ({err}). The next try is in {wait:?}.");
         }
         until
     }
@@ -458,15 +491,31 @@ impl<'app> GlowWinitApp<'app> {
         glutin_window_context.initialize_window(ViewportId::ROOT, event_loop)?;
 
         // Loading OpenGL's functions and making the painter need the context
-        // current: without it, starting fails here as it did before.
-        if !glutin_window_context.gl.is_current_on(ViewportId::ROOT) {
-            let root = glutin_window_context.viewports.get(&ViewportId::ROOT);
-            let surface = root.and_then(|viewport| viewport.gl_surface.as_ref());
-            let switched = match surface {
-                Some(gl_surface) => glutin_window_context.gl.make_current(ViewportId::ROOT, gl_surface),
-                None => Err(glutin::error::ErrorKind::BadSurface.into()),
+        // current. A start at sign-in or as a display wakes is a likely moment
+        // for the driver to refuse: the switch is tried again as later frames
+        // are (with a new surface now and then), for a while, before starting
+        // fails as it did before.
+        let deadline = Instant::now() + FIRST_SWITCH_PATIENCE;
+        while !glutin_window_context.gl.is_current_on(ViewportId::ROOT) {
+            let GlutinWindowContext {
+                viewports,
+                gl,
+                gl_config,
+                ..
+            } = &mut glutin_window_context;
+            let now = Instant::now();
+            let Some(root) = viewports.get_mut(&ViewportId::ROOT) else {
+                return Err(glutin::error::Error::from(glutin::error::ErrorKind::BadSurface).into());
             };
-            switched?;
+            if let Err(until) = root.begin_frame(ViewportId::ROOT, gl, gl_config, now) {
+                if until >= deadline {
+                    return Err(crate::Error::OpenGL(egui_glow::PainterError::from(format!(
+                        "the display driver didn't let the app draw its window for {} s",
+                        FIRST_SWITCH_PATIENCE.as_secs()
+                    ))));
+                }
+                std::thread::sleep(until.saturating_duration_since(now));
+            }
         }
 
         {
@@ -1032,12 +1081,9 @@ impl<'app> GlowWinitRunning<'app> {
 
                     // vsync - don't count as frame-time:
                     frame_timer.pause();
-                    let shown = {
-                        crate::profile_scope!("swap_buffers");
-                        match (gl.context.as_ref(), viewport.gl_surface.as_ref()) {
-                            (Some(context), Some(gl_surface)) => gl_surface.swap_buffers(context),
-                            _ => Err(glutin::error::ErrorKind::BadSurface.into()),
-                        }
+                    let shown = match viewport.gl_surface.as_ref() {
+                        Some(gl_surface) => gl.swap(gl_surface),
+                        None => Err(glutin::error::ErrorKind::BadSurface.into()),
                     };
                     frame_timer.resume();
                     retry_at = viewport.end_frame(viewport_id, shown, blank.then_some(frame), now);
@@ -1470,7 +1516,7 @@ impl GlutinWindowContext {
                     }
                 }
                 Err(err) => {
-                    viewport.failed(viewport_id, Instant::now(), &err);
+                    viewport.failed(viewport_id, Instant::now(), SWITCH_FAILED, &err);
                 }
             }
 
@@ -1822,14 +1868,9 @@ fn render_immediate_viewport(
                             &textures,
                         );
 
-                        let shown = {
-                            crate::profile_scope!("swap_buffers");
-                            match (gl.context.as_ref(), viewport.gl_surface.as_ref()) {
-                                (Some(context), Some(gl_surface)) => {
-                                    gl_surface.swap_buffers(context)
-                                }
-                                _ => Err(glutin::error::ErrorKind::BadSurface.into()),
-                            }
+                        let shown = match viewport.gl_surface.as_ref() {
+                            Some(gl_surface) => gl.swap(gl_surface),
+                            None => Err(glutin::error::ErrorKind::BadSurface.into()),
                         };
                         retry_at = viewport.end_frame(viewport_id, shown, None, now);
                     }
