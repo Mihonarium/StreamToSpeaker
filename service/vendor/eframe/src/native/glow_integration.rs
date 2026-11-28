@@ -27,6 +27,9 @@
 //! - The context is made not current before the surface it is current on is
 //!   dropped: a device context must not be released while a rendering context
 //!   is current on it (Microsoft's "Rendering Context Functions").
+//! - A run of failures is told in the log when it starts and again every
+//!   minute it lasts; [`drawing_stalled`] tells the app when a window that
+//!   should be shown has gone undrawn for 10 s.
 //! - The first switch, as the app starts, is tried again for a while before
 //!   starting fails: the painter can't be made without it.
 //! - A resize makes no context switch on Windows, where WGL surfaces follow
@@ -71,7 +74,7 @@ use crate::{
 use super::{
     epi_integration, event_loop_context,
     gl_recovery::{
-        needs_drawing, queue_textures, Attempt, BlankFrame, DrawHealth, InjectedFailures,
+        needs_drawing, queue_textures, Attempt, BlankFrame, DrawHealth, InjectedFailures, Report,
         FIRST_SWITCH_PATIENCE,
     },
     winit_integration::{create_egui_context, EventResult, UserEvent, WinitApp},
@@ -253,6 +256,54 @@ impl GlState {
     }
 }
 
+/// A window that should be shown hasn't been drawn for a while: what
+/// [`drawing_stalled`] tells. (Added in the copy of eframe kept with Stream
+/// To Speaker.)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DrawingStalled {
+    /// The window's title.
+    pub window: String,
+    /// How long it had gone undrawn when this was set (10 s or more).
+    pub undrawn_for: std::time::Duration,
+    /// How many tries to draw it had failed by then.
+    pub failed_tries: u32,
+}
+
+static STALLED: std::sync::Mutex<Option<DrawingStalled>> = std::sync::Mutex::new(None);
+
+/// Whether a window that should be shown (shown and not minimized) hasn't
+/// been drawn for 10 s or more, because the display driver keeps refusing.
+/// Set once in a run of failures, and cleared once every such window is
+/// drawn again or has gone; the app may ask on every frame.
+pub fn drawing_stalled() -> Option<DrawingStalled> {
+    STALLED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// After a frame: update what [`drawing_stalled`] tells.
+fn note_stall(viewports: &ViewportIdMap<Viewport>, now: Instant) {
+    let worst = viewports
+        .values()
+        .filter_map(|viewport| {
+            let window = viewport.window.as_ref()?;
+            if window.is_visible() == Some(false) || !is_drawable(window.inner_size().into()) {
+                return None;
+            }
+            let (undrawn_for, failed_tries) = viewport.draw.stalled(now)?;
+            Some(DrawingStalled {
+                window: viewport.builder.title.clone().unwrap_or_default(),
+                undrawn_for,
+                failed_tries,
+            })
+        })
+        .max_by_key(|stalled| stalled.undrawn_for);
+    let mut stalled = STALLED.lock().unwrap_or_else(|e| e.into_inner());
+    match (stalled.is_some(), worst) {
+        (false, Some(worst)) => *stalled = Some(worst),
+        (true, None) => *stalled = None,
+        _ => {}
+    }
+}
+
 /// What failed when a window couldn't be drawn, for the log (the display
 /// recovery run counts these).
 const SWITCH_FAILED: &str = "the OpenGL context couldn't be made current on its window";
@@ -337,15 +388,20 @@ impl Viewport {
         what: &str,
         err: &dyn std::fmt::Display,
     ) -> Instant {
-        let (until, first) = self.draw.failed(now);
+        let (until, report) = self.draw.failed(now);
         let title = self.builder.title.as_deref().unwrap_or("");
         let wait = until.saturating_duration_since(now);
-        if first {
-            log::warn!(
+        match report {
+            Report::First => log::warn!(
                 "Couldn't draw viewport {viewport_id:?} ({title:?}): {what} ({err}). Its window keeps its last frame; the next try is in {wait:?}."
-            );
-        } else {
-            log::debug!("Couldn't draw viewport {viewport_id:?} ({title:?}) again: {what} ({err}). The next try is in {wait:?}.");
+            ),
+            Report::Still { failures, during } => log::warn!(
+                "Still couldn't draw viewport {viewport_id:?} ({title:?}): {failures} tries failed over {} s, the latest because {what} ({err}). The next try is in {wait:?}.",
+                during.as_secs()
+            ),
+            Report::Again => log::debug!(
+                "Couldn't draw viewport {viewport_id:?} ({title:?}) again: {what} ({err}). The next try is in {wait:?}."
+            ),
         }
         until
     }
@@ -1103,6 +1159,7 @@ impl<'app> GlowWinitRunning<'app> {
         }
 
         glutin.handle_viewport_output(event_loop, &integration.egui_ctx, &viewport_output);
+        note_stall(&glutin.viewports, Instant::now());
 
         integration.report_frame_time(frame_timer.total_time_sec()); // don't count auto-save time as part of regular frame time
 

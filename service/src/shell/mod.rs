@@ -206,6 +206,38 @@ pub fn panel_builder(mode: PanelMode) -> ViewportBuilder {
         .with_decorations(mode == PanelMode::Window)
 }
 
+/// What the shell does with eframe's word that a window which should be
+/// shown hasn't been drawn for a while (`eframe::drawing_stalled`): for now,
+/// one line in the log when that starts and one when it ends.
+#[derive(Debug, Default)]
+pub struct StallWatch {
+    told: bool,
+}
+
+impl StallWatch {
+    /// This frame's word from eframe (the window's title, for how long it
+    /// had gone undrawn, the tries that failed): what to log, if anything.
+    pub fn note(&mut self, stalled: Option<(&str, std::time::Duration, u32)>) -> Option<(log::Level, String)> {
+        match (stalled, self.told) {
+            (Some((window, undrawn_for, tries)), false) => {
+                self.told = true;
+                Some((
+                    log::Level::Warn,
+                    format!(
+                        "shell: the window {window:?} hasn't been drawn for {} s ({tries} tries failed): Windows' display driver keeps refusing",
+                        undrawn_for.as_secs()
+                    ),
+                ))
+            }
+            (None, true) => {
+                self.told = false;
+                Some((log::Level::Info, "shell: every window that should be shown is drawn again".to_string()))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// What a view or a window's content asks of the shell while it is drawn.
 pub enum Ask {
     /// Send this to the engine, from the app's window.
@@ -727,5 +759,23 @@ mod tests {
         // Bigger than the work area: its corner stays on screen.
         let p = centred(&[primary], Vec2::new(4000.0, 4000.0)).unwrap();
         assert_eq!(p, Pos2::new(0.0, 0.0));
+    }
+
+    #[test]
+    fn a_window_left_undrawn_is_told_once_when_it_starts_and_once_when_it_ends() {
+        use std::time::Duration;
+        let mut watch = StallWatch::default();
+        assert_eq!(watch.note(None), None);
+        let stalled = Some(("Stream To Speaker", Duration::from_secs(10), 7));
+        let (level, line) = watch.note(stalled).expect("told when it starts");
+        assert_eq!(level, log::Level::Warn);
+        assert!(line.contains("\"Stream To Speaker\"") && line.contains("10 s") && line.contains("7 tries"), "{line}");
+        // Not again while it lasts.
+        assert_eq!(watch.note(stalled), None);
+        assert_eq!(watch.note(Some(("Stream To Speaker", Duration::from_secs(10), 9))), None);
+        let (level, line) = watch.note(None).expect("told when it ends");
+        assert_eq!(level, log::Level::Info);
+        assert!(line.contains("drawn again"), "{line}");
+        assert_eq!(watch.note(None), None);
     }
 }

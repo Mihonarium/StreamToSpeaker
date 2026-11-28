@@ -215,6 +215,7 @@ pub fn run(opts: ShellOptions, wiring: Wiring) -> anyhow::Result<()> {
                 first_run: None,
                 root_seen: None,
                 closing: false,
+                stall: super::StallWatch::default(),
             }))
         }),
     )
@@ -298,6 +299,8 @@ struct Shell {
     /// named.
     root_seen: Option<(bool, u32)>,
     closing: bool,
+    /// eframe's word that a window hasn't been drawn for a while.
+    stall: super::StallWatch,
 }
 
 impl Shell {
@@ -709,6 +712,10 @@ impl eframe::App for Shell {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frames += 1;
         self.now = ctx.input(|i| i.time);
+        let stalled = eframe::drawing_stalled();
+        if let Some((level, line)) = self.stall.note(stalled.as_ref().map(|s| (s.window.as_str(), s.undrawn_for, s.failed_tries))) {
+            log::log!(level, "{line}");
+        }
         if self.closing || (self.quitting)() {
             self.save_window_height(true);
             self.closing = true;

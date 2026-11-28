@@ -23,6 +23,11 @@ use std::time::{Duration, Instant};
 const FIRST_WAIT: Duration = Duration::from_millis(100);
 /// The longest wait between two tries.
 const LONGEST_WAIT: Duration = Duration::from_secs(2);
+/// How often a run of failures that goes on is told in the log again.
+pub(crate) const WARN_EVERY: Duration = Duration::from_secs(60);
+/// How long a window that should be shown may go undrawn before the app is
+/// told (see `drawing_stalled`).
+pub(crate) const STALL_AFTER: Duration = Duration::from_secs(10);
 
 /// How drawing a window went lately.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -33,6 +38,20 @@ pub(crate) struct DrawHealth {
     since: Option<Instant>,
     /// No try before this.
     next_try: Option<Instant>,
+    /// When the run of failures was last told in the log.
+    told_at: Option<Instant>,
+}
+
+/// What the log says about a failed try.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Report {
+    /// The first failure of a run: a warning.
+    First,
+    /// The run went on for another minute: a warning again, with how many
+    /// tries failed and for how long.
+    Still { failures: u32, during: Duration },
+    /// Any other: a line at debug level.
+    Again,
 }
 
 /// What to do about a window's frame.
@@ -55,15 +74,32 @@ impl DrawHealth {
         }
     }
 
-    /// A try failed at `now`: when to try again, and whether it is the
-    /// first failure of a run of them.
-    pub(crate) fn failed(&mut self, now: Instant) -> (Instant, bool) {
-        let first = self.failures == 0;
+    /// A try failed at `now`: when to try again, and what the log says.
+    pub(crate) fn failed(&mut self, now: Instant) -> (Instant, Report) {
+        let report = if self.failures == 0 {
+            self.told_at = Some(now);
+            Report::First
+        } else if self.told_at.is_some_and(|at| now.saturating_duration_since(at) >= WARN_EVERY) {
+            self.told_at = Some(now);
+            Report::Still {
+                failures: self.failures + 1,
+                during: now.saturating_duration_since(self.since.unwrap_or(now)),
+            }
+        } else {
+            Report::Again
+        };
         self.failures = self.failures.saturating_add(1);
         self.since.get_or_insert(now);
         let until = now + wait_after(self.failures);
         self.next_try = Some(until);
-        (until, first)
+        (until, report)
+    }
+
+    /// At `now`: how long this window has gone undrawn and how many tries
+    /// failed, once that is [`STALL_AFTER`] or more.
+    pub(crate) fn stalled(&self, now: Instant) -> Option<(Duration, u32)> {
+        let during = now.saturating_duration_since(self.since?);
+        (self.failures > 0 && during >= STALL_AFTER).then_some((during, self.failures))
     }
 
     /// A try worked at `now`: how many failed in a row before it and for how
@@ -272,10 +308,49 @@ mod tests {
     fn only_the_first_failure_of_a_run_is_the_first() {
         let t0 = Instant::now();
         let mut health = DrawHealth::default();
-        assert!(health.failed(t0).1);
-        assert!(!health.failed(t0 + ms(100)).1);
+        assert_eq!(health.failed(t0).1, Report::First);
+        assert_eq!(health.failed(t0 + ms(100)).1, Report::Again);
         assert_eq!(health.worked(t0 + ms(400)), Some((2, ms(400))));
-        assert!(health.failed(t0 + ms(500)).1, "a new run after drawing worked again");
+        assert_eq!(health.failed(t0 + ms(500)).1, Report::First, "a new run after drawing worked again");
+    }
+
+    #[test]
+    fn a_run_of_failures_that_goes_on_is_told_again_every_minute() {
+        let t0 = Instant::now();
+        let mut health = DrawHealth::default();
+        let mut now = t0;
+        let mut told = Vec::new();
+        // A try every 2 s (the longest wait) for three and a half minutes.
+        while now <= t0 + Duration::from_secs(210) {
+            let (_, report) = health.failed(now);
+            if report != Report::Again {
+                told.push((now - t0, report));
+            }
+            now += Duration::from_secs(2);
+        }
+        let s = Duration::from_secs;
+        assert_eq!(
+            told,
+            [
+                (s(0), Report::First),
+                (s(60), Report::Still { failures: 31, during: s(60) }),
+                (s(120), Report::Still { failures: 61, during: s(120) }),
+                (s(180), Report::Still { failures: 91, during: s(180) }),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_window_undrawn_for_ten_seconds_is_stalled_until_drawing_works() {
+        let t0 = Instant::now();
+        let mut health = DrawHealth::default();
+        assert_eq!(health.stalled(t0), None, "drawing works");
+        health.failed(t0);
+        health.failed(t0 + Duration::from_secs(4));
+        assert_eq!(health.stalled(t0 + ms(9_999)), None);
+        assert_eq!(health.stalled(t0 + Duration::from_secs(10)), Some((Duration::from_secs(10), 2)));
+        health.worked(t0 + Duration::from_secs(11));
+        assert_eq!(health.stalled(t0 + Duration::from_secs(12)), None);
     }
 
     #[test]

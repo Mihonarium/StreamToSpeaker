@@ -176,6 +176,11 @@ mod native;
 #[cfg(feature = "persistence")]
 pub use native::file_storage::storage_dir;
 
+// Added in the copy of eframe kept with Stream To Speaker.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "glow")]
+pub use native::{drawing_stalled, DrawingStalled};
+
 #[cfg(not(target_arch = "wasm32"))]
 pub mod icon_data;
 

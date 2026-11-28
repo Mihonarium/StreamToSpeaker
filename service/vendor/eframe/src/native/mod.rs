@@ -15,5 +15,8 @@ mod gl_recovery;
 #[cfg(feature = "glow")]
 mod glow_integration;
 
+#[cfg(feature = "glow")]
+pub use glow_integration::{drawing_stalled, DrawingStalled};
+
 #[cfg(feature = "wgpu")]
 mod wgpu_integration;
