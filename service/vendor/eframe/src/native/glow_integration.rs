@@ -34,10 +34,17 @@
 //!   starting fails: the painter can't be made without it.
 //! - A resize makes no context switch on Windows, where WGL surfaces follow
 //!   their window's size by themselves.
-//! - A window that showed only its clear colour, at this size, is not drawn
-//!   again until that changes; a minimized (zero-size) one is not drawn.
-//! - A window's size, place and monitor are read for egui only while Windows
-//!   can tell them: winit panics when it can't.
+//! - A window's size, place and monitor are read for egui only once Windows
+//!   has told them (`GetClientRect`, `ClientToScreen`, `GetWindowRect`,
+//!   `GetMonitorInfoW`), and eframe reads a window's size itself with
+//!   `GetClientRect`: winit panics when such a read fails. One case stays
+//!   open: winit looks the monitor up again as it reads it, so a monitor that
+//!   goes in between still makes winit panic.
+//! - A window that showed only its clear colour, at this size, is drawn
+//!   again only when that changes, or after a minute (a display reset may
+//!   have lost its picture); a minimized (zero-size) one is not drawn.
+//! - Each new surface gets its swap interval once the context is first
+//!   current on it, also when its first switch was refused.
 //! - `NativeOptions::storage` turns the store on disk off altogether, and
 //!   saved window settings are read only when `persist_window` is set.
 
@@ -125,7 +132,6 @@ struct GlowWinitRunning<'app> {
 struct GlutinWindowContext {
     egui_ctx: egui::Context,
 
-    swap_interval: glutin::surface::SwapInterval,
     gl_config: glutin::config::Config,
 
     max_texture_side: Option<usize>,
@@ -166,8 +172,14 @@ struct Viewport {
     /// How drawing this window went lately.
     draw: DrawHealth,
 
-    /// The frame this window shows, when it was nothing but the clear colour.
-    blank: Option<BlankFrame>,
+    /// The frame this window shows, when it was nothing but the clear
+    /// colour, and when it was drawn.
+    blank: Option<(BlankFrame, Instant)>,
+
+    /// Whether this window's surface has its swap interval (set once the
+    /// context is first current on it: a surface whose first switch was
+    /// refused gets it later).
+    swap_interval_set: bool,
 }
 
 /// The one OpenGL context the windows share, and where it is current.
@@ -183,6 +195,10 @@ struct GlState {
 
     /// Refusals made up for trying all this (see [`InjectedFailures`]).
     injected_failures: InjectedFailures,
+
+    /// The swap interval every surface gets, once the context is first
+    /// current on it.
+    swap_interval: glutin::surface::SwapInterval,
 }
 
 impl GlState {
@@ -285,7 +301,7 @@ fn note_stall(viewports: &ViewportIdMap<Viewport>, now: Instant) {
         .values()
         .filter_map(|viewport| {
             let window = viewport.window.as_ref()?;
-            if window.is_visible() == Some(false) || !is_drawable(window.inner_size().into()) {
+            if window.is_visible() == Some(false) || !is_drawable(inner_size(window)) {
                 return None;
             }
             let (undrawn_for, failed_tries) = viewport.draw.stalled(now)?;
@@ -330,6 +346,7 @@ impl Viewport {
             gl.release(viewport_id);
             self.gl_surface = None;
             self.blank = None;
+            self.swap_interval_set = false;
             if let Some(window) = &self.window {
                 log::debug!("Making a new surface for viewport {viewport_id:?}");
                 match create_surface(gl_config, window) {
@@ -342,6 +359,14 @@ impl Viewport {
             Some(gl_surface) => gl.make_current(viewport_id, gl_surface),
             None => Err(glutin::error::ErrorKind::BadSurface.into()),
         };
+        if switched.is_ok() && !self.swap_interval_set {
+            self.swap_interval_set = true;
+            if let (Some(context), Some(gl_surface)) = (&gl.context, &self.gl_surface) {
+                if let Err(err) = gl_surface.set_swap_interval(context, gl.swap_interval) {
+                    log::warn!("Failed to set swap interval due to error: {err}");
+                }
+            }
+        }
         switched.map_err(|err| self.failed(viewport_id, now, SWITCH_FAILED, &err))
     }
 
@@ -362,7 +387,7 @@ impl Viewport {
                         "Viewport {viewport_id:?} shows only its clear colour; it is drawn again when its size, its clear colour or its content changes"
                     );
                 }
-                self.blank = blank;
+                self.blank = blank.map(|frame| (frame, now));
                 if let Some((failures, during)) = self.draw.worked(now) {
                     log::info!(
                         "Drawing viewport {viewport_id:?} ({:?}) works again, after {failures} failed tries over {:.1} s",
@@ -413,7 +438,7 @@ fn create_surface(
     gl_config: &glutin::config::Config,
     window: &Window,
 ) -> Result<glutin::surface::Surface<glutin::surface::WindowSurface>> {
-    let (width_px, height_px): (u32, u32) = window.inner_size().into();
+    let [width_px, height_px] = inner_size(window);
     let width_px = NonZeroU32::new(width_px).unwrap_or(NonZeroU32::MIN);
     let height_px = NonZeroU32::new(height_px).unwrap_or(NonZeroU32::MIN);
     let surface_attributes = {
@@ -446,19 +471,63 @@ fn is_drawable(size_in_pixels: [u32; 2]) -> bool {
     size_in_pixels[0] > 0 && size_in_pixels[1] > 0
 }
 
-/// Read the window's state into `info` for egui, unless Windows can't tell it
-/// right now: winit panics when it can't read a window's rectangles or its
-/// monitor (`GetClientRect`, `ClientToScreen`, `GetWindowRect`,
-/// `GetMonitorInfoW`), and a monitor can vanish under a window while displays
-/// change. The info then stays as it was.
+/// `window`'s client area in pixels. On Windows it is read with
+/// `GetClientRect`, which says when it can't (zero here), where winit's
+/// `inner_size` panics.
+fn inner_size(window: &Window) -> [u32; 2] {
+    #[cfg(target_os = "windows")]
+    {
+        client_size(window).unwrap_or([0, 0])
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        window.inner_size().into()
+    }
+}
+
+/// `window`'s client area in pixels, if Windows can tell it now.
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+fn client_size(window: &Window) -> Option<[u32; 2]> {
+    use raw_window_handle::RawWindowHandle;
+    use winapi::shared::windef::{HWND, RECT};
+    use winapi::um::winuser::GetClientRect;
+
+    let RawWindowHandle::Win32(handle) = window.window_handle().ok()?.as_raw() else {
+        return None;
+    };
+    // SAFETY: reads the window it is given (a stale handle makes it fail)
+    // into a local RECT.
+    unsafe {
+        let mut rect: RECT = std::mem::zeroed();
+        (GetClientRect(handle.hwnd.get() as HWND, &mut rect) != 0)
+            .then(|| [(rect.right - rect.left).max(0) as u32, (rect.bottom - rect.top).max(0) as u32])
+    }
+}
+
+/// Whether Windows can tell `window`'s rectangles and monitor now (always,
+/// on other systems).
+fn can_describe(window: &Window) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows_can_describe(window)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window;
+        true
+    }
+}
+
+/// Read the window's state into `info` for egui, unless Windows can't tell
+/// it now (see [`windows_can_describe`]); the info then stays as it was.
 fn update_viewport_info(
     info: &mut ViewportInfo,
     egui_ctx: &egui::Context,
     window: &Window,
     is_init: bool,
 ) {
-    #[cfg(target_os = "windows")]
-    if !windows_can_describe(window) {
+    if !can_describe(window) {
         log::debug!("Windows can't tell where window {:?} is now; its info stays as it was", window.id());
         return;
     }
@@ -466,7 +535,12 @@ fn update_viewport_info(
 }
 
 /// Whether Windows can tell `window`'s rectangles and monitor now, as winit
-/// reads them for [`egui_winit::update_viewport_info`].
+/// reads them for [`egui_winit::update_viewport_info`] and egui's input
+/// (`GetClientRect`, `ClientToScreen`, `GetWindowRect`, `GetMonitorInfoW`):
+/// winit panics when such a read fails. It isn't proof against everything:
+/// winit looks the monitor up again as it reads it, so a monitor that goes
+/// between this check and that read (displays changing) still makes winit
+/// panic.
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 fn windows_can_describe(window: &Window) -> bool {
@@ -948,6 +1022,14 @@ impl<'app> GlowWinitRunning<'app> {
             };
             update_viewport_info(&mut viewport.info, &egui_ctx, window, false);
 
+            if !can_describe(window) {
+                // Taking egui's input reads the window's size, which winit
+                // can't do now without panicking: this frame waits.
+                return Ok(EventResult::RepaintAt(
+                    window_id,
+                    Instant::now() + std::time::Duration::from_millis(100),
+                ));
+            }
             let Some(egui_winit) = viewport.egui_winit.as_mut() else {
                 return Ok(EventResult::Wait);
             };
@@ -987,12 +1069,12 @@ impl<'app> GlowWinitRunning<'app> {
             let Some(window) = viewport.window.as_ref() else {
                 return Ok(EventResult::Wait);
             };
-            let screen_size_in_pixels: [u32; 2] = window.inner_size().into();
-            let shown_already = viewport.blank
-                == Some(BlankFrame {
-                    size: screen_size_in_pixels,
-                    clear_color,
-                });
+            let screen_size_in_pixels = inner_size(window);
+            let this_frame = BlankFrame {
+                size: screen_size_in_pixels,
+                clear_color,
+            };
+            let shown_already = !needs_drawing(viewport.blank, this_frame, true, false, Instant::now());
             let due = viewport.draw.attempt(Instant::now()) == Attempt::Draw { fresh_surface: false };
 
             if !shown_already && due && is_drawable(screen_size_in_pixels) {
@@ -1067,7 +1149,7 @@ impl<'app> GlowWinitRunning<'app> {
 
         let clipped_primitives = integration.egui_ctx.tessellate(shapes, pixels_per_point);
 
-        let screen_size_in_pixels: [u32; 2] = window.inner_size().into();
+        let screen_size_in_pixels = inner_size(&window);
         let frame = BlankFrame {
             size: screen_size_in_pixels,
             clear_color,
@@ -1084,6 +1166,7 @@ impl<'app> GlowWinitRunning<'app> {
                 frame,
                 blank,
                 !viewport.actions_requested.is_empty(),
+                now,
             )
         {
             // We may need to switch contexts again, because of immediate viewports:
@@ -1462,6 +1545,7 @@ impl GlutinWindowContext {
                 egui_winit: None,
                 draw: DrawHealth::default(),
                 blank: None,
+                swap_interval_set: false,
             },
         );
 
@@ -1472,12 +1556,12 @@ impl GlutinWindowContext {
 
         let mut slf = Self {
             egui_ctx: egui_ctx.clone(),
-            swap_interval,
             gl_config,
             gl: GlState {
                 context: gl_context,
                 current_viewport: None,
                 injected_failures: InjectedFailures::from_env(),
+                swap_interval,
             },
             pending_textures: Default::default(),
             viewports,
@@ -1574,12 +1658,13 @@ impl GlutinWindowContext {
 
             let switched = self.gl.make_current(viewport_id, &gl_surface);
             viewport.blank = None;
+            viewport.swap_interval_set = switched.is_ok();
             match switched {
                 Ok(()) => {
                     // try setting swap interval. but its not absolutely necessary, so don't panic on failure.
                     log::trace!("made context current. setting swap interval for surface");
                     if let Some(context) = &self.gl.context {
-                        if let Err(err) = gl_surface.set_swap_interval(context, self.swap_interval) {
+                        if let Err(err) = gl_surface.set_swap_interval(context, self.gl.swap_interval) {
                             log::warn!("Failed to set swap interval due to error: {err}");
                         }
                     }
@@ -1604,6 +1689,7 @@ impl GlutinWindowContext {
         for viewport in self.viewports.values_mut() {
             viewport.gl_surface = None;
             viewport.blank = None;
+            viewport.swap_interval_set = false;
             viewport.window = None;
         }
         Ok(())
@@ -1706,7 +1792,7 @@ impl GlutinWindowContext {
             );
 
             if let Some(window) = &viewport.window {
-                let old_inner_size = window.inner_size();
+                let old_inner_size = inner_size(window);
 
                 viewport.deferred_commands.append(&mut commands);
 
@@ -1720,9 +1806,10 @@ impl GlutinWindowContext {
 
                 // For Wayland : https://github.com/emilk/egui/issues/4196
                 if cfg!(target_os = "linux") {
-                    let new_inner_size = window.inner_size();
+                    let new_inner_size = inner_size(window);
                     if new_inner_size != old_inner_size {
-                        self.resize(viewport_id, new_inner_size);
+                        let [width, height] = new_inner_size;
+                        self.resize(viewport_id, winit::dpi::PhysicalSize::new(width, height));
                     }
                 }
             }
@@ -1769,6 +1856,7 @@ fn initialize_or_update_viewport<'a>(
                 gl_surface: None,
                 draw: DrawHealth::default(),
                 blank: None,
+                swap_interval_set: false,
             })
         }
 
@@ -1793,6 +1881,7 @@ fn initialize_or_update_viewport<'a>(
                 gl.release(ids.this);
                 viewport.gl_surface = None;
                 viewport.blank = None;
+                viewport.swap_interval_set = false;
                 viewport.window = None;
                 viewport.egui_winit = None;
             }
@@ -1858,11 +1947,12 @@ fn render_immediate_viewport(
                 window: Some(window),
                 info,
                 ..
-            }) => {
+            }) if can_describe(window) => {
                 update_viewport_info(info, egui_ctx, window, false);
                 egui_winit.take_egui_input(window)
             }
-            // No window to take input from: the ui runs on none.
+            // No window to take input from (or Windows can't tell its size
+            // now): the ui runs on none.
             _ => egui::RawInput {
                 viewport_id,
                 ..Default::default()
@@ -1916,7 +2006,7 @@ fn render_immediate_viewport(
         viewport.info.events.clear(); // they should have been processed
 
         if let Some(window) = viewport.window.clone() {
-            let screen_size_in_pixels: [u32; 2] = window.inner_size().into();
+            let screen_size_in_pixels = inner_size(&window);
 
             if is_drawable(screen_size_in_pixels) {
                 match viewport.begin_frame(viewport_id, gl, gl_config, now) {

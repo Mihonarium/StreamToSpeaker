@@ -1,3 +1,6 @@
+// Written for the copy of eframe kept with Stream To Speaker, and licensed
+// like the rest of it: MIT OR Apache-2.0 (LICENSE-MIT, LICENSE-APACHE).
+
 //! When a window whose OpenGL drawing failed is drawn again, and when a
 //! window needs no drawing at all.
 //!
@@ -25,6 +28,9 @@ const FIRST_WAIT: Duration = Duration::from_millis(100);
 const LONGEST_WAIT: Duration = Duration::from_secs(2);
 /// How often a run of failures that goes on is told in the log again.
 pub(crate) const WARN_EVERY: Duration = Duration::from_secs(60);
+/// How often a window that shows only its clear colour is drawn all the
+/// same: a display reset may have lost its picture.
+pub(crate) const REDRAW_BLANK_EVERY: Duration = Duration::from_secs(60);
 /// How long a window that should be shown may go undrawn before the app is
 /// told (see `drawing_stalled`).
 pub(crate) const STALL_AFTER: Duration = Duration::from_secs(10);
@@ -136,18 +142,24 @@ pub(crate) struct BlankFrame {
     pub(crate) clear_color: [f32; 4],
 }
 
-/// Whether a frame must be drawn: anything but the clear colour, a picture
-/// that differs from the blank one the window last showed (`shown`), or an
-/// action that reads the frame back (a screenshot) needs it. A window that
-/// only ever shows the clear colour (the app's root window, which only holds
-/// the others) then touches the driver once, not on every frame.
+/// Whether a frame must be drawn at `now`: anything but the clear colour, a
+/// picture that differs from the blank one the window last showed
+/// (`shown`, with when it was drawn), or an action that reads the frame back
+/// (a screenshot) needs it, and so does a blank picture a minute old. A
+/// window that only ever shows the clear colour (the app's root window,
+/// which only holds the others) then touches the driver once a minute, not
+/// on every frame.
 pub(crate) fn needs_drawing(
-    shown: Option<BlankFrame>,
+    shown: Option<(BlankFrame, Instant)>,
     this_frame: BlankFrame,
     blank: bool,
     actions_waiting: bool,
+    now: Instant,
 ) -> bool {
-    !blank || actions_waiting || shown != Some(this_frame)
+    let fresh = |(frame, at): (BlankFrame, Instant)| {
+        frame == this_frame && now.saturating_duration_since(at) < REDRAW_BLANK_EVERY
+    };
+    !blank || actions_waiting || !shown.is_some_and(fresh)
 }
 
 /// Add the texture changes of a pass, `newer`, to those waiting for a frame
@@ -408,17 +420,22 @@ mod tests {
 
     #[test]
     fn a_blank_window_is_drawn_once_per_size_and_colour() {
+        let t0 = Instant::now();
         let clear = [0.0; 4];
         let frame = BlankFrame { size: [1, 1], clear_color: clear };
+        let shown = Some((frame, t0));
         // Never drawn: draw it.
-        assert!(needs_drawing(None, frame, true, false));
+        assert!(needs_drawing(None, frame, true, false, t0));
         // Shown already: nothing to do.
-        assert!(!needs_drawing(Some(frame), frame, true, false));
+        assert!(!needs_drawing(shown, frame, true, false, t0 + ms(10)));
         // Another size, another colour, something to show, a screenshot.
-        assert!(needs_drawing(Some(frame), BlankFrame { size: [2, 1], ..frame }, true, false));
-        assert!(needs_drawing(Some(frame), BlankFrame { clear_color: [1.0; 4], ..frame }, true, false));
-        assert!(needs_drawing(Some(frame), frame, false, false));
-        assert!(needs_drawing(Some(frame), frame, true, true));
+        assert!(needs_drawing(shown, BlankFrame { size: [2, 1], ..frame }, true, false, t0));
+        assert!(needs_drawing(shown, BlankFrame { clear_color: [1.0; 4], ..frame }, true, false, t0));
+        assert!(needs_drawing(shown, frame, false, false, t0));
+        assert!(needs_drawing(shown, frame, true, true, t0));
+        // Drawn again after a minute, in case a display reset lost it.
+        assert!(!needs_drawing(shown, frame, true, false, t0 + Duration::from_secs(59)));
+        assert!(needs_drawing(shown, frame, true, false, t0 + REDRAW_BLANK_EVERY));
     }
 
     use egui::epaint::{ColorImage, ImageData, ImageDelta};

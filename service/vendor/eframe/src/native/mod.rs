@@ -1,3 +1,6 @@
+// Changed in the copy of eframe kept with Stream To Speaker: adds
+// `gl_recovery` and re-exports `drawing_stalled` (see glow_integration.rs).
+
 mod app_icon;
 mod epi_integration;
 mod event_loop_context;
