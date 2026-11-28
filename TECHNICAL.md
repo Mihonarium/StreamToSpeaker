@@ -226,9 +226,11 @@ Over AirPlay:
   values on a good network; AirPort Express and most AirPlay speakers need
   ~100–350 ms. Any Wi-Fi hiccup longer than the buffer is a dropout.
 
-Scripts change the playing speaker's delay with `POST
-/api/latency/adjust?ms=N` ([HTTP API](#http-api)): a positive `N` removes
-that much, a negative one adds it, within the speaker's range.
+Scripts change a speaker's delay with `POST /api/delay` and
+`{"remove_ms": N}` or `{"add_ms": N}`, as the panel's buttons do, or the
+playing speaker's with `POST /api/latency/adjust?ms=N` ([HTTP
+API](#http-api)): a positive `N` removes that much, a negative one adds it,
+within the speaker's range.
 
 ```bash
 KEY=...   # Copy key in Settings, or the 32 hex digits after /r/ in the phone link
@@ -311,9 +313,12 @@ credential can control the app on this network.
 | Endpoint | Method | Effect | Available with |
 |---|---|---|---|
 | `/stream.raw` | GET | The sound, as the stream a UPnP speaker fetches ([Formats](#formats)). | yes |
-| `/r/<key>/` | GET | The phone page (its script: `/r/<key>/app.js`): the speakers with a button to switch to each, buttons that add or remove 25 or 100 ms of delay, and one that reconnects the speaker. It reloads every 5 s. | phone control or `--web` |
+| `/r/<key>/` | GET | The phone page (its script: `/r/<key>/app.js`): the panel on a phone, drawn from `/api/status`, which it asks about once a second, changing in place. When the PC can't be reached it says so and its controls stop; when the link no longer works, it says where to get a new one. | phone control or `--web` |
+| `/api/status` | GET | What the panel shows, in its words: the `place` (its `id`, `name`, `state` and `volume`), the `places` (This PC first, then every speaker, each with its `id`, `name`, `state`, `current` and `can_switch`), `search`, the `delay` (its `text`, two `columns` of `buttons`, a `line`) or a `message`, and a `version` that changes whenever any of it does. | scripts, phone control or `--web` |
 | `/api/speakers` | GET | The speakers: `{"speakers": [{"id", "name", "ip", "active", "manual"}]}`. | scripts, phone control or `--web` |
-| `/api/select` | POST | `{"id": "<id from /api/speakers>"}` with `Content-Type: application/json` — switch to that speaker. Answers `{"ok": true}` once it plays, else an `error`. | scripts, phone control or `--web` |
+| `/api/select` | POST | `{"id": "<id>"}` with `Content-Type: application/json` — switch to that speaker (an `id` from `/api/speakers` or `/api/status`), or with `"this-pc"` to This PC. Answers `{"ok": true}` once it plays, else an `error`. | scripts, phone control or `--web` |
+| `/api/volume` | POST | `{"level": N}` (0–100) and/or `{"muted": true}` (or `false`) — the place's volume, within its limit. With `"place"` (an `id` from `/api/status`), nothing changes once that isn't the place any more. | scripts, phone control or `--web` |
+| `/api/delay` | POST | `{"remove_ms": N}` or `{"add_ms": N}`, 1 ≤ `N` ≤ 5000 — remove or add delay on the place's speaker, or on `"speaker"` (an `id`), within its range. | scripts, phone control or `--web` |
 | `/api/resync` | POST | Reconnect the speaker that plays. | scripts, phone control or `--web` |
 | `/api/latency/adjust?ms=N` | POST | Remove `N` ms of the playing speaker's delay (`N<0` adds), −5000 ≤ `N` ≤ 5000. Answers `{"ok": true, "pending_frames": F}`: what is still to apply, in 44.1 kHz frames. | scripts, phone control or `--web` |
 | `/healthz` | GET | Returns `ok`. | yes |
@@ -321,13 +326,25 @@ credential can control the app on this network.
 With phone and script access both off, API routes return `404` before checking
 a key. With either on, send an enabled scripts or phone key in the
 `Authorization: Bearer <key>` header. An incorrect or missing key returns
-`401` with a JSON `error`.
+`401` with a JSON `error`. `/api/volume` and `/api/delay` answer a request
+the app refuses in its current state (no speaker delay to change, say) with
+`409` and the app's words in `error`; `/api/select` answers a switch that
+didn't happen with `500` and the reason, such as a switch the app asks about
+first, which only its own window makes. The routes that take a JSON body
+answer `415` without `Content-Type: application/json`, and `400` for a body
+that isn't what they take.
 
 ```bash
 KEY=...   # Copy key in Settings, or the 32 hex digits after /r/ in the phone link
-curl -H "Authorization: Bearer $KEY" http://localhost:5901/api/speakers
+curl -H "Authorization: Bearer $KEY" http://localhost:5901/api/status
 curl -X POST -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
      -d '{"id":"uuid:RINCON_..."}' http://localhost:5901/api/select
+curl -X POST -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+     -d '{"id":"this-pc"}' http://localhost:5901/api/select
+curl -X POST -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+     -d '{"level":30}' http://localhost:5901/api/volume
+curl -X POST -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+     -d '{"remove_ms":25}' http://localhost:5901/api/delay
 ```
 
 With phone control off the page returns `404`. With it on,

@@ -166,9 +166,10 @@ Each of these is off until you turn it on, except the pop-ups:
   Ctrl+Win+Period adds 25 ms, whichever app is in front; with Shift held
   too, they remove or add 100 ms. **Change…** sets other keys.
 - **Control from your phone**: scan the QR code with your phone, or copy the
-  link. The page it opens lists the speakers, switches between them and
-  changes the delay. Anyone on your network who has the link can control the
-  app; **Make a new link** stops the old one working.
+  link. The page it opens shows where the sound plays, switches between
+  speakers, and sets the volume and the delay. Anyone on your network who has
+  the link can control the app; **Make a new link** stops the old one
+  working.
 - **Play calls on the speaker too**, for call apps that use Windows' call
   device (Windows keeps a separate default output for calls). Calls in a
   browser go where the rest of the sound goes.
@@ -225,9 +226,12 @@ networks must let the connection through.
 ## Phone, scripts and the command line
 
 **From a phone**: turn on **Control from your phone** in Settings and scan
-the QR code. The page lists the speakers, switches between them, adds or
-removes delay, and reconnects the speaker that plays. It refreshes every few
-seconds.
+the QR code. The page is the panel on your phone: where the sound plays and
+its volume, This PC and your speakers to switch between, and the delay's
+**Remove** and **Add** buttons. It keeps itself up to date and says when it
+can't reach the PC. A switch the app would ask about first, such as to a
+speaker that may be playing something else, is made on the PC, and the page
+says so. Pairing and Settings stay on the PC too.
 
 **From scripts and home automation**: turn on **Let scripts and home
 automation control this app** in Settings and choose **Copy key**. The key
@@ -238,12 +242,14 @@ curl.exe -H "Authorization: Bearer PASTE-THE-KEY-HERE" http://localhost:5901/api
 ```
 
 From another device, use this PC's address instead of `localhost`; the phone
-link shows it. `POST /api/select` with a speaker's `id` from that list
-switches to it, `POST /api/latency/adjust?ms=25` removes 25 ms of delay (a
-negative number adds), and `POST /api/resync` reconnects the speaker that
-plays. Home Assistant, for one, can send these with its RESTful Command
-integration. The key in the phone link (the 32 characters after `/r/`) works
-too. Every call, with examples: [TECHNICAL.md](TECHNICAL.md#http-api).
+link shows it. `GET /api/status` gives what the panel shows: where the sound
+plays and its volume, This PC and the speakers with their `id`s, and the
+delay. `POST /api/select` with an `id` switches to that speaker, or with
+`this-pc` back to This PC; `POST /api/volume` sets the volume, and
+`POST /api/delay` removes or adds delay. Home Assistant, for one, can send
+these with its RESTful Command integration. The key in the phone link (the
+32 characters after `/r/`) works too. Every call, with examples:
+[TECHNICAL.md](TECHNICAL.md#http-api).
 
 ### Command line
 
