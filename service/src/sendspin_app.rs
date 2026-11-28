@@ -186,62 +186,6 @@ pub struct SourcePorts {
     pub refused: Option<PortRefusal>,
 }
 
-/// What the Music Assistant card says, while it waits, to someone whose
-/// Music Assistant runs on another network, where it can't find this
-/// computer by itself: paragraphs, and the address to offer for copying.
-/// `addresses` from [`addresses_for_music_assistant`].
-pub fn music_assistant_elsewhere(ports: &SourcePorts, addresses: &[Ipv4Addr]) -> (Vec<String>, Option<Ipv4Addr>) {
-    let SourcePorts { port, wanted, refused } = ports;
-    let mut text = vec![
-        "Music Assistant finds this computer by itself only on the same network. If it runs on \
-         another one (another VLAN or subnet), open the Sendspin provider's settings in Music \
-         Assistant and add this computer's address under \u{201c}Manual IP addresses for \
-         discovery\u{201d}. Music Assistant then connects to it, and keeps trying until it gets \
-         through (a firewall between the networks has to let it)."
-            .to_string(),
-    ];
-    if port != wanted {
-        text.push(match refused {
-            Some(PortRefusal::InUse) => format!(
-                "Port {wanted}, where Music Assistant connects to an address it is given, is in use \
-                 by another program, so this input listens on port {port}. Music Assistant on this \
-                 network still finds it. For the address to work, close the program that uses port \
-                 {wanted}, then turn this input off and on."
-            ),
-            Some(PortRefusal::StillClosing) => format!(
-                "Port {wanted}, where Music Assistant connects to an address it is given, wasn't free \
-                 yet when this input was turned on again, so it listens on port {port} for now. \
-                 Music Assistant on this network still finds it. For the address to work, turn \
-                 this input off and on again."
-            ),
-            Some(PortRefusal::Unavailable(why)) => format!(
-                "Port {wanted}, where Music Assistant connects to an address it is given, can't be \
-                 used on this computer right now, so this input listens on port {port}. Music \
-                 Assistant on this network still finds it, but the address works only once port \
-                 {wanted} can be used. Details: {why}"
-            ),
-            None => format!(
-                "This input listens on port {port}, not on port {wanted}, where Music Assistant \
-                 connects to an address it is given. Music Assistant on this network still finds it."
-            ),
-        });
-    }
-    let Some((first, others)) = addresses.split_first() else {
-        text.push("This computer has no network address right now.".into());
-        return (text, None);
-    };
-    text.push(format!("This computer's address: {first}"));
-    if !others.is_empty() {
-        let others: Vec<String> = others.iter().map(Ipv4Addr::to_string).collect();
-        text.push(format!(
-            "If Music Assistant reaches this computer through another network adapter, use that \
-             one's address instead: {}.",
-            others.join(", ")
-        ));
-    }
-    (text, Some(*first))
-}
-
 /// Every pairing in `c` with a Music Assistant server or a Sendspin
 /// speaker: its id and key.
 fn paired_ids(c: &SendspinConfig) -> Vec<(String, String)> {
@@ -1273,45 +1217,6 @@ mod tests {
         for bad in ["0.0.0.0", "224.0.0.251", "255.255.255.255", "169.254.1.1"] {
             assert!(addresses_for_music_assistant(IpAddr::V4(ip(bad)), &[]).is_empty(), "{bad}");
         }
-    }
-
-    #[test]
-    fn the_card_tells_music_assistant_elsewhere_what_it_needs() {
-        let ip = |s: &str| -> Ipv4Addr { s.parse().unwrap() };
-        let ports = |port: u16, refused: Option<PortRefusal>| SourcePorts { port, wanted: 8928, refused };
-        let (text, copy) = music_assistant_elsewhere(&ports(8928, None), &[ip("192.168.1.20"), ip("10.0.0.5")]);
-        assert_eq!(copy, Some(ip("192.168.1.20")));
-        assert!(text[0].contains("\u{201c}Manual IP addresses for discovery\u{201d}"), "{}", text[0]);
-        assert_eq!(text[1], "This computer's address: 192.168.1.20");
-        assert!(text[2].ends_with("use that one's address instead: 10.0.0.5."), "{}", text[2]);
-        // Nothing says an entry may carry a port.
-        assert!(text.iter().all(|t| !t.contains(":8928")));
-        let (text, copy) = music_assistant_elsewhere(&ports(8928, None), &[ip("192.168.1.20")]);
-        assert_eq!((text.len(), copy), (2, Some(ip("192.168.1.20"))));
-        let (text, copy) = music_assistant_elsewhere(&ports(8928, None), &[]);
-        assert_eq!(copy, None);
-        assert_eq!(text[1], "This computer has no network address right now.");
-        // Another program holds the port: it is named, with what to do; the
-        // port used and the address stay shown.
-        let (text, copy) = music_assistant_elsewhere(&ports(50123, Some(PortRefusal::InUse)), &[ip("192.168.1.20")]);
-        assert_eq!(copy, Some(ip("192.168.1.20")));
-        assert!(text[1].contains("is in use by another program, so this input listens on port 50123"), "{}", text[1]);
-        assert!(text[1].contains("close the program that uses port 8928"), "{}", text[1]);
-        assert_eq!(text[2], "This computer's address: 192.168.1.20");
-        // Refused for another reason (a range Windows reserved): no culprit,
-        // nothing to close, the system's words.
-        let reserved = PortRefusal::Unavailable("An attempt was made to access a socket … (os error 10013)".into());
-        let (text, copy) = music_assistant_elsewhere(&ports(50123, Some(reserved)), &[ip("192.168.1.20")]);
-        assert_eq!(copy, Some(ip("192.168.1.20")));
-        assert!(text[1].contains("can't be used on this computer right now"), "{}", text[1]);
-        assert!(text[1].contains("listens on port 50123") && text[1].ends_with("(os error 10013)"), "{}", text[1]);
-        assert!(!text[1].contains("program") && !text[1].contains("close"), "{}", text[1]);
-        // This input's own port, not free yet after a quick off and on: no
-        // other program is blamed.
-        let (text, copy) = music_assistant_elsewhere(&ports(50123, Some(PortRefusal::StillClosing)), &[ip("192.168.1.20")]);
-        assert_eq!(copy, Some(ip("192.168.1.20")));
-        assert!(text[1].contains("wasn't free yet when this input was turned on again"), "{}", text[1]);
-        assert!(text[1].contains("turn this input off and on again") && !text[1].contains("program"), "{}", text[1]);
     }
 
     #[test]

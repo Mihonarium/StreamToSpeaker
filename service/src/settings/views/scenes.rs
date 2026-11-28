@@ -90,6 +90,8 @@ pub fn scenes() -> Vec<Scene> {
         s("view-music-assistant-done", 1100.0, ma_done),
         s("view-music-assistant-not-connected", 1100.0, ma_not_connected),
         s("view-music-assistant-public-network", 1100.0, ma_public_network),
+        s("view-music-assistant-elsewhere", 1300.0, ma_elsewhere),
+        s("view-music-assistant-elsewhere-port-in-use", 1400.0, ma_elsewhere_port_in_use),
         s("view-about", 880.0, about),
         s("view-about-up-to-date", 760.0, about_latest),
         s("view-lab", 1300.0, lab),
@@ -719,6 +721,35 @@ fn ma_not_connected(ui: &mut Ui, _: &mut Stage) {
         s.ma.code = None;
         s.ma.paired_with = vec!["Music Assistant (Home)".into()];
     });
+}
+
+/// Not found yet, with what a Music Assistant on another network needs
+/// open.
+fn ma_elsewhere(ui: &mut Ui, _: &mut Stage) {
+    let mut v = MusicAssistantView::new(port(Names::Usual, |s| {
+        s.ma.found_by = None;
+        s.ma.code = None;
+    }))
+    .with_elsewhere_open();
+    frame(ui, "ma-elsewhere", &mut v, &snap("kitchen-playing"));
+}
+
+/// The same once paired, with the usual port taken by another program and
+/// two network adapters.
+fn ma_elsewhere_port_in_use(ui: &mut Ui, _: &mut Stage) {
+    let mut v = MusicAssistantView::new(port(Names::Usual, |s| {
+        s.ma.found_by = None;
+        s.ma.code = None;
+        s.ma.paired_with = vec!["Music Assistant (Home)".into()];
+        s.ma_elsewhere = Some(Elsewhere {
+            addresses: vec!["192.168.1.23".into(), "10.0.0.5".into()],
+            port: 50123,
+            wanted: 8928,
+            refused: Some(crate::sendspin::source::PortRefusal::InUse),
+        });
+    }))
+    .with_elsewhere_open();
+    frame(ui, "ma-elsewhere-port-in-use", &mut v, &snap("kitchen-playing"));
 }
 
 fn about(ui: &mut Ui, _: &mut Stage) {

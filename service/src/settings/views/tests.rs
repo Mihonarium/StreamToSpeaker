@@ -1159,6 +1159,34 @@ fn music_assistant_says_when_a_public_network_may_keep_it_out() {
 }
 
 #[test]
+fn music_assistant_on_another_network_is_told_what_it_needs_while_it_hasnt_found_this_pc() {
+    let link = "Music Assistant on another network?";
+    let advice = "“Manual IP addresses for discovery”";
+    // Not found yet: the link, closed, under the first step; open, the
+    // advice with this PC's address to copy.
+    let port = scripted(|s| s.ma.found_by = None);
+    let mut h = H::new(port.clone(), Box::new(MusicAssistantView::new(port.clone())), snap("kitchen-playing"));
+    assert!(h.has(link) && !h.shows(advice));
+    h.click(link);
+    assert!(h.shows(advice) && h.shows("This PC’s address: 192.168.1.23"), "{:?}", h.texts);
+    assert!(h.has("Copy address"));
+    h.click(link);
+    assert!(!h.shows(advice));
+    // Set up earlier and not connected now: the same.
+    let port = scripted(|s| {
+        s.ma.found_by = None;
+        s.ma.code = None;
+        s.ma.paired_with = vec!["Music Assistant (Home)".into()];
+    });
+    let h = H::new(port.clone(), Box::new(MusicAssistantView::new(port).with_elsewhere_open()), snap("kitchen-playing"));
+    assert!(h.shows(advice));
+    // Found: nothing about another network.
+    let port = scripted(|_| ());
+    let h = H::new(port.clone(), Box::new(MusicAssistantView::new(port).with_elsewhere_open()), snap("kitchen-playing"));
+    assert!(!h.shows(link) && !h.shows(advice));
+}
+
+#[test]
 fn music_assistant_about_and_lab_act_at_once() {
     let port = scripted(|s| s.ma.paused = true);
     let mut h = H::new(port.clone(), Box::new(MusicAssistantView::new(port)), snap("kitchen-playing"));
@@ -1546,6 +1574,25 @@ pub(in crate::settings) fn say_everything() -> Vec<String> {
         h.click("Add");
         port.set(|s| s.probe = probe.clone());
         h.settle();
+        drawn.extend(h.texts.iter().map(|t| t.text.clone()));
+    }
+    // Music Assistant on another network, with each kind of port trouble
+    // and each number of addresses.
+    use crate::sendspin::source::PortRefusal;
+    let addresses = |n: usize| ["192.168.1.23", "10.0.0.5"].iter().take(n).map(|a| a.to_string()).collect::<Vec<_>>();
+    for (n, port, refused) in [
+        (2, 8928, None),
+        (0, 50123, Some(PortRefusal::InUse)),
+        (1, 50123, Some(PortRefusal::StillClosing)),
+        (1, 50123, Some(PortRefusal::Unavailable("os error 10013".into()))),
+        (1, 50123, None),
+    ] {
+        let elsewhere = Elsewhere { addresses: addresses(n), port, wanted: 8928, refused };
+        let port = scripted(move |s| {
+            s.ma.found_by = None;
+            s.ma_elsewhere = Some(elsewhere);
+        });
+        let h = H::new(port.clone(), Box::new(MusicAssistantView::new(port).with_elsewhere_open()), snap("kitchen-playing"));
         drawn.extend(h.texts.iter().map(|t| t.text.clone()));
     }
     // A speaker that left the list, one hidden from it, one that wants its

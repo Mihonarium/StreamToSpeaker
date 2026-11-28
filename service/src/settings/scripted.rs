@@ -31,6 +31,8 @@ pub struct State {
     pub general: GeneralView,
     pub rejected_shortcut: Option<Vec<String>>,
     pub ma: MaView,
+    /// What a Music Assistant on another network is told.
+    pub ma_elsewhere: Option<Elsewhere>,
     pub privacy: PrivacyView,
     pub about: AboutView,
     pub lab: LabView,
@@ -132,6 +134,9 @@ impl SettingsPort for ScriptedSettings {
     }
     fn music_assistant(&self) -> MaView {
         self.state.lock().unwrap().ma.clone()
+    }
+    fn music_assistant_elsewhere(&self) -> Option<Elsewhere> {
+        self.state.lock().unwrap().ma_elsewhere.clone()
     }
     fn privacy(&self) -> PrivacyView {
         let s = self.state.lock().unwrap();
@@ -489,6 +494,7 @@ pub fn example() -> State {
             token: Some("SP:0f3a9c2e7b5d41a8c6e0b9d2f1a47e3c".into()),
             public_network: None,
         },
+        ma_elsewhere: Some(Elsewhere { addresses: vec!["192.168.1.23".into()], port: 8928, wanted: 8928, refused: None }),
         privacy: PrivacyView {
             only_playing: true,
             refused: Some(vec![

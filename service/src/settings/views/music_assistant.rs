@@ -1,18 +1,20 @@
 //! Music Assistant's view, from the *›* at the end of its row or from
 //! Settings: whether this PC is offered to it, the three steps that tick
-//! themselves (or, once set up, that it isn't connected), its code, the
-//! name this PC appears as.
+//! themselves (or, once set up, that it isn't connected), what a Music
+//! Assistant on another network needs, its code, the name this PC appears
+//! as.
 
 use std::sync::Arc;
 
 use egui::Ui;
 
 use crate::model::Snapshot;
+use crate::sendspin::source::PortRefusal;
 use crate::shell::{Ask, ViewBar, ViewContent};
 use crate::ui::button::Button;
 use crate::ui::text::{Mark, Tone};
 
-use super::parts::{field_line, gap, marked, sentence, sentence_links, switch_line, thin};
+use super::parts::{field_line, gap, marked, page_link, sentence, sentence_links, switch_line, thin};
 use crate::settings::port::*;
 use crate::settings::widgets::{step, StepMark};
 use crate::settings::words::{self, w};
@@ -21,12 +23,76 @@ use crate::settings::{PageState, SettingsPort};
 pub struct MusicAssistantView {
     port: Arc<dyn SettingsPort>,
     st: PageState,
+    /// What a Music Assistant on another network needs, and when it was
+    /// last asked for (in the window's seconds).
+    elsewhere: Option<(f64, Option<Elsewhere>)>,
 }
 
 impl MusicAssistantView {
     pub fn new(port: Arc<dyn SettingsPort>) -> Self {
-        MusicAssistantView { port, st: PageState::default() }
+        MusicAssistantView { port, st: PageState::default(), elsewhere: None }
     }
+
+    /// With what a Music Assistant on another network needs shown
+    /// (pictures and tests).
+    pub fn with_elsewhere_open(mut self) -> Self {
+        self.st.open.insert(ELSEWHERE.into());
+        self
+    }
+
+    /// While Music Assistant hasn't found this PC: *Music Assistant on
+    /// another network?*, which opens what it needs there in place.
+    fn elsewhere_part(&mut self, ui: &mut Ui, lang: crate::model::text::Lang) {
+        if page_link(&w!(lang, SetMaElsewhere)).show(ui).clicked() {
+            self.st.toggle(ELSEWHERE);
+        }
+        if !self.st.is_open(ELSEWHERE) {
+            return;
+        }
+        // Asked again every few seconds, not at every frame: it lists this
+        // PC's network adapters.
+        let now = ui.input(|i| i.time);
+        if self.elsewhere.as_ref().is_none_or(|(at, _)| now - at > 3.0 || now < *at) {
+            self.elsewhere = Some((now, self.port.music_assistant_elsewhere()));
+        }
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs(3));
+        let Some((_, Some(e))) = &self.elsewhere else { return };
+        for line in elsewhere_lines(lang, e) {
+            sentence(ui, &line);
+        }
+        if let Some(address) = e.addresses.first() {
+            crate::settings::widgets::copy_button(ui, &mut self.st, "ma-address", &w!(lang, SetCopyAddress), &w!(lang, SetCopied), address);
+        }
+    }
+}
+
+/// The key of the open *Music Assistant on another network?*.
+const ELSEWHERE: &str = "ma-elsewhere";
+
+/// What a Music Assistant on another network is told, in order: how it
+/// finds this PC there, why this PC doesn't listen where it connects
+/// (when it doesn't), and the address to give it.
+fn elsewhere_lines(lang: crate::model::text::Lang, e: &Elsewhere) -> Vec<String> {
+    let (port, wanted) = (e.port, e.wanted);
+    let mut lines = vec![w!(lang, SetMaElsewhereLine, port = wanted)];
+    if port != wanted {
+        lines.push(match &e.refused {
+            Some(PortRefusal::InUse) => w!(lang, SetMaPortInUse, wanted = wanted, port = port),
+            Some(PortRefusal::StillClosing) => w!(lang, SetMaPortClosing, wanted = wanted, port = port),
+            Some(PortRefusal::Unavailable(why)) => w!(lang, SetMaPortUnavailable, wanted = wanted, port = port, why = why),
+            None => w!(lang, SetMaPortOther, wanted = wanted, port = port),
+        });
+    }
+    match e.addresses.split_first() {
+        None => lines.push(w!(lang, SetMaNoAddress)),
+        Some((first, others)) => {
+            lines.push(w!(lang, SetMaAddress, address = first));
+            if !others.is_empty() {
+                lines.push(w!(lang, SetMaOtherAddresses, addresses = &others.join(", ")));
+            }
+        }
+    }
+    lines
 }
 
 /// Where the set-up stands, in a few words for the bar.
@@ -90,6 +156,7 @@ impl ViewContent for MusicAssistantView {
                 sentence(ui, &w!(lang, SetMaNotConnected));
             }
             public_network(ui, lang, &v, ask);
+            self.elsewhere_part(ui, lang);
             paired_lines(ui);
         } else {
             let mark = |done: bool, current: bool| {
@@ -112,6 +179,7 @@ impl ViewContent for MusicAssistantView {
                 None => {
                     sentence(ui, &w!(lang, SetMaStep1Line, pc = pc));
                     public_network(ui, lang, &v, ask);
+                    self.elsewhere_part(ui, lang);
                 }
             });
             step(ui, 2, mark(paired, connected && !paired), &w!(lang, SetMaStep2), |ui| {
@@ -196,4 +264,50 @@ fn code_box(ui: &mut Ui, lang: crate::model::text::Lang, st: &mut PageState, cod
 fn mask(token: &str) -> String {
     let head: String = token.chars().take(4).collect();
     format!("{head} •••• •••• ••••")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::text::Lang;
+
+    fn on(port: u16, refused: Option<PortRefusal>, addresses: &[&str]) -> Vec<String> {
+        let e = Elsewhere { addresses: addresses.iter().map(|a| a.to_string()).collect(), port, wanted: 8928, refused };
+        elsewhere_lines(Lang::English, &e)
+    }
+
+    #[test]
+    fn music_assistant_elsewhere_is_told_where_to_put_this_pcs_address() {
+        let text = on(8928, None, &["192.168.1.20", "10.0.0.5"]);
+        assert!(text[0].contains("“Manual IP addresses for discovery”") && text[0].contains("port 8928"), "{}", text[0]);
+        assert_eq!(text[1], "This PC’s address: 192.168.1.20");
+        assert!(text[2].ends_with("use that one’s address instead: 10.0.0.5."), "{}", text[2]);
+        // Nothing says an entry may carry a port.
+        assert!(text.iter().all(|t| !t.contains(":8928")));
+        assert_eq!(on(8928, None, &["192.168.1.20"]).len(), 2);
+        assert_eq!(on(8928, None, &[])[1], "This PC has no network address right now.");
+    }
+
+    #[test]
+    fn a_port_this_pc_couldnt_have_is_said_with_what_to_do() {
+        // Another program holds it: named, with what to do; the address
+        // stays shown.
+        let text = on(50123, Some(PortRefusal::InUse), &["192.168.1.20"]);
+        assert!(text[1].contains("is in use by another program, so this PC listens on port 50123"), "{}", text[1]);
+        assert!(text[1].contains("close the program that uses port 8928"), "{}", text[1]);
+        assert_eq!(text[2], "This PC’s address: 192.168.1.20");
+        // Refused for another reason (a range Windows reserved): no culprit,
+        // nothing to close, the system's words.
+        let reserved = PortRefusal::Unavailable("An attempt was made to access a socket … (os error 10013)".into());
+        let text = on(50123, Some(reserved), &["192.168.1.20"]);
+        assert!(text[1].contains("can’t be used on this PC right now") && text[1].contains("listens on port 50123"), "{}", text[1]);
+        assert!(text[1].ends_with("(os error 10013)") && !text[1].contains("program") && !text[1].contains("close"), "{}", text[1]);
+        // Its own port, not free yet after a quick off and on: no other
+        // program is blamed.
+        let text = on(50123, Some(PortRefusal::StillClosing), &["192.168.1.20"]);
+        assert!(text[1].contains("wasn’t free yet when this was turned on again"), "{}", text[1]);
+        assert!(text[1].contains("off and on again") && !text[1].contains("program"), "{}", text[1]);
+        // On its usual port, nothing about ports.
+        assert!(on(8928, None, &["192.168.1.20"]).iter().all(|t| !t.contains("listens on")));
+    }
 }

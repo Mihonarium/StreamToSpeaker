@@ -656,6 +656,16 @@ impl SettingsPort for AppSettings {
         }
     }
 
+    fn music_assistant_elsewhere(&self) -> Option<Elsewhere> {
+        let ports = self.app.sendspin_source_ports()?;
+        Some(Elsewhere {
+            addresses: self.app.music_assistant_addresses().iter().map(|ip| ip.to_string()).collect(),
+            port: ports.port,
+            wanted: ports.wanted,
+            refused: ports.refused,
+        })
+    }
+
     fn privacy(&self) -> PrivacyView {
         let app = &self.app;
         let on = app.is_web_ui_enabled();

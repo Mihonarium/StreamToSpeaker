@@ -28,6 +28,12 @@ pub trait SettingsPort: Send + Sync {
     /// The Windows key held while recording a shortcut.
     fn windows_key_down(&self) -> bool { false }
     fn music_assistant(&self) -> MaView;
+    /// What a Music Assistant on another network needs to reach this PC;
+    /// `None` while this PC isn't offered to Music Assistant. Asked only
+    /// while someone reads it: it lists this PC's network adapters.
+    fn music_assistant_elsewhere(&self) -> Option<Elsewhere> {
+        None
+    }
     fn privacy(&self) -> PrivacyView;
     fn about(&self) -> AboutView;
     fn lab(&self) -> LabView;
@@ -262,6 +268,20 @@ pub struct MaView {
     /// which the app looks on, as public. Windows Firewall, which the app
     /// doesn't read, may keep Music Assistant from reaching this PC.
     pub public_network: Option<String>,
+}
+
+/// What a Music Assistant on another network needs to reach this PC: an
+/// address to be given, and the port it then connects to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Elsewhere {
+    /// This PC's addresses, the likeliest first.
+    pub addresses: Vec<String>,
+    /// The port the input listens on.
+    pub port: u16,
+    /// The port Music Assistant connects to at an address it is given.
+    pub wanted: u16,
+    /// Why the input doesn't listen on `wanted`, when it doesn't.
+    pub refused: Option<crate::sendspin::source::PortRefusal>,
 }
 
 // -------------------------------------------------------------------------
