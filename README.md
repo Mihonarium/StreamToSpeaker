@@ -226,12 +226,15 @@ networks must let the connection through.
 ## Phone, scripts and the command line
 
 **From a phone**: turn on **Control from your phone** in Settings and scan
-the QR code. The page is the panel on your phone: where the sound plays and
-its volume, This PC and your speakers to switch between, and the delay's
-**Remove** and **Add** buttons. It keeps itself up to date and says when it
-can't reach the PC. A switch the app would ask about first, such as to a
-speaker that may be playing something else, is made on the PC, and the page
-says so. Pairing and Settings stay on the PC too.
+the QR code. The page is the panel on your phone. First comes what plays
+now: where the sound is, its volume, and the delay, with its **Remove** and
+**Add** buttons, how this PC sends sound to the speaker where there's a
+choice, and an exact delay to type in; or what the app has to say instead,
+with its buttons, such as **Cancel** while a speaker connects. Then This PC
+and your speakers, to switch between. The page keeps itself up to date and
+says when it can't reach the PC. For what only the PC does, such as
+answering the app's questions, pairing and Settings, it says what to choose
+there.
 
 **From scripts and home automation**: turn on **Let scripts and home
 automation control this app** in Settings and choose **Copy key**. The key
@@ -245,10 +248,11 @@ From another device, use this PC's address instead of `localhost`; the phone
 link shows it. `GET /api/status` gives what the panel shows: where the sound
 plays and its volume, This PC and the speakers with their `id`s, and the
 delay. `POST /api/select` with an `id` switches to that speaker, or with
-`this-pc` back to This PC; `POST /api/volume` sets the volume, and
-`POST /api/delay` removes or adds delay. Home Assistant, for one, can send
-these with its RESTful Command integration. The key in the phone link (the
-32 characters after `/r/`) works too. Every call, with examples:
+`this-pc` back to This PC; `POST /api/volume` sets the volume;
+`POST /api/delay` removes, adds or sets delay; and `POST /api/act` presses a
+button the status offers. Home Assistant, for one, can send these with its
+RESTful Command integration. The key in the phone link (the 32 characters
+after `/r/`) works too. Every call, with examples:
 [TECHNICAL.md](TECHNICAL.md#http-api).
 
 ### Command line
