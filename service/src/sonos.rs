@@ -310,6 +310,16 @@ fn name_members(r: &mut Renderer, g: &ZoneGroup) {
     r.group_member_hosts = others().filter_map(|m| location_ip(&m.location)).collect();
 }
 
+/// The group `g` that `r` coordinates, as an event from `r` gives it now:
+/// its rooms' names and ids, and the addresses of its units for the list.
+/// True when its rooms changed. The addresses admitted for streaming stay
+/// those `r` named when it was chosen.
+pub(crate) fn follow_group(r: &mut Renderer, g: &ZoneGroup) -> bool {
+    let before = r.group_members.clone();
+    name_members(r, g);
+    r.group_members != before
+}
+
 /// The address in a topology `Location` when it is a literal one; no name
 /// is looked up for the list.
 fn location_ip(location: &str) -> Option<std::net::IpAddr> {

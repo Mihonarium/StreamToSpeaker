@@ -5514,10 +5514,56 @@ impl App {
             }
         };
         if playing.is_some() {
+            self.follow_playing_group(&groups);
             *self.topology.lock().unwrap() = Some(groups);
         }
         if changed {
             self.search_for_group_change();
+        }
+    }
+
+    /// The playing Sonos room's group as the Sonos app changed it, from the
+    /// room's own subscription: its rooms (Windows' name for the output
+    /// follows) and the route its volume takes, with the volume events
+    /// that follow that route. The addresses admitted for its stream stay
+    /// those it named when it connected.
+    fn follow_playing_group(self: &Arc<Self>, groups: &[crate::sonos::ZoneGroup]) {
+        let number = self.session_number();
+        let (resubscribe, name) = {
+            let mut guard = self.session.lock().unwrap();
+            let Some(ActiveSession::Upnp(s)) = guard.as_mut() else { return };
+            let Some(uuid) = s.renderer.udn.as_deref().map(|u| u.trim_start_matches("uuid:").to_string()) else { return };
+            let Some(group) = groups.iter().find(|g| g.coordinator_uuid == uuid) else { return };
+            let events = s.renderer.volume_event_url().to_string();
+            if !crate::sonos::follow_group(&mut s.renderer, group) {
+                return;
+            }
+            let now = s.renderer.volume_event_url().to_string();
+            ((now != events).then(|| (s.gena.clone(), now)), s.renderer.display_name())
+        };
+        info!("Sonos: this PC's sound plays on {}", name);
+        #[cfg(windows)]
+        crate::endpoint_name::update_endpoint_name(Some(&name));
+        let Some((old, url)) = resubscribe else { return };
+        let app = Arc::clone(self);
+        let spawned = std::thread::Builder::new().name("stream-to-speaker-group-volume".into()).spawn(move || {
+            let new = GenaManager::new(old.callback_url().to_string());
+            if let Err(e) = new.subscribe(&url) {
+                warn!("Sonos: no volume events from the group: {e:#}");
+                return;
+            }
+            new.clone().spawn_renewer();
+            let replaced = match app.session.lock().unwrap().as_mut() {
+                Some(ActiveSession::Upnp(s)) if app.session_number() == number => Some(std::mem::replace(&mut s.gena, new.clone())),
+                _ => None,
+            };
+            match replaced {
+                Some(before) => before.unsubscribe(),
+                None => new.unsubscribe(),
+            }
+        });
+        if let Err(e) = spawned {
+            warn!("Sonos: couldn't follow the group's volume events: {e}");
         }
     }
 
@@ -7515,6 +7561,52 @@ mod tests {
         app.request_shutdown();
         let _ = std::net::TcpStream::connect(bind);
         server.join().unwrap();
+    }
+
+    /// A room joins the Sonos room that plays this PC's sound, in the Sonos
+    /// app. Told on the playing room's own subscription, the session's
+    /// group follows: the volume moves the whole group, and the session is
+    /// named after both rooms. The same groups told on another of the
+    /// app's subscriptions change nothing.
+    #[test]
+    fn the_playing_room_follows_its_own_group() {
+        use crate::fake_renderer::{FakeRenderer, Reply};
+        let fake = FakeRenderer::start(|req| {
+            if req.method == "SUBSCRIBE" {
+                Reply::raw("HTTP/1.1 200 OK\r\nSID: uuid:room-topology\r\nTIMEOUT: Second-1800\r\nContent-Length: 0\r\n\r\n".to_string())
+            } else {
+                Reply::soap_ok("urn:schemas-upnp-org:service:GroupRenderingControl:1", req.soap_action().unwrap_or_default(), &[])
+            }
+        });
+        let app = App::for_tests();
+        let topology = GenaManager::new("http://127.0.0.1:1/gena".into());
+        topology.subscribe(&fake.url("/ZoneGroupTopology/Event")).unwrap();
+        let ActiveSession::Upnp(mut s) = upnp_session(&fake.url("/RenderingControl/Control")) else { unreachable!() };
+        s.renderer = Renderer {
+            udn: Some("uuid:RINCON_K".into()),
+            zone_name: Some("Kitchen".into()),
+            group_rendering_control_control_url: Some(fake.url("/GroupRenderingControl/Control")),
+            group_rendering_control_event_url: Some(fake.url("/GroupRenderingControl/Event")),
+            ..sonos_on(&fake)
+        };
+        s.topology = Some(topology);
+        bind(&app, ActiveSession::Upnp(s));
+        let joined = crate::sonos::parse_zone_group_state(
+            r#"<ZoneGroups><ZoneGroup Coordinator="RINCON_K"><ZoneGroupMember UUID="RINCON_K" ZoneName="Kitchen"/>
+<ZoneGroupMember UUID="RINCON_B" ZoneName="Bedroom"/></ZoneGroup></ZoneGroups>"#,
+        );
+        let group_volume = |app: &App| {
+            let guard = app.session.lock().unwrap();
+            matches!(guard.as_ref().and_then(|s| s.volume_control()), Some(VolumeControl::UpnpGroup(_)))
+        };
+        let name = |app: &App| app.session.lock().unwrap().as_ref().map(|s| s.friendly_name());
+        let here: IpAddr = "127.0.0.1".parse().unwrap();
+        crate::gena::delivering("uuid:another-subscription", here, || app.note_topology(joined.clone()));
+        assert!(!group_volume(&app));
+        assert_eq!(name(&app).as_deref(), Some("Kitchen"));
+        crate::gena::delivering("uuid:room-topology", here, || app.note_topology(joined.clone()));
+        assert!(group_volume(&app));
+        assert_eq!(name(&app).as_deref(), Some("Kitchen + Bedroom"));
     }
 
     /// A Sonos whose every service is on `fake`: it is offered the
