@@ -474,6 +474,10 @@ keys! {
     RefuseSteady,
     RefuseUnknownPlace,
     RefuseOnlyFromWindow,
+    PhoneCantReach,
+    PhoneLinkGone,
+    PhoneTapSpeaker,
+    PhoneTapSpeakerApps,
 
     // Windows' name for the sound output.
     DeviceForPlace,
@@ -1191,6 +1195,10 @@ pub fn english(key: Key) -> Template {
         }
         RefuseUnknownPlace => text("No speaker called “{name}” is in the list."),
         RefuseOnlyFromWindow => text("To play to “{speaker}”, pick it in the Stream To Speaker window."),
+        PhoneCantReach => text("Can’t reach {pc}. Last update {time}."),
+        PhoneLinkGone => text("This link no longer works. On the PC, open Settings and scan the code under “Control from your phone”."),
+        PhoneTapSpeaker => text("Tap a speaker to play this PC’s sound on it."),
+        PhoneTapSpeakerApps => text("Tap a speaker for the apps you choose."),
         DeviceForPlace => text("{place} (Stream To Speaker)"),
         DeviceNotRunning => text("Stream To Speaker (not running)"),
         WatchStoppedTitle => text("Stream To Speaker stopped"),
@@ -1401,7 +1409,7 @@ pub fn english(key: Key) -> Template {
         SetRemoveQuestion => text("{speaker} and its settings go from this PC. If it is found again, it is a new speaker."),
         SetRemovalToPc => text("The sound moves to this PC."),
         SetKeysHelp => text("They work while any app is in front."),
-        SetPhoneHelp => text("Your phone’s browser lists the speakers, switches between them and changes the delay."),
+        SetPhoneHelp => text("Your phone’s browser shows where the sound plays, switches between speakers, and sets the volume and the delay."),
         SetCallsHelp => text("For call apps that use Windows’ call device. Calls in a browser go where the rest of the sound goes."),
         SetSomeAppsRest => text("The rest keep playing on this PC."),
         SetSomeAppsHelp => text("In Windows, set the output of each app you choose to the one with “Stream To Speaker” in its name."),

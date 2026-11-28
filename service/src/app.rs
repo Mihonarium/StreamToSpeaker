@@ -1014,10 +1014,12 @@ pub(crate) struct EngineConnects {
     by_id: std::collections::HashMap<String, (u64, Option<Result<(), String>>)>,
 }
 
-/// The place a speaker id names.
+/// The place an id names: a speaker's, or the API's name for This PC.
 pub(crate) fn place_of(id: &str) -> crate::model::Place {
     if id == crate::sendspin_app::MA_OUTPUT_ID {
         crate::model::Place::MusicAssistant
+    } else if id == crate::model::phone::THIS_PC_ID {
+        crate::model::Place::ThisPc
     } else {
         crate::model::Place::Speaker(crate::model::SpeakerId::new(id))
     }
@@ -5253,7 +5255,31 @@ impl App {
         if self.is_shutting_down() {
             return Err(format!("{} is quitting: no speaker can be chosen now.", PRODUCT_NAME));
         }
+        if id == crate::model::phone::THIS_PC_ID {
+            return self.command_and_wait(
+                crate::model::Surface::Api,
+                crate::model::Command::Switch { place: crate::model::Place::ThisPc, way: None },
+            );
+        }
         self.select_speaker_from(crate::model::Surface::Api, id)
+    }
+
+    /// Send `cmd` to the engine from `from` and wait for its answer: `Ok`
+    /// once it is done, else the words that say why it wasn't.
+    pub(crate) fn command_and_wait(&self, from: crate::model::Surface, cmd: crate::model::Command) -> Result<(), String> {
+        let Some(sink) = self.command_sink.get() else {
+            return Err(format!("{PRODUCT_NAME} isn't running."));
+        };
+        let Some(outcome) = sink(from, cmd).wait(Duration::from_secs(10)) else {
+            return Err(format!("{} didn't answer. Try again in a moment.", PRODUCT_NAME));
+        };
+        match &outcome.result {
+            Ok(_) => Ok(()),
+            Err(why) => {
+                let view = self.engine_view().unwrap_or_else(|| outcome.snapshot.clone());
+                Err(crate::model::view::refusal_text(view.lang, why, &view))
+            }
+        }
     }
 
     /// Run `hook` once, when quitting begins (Quit chosen, the window closed
@@ -6744,6 +6770,29 @@ mod tests {
         app.play_after_pairing(KITCHEN, picks_seen);
         assert!(commands.is_empty());
         assert!(!app.is_speaker_bound());
+    }
+
+    #[test]
+    fn the_api_switches_back_to_this_pc_and_says_why_when_it_cant() {
+        use crate::model::{command::{ticket, Effect, Outcome, Refusal}, phone::THIS_PC_ID, Command, Place, Surface};
+        let app = App::for_tests();
+        let (sent, commands) = crossbeam_channel::unbounded();
+        let refuse = Arc::new(AtomicBool::new(false));
+        let refusing = refuse.clone();
+        app.set_command_sink(Box::new(move |from, cmd| {
+            sent.send((from, cmd)).unwrap();
+            let (reply, ticket) = ticket();
+            let snapshot = Arc::new(crate::model::view::view(crate::model::samples::named("kitchen-playing"), None, false, 1));
+            let result = if refusing.load(Ordering::SeqCst) { Err(Refusal::NoDelayHere) } else { Ok(Effect::Done) };
+            reply.send(Outcome { result, snapshot });
+            ticket
+        }));
+        assert_eq!(app.select_speaker_from_remote(THIS_PC_ID), Ok(()));
+        assert_eq!(commands.try_recv().unwrap(), (Surface::Api, Command::Switch { place: Place::ThisPc, way: None }));
+        refuse.store(true, Ordering::SeqCst);
+        let refused = app.select_speaker_from_remote(THIS_PC_ID).unwrap_err();
+        assert!(refused.contains("no speaker delay to change"), "{refused}");
+        assert_eq!(place_of(THIS_PC_ID), Place::ThisPc);
     }
 
     #[test]

@@ -1,0 +1,111 @@
+//! The app behind the phone page and the API routes it uses: what the
+//! panel shows now, and the panel's own commands for the volume and the
+//! delay, sent to the engine as any other surface sends them.
+
+use std::sync::Arc;
+
+use crate::app::App;
+use crate::http_server::Remote;
+use crate::model::{phone, Command, DelayStep, Surface};
+
+/// The phone page's way into `app`.
+pub fn for_app(app: Arc<App>) -> Arc<dyn Remote> {
+    Arc::new(AppRemote(app))
+}
+
+struct AppRemote(Arc<App>);
+
+impl Remote for AppRemote {
+    fn status(&self) -> Option<phone::Status> {
+        self.0.engine_view().map(|view| phone::status(&view))
+    }
+
+    fn volume(&self, place: Option<&str>, level: Option<u8>, muted: Option<bool>) -> Result<(), String> {
+        let view = self.0.engine_view().ok_or_else(not_running)?;
+        volume_commands(&view, place, level, muted)?.into_iter().try_for_each(|cmd| self.0.command_and_wait(Surface::Api, cmd))
+    }
+
+    fn delay(&self, speaker: Option<&str>, step: DelayStep) -> Result<(), String> {
+        let view = self.0.engine_view().ok_or_else(not_running)?;
+        let speaker = match speaker {
+            // An id from the status, or one that names a way of reaching a
+            // speaker (the API's speaker list).
+            Some(id) => crate::engine::place_driver::speaker_for_pick(&self.0, id),
+            None => match view.scene.situation.place_speaker() {
+                Some(id) => id.clone(),
+                None => {
+                    return Err(crate::model::view::refusal_text(view.lang, &crate::model::Refusal::NoDelayHere, &view))
+                }
+            },
+        };
+        self.0.command_and_wait(Surface::Api, Command::ChangeDelay { speaker, step })
+    }
+}
+
+fn not_running() -> String {
+    format!("{} isn't running.", crate::PRODUCT_NAME)
+}
+
+/// The commands that set the place's volume as asked, for `place` (the
+/// place the asker saw): none when it isn't the place any more, so a
+/// slider still moving when the place changed changes nothing.
+fn volume_commands(
+    view: &crate::model::Snapshot,
+    place: Option<&str>,
+    level: Option<u8>,
+    muted: Option<bool>,
+) -> Result<Vec<Command>, String> {
+    if place.is_some_and(|p| p != phone::place_id(view)) {
+        return Ok(Vec::new());
+    }
+    let Some(volume) = view.panel.place.volume.as_ref().filter(|v| !v.dimmed) else {
+        return Err(view.status.clone());
+    };
+    let Some(owner) = volume.owner.clone() else {
+        return Err(view.status.clone());
+    };
+    let mut commands = Vec::new();
+    if let Some(muted) = muted {
+        commands.push(Command::SetMuted { owner: owner.clone(), muted });
+    }
+    if let Some(level) = level {
+        let level = level.min(volume.limit.unwrap_or(100)).min(100);
+        commands.push(Command::SetVolume { owner, level });
+    }
+    Ok(commands)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{samples, view::view, VolumeOwner};
+
+    fn snapshot(sample: &str) -> crate::model::Snapshot {
+        view(samples::named(sample), Some(&samples::kitchen()), false, 1)
+    }
+
+    #[test]
+    fn the_volume_goes_to_the_place_the_asker_saw_and_nowhere_else() {
+        let v = snapshot("kitchen-playing");
+        let kitchen = VolumeOwner::Speaker(samples::kitchen());
+        assert_eq!(
+            volume_commands(&v, Some(samples::kitchen().as_str()), Some(40), None).unwrap(),
+            [Command::SetVolume { owner: kitchen.clone(), level: 40 }]
+        );
+        // Without a place: the place now.
+        assert_eq!(
+            volume_commands(&v, None, None, Some(true)).unwrap(),
+            [Command::SetMuted { owner: kitchen, muted: true }]
+        );
+        // The place changed since the page drew: nothing changes.
+        assert!(volume_commands(&v, Some(phone::THIS_PC_ID), Some(40), None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_volume_limit_caps_what_a_phone_asks_for() {
+        let v = snapshot("kitchen-volume-limit");
+        let limit = v.panel.place.volume.as_ref().and_then(|v| v.limit).expect("the sample has a limit");
+        let commands = volume_commands(&v, None, Some(100), None).unwrap();
+        assert!(matches!(commands.as_slice(), [Command::SetVolume { level, .. }] if *level == limit), "{commands:?}");
+    }
+}

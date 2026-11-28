@@ -83,7 +83,8 @@ fn every_surface_word_is_used() {
     USED.with(|used| used.borrow_mut().clear());
     super::scene_tests::check_all_scenes();
     crate::settings::views::tests::draw_welcome_words();
-    for sample in samples::all() { view(sample.scene, Some(&samples::kitchen()), false, 1); }
+    for sample in samples::all() { super::phone::status(&view(sample.scene, Some(&samples::kitchen()), false, 1)); }
+    super::phone::page_words(Lang::English, "Laptop");
     device_name_not_running(Lang::English);
     crate::watcher::tests::say_everything();
     for pc in [None, Some("Laptop")] { busy_reply(Lang::English, "Kitchen", pc); }

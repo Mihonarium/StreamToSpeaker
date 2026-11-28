@@ -1073,6 +1073,7 @@ fn start_http(app: &Arc<App>) -> Result<u16> {
         speaker_select: Some(speaker_select),
         resync: Some(resync),
         latency_adjust: Some(latency_adjust),
+        remote: Some(stream_to_speaker::remote::for_app(app.clone())),
         web_access: Some(app.web_access.clone()),
         stream_client_allowed: Some(stream_client_allowed),
         stream_goes_on: Some(stream_goes_on),

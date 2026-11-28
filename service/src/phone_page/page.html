@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="{lang}"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<title>{title}</title>
+<style>
+:root {
+  --bg: #f3f3f3; --surface: #fbfbfb; --text: #1b1b1b; --muted: #5f5f5f; --line: #dfdfdf;
+  --accent: #005fb8; --tint: rgba(0, 95, 184, 0.09); --button: #ffffff; --button-line: #cfcfcf;
+  --playing: #0f7b0f; --warn: #9d5d00; --warn-bg: #fff4ce; --error-bg: #fde7e9;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #202020; --surface: #2b2b2b; --text: #ffffff; --muted: #c8c8c8; --line: #3b3b3b;
+    --accent: #60cdff; --tint: rgba(96, 205, 255, 0.13); --button: #353535; --button-line: #4d4d4d;
+    --playing: #6ccb5f; --warn: #fce100; --warn-bg: #433519; --error-bg: #442726;
+  }
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0; background: var(--bg); color: var(--text);
+  font: 16px/1.4 "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+}
+main, .gone, footer { max-width: 480px; margin: 0 auto; }
+main { padding: 20px 16px 0; }
+fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
+button { font: inherit; color: inherit; }
+button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+h1 { margin: 0; font-size: 26px; line-height: 1.2; font-weight: 600; overflow-wrap: anywhere; }
+h1 .output { font-size: 17px; font-weight: 400; color: var(--muted); }
+.state { display: flex; align-items: center; gap: 10px; margin: 6px 0 0; color: var(--muted); }
+.sign { display: inline-flex; align-items: flex-end; justify-content: center; gap: 3px; width: 20px; height: 16px; flex: none; }
+.sign i { display: block; width: 4px; height: 8px; border-radius: 1px; background: var(--muted); }
+.sign i:nth-child(2) { height: 14px; }
+.sign i:nth-child(3) { height: 11px; }
+.sign[data-sign="playing"] i { background: var(--playing); animation: bar 0.9s ease-in-out infinite alternate; }
+.sign[data-sign="playing"] i:nth-child(2) { animation-delay: -0.3s; }
+.sign[data-sign="playing"] i:nth-child(3) { animation-delay: -0.6s; }
+@keyframes bar { from { transform: scaleY(0.45); } to { transform: scaleY(1); } }
+.sign .ring, .sign svg { display: none; }
+.sign[data-sign="busy"] i, .sign[data-sign="warn"] i { display: none; }
+.sign[data-sign="busy"] .ring {
+  display: block; width: 16px; height: 16px; border-radius: 50%;
+  border: 2px solid var(--line); border-top-color: var(--accent); animation: spin 0.9s linear infinite;
+}
+.sign[data-sign="warn"] svg { display: block; width: 18px; height: 16px; color: var(--warn); }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+.volume { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+.volume[hidden] { display: none; }
+.mute { flex: none; width: 44px; height: 44px; margin-left: -10px; border: 0; border-radius: 22px; background: transparent; }
+.mute svg { display: block; width: 24px; height: 24px; margin: auto; }
+.mute .off, .mute.muted .on { display: none; }
+.mute.muted .off { display: block; }
+.mute:disabled { color: var(--muted); }
+input[type="range"] { flex: 1; min-width: 0; height: 44px; margin: 0; accent-color: var(--accent); }
+output { flex: none; min-width: 2.4em; text-align: right; font-variant-numeric: tabular-nums; }
+
+.places { list-style: none; margin: 16px -16px 0; padding: 0; border-top: 1px solid var(--line); }
+.row {
+  display: flex; align-items: center; gap: 12px; width: 100%; min-height: 56px; padding: 8px 16px;
+  border: 0; border-bottom: 1px solid var(--line); background: transparent; font-size: 17px; text-align: left;
+}
+.row .name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.row .row-state { flex: none; max-width: 50%; color: var(--muted); font-size: 15px; text-align: right; }
+.row.stacked { flex-direction: column; align-items: stretch; justify-content: center; gap: 2px; }
+.row.stacked .name { flex: none; }
+.row.stacked .row-state { max-width: none; text-align: left; }
+.row[aria-current="true"] { background: var(--tint); box-shadow: inset 4px 0 0 var(--accent); }
+.row[aria-current="true"] .name { font-weight: 600; }
+.row:disabled:not([aria-current="true"]) .name { color: var(--muted); }
+.row:not(:disabled):active { background: var(--tint); }
+.row.warn .row-state { color: var(--warn); }
+.row.busy .row-state::after {
+  content: ""; display: inline-block; width: 14px; height: 14px; margin-left: 8px; vertical-align: -2px;
+  border-radius: 50%; border: 2px solid var(--line); border-top-color: var(--accent); animation: spin 0.9s linear infinite;
+}
+.search { margin: 12px 0 0; color: var(--muted); }
+
+.delay { margin-top: 20px; }
+.delay-text { margin: 0 0 14px; }
+.columns { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; }
+.question { align-self: end; margin: 0; color: var(--muted); font-size: 15px; }
+.columns button {
+  display: block; width: 100%; min-height: 48px; margin: 0; padding: 6px 4px;
+  border: 1px solid var(--button-line); border-radius: 8px; background: var(--button); font-size: 16px;
+}
+@media (max-width: 360px) { .columns button { font-size: 15px; } }
+.columns button:not(:disabled):active { background: var(--tint); }
+.columns button:disabled { color: var(--muted); opacity: 0.55; }
+.delay-line { margin: 12px 0 0; min-height: 1.4em; color: var(--muted); font-size: 15px; }
+
+.message { margin-top: 20px; padding: 12px 16px; border-radius: 8px; background: var(--surface); }
+.message.warn { box-shadow: inset 4px 0 0 var(--warn); }
+.message p { margin: 0; }
+.message .title { margin-bottom: 4px; font-weight: 600; }
+
+.banner {
+  position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px;
+  padding: 12px 16px; background: var(--warn-bg);
+}
+.banner p { flex: 1 1 220px; margin: 0; }
+.banner button, .error button {
+  min-height: 44px; padding: 0 16px; border: 1px solid var(--button-line); border-radius: 8px; background: var(--button);
+}
+body.offline main { opacity: 0.5; }
+/* What the page shows is from the last update: nothing on it moves. */
+body.offline .sign i, body.offline .sign .ring, body.offline .row.busy .row-state::after { animation: none; }
+.gone { padding: 48px 16px 24px; font-size: 18px; }
+.gone p { margin: 0; }
+.error {
+  position: fixed; left: 12px; right: 12px; bottom: calc(12px + env(safe-area-inset-bottom)); z-index: 3;
+  display: flex; align-items: center; gap: 8px; max-width: 456px; margin: 0 auto; padding: 8px 8px 8px 16px;
+  border-radius: 8px; background: var(--error-bg); box-shadow: 0 4px 18px rgba(0, 0, 0, 0.22);
+}
+.error p { flex: 1; margin: 0; }
+.error button { width: 44px; padding: 0; border: 0; background: transparent; font-size: 22px; line-height: 1; }
+footer { padding: 24px 16px calc(88px + env(safe-area-inset-bottom)); color: var(--muted); font-size: 13px; }
+[hidden] { display: none !important; }
+@media (prefers-reduced-motion: reduce) {
+  .sign[data-sign="playing"] i, .sign .ring, .row.busy .row-state::after { animation: none; }
+}
+</style>
+<script src="app.js" defer></script>
+</head><body{words}>
+<div id="offline" class="banner" role="alert" hidden><p id="offline-text"></p><button type="button" id="retry"></button></div>
+<main id="app" hidden>
+<fieldset id="controls">
+  <section class="place">
+    <h1><span id="name"></span><span id="output" class="output"></span></h1>
+    <p class="state"><span id="sign" class="sign" aria-hidden="true"><i></i><i></i><i></i><span class="ring"></span><svg viewBox="0 0 18 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M9 1.5 17 14.5H1z"/><path d="M9 6v4M9 12v.6"/></svg></span><span id="state"></span></p>
+    <div id="volume" class="volume">
+      <button type="button" id="mute" class="mute"><svg class="on" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11"/></svg><svg class="off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path d="M15.5 9.5l5 5M20.5 9.5l-5 5"/></svg></button>
+      <input type="range" id="level" min="0" max="100" step="1">
+      <output id="number" for="level"></output>
+    </div>
+  </section>
+  <ul id="places" class="places"></ul>
+  <p id="search" class="search" hidden></p>
+  <section id="delay" class="delay" hidden>
+    <p id="delay-text" class="delay-text"></p>
+    <div id="columns" class="columns"></div>
+    <p id="delay-line" class="delay-line"></p>
+  </section>
+  <section id="message" class="message" hidden><p id="message-title" class="title"></p><p id="message-text"></p></section>
+</fieldset>
+</main>
+<section id="gone" class="gone" hidden><p id="gone-text"></p></section>
+<div id="error" class="error" role="alert" hidden><p id="error-text"></p><button type="button" id="error-close">×</button></div>
+<footer>{footer}</footer>
+</body></html>

@@ -82,6 +82,20 @@ pub type ResyncCallback = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 /// counter so the caller can see how much remains to be applied.
 pub type LatencyAdjustCallback = Arc<dyn Fn(i32) -> i64 + Send + Sync>;
 
+/// What the phone page, and the API routes it uses, ask of the app.
+pub trait Remote: Send + Sync {
+    /// `GET /api/status`: where the sound plays and what the panel shows,
+    /// in its words; `None` until the app has a view.
+    fn status(&self) -> Option<crate::model::phone::Status>;
+    /// `POST /api/volume`: `place` is the place the asker saw (an id the
+    /// status gave); a request about a place that isn't the place any
+    /// more changes nothing. `Err` holds the words that say why not.
+    fn volume(&self, place: Option<&str>, level: Option<u8>, muted: Option<bool>) -> Result<(), String>;
+    /// `POST /api/delay`: remove or add delay on `speaker`, or on the
+    /// place's speaker when `None`.
+    fn delay(&self, speaker: Option<&str>, step: crate::model::DelayStep) -> Result<(), String>;
+}
+
 /// Callback deciding whether a client IP may fetch the stream (the
 /// stream gate: streaming enabled, privacy mode), and if not, why: the
 /// refused device and the log are told which rule it was. Consulted per
@@ -325,6 +339,9 @@ pub struct HttpServerConfig {
     /// If set, exposes `POST /api/latency/adjust?ms=N` for gradual
     /// runtime latency trim / pad.
     pub latency_adjust: Option<LatencyAdjustCallback>,
+    /// If set, exposes `GET /api/status`, `POST /api/volume` and `POST
+    /// /api/delay`, which the phone page lives on.
+    pub remote: Option<Arc<dyn Remote>>,
     /// The web page (under `/r/<key>/`) and the JSON API (`/api/*`):
     /// whether they are on, and the key they need (see `web_access`).
     /// The stream paths are always served regardless — the speaker
@@ -365,6 +382,7 @@ impl HttpServerConfig {
             speaker_select: None,
             resync: None,
             latency_adjust: None,
+            remote: None,
             web_access: None,
             stream_client_allowed: None,
             stream_goes_on: None,
@@ -448,6 +466,7 @@ pub(crate) fn serve_on(
         speaker_select: cfg.speaker_select,
         resync: cfg.resync,
         latency_adjust: cfg.latency_adjust,
+        remote: cfg.remote,
         web_access: cfg.web_access,
         stream_client_allowed: cfg.stream_client_allowed,
         stream_goes_on: cfg.stream_goes_on,
@@ -472,6 +491,7 @@ struct Ctx {
     speaker_select: Option<SpeakerSelectCallback>,
     resync: Option<ResyncCallback>,
     latency_adjust: Option<LatencyAdjustCallback>,
+    remote: Option<Arc<dyn Remote>>,
     web_access: Option<Arc<WebAccess>>,
     stream_client_allowed: Option<StreamClientAllowedCallback>,
     stream_goes_on: Option<StreamClientAllowedCallback>,
@@ -696,8 +716,8 @@ impl Ctx {
             // `/`, `/app.js` and everything under the link's prefix,
             // whatever the key.
             ("GET", p, _) if p == "/" || p == "/app.js" || p.starts_with(LINK_PREFIX) => self.page(p),
-            ("GET", "/api/speakers", _)
-            | ("POST", "/api/select" | "/api/resync" | "/api/latency/adjust", _) => {
+            ("GET", "/api/speakers" | "/api/status", _)
+            | ("POST", "/api/select" | "/api/resync" | "/api/latency/adjust" | "/api/volume" | "/api/delay", _) => {
                 self.api(conn, head, path, &mut body_read)
             }
             (m, _, _) if m.eq_ignore_ascii_case("NOTIFY") => self.notify(conn, head, path, &mut body_read),
@@ -771,7 +791,7 @@ impl Ctx {
             );
         }
         if head.method == "GET" {
-            return self.speakers_json();
+            return if path == "/api/status" { self.status_json() } else { self.speakers_json() };
         }
         if let Some(why) = cross_site_refusal(head) {
             info!("http: refused POST {} from {}: {}", path, conn.peer.ip(), why);
@@ -780,7 +800,83 @@ impl Ctx {
         match path {
             "/api/select" => self.select(conn, head, body_read),
             "/api/resync" => self.resync(),
+            "/api/volume" => self.volume(conn, head, body_read),
+            "/api/delay" => self.delay(conn, head, body_read),
             _ => self.latency_adjust(&head.target),
+        }
+    }
+
+    /// `GET /api/status`: the phone page's view of the app.
+    fn status_json(&self) -> Reply {
+        match self.remote.as_ref().and_then(|r| r.status()) {
+            Some(status) => Reply::json(200, &status),
+            None => Reply::error(503, "status unavailable"),
+        }
+    }
+
+    /// The JSON body of a `POST`, read under the API's limits; `Err` is the
+    /// reply that says what was wrong with it.
+    fn json_body<T: serde::de::DeserializeOwned>(&self, conn: &mut Conn, head: &Head, body_read: &mut bool) -> Result<T, Reply> {
+        if !is_json_content_type(head.header("content-type")) {
+            return Err(Reply::error(415, "Content-Type must be application/json"));
+        }
+        let body = read_body(conn, head, MAX_API_BODY).map_err(|e| e.reply())?;
+        *body_read = true;
+        serde_json::from_slice(&body).map_err(|_| Reply::error(400, "the body isn't the JSON this route takes"))
+    }
+
+    /// `POST /api/volume`: `{"level": 0-100}` and/or `{"muted": bool}`,
+    /// with the place they are for as `"place"` (optional).
+    fn volume(&self, conn: &mut Conn, head: &Head, body_read: &mut bool) -> Reply {
+        #[derive(serde::Deserialize)]
+        struct Body {
+            place: Option<String>,
+            level: Option<u8>,
+            muted: Option<bool>,
+        }
+        let body: Body = match self.json_body(conn, head, body_read) {
+            Ok(b) => b,
+            Err(reply) => return reply,
+        };
+        if body.level.is_some_and(|l| l > 100) {
+            return Reply::error(400, "level must be from 0 to 100");
+        }
+        if body.level.is_none() && body.muted.is_none() {
+            return Reply::error(400, "missing 'level' or 'muted' field");
+        }
+        let Some(remote) = &self.remote else {
+            return Reply::error(503, "volume unavailable");
+        };
+        match remote.volume(body.place.as_deref(), body.level, body.muted) {
+            Ok(()) => Reply::json(200, &ApiOk { ok: true }),
+            Err(msg) => Reply::error(409, &msg),
+        }
+    }
+
+    /// `POST /api/delay`: `{"remove_ms": N}` or `{"add_ms": N}`, with the
+    /// speaker as `"speaker"` (optional: the place's speaker).
+    fn delay(&self, conn: &mut Conn, head: &Head, body_read: &mut bool) -> Reply {
+        #[derive(serde::Deserialize)]
+        struct Body {
+            speaker: Option<String>,
+            remove_ms: Option<u32>,
+            add_ms: Option<u32>,
+        }
+        let body: Body = match self.json_body(conn, head, body_read) {
+            Ok(b) => b,
+            Err(reply) => return reply,
+        };
+        let step = match (body.remove_ms, body.add_ms) {
+            (Some(ms), None) if (1..=5000).contains(&ms) => crate::model::DelayStep::Remove(ms),
+            (None, Some(ms)) if (1..=5000).contains(&ms) => crate::model::DelayStep::Add(ms),
+            _ => return Reply::error(400, "give one of 'remove_ms' and 'add_ms', from 1 to 5000"),
+        };
+        let Some(remote) = &self.remote else {
+            return Reply::error(503, "delay unavailable");
+        };
+        match remote.delay(body.speaker.as_deref(), step) {
+            Ok(()) => Reply::json(200, &ApiOk { ok: true }),
+            Err(msg) => Reply::error(409, &msg),
         }
     }
 
@@ -831,27 +927,11 @@ impl Ctx {
         Reply::text(200, "")
     }
 
+    /// The phone page. Its script asks `/api/status` for what to show; the
+    /// words it needs when it can't ask are put into the page here.
     fn status_page(&self) -> Reply {
-        let mut rows = String::new();
-        if let Some(cb) = &self.speaker_list {
-            let list = cb();
-            if list.is_empty() {
-                rows.push_str("<tr><td colspan=\"3\"><em>No speakers discovered yet.</em></td></tr>");
-            } else {
-                for s in list {
-                    let active_marker = if s.active { " &#9679;" } else { "" };
-                    rows.push_str(&format!(
-                        "<tr><td>{}{}</td><td>{}</td><td><button type=\"button\" data-select=\"{}\">select</button></td></tr>",
-                        html_escape(&s.friendly_name),
-                        active_marker,
-                        html_escape(&s.ip),
-                        html_escape(&s.id),
-                    ));
-                }
-            }
-        } else {
-            rows.push_str("<tr><td colspan=\"3\"><em>Speaker selection unavailable (--no-discovery?).</em></td></tr>");
-        }
+        let lang = crate::model::Lang::English;
+        let pc = crate::sendspin::machine_name();
         Reply {
             status: 200,
             content_type: Some("text/html; charset=utf-8"),
@@ -861,7 +941,7 @@ impl Ctx {
                 ("Referrer-Policy", "no-referrer".into()),
                 ("Cache-Control", "no-store".into()),
             ],
-            body: STATUS_PAGE_HTML.replace("{rows}", &rows).into_bytes(),
+            body: phone_page(lang, &pc).into_bytes(),
         }
     }
 
@@ -1734,84 +1814,35 @@ fn http_date(t: SystemTime) -> String {
 // Web UI
 // -----------------------------------------------------------------------------
 
-const STATUS_PAGE_HTML: &str = r#"<!doctype html>
-<html lang="en"><head>
-<meta charset="utf-8">
-<title>Stream To Speaker</title>
-<style>
-  body { font-family: -apple-system, system-ui, Segoe UI, sans-serif; max-width: 640px; margin: 2em auto; padding: 0 1em; }
-  h1 { margin-bottom: 0.2em; }
-  small { color: #666; }
-  table { border-collapse: collapse; width: 100%; margin-top: 1em; }
-  td, th { padding: 0.4em 0.6em; border-bottom: 1px solid #ddd; text-align: left; }
-  button { padding: 0.3em 0.8em; }
-  .actions { margin-top: 1.5em; }
-  .actions button { margin-right: 0.5em; }
-  #pending { margin-left: 0.6em; color: #666; font-size: 0.9em; }
-</style>
-<script src="app.js" defer></script>
-</head><body>
-<h1>Stream To Speaker</h1>
-<small>Active marker &#9679; shows the currently-targeted device.</small>
-<table>
-  <thead><tr><th>Speaker</th><th>IP</th><th></th></tr></thead>
-  <tbody>{rows}</tbody>
-</table>
-<div class="actions">
-  <button type="button" data-latency="-100" title="Pad 100 ms — sends a sample-doubled gap into the stream so Sonos buffers more, in case a drain went too far and Sonos is glitching">+100 ms latency</button>
-  <button type="button" data-latency="-25" title="Pad 25 ms">+25 ms</button>
-  <button type="button" data-latency="25" title="Drain 25 ms from Sonos's prebuffer by dropping that much audio, spread over ~0.5 s">&minus;25 ms</button>
-  <button type="button" data-latency="100" title="Drain 100 ms — same as above, larger step">&minus;100 ms latency</button>
-  &nbsp;
-  <button type="button" data-action="resync" title="Hard reset: UPnP Stop + Play, Sonos picks a fresh prebuffer. Brief audio glitch.">resync</button>
-  <span id="pending"></span>
-</div>
-</body></html>"#;
+/// The phone page, with `{lang}`, `{title}`, `{words}` and `{footer}` to
+/// fill (see [`phone_page`]). It holds no script of its own and nothing
+/// from the network: its script draws what `/api/status` says, as text.
+const STATUS_PAGE_HTML: &str = include_str!("phone_page/page.html");
 
-/// Served as `/r/<key>/app.js`. Speaker ids reach it only through `data-*`
-/// attributes (read as plain strings), never through generated code. The
-/// API's key is the one in the page's own address.
-const STATUS_PAGE_JS: &str = r#"'use strict';
-const key = location.pathname.split('/')[2] || '';
-function post(url, body) {
-  const opts = {method: 'POST', headers: {'Authorization': 'Bearer ' + key}};
-  if (body !== undefined) {
-    opts.headers['Content-Type'] = 'application/json';
-    opts.body = JSON.stringify(body);
-  }
-  return fetch(url, opts);
+/// Served as `/r/<key>/app.js`. The API's key is the one in the page's own
+/// address. Everything it shows from the app goes in as text, never as
+/// markup.
+const STATUS_PAGE_JS: &str = include_str!("phone_page/app.js");
+
+/// The phone page in `lang`, for this PC, `pc`: the words its script needs
+/// when the app can't be asked go into the page as attributes.
+fn phone_page(lang: crate::model::Lang, pc: &str) -> String {
+    let w = crate::model::phone::page_words(lang, pc);
+    let attribute = |name: &str, value: &str| format!(" data-{name}=\"{}\"", html_escape(value));
+    let words = [
+        attribute("cant-reach", &w.cant_reach),
+        attribute("try-again", &w.try_again),
+        attribute("link-gone", &w.link_gone),
+        attribute("close", &w.close),
+    ]
+    .concat();
+    let footer = lang.join_parts(&[w.title.clone(), pc.to_string()]);
+    STATUS_PAGE_HTML
+        .replace("{lang}", w.code)
+        .replace("{title}", &html_escape(&w.title))
+        .replace("{words}", &words)
+        .replace("{footer}", &html_escape(&footer))
 }
-function selectSpeaker(id) {
-  post('/api/select', {id: id}).then(() => location.reload());
-}
-function resync() {
-  post('/api/resync').then(r => r.json()).then(j => {
-    if (j.error) { alert('resync failed: ' + j.error); }
-  });
-}
-function adjustLatency(ms) {
-  post('/api/latency/adjust?ms=' + encodeURIComponent(ms))
-    .then(r => r.json()).then(j => {
-      if (j.error) { alert('latency adjust failed: ' + j.error); return; }
-      const f = j.pending_frames || 0;
-      const remaining_ms = (f / 44.1).toFixed(0);
-      document.getElementById('pending').textContent =
-        f === 0 ? '' : 'pending: ' + remaining_ms + ' ms';
-    });
-}
-document.addEventListener('click', ev => {
-  const b = ev.target.closest('button');
-  if (!b) { return; }
-  if (b.dataset.select !== undefined) {
-    selectSpeaker(b.dataset.select);
-  } else if (b.dataset.latency !== undefined) {
-    adjustLatency(parseInt(b.dataset.latency, 10));
-  } else if (b.dataset.action === 'resync') {
-    resync();
-  }
-});
-setTimeout(() => location.reload(), 5000);
-"#;
 
 /// The answer for `/`, `/app.js` and a link whose key is wrong or was
 /// replaced.
@@ -3105,6 +3136,30 @@ mod tests {
         picked: Arc<Mutex<Vec<String>>>,
         resyncs: Arc<Mutex<u32>>,
         access: Arc<WebAccess>,
+        remote: Arc<FakeRemote>,
+    }
+
+    /// The app as the phone page's routes see it: a sample's status, and
+    /// what was asked of it.
+    #[derive(Default)]
+    struct FakeRemote {
+        asked: Mutex<Vec<String>>,
+        refuse: Mutex<Option<String>>,
+    }
+
+    impl Remote for FakeRemote {
+        fn status(&self) -> Option<crate::model::phone::Status> {
+            let sample = crate::model::samples::named("kitchen-playing");
+            Some(crate::model::phone::status(&crate::model::view::view(sample, None, false, 7)))
+        }
+        fn volume(&self, place: Option<&str>, level: Option<u8>, muted: Option<bool>) -> Result<(), String> {
+            self.asked.lock().unwrap().push(format!("volume {place:?} {level:?} {muted:?}"));
+            self.refuse.lock().unwrap().clone().map_or(Ok(()), Err)
+        }
+        fn delay(&self, speaker: Option<&str>, step: crate::model::DelayStep) -> Result<(), String> {
+            self.asked.lock().unwrap().push(format!("delay {speaker:?} {step:?}"));
+            self.refuse.lock().unwrap().clone().map_or(Ok(()), Err)
+        }
     }
 
     fn api_server() -> ApiServer {
@@ -3135,8 +3190,30 @@ mod tests {
             Ok(())
         }));
         cfg.latency_adjust = Some(Arc::new(|ms| ms as i64 * 10));
+        let remote = Arc::new(FakeRemote::default());
+        cfg.remote = Some(remote.clone());
         cfg.web_access = Some(access.clone());
-        ApiServer { port: start(cfg), picked, resyncs, access }
+        ApiServer { port: start(cfg), picked, resyncs, access, remote }
+    }
+
+    /// A `POST` of `body` to `path` with the key, as the phone page sends it.
+    fn post_json(port: u16, path: &str, body: &str) -> String {
+        exchange(
+            port,
+            format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost:5901\r\nConnection: close\r\n{}\
+                 Content-Type: application/json\r\nContent-Length: {}\r\nOrigin: http://localhost:5901\r\n\
+                 Sec-Fetch-Site: same-origin\r\n\r\n{body}",
+                auth(),
+                body.len()
+            )
+            .as_bytes(),
+            65536,
+        )
+    }
+
+    fn json_of(reply: &str) -> serde_json::Value {
+        serde_json::from_str(reply.split("\r\n\r\n").nth(1).unwrap()).unwrap()
     }
 
     fn get(port: u16, path: &str, extra: &str) -> String {
@@ -3161,15 +3238,161 @@ mod tests {
         let r = get(srv.port, &format!("/r/{KEY}/"), "");
         assert!(r.starts_with("HTTP/1.1 200"), "{r}");
         assert!(r.contains("Content-Security-Policy: default-src 'none'; script-src 'self'"), "{r}");
-        assert!(!r.contains("onclick"));
+        // No inline handler (` onclick=`, ` oninput=`…) anywhere.
+        let handler = r.match_indices(" on").any(|(at, _)| {
+            let rest = &r[at + 3..];
+            let name_len = rest.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(rest.len());
+            name_len > 0 && rest[name_len..].starts_with('=')
+        });
+        assert!(!handler, "an inline handler: {r}");
         assert!(!r.contains("<script>"));
         assert!(!r.contains("<img"));
-        assert!(r.contains("data-select=\"uuid:x&#39;);alert(1);//&quot;&gt;&lt;script&gt;"), "{r}");
+        // Nothing from the network is in the page itself: its script asks
+        // for it and draws it as text.
+        assert!(!r.contains("uuid:x") && !r.contains("onerror"), "{r}");
         // Its script is addressed relative to the page, under the link.
         assert!(r.contains("<script src=\"app.js\" defer>"), "{r}");
         let js = get(srv.port, &format!("/r/{KEY}/app.js"), "");
-        assert!(js.contains("application/javascript") && js.contains("dataset.select"));
+        assert!(js.contains("application/javascript"), "{js}");
         assert!(js.contains("'Authorization': 'Bearer ' + key"), "{js}");
+        for unsafe_sink in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "alert(", "location.reload"] {
+            assert!(!js.contains(unsafe_sink), "the page's script uses {unsafe_sink}");
+        }
+    }
+
+    #[test]
+    fn the_phone_page_carries_the_words_it_needs_when_the_app_cant_be_asked() {
+        let page = phone_page(crate::model::Lang::English, "DESK<TOP>-7Q");
+        assert!(page.starts_with("<!doctype html>\n<html lang=\"en\">"), "{page}");
+        assert!(page.contains("data-cant-reach=\"Can’t reach DESK&lt;TOP&gt;-7Q. Last update {time}.\""), "{page}");
+        assert!(page.contains("data-try-again=\"Try DESK&lt;TOP&gt;-7Q again\""), "{page}");
+        assert!(page.contains("data-link-gone=\"This link no longer works."), "{page}");
+        assert!(page.contains("data-close=\"Close\""), "{page}");
+        assert!(page.contains("<footer>Stream To Speaker · DESK&lt;TOP&gt;-7Q</footer>"), "{page}");
+        for slot in ["{lang}", "{title}", "{words}", "{footer}"] {
+            assert!(!page.contains(slot), "{slot} left unfilled");
+        }
+        // The script reads every word the page gives it.
+        for word in ["cantReach", "tryAgain", "linkGone", "close"] {
+            assert!(STATUS_PAGE_JS.contains(&format!("words.{word}")), "{word}");
+        }
+    }
+
+    #[test]
+    fn the_page_keeps_itself_current_in_place_and_says_when_it_cant() {
+        let js = STATUS_PAGE_JS;
+        // It asks the app what to show about once a second, instead of
+        // loading the page again.
+        assert!(js.contains("call('GET', '/api/status'") && js.contains("setTimeout(poll, failures >= 2 ? 3000 : 1000)"), "{js}");
+        // A link that was replaced, or phone control turned off.
+        assert!(js.contains("r.status === 401 || r.status === 404") && js.contains("showGone()"), "{js}");
+        // The PC out of reach: said, with the controls frozen.
+        assert!(js.contains("$('controls').disabled = on"), "{js}");
+        // A refused tap shows the app's words in the page.
+        assert!(js.contains("(await r.json()).error") && js.contains("showError(text)"), "{js}");
+        // Taps go to the API scripts use.
+        for route in ["'/api/select'", "'/api/volume'", "'/api/delay'"] {
+            assert!(js.contains(route), "{route}");
+        }
+    }
+
+    #[test]
+    fn the_status_route_gives_the_panel_on_a_phone() {
+        let srv = api_server();
+        let r = get(srv.port, "/api/status", &auth());
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        assert_eq!(header(&r, "Cache-Control"), Some("no-store"), "{r}");
+        let doc = json_of(&r);
+        assert_eq!(doc["version"], 7);
+        assert_eq!(doc["place"]["name"], "Kitchen");
+        assert_eq!(doc["places"][0]["id"], crate::model::phone::THIS_PC_ID);
+        assert_eq!(doc["delay"]["columns"][0]["buttons"][1]["label"], "Remove 25 ms");
+        // Without the app behind it: unavailable, not an empty page.
+        let access = WebAccess::with_secret(crate::web_access::WebSecret::parse(KEY).unwrap());
+        let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), StreamHub::new());
+        cfg.web_access = Some(access);
+        assert!(get(start(cfg), "/api/status", &auth()).starts_with("HTTP/1.1 503"));
+    }
+
+    #[test]
+    fn the_volume_and_delay_routes_pass_on_what_they_were_asked() {
+        let srv = api_server();
+        for (path, body) in [
+            ("/api/volume", r#"{"place":"this-pc","level":40}"#),
+            ("/api/volume", r#"{"muted":true}"#),
+            ("/api/delay", r#"{"speaker":"kitchen","remove_ms":25}"#),
+            ("/api/delay", r#"{"add_ms":100}"#),
+        ] {
+            let r = post_json(srv.port, path, body);
+            assert!(r.starts_with("HTTP/1.1 200"), "{path} {body}: {r}");
+            assert_eq!(json_of(&r)["ok"], true);
+        }
+        assert_eq!(
+            *srv.remote.asked.lock().unwrap(),
+            [
+                "volume Some(\"this-pc\") Some(40) None",
+                "volume None None Some(true)",
+                "delay Some(\"kitchen\") Remove(25)",
+                "delay None Add(100)",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_volume_and_delay_routes_refuse_what_they_cant_do_in_words() {
+        let srv = api_server();
+        for (path, body) in [
+            ("/api/volume", r#"{"level":101}"#),
+            ("/api/volume", r#"{"place":"kitchen"}"#),
+            ("/api/volume", r#"{"level":"loud"}"#),
+            ("/api/delay", r#"{"remove_ms":25,"add_ms":25}"#),
+            ("/api/delay", r#"{"remove_ms":0}"#),
+            ("/api/delay", r#"{"add_ms":5001}"#),
+            ("/api/delay", "not json"),
+        ] {
+            let r = post_json(srv.port, path, body);
+            assert!(r.starts_with("HTTP/1.1 400"), "{path} {body}: {r}");
+            assert!(json_of(&r)["error"].as_str().is_some_and(|e| !e.is_empty()), "{r}");
+        }
+        assert!(srv.remote.asked.lock().unwrap().is_empty());
+        // The app's own refusal reaches the asker as it was said.
+        *srv.remote.refuse.lock().unwrap() = Some("Kitchen’s delay can’t be changed.".into());
+        let r = post_json(srv.port, "/api/delay", r#"{"remove_ms":25}"#);
+        assert!(r.starts_with("HTTP/1.1 409"), "{r}");
+        assert_eq!(json_of(&r)["error"], "Kitchen’s delay can’t be changed.");
+    }
+
+    #[test]
+    fn the_phone_pages_routes_need_the_key_and_refuse_other_sites() {
+        let srv = api_server();
+        for (method, path) in [("GET", "/api/status"), ("POST", "/api/volume"), ("POST", "/api/delay")] {
+            let r = exchange(
+                srv.port,
+                format!(
+                    "{method} {path} HTTP/1.1\r\nHost: localhost:5901\r\nConnection: close\r\n\
+                     Content-Type: application/json\r\nContent-Length: 14\r\n\r\n{{\"level\": 10 }}"
+                )
+                .as_bytes(),
+                65536,
+            );
+            assert!(r.starts_with("HTTP/1.1 401"), "{method} {path}: {r}");
+        }
+        for path in ["/api/volume", "/api/delay"] {
+            let body = r#"{"level":10}"#;
+            let r = exchange(
+                srv.port,
+                format!(
+                    "POST {path} HTTP/1.1\r\nHost: localhost:5901\r\nConnection: close\r\n{}\
+                     Origin: http://evil.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    auth(),
+                    body.len()
+                )
+                .as_bytes(),
+                65536,
+            );
+            assert!(r.starts_with("HTTP/1.1 403"), "{path}: {r}");
+        }
+        assert!(srv.remote.asked.lock().unwrap().is_empty());
     }
 
     #[test]
