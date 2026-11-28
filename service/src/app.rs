@@ -7555,7 +7555,7 @@ mod tests {
         assert!(notify("uuid:watched-1", OTHER).contains(" 200"));
         assert_eq!(said(&app), first);
         // A burst of changes: one search, at most one waiting.
-        for topology in [TOGETHER, APART, TOGETHER, APART] {
+        for topology in [TOGETHER, APART, TOGETHER, APART, TOGETHER] {
             assert!(notify("uuid:watched-1", topology).contains(" 200"));
         }
         assert_ne!(said(&app), first);

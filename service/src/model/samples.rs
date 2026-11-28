@@ -323,6 +323,12 @@ pub fn named(name: &str) -> Scene {
         }
         "office-playing" => on_speaker(&mut s, id("office")),
         "living-room-playing" => on_speaker(&mut s, id("living")),
+        "kitchen-pairs" => {
+            row_state(&mut s, &id("bedroom"), RowState::PairWaiting { found: 1, of: 2 });
+            let mut den = seen(id("den"), "Den");
+            den.kind = SpeakerKind::SonosPair;
+            add_speaker(&mut s, den);
+        }
         "kitchen-changing-way" => {
             s.situation.picking = Some(Picking {
                 way: WayChoice::AirPlaySteady,
@@ -600,6 +606,7 @@ macro_rules! with_sample_names {
             "pc-long-name-didnt-respond",
             "office-playing",
             "living-room-playing",
+            "kitchen-pairs",
             "kitchen-changing-way",
             "kitchen-removing",
             "kitchen-least-delay",
