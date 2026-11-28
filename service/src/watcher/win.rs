@@ -525,6 +525,9 @@ fn show_window(text: &WindowText) -> Choice {
     }
 }
 
+/// The window's width in dialog units (Windows' own choice is about 220).
+const DIALOG_WIDTH: u32 = 270;
+
 const ID_START: i32 = 1001;
 const ID_COPY: i32 = 1002;
 const ID_CLOSE: i32 = 1003;
@@ -687,6 +690,10 @@ fn task_dialog(text: &WindowText) -> Option<Choice> {
         config.pszFooter = footer.as_ptr();
         config.pfCallback = Some(on_dialog);
         config.lpCallbackData = &state as *const DialogState as isize;
+        // Wider than Windows' own choice, so that the main line ("…
+        // stopped because of an error.") fits on one line; in dialog
+        // units, which grow with the font at every scale.
+        config.cxWidth = DIALOG_WIDTH;
         let mut pressed = 0i32;
         let result = (controls.task_dialog)(&config, &mut pressed, std::ptr::null_mut(), std::ptr::null_mut());
         (result, pressed)

@@ -769,6 +769,10 @@ pub(crate) fn hand_back_for_watcher(used_last: &[PcOutputId], name: &str) -> cra
     // its next look.
     std::thread::sleep(LOOK_EVERY * 2);
     let outputs = w.list();
+    if outputs.is_empty() {
+        // Not even the app's output: nothing plays anywhere.
+        return SoundAfter::NoOutput;
+    }
     match w.default_output() {
         Some(id) if Some(&id) != ours.as_ref() => match outputs.iter().find(|o| o.id == id) {
             Some(o) => {

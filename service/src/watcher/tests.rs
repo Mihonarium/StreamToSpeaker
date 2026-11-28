@@ -124,6 +124,9 @@ fn the_window_after_a_give_up_says_what_the_design_says() {
     assert_eq!(w.details, "d");
     let w = window_text(en, &Window::Stopped { sound: SoundAfter::MayBeOnApp }, String::new());
     assert_eq!(w.content, "This PC’s sound may still be going to Stream To Speaker. Start it again, or choose another output in Windows’ sound settings.");
+    // A PC with no output at all, not even the app's: the panel's words.
+    let w = window_text(en, &Window::Stopped { sound: SoundAfter::NoOutput }, String::new());
+    assert_eq!(w.content, "This PC has nothing to play on right now.");
 }
 
 #[test]
@@ -139,6 +142,8 @@ fn the_window_after_a_failed_start_says_why_and_where_the_sound_is_only_when_it_
     assert_eq!(w.content, "Windows doesn’t let Stream To Speaker use network port 80, which it needs. This PC’s sound is on Headphones.");
     let w = window_text(en, &Window::CouldntStart { why: StartFailure::Other, sound: SoundAfter::MayBeOnApp }, String::new());
     assert!(w.content.starts_with("The details say what went wrong. This PC’s sound may still be going"), "{}", w.content);
+    let w = window_text(en, &Window::CouldntStart { why: PORT, sound: SoundAfter::NoOutput }, String::new());
+    assert_eq!(w.content, "Another program is using network port 5901, which Stream To Speaker needs.");
 }
 
 #[test]
@@ -163,6 +168,8 @@ fn the_details_list_each_end_with_its_time() {
     let text = details_of_build(en, &seen, Some("0123abc"));
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines[0], format!("Stream To Speaker {}, built from commit 0123abc", crate::display_version()));
+    let full = details_of_build(en, &seen, Some("63948f225f8e65e80f2db0805e19fe95b323ee23"));
+    assert_eq!(full.lines().next().unwrap(), format!("Stream To Speaker {}, built from commit 63948f225f8e", crate::display_version()));
     let local = details_of_build(en, &seen, None);
     assert_eq!(local.lines().next().unwrap(), format!("Stream To Speaker {}", crate::display_version()), "a build that doesn't say");
     assert_eq!(lines[1], "2026-11-28 21:13:40 · Exit code 0xC0000005 (access violation)");
@@ -432,7 +439,7 @@ fn windows_couldnt_be_put_on_the_pcs_own_output_the_window_says_so() {
 /// unused.
 pub(crate) fn say_everything() {
     let en = Lang::English;
-    for sound in [SoundAfter::On { output: "Speakers".into(), moved: true }, SoundAfter::MayBeOnApp] {
+    for sound in [SoundAfter::On { output: "Speakers".into(), moved: true }, SoundAfter::MayBeOnApp, SoundAfter::NoOutput] {
         window_text(en, &Window::Stopped { sound: sound.clone() }, String::new());
         for why in [PORT, StartFailure::PortRefused { port: 1 }, StartFailure::Other] {
             window_text(en, &Window::CouldntStart { why, sound: sound.clone() }, String::new());

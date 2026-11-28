@@ -534,6 +534,9 @@ pub enum SoundAfter {
     /// Windows couldn't be put on the PC's own output (or the watcher
     /// couldn't tell where it plays).
     MayBeOnApp,
+    /// The PC has no sound output at all (none of its own, and not the
+    /// app's): nothing plays anywhere.
+    NoOutput,
 }
 
 /// Which window the watcher shows.
@@ -578,6 +581,8 @@ pub(crate) fn window_text(lang: Lang, window: &Window, details: String) -> Windo
     let sound = |s: &SoundAfter| match s {
         SoundAfter::On { output, .. } => t!(lang, WatchSoundOn, output = output),
         SoundAfter::MayBeOnApp => t!(lang, WatchSoundMayBeOnApp),
+        // The panel's sentence for a PC without outputs.
+        SoundAfter::NoOutput => t!(lang, NothingToPlayOn),
     };
     let common = |title, main, content, buttons, copy_link| WindowText {
         title,
@@ -607,7 +612,7 @@ pub(crate) fn window_text(lang: Lang, window: &Window, details: String) -> Windo
             };
             // Where the sound is, only where the watcher had to see to it.
             let content = match s {
-                SoundAfter::On { moved: false, .. } => reason,
+                SoundAfter::On { moved: false, .. } | SoundAfter::NoOutput => reason,
                 s => format!("{reason} {}", sound(s)),
             };
             common(
@@ -691,7 +696,8 @@ pub(crate) fn details(lang: Lang, seen: &[SeenEnd]) -> String {
 pub(crate) fn details_of_build(lang: Lang, seen: &[SeenEnd], commit: Option<&str>) -> String {
     let version = crate::display_version();
     let mut lines = vec![match commit {
-        Some(commit) => t!(lang, WatchDetailsBuild, version = version, commit = commit),
+        // Twelve characters name a commit as well as forty.
+        Some(commit) => t!(lang, WatchDetailsBuild, version = version, commit = commit.get(..12).unwrap_or(commit)),
         None => t!(lang, WatchDetailsVersion, version = version),
     }];
     for s in seen {
