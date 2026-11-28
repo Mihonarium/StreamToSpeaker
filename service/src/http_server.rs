@@ -2512,44 +2512,114 @@ mod tests {
 
     #[test]
     fn stalled_stream_listeners_cannot_lock_out_the_speaker() {
+        // When the system refuses the server a thread for a connection,
+        // the server says so and closes the connection unanswered.
+        log_capture::start();
+        let refusals = || log_capture::lines().iter().filter(|l| l.starts_with("http: could not spawn connection thread")).count();
+        let refused_before = refusals();
         let hub = StreamHub::new();
         let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), hub.clone());
         let speaker: IpAddr = "127.0.0.1".parse().unwrap();
         cfg.speaker_peer = Some(Arc::new(move |ip| ip == speaker));
         let port = start(cfg);
-        let h = hub.clone();
+        // The stream goes on throughout. Each frame notes how many
+        // listeners had no room left for it in their queues.
+        let no_room = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (h, n) = (hub.clone(), no_room.clone());
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
         thread::spawn(move || {
             while !stop2.load(Ordering::Relaxed) {
+                let before = h.dropped_frames();
                 h.publish(PcmFrame(Arc::new(vec![1u8; 4096])));
+                n.store((h.dropped_frames() - before) as usize, Ordering::Relaxed);
                 thread::sleep(Duration::from_millis(2));
             }
         });
         // Many hosts open streams and never read them. (Loopback sources
         // are protected themselves; eviction of LAN hosts is covered by
-        // the limiter test above.)
+        // the limiter test above.) Each takes a small window in small
+        // segments, so it stalls after a few kilobytes and all of them
+        // together hold little of the machine's memory.
+        let open = |host: u8| {
+            use socket2::{Domain, Socket, Type};
+            let sock = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+            sock.set_recv_buffer_size(4096).unwrap();
+            #[cfg(unix)]
+            sock.set_mss(536).unwrap();
+            sock.bind(&SocketAddr::from(([127, 0, 0, host], 0)).into()).unwrap();
+            sock.connect(&SocketAddr::from(([127, 0, 0, 1], port)).into()).unwrap();
+            let mut s: TcpStream = sock.into();
+            s.write_all(b"GET /stream.raw HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+            (host, s)
+        };
         let mut hogs = Vec::new();
         for host in 2..=12u8 {
             for _ in 0..MAX_CONNECTIONS_PER_PEER {
-                let mut s = connect_from([127, 0, 0, host], port);
-                s.write_all(b"GET /stream.raw HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
-                hogs.push(s);
+                hogs.push(open(host));
             }
         }
-        thread::sleep(Duration::from_millis(300));
+        // Closed without a word: the server never took the connection.
+        let unanswered = |s: &TcpStream| {
+            s.set_nonblocking(true).unwrap();
+            let seen = s.peek(&mut [0u8; 1]);
+            s.set_nonblocking(false).unwrap();
+            match seen {
+                Ok(n) => n == 0,
+                Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+            }
+        };
+        // Nobody else asks before every listener has stalled: served,
+        // with its socket full and its queue full. No fixed wait: on a
+        // busy machine that comes later, never before.
+        let mut opened_again = 0;
+        let t = Instant::now();
+        while hub.subscriber_count() != hogs.len() || no_room.load(Ordering::Relaxed) != hogs.len() {
+            for hog in hogs.iter_mut() {
+                if unanswered(&hog.1) {
+                    *hog = open(hog.0);
+                    opened_again += 1;
+                }
+            }
+            assert!(
+                t.elapsed() < STREAM_WRITE_TIMEOUT / 4,
+                "{} of {} listeners served, {} stalled",
+                hub.subscriber_count(),
+                hogs.len(),
+                no_room.load(Ordering::Relaxed)
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        // The speaker gets through, and so does a newcomer, on every path:
+        // the stream's whole head.
         let probe = |src: [u8; 4], path: &str| {
             let mut s = connect_from(src, port);
+            s.set_read_timeout(Some(STREAM_WRITE_TIMEOUT / 4)).unwrap();
             s.write_all(format!("HEAD {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_bytes()).unwrap();
+            let mut reply = Vec::new();
             let mut buf = [0u8; 512];
-            let n = s.read(&mut buf).unwrap_or(0);
-            String::from_utf8_lossy(&buf[..n]).to_string()
+            while !reply.ends_with(b"\r\n\r\n") {
+                match s.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => reply.extend_from_slice(&buf[..n]),
+                }
+            }
+            String::from_utf8_lossy(&reply).into_owned()
         };
-        // The speaker gets through, and so does a newcomer, on every path.
         for path in crate::stream_profile::ALL.map(|p| p.path()) {
-            assert!(probe([127, 0, 0, 1], path).starts_with("HTTP/1.1 200"), "{path}");
-            assert!(probe([127, 0, 0, 13], path).starts_with("HTTP/1.1 200"), "{path}");
+            for src in [[127, 0, 0, 1], [127, 0, 0, 13]] {
+                let reply = probe(src, path);
+                let refused = refusals() - refused_before;
+                assert!(reply.starts_with("HTTP/1.1 200"), "{src:?} {path}: {reply:?} ({refused} threads refused)");
+            }
         }
+        // Every listener stayed stalled while the two were answered, and a
+        // listener was opened again only where the system had refused the
+        // server its thread.
+        assert_eq!(hub.subscriber_count(), hogs.len());
+        assert_eq!(no_room.load(Ordering::Relaxed), hogs.len());
+        let refused = refusals() - refused_before;
+        assert!(opened_again <= refused, "{opened_again} listeners opened again, {refused} threads refused");
         stop.store(true, Ordering::Relaxed);
     }
 
