@@ -1126,17 +1126,26 @@ function Get-CopyPlan {
             Path      = $copy.Path
             Close     = $inFolder
             Mine      = [bool]($PersonSid -and $copy.OwnerSid -and $copy.OwnerSid -eq $PersonSid)
+            Watcher   = [bool]$copy.Watcher
         }
     })
 }
 
-# Every running copy of the app: process ID, the file it was started from
-# and the account it runs as.
+# The app's watcher is the same program, started with --watch: it starts the
+# app again after an end it wasn't told of. It is closed with its app, first,
+# and doesn't count as a copy of its own.
+function Test-WatcherCommandLine([string]$CommandLine) {
+    [bool]($CommandLine -like '* --watch *')
+}
+
+# Every running copy of the app: process ID, the file it was started from,
+# the account it runs as, and whether it is a watcher.
 function Get-AppCopies {
     @(Get-CimInstance -ClassName Win32_Process -Filter "Name='$StsExeName'" -ErrorAction SilentlyContinue | ForEach-Object {
         $sid = $null
         try { $sid = (Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid -ErrorAction Stop).Sid } catch { }
-        [pscustomobject]@{ ProcessId = [int]$_.ProcessId; Path = [string]$_.ExecutablePath; OwnerSid = [string]$sid }
+        [pscustomobject]@{ ProcessId = [int]$_.ProcessId; Path = [string]$_.ExecutablePath; OwnerSid = [string]$sid
+            Watcher = Test-WatcherCommandLine ([string]$_.CommandLine) }
     })
 }
 
@@ -1218,22 +1227,32 @@ function Get-SignInState {
 # says that it is closed.
 function Format-CopiesResult {
     param([object[]]$Closing = @(), [bool]$Tried, [object[]]$Still = @(), $Person, [string]$SignIn = 'none')
-    $mine = @($Closing | Where-Object { $_.Mine }).Count
+    # A watcher is closed with its app but not counted: alone, it only
+    # shows its window about an app that has stopped.
+    $apps = @($Closing | Where-Object { -not $_.Watcher })
+    $mine = @($apps | Where-Object { $_.Mine }).Count
     $stillIds = @($Still | ForEach-Object { $_.ProcessId })
-    $gone = @(if ($Tried) { $Closing | Where-Object { $stillIds -notcontains $_.ProcessId } })
+    $gone = @(if ($Tried) { $apps | Where-Object { $stillIds -notcontains $_.ProcessId } })
     $goneMine = @($gone | Where-Object { $_.Mine }).Count
     $closed = if (-not $Tried -or -not $Closing.Count) { 'none' } elseif ($Still.Count) { 'failed' } else { 'ok' }
     'running-copies: mine={0} other={1} closed={2} closed-mine={3} closed-other={4} person={5} start={6} settings={7} signin={8}' -f
-        $mine, ($Closing.Count - $mine), $closed, $goneMine, ($gone.Count - $goneMine),
+        $mine, ($apps.Count - $mine), $closed, $goneMine, ($gone.Count - $goneMine),
         $(if ($Person.Sid) { 'known' } else { 'unknown' }), $(if ($Person.CanStartAs) { 'yes' } else { 'no' }),
         $(if ($Person.CanActAs) { 'yes' } else { 'no' }), $SignIn
 }
 
 # Ends these copies by process ID and waits up to 10 s for each; returns the
-# ones still running.
+# ones still running. Watchers go first, and are waited for, so that none
+# sees its app end and starts it again.
 function Stop-AppCopies([object[]]$Copies = @()) {
     try { [System.Diagnostics.Process]::EnterDebugMode() } catch { }
-    foreach ($c in $Copies) {
+    foreach ($c in @($Copies | Where-Object { $_.Watcher })) {
+        Write-Step "Closing Stream To Speaker's watcher (process $($c.ProcessId), $($c.Path))."
+        Stop-Process -Id $c.ProcessId -Force -ErrorAction SilentlyContinue
+        $p = Get-Process -Id $c.ProcessId -ErrorAction SilentlyContinue
+        if ($p) { $null = $p.WaitForExit(5000) }
+    }
+    foreach ($c in @($Copies | Where-Object { -not $_.Watcher })) {
         Write-Step "Closing Stream To Speaker (process $($c.ProcessId), $($c.Path))."
         Stop-Process -Id $c.ProcessId -Force -ErrorAction SilentlyContinue
     }

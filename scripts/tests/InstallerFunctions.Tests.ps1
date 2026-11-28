@@ -1058,6 +1058,43 @@ Test 'a close that fails halfway says which copies are closed' {
         (Format-CopiesResult -Closing @() -Tried $true -Person $nobody) 'nothing to close, nobody known'
 }
 
+Test 'the app''s watcher is told apart by its command line' {
+    Assert-True (Test-WatcherCommandLine '"C:\Program Files\Stream To Speaker\stream-to-speaker.exe" --watch 4120 708 712 --startup') 'a watcher'
+    Assert-True (-not (Test-WatcherCommandLine '"C:\Program Files\Stream To Speaker\stream-to-speaker.exe" --startup')) 'the app'
+    Assert-True (-not (Test-WatcherCommandLine '"C:\Program Files\Stream To Speaker\stream-to-speaker.exe" --startup --restarted 708 712')) 'a copy the watcher started'
+    Assert-True (-not (Test-WatcherCommandLine '')) 'no command line'
+}
+
+Test 'a watcher is closed with its app and not counted as a copy' {
+    $app = [pscustomobject]@{ ProcessId = 11; Mine = $true; Close = $true; Watcher = $false }
+    $watcher = [pscustomobject]@{ ProcessId = 12; Mine = $true; Close = $true; Watcher = $true }
+    $jane = [pscustomobject]@{ Sid = 'S-1-5-21-9-1001'; CanStartAs = $true; CanActAs = $true }
+    Assert-Equal 'running-copies: mine=1 other=0 closed=ok closed-mine=1 closed-other=0 person=known start=yes settings=yes signin=none' `
+        (Format-CopiesResult -Closing @($app, $watcher) -Tried $true -Person $jane) 'the app and its watcher'
+    # A watcher alone shows its window about an app that stopped: it is
+    # closed, and the app isn't started again for it.
+    Assert-Equal 'running-copies: mine=0 other=0 closed=ok closed-mine=0 closed-other=0 person=known start=yes settings=yes signin=none' `
+        (Format-CopiesResult -Closing @($watcher) -Tried $true -Person $jane) 'a watcher alone'
+    Assert-Equal 'running-copies: mine=0 other=0 closed=failed closed-mine=0 closed-other=0 person=known start=yes settings=yes signin=none' `
+        (Format-CopiesResult -Closing @($watcher) -Tried $true -Still @($watcher) -Person $jane) 'a watcher that would not close holds the program'
+    $plan = @(Get-CopyPlan -Copies @([pscustomobject]@{ ProcessId = 12; Path = 'C:\Program Files\Stream To Speaker\stream-to-speaker.exe'; OwnerSid = 'S-1-5-21-9-1001'; Watcher = $true }) `
+        -Folders @('C:\Program Files\Stream To Speaker') -PersonSid 'S-1-5-21-9-1001')
+    Assert-True ($plan[0].Watcher -and $plan[0].Close) 'the plan closes the watcher'
+}
+
+Test 'the watcher is ended before the app, so that it can''t start the app again' {
+    $script:StoppedIds = @()
+    function Stop-Process { param([int]$Id, [switch]$Force, $ErrorAction) $script:StoppedIds += $Id }
+    function Get-Process { param([int]$Id, $ErrorAction) $null }
+    $copies = @(
+        [pscustomobject]@{ ProcessId = 21; Path = 'C:\Program Files\Stream To Speaker\stream-to-speaker.exe'; Watcher = $false },
+        [pscustomobject]@{ ProcessId = 22; Path = 'C:\Program Files\Stream To Speaker\stream-to-speaker.exe'; Watcher = $true },
+        [pscustomobject]@{ ProcessId = 23; Path = 'C:\Program Files\Stream To Speaker\stream-to-speaker.exe'; Watcher = $false })
+    $still = @(Stop-AppCopies $copies)
+    Assert-Equal '22 | 21 | 23' $script:StoppedIds 'the order of the ends'
+    Assert-Equal 0 $still.Count 'still running'
+}
+
 Test 'the person''s start-at-sign-in entry is read as on, turned off, or not there' {
     $users = "$TestKey\SignInUsers"
     $run = 'Software\Microsoft\Windows\CurrentVersion\Run'
