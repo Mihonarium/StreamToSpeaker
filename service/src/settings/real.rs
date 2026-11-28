@@ -546,7 +546,10 @@ impl SettingsPort for AppSettings {
             let stored = cfg.speaker_settings.get(id);
             let remembered = cfg.sound_place.as_ref().is_some_and(|p| p.named.iter().chain(&p.place).any(|k| k.as_str() == id));
             if stored.is_none() && !remembered { return None; }
-            let name = stored.and_then(|s| s.show_as.clone()).unwrap_or_else(|| id.into());
+            // Never its id: the name it was last listed under, else the word.
+            let name = stored
+                .and_then(|s| s.show_as.clone().filter(|n| !n.trim().is_empty()).or_else(|| s.seen_name.clone()))
+                .unwrap_or_else(|| w!(self.lang(), KindSpeaker));
             drop(cfg);
             Some(SpeakerRow { id: id.into(), kind: self.kind_of(id, &name), name, presence: Presence::NotFound { last_seen: None },
                 added_by_address: false, cant_play: None })

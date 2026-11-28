@@ -59,6 +59,9 @@ pub struct SpeakerFacts {
     /// The name as the speaker's own app shows it (or the person's *Show
     /// as* name).
     pub name: String,
+    /// Its own name, without *Show as*: kept as the name it was last seen
+    /// under.
+    pub own_name: String,
     pub kind: SpeakerKind,
     /// Its network address, shown only when two entries share a name.
     pub address: String,

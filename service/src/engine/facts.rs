@@ -25,12 +25,13 @@ pub(crate) fn speaker_list(app: &App) -> Vec<SpeakerFacts> {
     let row = |id: String, name: String, kind: SpeakerKind, address: String, presence: Presence| {
         let s = settings.get(&id);
         // *Show as*: the person's name for it, everywhere.
-        let name = s.and_then(|s| s.show_as.clone()).filter(|n| !n.trim().is_empty()).unwrap_or(name);
+        let shown = s.and_then(|s| s.show_as.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| name.clone());
         SpeakerFacts {
             used_here: s.is_some() || last.as_deref() == Some(id.as_str()),
             hidden: s.is_some_and(|s| s.hidden),
             id: SpeakerId::new(&id),
-            name,
+            name: shown,
+            own_name: name,
             kind,
             address,
             presence,

@@ -213,6 +213,18 @@ impl PlaceDriver {
                         changed = true;
                     }
                 }
+                // The name it is listed under, for its row and notes while it
+                // isn't found.
+                if remember_network && s.found && used && !s.id.is_music_assistant() {
+                    let own = self.list.iter().find(|f| f.id == s.id).map(|f| f.own_name.trim()).filter(|n| !n.is_empty());
+                    if let Some(own) = own {
+                        let entry = cfg.speaker_settings.entry(key.into()).or_default();
+                        if entry.seen_name.as_deref() != Some(own) {
+                            entry.seen_name = Some(own.to_string());
+                            changed = true;
+                        }
+                    }
+                }
                 s.network = cfg.speaker_settings.get(key).and_then(|v| v.network.clone());
                 let active = bound.as_deref().filter(|id| ids.has(id)).unwrap_or(key);
                 s.max_level = cfg

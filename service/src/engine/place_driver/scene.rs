@@ -159,12 +159,12 @@ impl PlaceDriver {
                 if !keep && (saved.hidden || elsewhere) {
                     return None;
                 }
+                // Its name, or the name it was last listed under; never its
+                // id.
                 let name = if ma {
                     t!(lang, MaName)
                 } else {
-                    self.app
-                        .speaker_name(id.as_str())
-                        .unwrap_or_else(|| id.as_str().to_string())
+                    self.app.speaker_name(id.as_str()).unwrap_or_else(|| t!(lang, KindSpeaker))
                 };
                 let kind = if ma {
                     SpeakerKind::Sendspin

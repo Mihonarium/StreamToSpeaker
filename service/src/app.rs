@@ -2249,7 +2249,8 @@ impl App {
     }
 
     /// The name a speaker goes by where the person gave it no *Show as*
-    /// name: its own, or its manual entry's.
+    /// name: its own, or its manual entry's; while it isn't found, the
+    /// name it was last listed under.
     pub(crate) fn speaker_own_name(&self, id: &str) -> Option<String> {
         if let Some(m) = self.find_manual_speaker(id) {
             return Some(m.display_name());
@@ -2265,6 +2266,7 @@ impl App {
                     .map(|r| r.friendly_name)
             })
             .or_else(|| self.sendspin_name_for(id))
+            .or_else(|| self.speaker_settings(id).seen_name.filter(|n| !n.trim().is_empty()))
     }
 
     /// The AirPlay receiver record for an id: discovered, or the last

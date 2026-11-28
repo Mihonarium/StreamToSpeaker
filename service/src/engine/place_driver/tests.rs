@@ -751,11 +751,31 @@ fn settings_from_before_restore_the_place_and_the_device_name() {
     }
 }
 
+/// A speaker used here that isn't found any more keeps the name it was
+/// last listed under, on its row and its page: never its id.
+#[test]
+fn a_speaker_that_is_gone_keeps_the_name_it_was_last_listed_under() {
+    use crate::settings::{port::SettingsPort, real::AppSettings};
+    let fake = FakeRenderer::start(answer);
+    let mut r = Rig::new(&fake, UserConfig::in_memory());
+    r.pick();
+    r.settle();
+    r.driver.look();
+    assert_eq!(r.app.speaker_settings(DEN).seen_name.as_deref(), Some("Den"));
+    r.app.discovery.as_ref().unwrap().replace(Vec::new());
+    r.advance(1_500);
+    let scene = r.driver.scene();
+    assert_eq!(scene.speaker(&id()).map(|s| s.name.as_str()), Some("Den"));
+    let page = AppSettings::new(r.app.clone()).speaker(DEN).unwrap();
+    assert_eq!(page.row.name, "Den");
+}
+
 #[test]
 fn a_sonos_and_its_twin_share_a_row_and_airplay_follows_the_delay_choice() {
     let row = |id: &str, kind, twin: Option<&str>| SpeakerFacts {
         id: SpeakerId::new(id),
         name: id.into(),
+        own_name: id.into(),
         address: String::new(),
         kind,
         presence: Presence::Found,
