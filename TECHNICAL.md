@@ -145,9 +145,10 @@ Repair runs from the folder its own program is in. Setup:
    script). With `-Reinstall` it installs the driver on the device again
    although the device has this one already (the device restarts in place,
    keeps its sound output, and gets back any default-output role Windows
-   moved elsewhere meanwhile, as after an update; Windows' sound stops for a
-   moment). Setup offers the same on an update as the task "Install the
-   sound driver again", never ticked by itself (`/MERGETASKS=reinstalldriver`
+   moved elsewhere meanwhile, as after an update). While the app is running,
+   the speaker goes quiet for a moment and sound may play on this PC until
+   the app reconnects. Setup offers the same on an update as the task
+   "Install the sound driver again", never ticked by itself (`/MERGETASKS=reinstalldriver`
    in a silent run; a later silent run that doesn't name it doesn't do it
    again), and so does the app, at the end of *Can't hear it?* (it runs this
    script through `stream-to-speaker.exe --reinstall-driver <run id>`, with

@@ -12,6 +12,10 @@ use log::{debug, error, info, warn};
 use std::ffi::OsString;
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStringExt;
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
+
+mod device;
+use device::DeviceFile;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -24,13 +28,12 @@ use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER,
+    GetLastError, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER,
     ERROR_NO_MORE_ITEMS, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
-use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
 };
@@ -136,33 +139,12 @@ pub enum DriverEvent {
 // Handle wrapper
 // -----------------------------------------------------------------------------
 
-/// RAII wrapper around a Windows HANDLE. Shareable across threads as it's
-/// just an integer; we synchronize at the IOCTL boundary on the driver side.
-#[derive(Clone)]
-struct SharedHandle(Arc<HandleInner>);
-
-struct HandleInner(HANDLE);
-
-unsafe impl Send for HandleInner {}
-unsafe impl Sync for HandleInner {}
-
 /// Newtype for the MMCSS handle.  HANDLE is *mut c_void which is !Send,
 /// but logically we own this handle from the audio thread only and never
 /// migrate it; the wrapper lets the enclosing struct still be Send.
 struct MmcssHandle(HANDLE);
 unsafe impl Send for MmcssHandle {}
 unsafe impl Sync for MmcssHandle {}
-
-impl Drop for HandleInner {
-    fn drop(&mut self) {
-        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
-            // SAFETY: handle was opened by CreateFileW; we own it.
-            unsafe {
-                CloseHandle(self.0);
-            }
-        }
-    }
-}
 
 // -----------------------------------------------------------------------------
 // Public source struct
@@ -171,7 +153,7 @@ impl Drop for HandleInner {
 /// IOCTL-backed audio source. Spawns a control-event reader thread on
 /// construction; that thread feeds the `events()` receiver.
 pub struct IoctlAudioSource {
-    handle: SharedHandle,
+    handle: DeviceFile,
     /// Scratch buffer for the IOCTL audio path (one packet).
     scratch_in: Vec<u8>,
     /// Reusable output Vec<i16>.
@@ -212,10 +194,10 @@ impl IoctlAudioSource {
     }
 
     fn open_inner(spawn_event_thread: bool) -> Result<Self> {
-        let handle = open_device_handle().context("opening StreamToSpeaker device (audio)")?;
+        let handle = DeviceFile::open().context("opening StreamToSpeaker device (audio)")?;
 
         // Version handshake.
-        let version = ioctl_get_version(handle.0 .0)?;
+        let version = ioctl_get_version(&handle)?;
         if version.protocol_version != STREAM_TO_SPEAKER_PROTOCOL_VERSION {
             bail!(
                 "driver protocol version mismatch: driver={} expected={}",
@@ -233,10 +215,9 @@ impl IoctlAudioSource {
         let shutdown = Arc::new(AtomicBool::new(false));
         if spawn_event_thread {
             // Dedicated handle for the control-event reader. Windows
-            // serializes synchronous I/O at the file-object level, so
-            // sharing the audio handle would block recv_packet behind
-            // any pending GET_CONTROL_EVENT IRP.
-            let event_handle = open_device_handle()
+            // can keep a control read pending while sound packets or
+            // volume changes are being delivered on another file.
+            let event_handle = DeviceFile::open()
                 .context("opening StreamToSpeaker device (control events)")?;
             spawn_control_event_thread(event_handle, tx, shutdown.clone())?;
         }
@@ -263,28 +244,14 @@ impl IoctlAudioSource {
     /// Push a volume / mute update to the driver (so Windows UI reflects an
     /// external Sonos change).
     pub fn push_volume(&self, level_millibels: i32, muted: bool) -> Result<()> {
-        let mut input = StreamToSpeakerPushVolumeInput {
+        let input = StreamToSpeakerPushVolumeInput {
             level_millibels,
             muted: if muted { 1 } else { 0 },
         };
-        let mut returned: u32 = 0;
-        // SAFETY: stack input, no overlapped.
-        let ok = unsafe {
-            DeviceIoControl(
-                self.handle.0 .0,
-                IOCTL_STREAM_TO_SPEAKER_PUSH_VOLUME,
-                (&mut input as *mut _) as *mut _,
-                size_of::<StreamToSpeakerPushVolumeInput>() as u32,
-                null_mut(),
-                0,
-                &mut returned,
-                null_mut(),
-            )
-        };
-        if ok == 0 {
-            let e = unsafe { GetLastError() };
-            bail!("IOCTL_STREAM_TO_SPEAKER_PUSH_VOLUME failed: WinError {}", e);
-        }
+        // SAFETY: the input lives until the IOCTL has completed.
+        unsafe { self.handle.ioctl(IOCTL_STREAM_TO_SPEAKER_PUSH_VOLUME,
+            std::ptr::from_ref(&input).cast(), size_of::<StreamToSpeakerPushVolumeInput>() as u32, null_mut(), 0) }
+            .context("IOCTL_STREAM_TO_SPEAKER_PUSH_VOLUME")?;
         Ok(())
     }
 
@@ -330,26 +297,10 @@ impl AudioSource for IoctlAudioSource {
     fn recv_packet(&mut self) -> Result<AudioPacket> {
         self.ensure_mmcss();
 
-        let mut returned: u32 = 0;
-        // SAFETY: scratch_in is sized to IOCTL_BUFFER_BYTES; the driver will
-        // write at most that many bytes. METHOD_OUT_DIRECT works fine with
-        // a heap buffer because the I/O manager will lock our pages.
-        let ok = unsafe {
-            DeviceIoControl(
-                self.handle.0 .0,
-                IOCTL_STREAM_TO_SPEAKER_GET_AUDIO_PACKET,
-                null_mut(),
-                0,
-                self.scratch_in.as_mut_ptr() as *mut _,
-                self.scratch_in.len() as u32,
-                &mut returned,
-                null_mut(),
-            )
-        };
-        if ok == 0 {
-            let e = unsafe { GetLastError() };
-            bail!("IOCTL_STREAM_TO_SPEAKER_GET_AUDIO_PACKET failed: WinError {}", e);
-        }
+        // SAFETY: scratch_in is writable through completion of the IOCTL.
+        let returned = unsafe { self.handle.ioctl(IOCTL_STREAM_TO_SPEAKER_GET_AUDIO_PACKET,
+            std::ptr::null(), 0, self.scratch_in.as_mut_ptr().cast(), self.scratch_in.len() as u32) }
+            .context("IOCTL_STREAM_TO_SPEAKER_GET_AUDIO_PACKET")?;
         // The driver completes pending audio IRPs with Information=0 when
         // the underlying KS stream goes to non-RUN (see IoctlOnStreamStop).
         // Return that as a packet of silence marked silent: the audio loop
@@ -435,18 +386,7 @@ impl AudioSource for IoctlAudioSource {
 // Device opening
 // -----------------------------------------------------------------------------
 
-fn open_device_handle() -> Result<SharedHandle> {
-    // Try the device interface enumeration path first.
-    match open_via_interface_guid() {
-        Ok(h) => Ok(h),
-        Err(e) => {
-            warn!("device interface enumeration failed: {} — falling back to symbolic link", e);
-            open_via_symbolic_link()
-        }
-    }
-}
-
-fn open_via_symbolic_link() -> Result<SharedHandle> {
+fn open_via_symbolic_link() -> Result<OwnedHandle> {
     let wide: Vec<u16> = STREAM_TO_SPEAKER_DEVICE_PATH
         .encode_utf16()
         .chain(std::iter::once(0))
@@ -459,7 +399,7 @@ fn open_via_symbolic_link() -> Result<SharedHandle> {
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             null_mut(),
             OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
+            FILE_FLAG_OVERLAPPED,
             std::ptr::null_mut(),
         )
     };
@@ -470,10 +410,11 @@ fn open_via_symbolic_link() -> Result<SharedHandle> {
         }
         bail!("CreateFileW(\\\\.\\StreamToSpeaker) failed: WinError {}", e);
     }
-    Ok(SharedHandle(Arc::new(HandleInner(h))))
+    // SAFETY: CreateFileW transferred this valid handle to the caller.
+    Ok(unsafe { OwnedHandle::from_raw_handle(h) })
 }
 
-fn open_via_interface_guid() -> Result<SharedHandle> {
+fn open_via_interface_guid() -> Result<OwnedHandle> {
     // SAFETY: SetupDiGetClassDevsW takes a borrowed GUID pointer.
     let dev_info = unsafe {
         SetupDiGetClassDevsW(
@@ -579,7 +520,7 @@ fn open_via_interface_guid() -> Result<SharedHandle> {
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             null_mut(),
             OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
+            FILE_FLAG_OVERLAPPED,
             std::ptr::null_mut(),
         )
     };
@@ -599,32 +540,19 @@ fn open_via_interface_guid() -> Result<SharedHandle> {
         bail!("CreateFileW(device interface) failed: WinError {}", e);
     }
 
-    Ok(SharedHandle(Arc::new(HandleInner(h))))
+    // SAFETY: CreateFileW transferred this valid handle to the caller.
+    Ok(unsafe { OwnedHandle::from_raw_handle(h) })
 }
 
-fn ioctl_get_version(handle: HANDLE) -> Result<StreamToSpeakerVersionInfo> {
+fn ioctl_get_version(handle: &DeviceFile) -> Result<StreamToSpeakerVersionInfo> {
     let mut info = StreamToSpeakerVersionInfo {
         protocol_version: 0,
         driver_build: 0,
     };
-    let mut returned: u32 = 0;
-    // SAFETY: METHOD_BUFFERED IOCTL with a stack output.
-    let ok = unsafe {
-        DeviceIoControl(
-            handle,
-            IOCTL_STREAM_TO_SPEAKER_GET_VERSION,
-            null_mut(),
-            0,
-            (&mut info as *mut _) as *mut _,
-            size_of::<StreamToSpeakerVersionInfo>() as u32,
-            &mut returned,
-            null_mut(),
-        )
-    };
-    if ok == 0 {
-        let e = unsafe { GetLastError() };
-        bail!("IOCTL_STREAM_TO_SPEAKER_GET_VERSION failed: WinError {}", e);
-    }
+    // SAFETY: info is writable through completion of the IOCTL.
+    let returned = unsafe { handle.ioctl(IOCTL_STREAM_TO_SPEAKER_GET_VERSION, std::ptr::null(), 0,
+        std::ptr::from_mut(&mut info).cast(), size_of::<StreamToSpeakerVersionInfo>() as u32) }
+        .context("IOCTL_STREAM_TO_SPEAKER_GET_VERSION")?;
     if (returned as usize) < size_of::<StreamToSpeakerVersionInfo>() {
         bail!("IOCTL_STREAM_TO_SPEAKER_GET_VERSION returned {} bytes", returned);
     }
@@ -636,7 +564,7 @@ fn ioctl_get_version(handle: HANDLE) -> Result<StreamToSpeakerVersionInfo> {
 // -----------------------------------------------------------------------------
 
 fn spawn_control_event_thread(
-    handle: SharedHandle,
+    handle: DeviceFile,
     tx: Sender<DriverEvent>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<()> {
@@ -647,32 +575,22 @@ fn spawn_control_event_thread(
     Ok(())
 }
 
-fn control_event_loop(handle: SharedHandle, tx: Sender<DriverEvent>, shutdown: Arc<AtomicBool>) {
+fn control_event_loop(handle: DeviceFile, tx: Sender<DriverEvent>, shutdown: Arc<AtomicBool>) {
     let mut buf: StreamToSpeakerControlEvent = unsafe { zeroed() };
 
     while !shutdown.load(Ordering::SeqCst) {
-        let mut returned: u32 = 0;
-        // SAFETY: METHOD_BUFFERED with stack output.
-        let ok = unsafe {
-            DeviceIoControl(
-                handle.0 .0,
-                IOCTL_STREAM_TO_SPEAKER_GET_CONTROL_EVENT,
-                null_mut(),
-                0,
-                (&mut buf as *mut _) as *mut _,
-                size_of::<StreamToSpeakerControlEvent>() as u32,
-                &mut returned,
-                null_mut(),
-            )
-        };
-        if ok == 0 {
-            let e = unsafe { GetLastError() };
-            if shutdown.load(Ordering::SeqCst) {
+        // SAFETY: buf is writable through completion of the IOCTL.
+        let result = unsafe { handle.ioctl(IOCTL_STREAM_TO_SPEAKER_GET_CONTROL_EVENT, std::ptr::null(), 0,
+            std::ptr::from_mut(&mut buf).cast(), size_of::<StreamToSpeakerControlEvent>() as u32) };
+        let returned = match result {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                if !shutdown.load(Ordering::SeqCst) {
+                    error!("IOCTL_STREAM_TO_SPEAKER_GET_CONTROL_EVENT failed: {e} — control thread exiting");
+                }
                 return;
             }
-            error!("IOCTL_STREAM_TO_SPEAKER_GET_CONTROL_EVENT failed: WinError {} — control thread exiting", e);
-            return;
-        }
+        };
         if (returned as usize) < size_of::<StreamToSpeakerControlEvent>() {
             warn!("short control event: {} bytes", returned);
             continue;

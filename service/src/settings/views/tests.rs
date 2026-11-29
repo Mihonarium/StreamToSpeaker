@@ -724,6 +724,8 @@ fn cant_hear_says_what_the_panel_says_while_the_app_connects_by_itself() {
     assert_eq!(port.acts(), vec![Act::Reconnect]);
 }
 
+const DRIVER_LOG: &str = r"D:\My apps\Stream To Speaker\logs\reinstall-driver-0123456789abcdef0123456789abcdef.log";
+
 /// Installing the sound driver again, in each of its states, as *Can't hear
 /// it?* says it.
 pub(in crate::settings) fn driver_again_states() -> Vec<DriverAgain> {
@@ -731,7 +733,7 @@ pub(in crate::settings) fn driver_again_states() -> Vec<DriverAgain> {
     let mut states = vec![DriverAgain::Ready, DriverAgain::Asking, DriverAgain::Running,
         DriverAgain::Ended(Reinstall::Done { restart: false }), DriverAgain::Ended(Reinstall::Done { restart: true }),
         DriverAgain::Ended(Reinstall::NotApproved)];
-    states.extend([Files, NotAccepted, TestSigning, Device, NotStarted, NoOutput, OutputOff, Other]
+    states.extend([Files, NotAccepted, TestSigning, Device, NotStarted, NoOutput, OutputOff, Busy, Other(None), Other(Some(DRIVER_LOG.into()))]
         .map(|why| DriverAgain::Ended(Reinstall::Failed(why))));
     states
 }
@@ -743,32 +745,41 @@ fn cant_hear_offers_to_install_the_sound_driver_again_and_says_what_happened() {
     let port = scripted(|_| ());
     let mut h = H::new(port.clone(), Box::new(CantHearView::new(port.clone())), snap("kitchen-playing"));
     assert!(h.has("If the sound still doesn’t reach the speaker, installing the app’s sound driver again may help. \
-        Windows asks for administrator approval first, and the sound stops for a moment."));
+        Windows asks for administrator approval first; then, for a moment, the speaker goes quiet and your sound may play on this PC instead."));
     h.click("Install the sound driver again");
     assert_eq!(h.acts(), vec![Act::ReinstallDriver]);
     assert!(h.has("Windows is asking for administrator approval to install the sound driver again."));
     assert!(!h.has("Install the sound driver again"), "no second try while one runs");
     port.set(|s| s.driver_again = DriverAgain::Running);
     h.settle();
-    assert!(h.has("Installing the sound driver again… The sound stops for a moment."));
-    // Afterwards: what happened, and a way to try again where it didn't.
-    for (end, said, detail, again) in [
-        (Reinstall::Done { restart: false }, "The sound driver was installed again.", None, false),
-        (Reinstall::Done { restart: true }, "The sound driver was installed again. Windows must restart before it runs.", None, false),
-        (Reinstall::NotApproved, "Installing the sound driver again needs administrator approval, and it wasn’t given.", None, true),
+    assert!(h.has("Installing the sound driver again… For a moment the speaker goes quiet, and your sound may play on this PC instead."));
+    let log_detail = format!("The details are in {DRIVER_LOG}. Restarting Windows and trying again may help.");
+    for (end, said, detail) in [
+        (Reinstall::Done { restart: false }, "The sound driver was installed again.", None),
+        (Reinstall::Done { restart: true }, "The sound driver was installed again. Windows must restart before it runs.", None),
+        (Reinstall::NotApproved, "Installing the sound driver again needs administrator approval, and it wasn’t given.", None),
         (Reinstall::Failed(ReinstallFailure::Files), "Installing the sound driver again didn’t work.",
-            Some("Some of the app’s files are missing from its folder, so nothing was run. Install the app again."), true),
+            Some("Some of the app’s files are missing from its folder, so nothing was run. Install the app again.")),
         (Reinstall::Failed(ReinstallFailure::NoOutput), "Installing the sound driver again didn’t work.",
-            Some("Windows doesn’t show the app’s sound output. Restarting Windows may help; if not, report the problem."), true),
+            Some("Windows doesn’t show the app’s sound output. Restarting Windows may help; if not, report the problem.")),
+        (Reinstall::Failed(ReinstallFailure::Busy), "Installing the sound driver again didn’t work.",
+            Some("The app is already repairing its sound output. Try again when the repair has finished.")),
+        (Reinstall::Failed(ReinstallFailure::Other(Some(DRIVER_LOG.into()))), "Installing the sound driver again didn’t work.", Some(log_detail.as_str())),
+        (Reinstall::Failed(ReinstallFailure::Other(None)), "Installing the sound driver again didn’t work.",
+            Some("Restarting Windows and trying again may help.")),
     ] {
-        port.set(|s| s.driver_again = DriverAgain::Ended(end));
+        port.set(|s| s.driver_again = DriverAgain::Ended(end.clone()));
         h.settle();
         assert!(h.has(said), "{end:?}");
         if let Some(detail) = detail {
             assert!(h.has(detail), "{end:?}");
         }
-        assert_eq!(h.has("Install the sound driver again"), again, "{end:?}");
+        assert!(h.has("Install the sound driver again"), "{end:?}");
     }
+    h.view.hidden();
+    h.settle();
+    assert!(h.has("Install the sound driver again"));
+    assert!(!h.has("Installing the sound driver again didn’t work."));
     // Where this copy can't (a file it takes is missing beside it), nothing
     // is offered.
     let port = scripted(|s| s.driver_again = DriverAgain::Off);

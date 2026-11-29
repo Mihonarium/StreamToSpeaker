@@ -41,7 +41,7 @@ pub trait Desktop: Send + Sync {
     /// `approved` once Windows has started the approved helper.
     fn reinstall_driver(&self, approved: &mut dyn FnMut()) -> crate::platform::Reinstall {
         let _ = approved;
-        crate::platform::Reinstall::Failed(crate::platform::ReinstallFailure::Other)
+        crate::platform::Reinstall::Failed(crate::platform::ReinstallFailure::Other(None))
     }
 }
 
@@ -194,6 +194,8 @@ struct Inner {
     /// Installing the driver again once it was asked for: asking, running
     /// or how it ended.
     driver_again: Option<DriverAgain>,
+    /// The page was left while the helper was running.
+    driver_page_hidden: bool,
     /// Whether this copy can install its driver again, and when that was
     /// last looked at (the page reads it at every frame).
     driver_offered: Option<(bool, Instant)>,
@@ -737,19 +739,28 @@ impl SettingsPort for AppSettings {
 
     fn driver_again(&self) -> DriverAgain {
         let mut inner = self.inner.lock().unwrap();
-        if let Some(state) = inner.driver_again {
-            return state;
+        inner.driver_page_hidden = false;
+        if let Some(state) = &inner.driver_again {
+            return state.clone();
         }
-        let now = Instant::now();
-        let offered = match inner.driver_offered {
-            Some((offered, at)) if now.duration_since(at) < DRIVER_OFFER_FOR => offered,
-            _ => {
-                let offered = self.desktop.can_reinstall_driver();
-                inner.driver_offered = Some((offered, now));
-                offered
+        if let Some((offered, at)) = inner.driver_offered {
+            if at.elapsed() < DRIVER_OFFER_FOR {
+                return if offered { DriverAgain::Ready } else { DriverAgain::Off };
             }
-        };
-        if offered { DriverAgain::Ready } else { DriverAgain::Off }
+        }
+        drop(inner);
+        let offered = self.desktop.can_reinstall_driver();
+        let mut inner = self.inner.lock().unwrap();
+        inner.driver_offered = Some((offered, Instant::now()));
+        inner.driver_again.clone().unwrap_or(if offered { DriverAgain::Ready } else { DriverAgain::Off })
+    }
+
+    fn driver_page_hidden(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.driver_page_hidden = true;
+        if matches!(inner.driver_again, Some(DriverAgain::Ended(_))) {
+            inner.driver_again = None;
+        }
     }
 
     fn playback_check(&self) -> PlaybackCheck {
@@ -1301,18 +1312,21 @@ impl AppSettings {
             if matches!(inner.driver_again, Some(DriverAgain::Asking | DriverAgain::Running)) {
                 return;
             }
+            inner.driver_page_hidden = false;
             inner.driver_again = Some(DriverAgain::Asking);
         }
         let inner = self.inner.clone();
         let desktop = self.desktop.clone();
         let started = std::thread::Builder::new().name("stream-to-speaker-reinstall".into()).spawn(move || {
             let end = desktop.reinstall_driver(&mut || inner.lock().unwrap().driver_again = Some(DriverAgain::Running));
-            inner.lock().unwrap().driver_again = Some(DriverAgain::Ended(end));
+            let mut inner = inner.lock().unwrap();
+            inner.driver_again = (!inner.driver_page_hidden).then_some(DriverAgain::Ended(end));
         });
         if let Err(e) = started {
             log::warn!("settings: couldn't start installing the driver again: {e}");
-            let failed = crate::platform::Reinstall::Failed(crate::platform::ReinstallFailure::Other);
-            self.inner.lock().unwrap().driver_again = Some(DriverAgain::Ended(failed));
+            let failed = crate::platform::Reinstall::Failed(crate::platform::ReinstallFailure::Other(None));
+            let mut inner = self.inner.lock().unwrap();
+            inner.driver_again = (!inner.driver_page_hidden).then_some(DriverAgain::Ended(failed));
         }
     }
 }

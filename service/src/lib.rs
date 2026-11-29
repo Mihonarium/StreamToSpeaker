@@ -47,6 +47,9 @@ pub mod now_playing;
 #[cfg(windows)]
 pub mod wasapi_source;
 
+#[cfg(any(windows, test))]
+#[path = "ioctl_source/removal.rs"]
+mod driver_removal;
 #[cfg(windows)]
 pub mod ioctl_source;
 

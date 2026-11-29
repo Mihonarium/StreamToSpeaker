@@ -17,7 +17,7 @@
 #   - The device is created only when there is none.
 #   - With -Reinstall the driver is installed on the device again, also
 #     when the device has this one already: the device restarts in place
-#     (Windows' sound stops for a moment), keeps its sound output, and the
+#     (sound may play on this PC for a moment), keeps its sound output, and the
 #     output gets back any default-output role Windows moved elsewhere
 #     meanwhile.
 #   - An output that still carries an early build's cached settings is

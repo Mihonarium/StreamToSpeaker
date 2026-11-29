@@ -1,4 +1,20 @@
-//! Exit codes and time limits for elevated Repair.
+//! Decisions used by the installed driver helpers.
+
+use anyhow::Result;
+use std::path::{Path, PathBuf};
+
+/// Prefer the resolved executable, but keep the name Windows started when
+/// its volume cannot resolve file names. Prefix conversion errors still matter.
+pub(super) fn program_path(
+    exe: &Path,
+    canonical: std::io::Result<PathBuf>,
+    ordinary: impl FnOnce(&Path) -> Result<PathBuf>,
+) -> Result<PathBuf> {
+    match canonical {
+        Ok(path) => ordinary(&path),
+        Err(_) => Ok(exe.to_path_buf()),
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum DriverTool {
@@ -68,6 +84,16 @@ pub(super) fn wait_for_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn program_keeps_its_folder_when_the_volume_cannot_resolve_names() {
+        let exe = Path::new("chosen folder").join("stream-to-speaker.exe");
+        let unresolved = Err(std::io::ErrorKind::Unsupported.into());
+        assert_eq!(program_path(&exe, unresolved, |_| unreachable!()).unwrap(), exe);
+        let target = Path::new("resolved folder").join("stream-to-speaker.exe");
+        assert_eq!(program_path(&exe, Ok(target.clone()), |p| Ok(p.to_owned())).unwrap(), target);
+        assert!(program_path(&exe, Ok(target), |_| anyhow::bail!("Ambiguous Windows install path")).is_err());
+    }
 
     #[cfg(unix)]
     #[test]

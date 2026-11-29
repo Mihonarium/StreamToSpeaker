@@ -25,6 +25,7 @@ use crate::settings::{Dialog, ReportDialog};
 pub struct CantHearView {
     port: Arc<dyn SettingsPort>,
     target: Option<SpeakerId>,
+    visible: bool,
 }
 
 impl CantHearView {
@@ -33,7 +34,7 @@ impl CantHearView {
     }
 
     pub fn for_speaker(port: Arc<dyn SettingsPort>, target: Option<SpeakerId>) -> Self {
-        CantHearView { port, target }
+        CantHearView { port, target, visible: false }
     }
 }
 
@@ -47,12 +48,26 @@ fn volume_owner(id: &SpeakerId) -> VolumeOwner {
     }
 }
 
+impl Drop for CantHearView {
+    fn drop(&mut self) {
+        self.hidden();
+    }
+}
+
 impl ViewContent for CantHearView {
+    fn hidden(&mut self) {
+        if self.visible {
+            self.port.driver_page_hidden();
+            self.visible = false;
+        }
+    }
+
     fn bar(&self, _snap: &Snapshot) -> ViewBar {
         ViewBar { title: w!(self.port.lang(), CantHear), ..Default::default() }
     }
 
     fn show(&mut self, ui: &mut Ui, snap: &Snapshot, ask: &mut dyn FnMut(Ask)) {
+        self.visible = true;
         let lang = self.port.lang();
         ui.spacing_mut().item_spacing.y = 8.0;
         if let Some(crate::model::situation::FirstRunStep::Two { speaker, level: Some(level), limit }) = &snap.scene.situation.first_run {
@@ -394,8 +409,7 @@ impl ViewContent for CantHearView {
 /// Installing the app's sound driver again, at the end of the check: the
 /// last thing to try when the sound still doesn't reach the speaker, also
 /// where Windows says the driver is there and works. Before the click the
-/// line says what happens (Windows asks for approval, the sound stops for a
-/// moment); afterwards, what happened.
+/// line explains approval and where the sound may play during the install.
 fn driver_again(ui: &mut Ui, port: &dyn SettingsPort) {
     use crate::platform::{Reinstall, ReinstallFailure};
     let lang = port.lang();
@@ -434,16 +448,17 @@ fn driver_again(ui: &mut Ui, port: &dyn SettingsPort) {
                     ReinstallFailure::NotStarted => format!("{} {restart}", w!(lang, SetDriverAgainNotStarted)),
                     ReinstallFailure::NoOutput => format!("{} {restart}", w!(lang, SetDriverAgainNoOutput)),
                     ReinstallFailure::OutputOff => w!(lang, SetDriverAgainOutputOff),
-                    ReinstallFailure::Other => restart.clone(),
+                    ReinstallFailure::Busy => w!(lang, SetDriverAgainBusy),
+                    ReinstallFailure::Other(log) => {
+                        let retry = w!(lang, SetDriverAgainTryAgain);
+                        match log {
+                            Some(path) => format!("{} {retry}", w!(lang, SetDriverAgainLog, path = path.to_string_lossy().as_ref())),
+                            None => retry,
+                        }
+                    }
                 })),
             };
-            // One that wasn't approved, or didn't work, can be tried again.
-            let again = !matches!(end, Reinstall::Done { .. });
-            check_line(ui, found, &title, detail.as_deref(), |ui| {
-                if again {
-                    offer(ui);
-                }
-            });
+            check_line(ui, found, &title, detail.as_deref(), offer);
         }
     }
 }

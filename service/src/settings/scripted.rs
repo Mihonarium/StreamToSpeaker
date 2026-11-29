@@ -147,7 +147,13 @@ impl SettingsPort for ScriptedSettings {
         self.state.lock().unwrap().playback.clone()
     }
     fn driver_again(&self) -> DriverAgain {
-        self.state.lock().unwrap().driver_again
+        self.state.lock().unwrap().driver_again.clone()
+    }
+    fn driver_page_hidden(&self) {
+        let mut state = self.state.lock().unwrap();
+        if matches!(state.driver_again, DriverAgain::Ended(_)) {
+            state.driver_again = DriverAgain::Ready;
+        }
     }
     fn discovery_check(&self) -> DiscoveryCheck {
         self.state.lock().unwrap().discovery.clone()

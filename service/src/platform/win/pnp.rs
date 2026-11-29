@@ -157,3 +157,40 @@ pub(super) fn devices() -> Result<Vec<Device>> {
     }
     Ok(found)
 }
+
+/// Open the topology filter on our audio adapter. The driver's separate
+/// control device serves its IOCTLs but isn't itself a Plug and Play device.
+pub(crate) fn topology_handles() -> Result<Vec<std::os::windows::io::OwnedHandle>> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Media::KernelStreaming::KSCATEGORY_TOPOLOGY;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+    let mut handles = Vec::new();
+    for device in devices()? {
+        let id: Vec<_> = device.instance.encode_utf16().chain(Some(0)).collect();
+        let class = &KSCATEGORY_TOPOLOGY;
+        let paths = loop {
+            let mut count = 0;
+            // SAFETY: id is terminated; count and paths receive the UTF-16 list size and data.
+            check("Size sound device topology list", unsafe {
+                CM_Get_Device_Interface_List_SizeW(&mut count, class, id.as_ptr(), CM_GET_DEVICE_INTERFACE_LIST_PRESENT)
+            })?;
+            let mut paths = vec![0; count as usize];
+            let rc = unsafe { CM_Get_Device_Interface_ListW(class, id.as_ptr(), paths.as_mut_ptr(), count, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) };
+            if rc != CR_BUFFER_SMALL {
+                check("List sound device topology filters", rc)?;
+                break paths;
+            }
+        };
+        for path in paths.split(|unit| *unit == 0).take_while(|path| !path.is_empty()) {
+            let path = OsString::from_wide(path);
+            let file = std::fs::OpenOptions::new().access_mode(0)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(path)?;
+            handles.push(file.into());
+        }
+    }
+    ensure!(!handles.is_empty(), "The sound device has no topology filter");
+    Ok(handles)
+}

@@ -145,10 +145,11 @@ pub(super) fn reinstall(approved: &mut dyn FnMut()) -> Reinstall {
         Err(e) if e.raw_os_error() == Some(ERROR_CANCELLED as i32) => return Reinstall::NotApproved,
         Err(e) => {
             log::warn!("Could not launch the driver reinstall: {e}");
-            return Reinstall::Failed(ReinstallFailure::Other);
+            return Reinstall::Failed(ReinstallFailure::Other(None));
         }
     };
-    log::info!("Driver reinstall log: {}", app.join("logs").join(format!("reinstall-driver-{run_id}.log")).display());
+    let path = reinstall_log(&app, &run_id);
+    log::info!("Driver reinstall log: {}", path.display());
     approved();
     let mut code = 0;
     // SAFETY: process owns the live process handle through both calls and code is writable.
@@ -156,17 +157,18 @@ pub(super) fn reinstall(approved: &mut dyn FnMut()) -> Reinstall {
         WaitForSingleObject(process.as_raw_handle(), crate::platform::REINSTALL_TIMEOUT_MS) == WAIT_OBJECT_0
             && GetExitCodeProcess(process.as_raw_handle(), &mut code) != 0
     };
+    let log = path.is_file().then_some(path);
     if !exited {
         log::warn!("The driver reinstall didn't finish in time");
-        return Reinstall::Failed(ReinstallFailure::Other);
+        return Reinstall::Failed(ReinstallFailure::Other(log));
     }
-    let outcome = Reinstall::from_exit_code(code);
+    let outcome = Reinstall::from_exit_code(code, log);
     log::info!("Driver reinstall: exit code {code} ({outcome:?})");
     outcome
 }
 
 /// The approved helper of [`reinstall`]: exits with Install-Driver.ps1's
-/// exit code, 1 when it couldn't run the script.
+/// exit code, 27 when another repair is running, or 1 if the script couldn't run.
 pub fn reinstall_driver_elevated(run_id: &str) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 
@@ -183,6 +185,10 @@ pub fn reinstall_driver_elevated(run_id: &str) -> ! {
     std::process::exit(run_install_driver(run_id).unwrap_or(1));
 }
 
+fn reinstall_log(app: &Path, run_id: &str) -> PathBuf {
+    app.join("logs").join(format!("reinstall-driver-{run_id}.log"))
+}
+
 fn run_install_driver(run_id: &str) -> Result<i32> {
     ensure!(run_id.len() == 32 && run_id.bytes().all(|b| b.is_ascii_hexdigit()), "Invalid reinstall run id");
     // SAFETY: this call checks membership of the current process token.
@@ -190,11 +196,15 @@ fn run_install_driver(run_id: &str) -> Result<i32> {
     let app = install::app_with(install::REINSTALL_FILES)?;
     let folder = app.join("logs");
     std::fs::create_dir_all(&folder)?;
-    let mut log = File::create_new(folder.join(format!("reinstall-driver-{run_id}.log")))?;
+    let mut log = File::create_new(reinstall_log(&app, run_id))?;
     writeln!(log, "Reinstall {run_id} started")?;
     // Not beside a repair of the output, which changes the same device.
     let _lock = match repair_lock() {
-        Ok(lock) => lock,
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            writeln!(log, "Another repair is already running")?;
+            return Ok(crate::platform::REINSTALL_BUSY as i32);
+        }
         Err(e) => {
             writeln!(log, "Reinstall failed: {e:#}")?;
             return Ok(1);
@@ -289,16 +299,15 @@ fn restore_output(run_id: &str) -> Result<i32> {
     }
 }
 
-fn repair_lock() -> Result<OwnedHandle> {
+fn repair_lock() -> io::Result<Option<OwnedHandle>> {
     // SAFETY: no handle is inherited. A new named mutex belongs to this run until
     // its last handle closes. A concurrent run closes its handle and exits.
     unsafe {
         let handle = CreateMutexW(std::ptr::null(), 0, windows_sys::core::w!("Global\\StreamToSpeaker.OutputRepair"));
-        if handle.is_null() { return Err(io::Error::last_os_error().into()); }
+        if handle.is_null() { return Err(io::Error::last_os_error()); }
         let exists = GetLastError() == ERROR_ALREADY_EXISTS;
         let handle = OwnedHandle::from_raw_handle(handle);
-        ensure!(!exists, "Another repair is already running");
-        Ok(handle)
+        Ok((!exists).then_some(handle))
     }
 }
 
@@ -335,7 +344,7 @@ fn restore_device(d: &pnp::Device, devcon: &Path, system: &Path, log: &mut File)
 }
 
 fn restore(app: &Path, log: &mut File) -> Result<Restored> {
-    let _lock = repair_lock()?;
+    let _lock = repair_lock()?.context("Another repair is already running")?;
     let system = system_directory()?;
     let pnputil = system.join("pnputil.exe");
     let inf = app.join(r"driver\StreamToSpeaker.inf");

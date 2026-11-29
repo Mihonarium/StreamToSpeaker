@@ -476,7 +476,7 @@ fn cant_hear_driver_running(ui: &mut Ui, _: &mut Stage) {
 fn cant_hear_driver_failed(ui: &mut Ui, _: &mut Stage) {
     use crate::platform::{Reinstall, ReinstallFailure};
     cant_hear(ui, "cant-hear-driver-again-failed", "kitchen-playing", |s| {
-        s.driver_again = DriverAgain::Ended(Reinstall::Failed(ReinstallFailure::NoOutput));
+        s.driver_again = DriverAgain::Ended(Reinstall::Failed(ReinstallFailure::Other(Some(r"D:\Apps\Stream To Speaker\logs\reinstall-driver-0123456789abcdef0123456789abcdef.log".into()))));
     });
 }
 

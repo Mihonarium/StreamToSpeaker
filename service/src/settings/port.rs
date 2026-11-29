@@ -37,6 +37,8 @@ pub trait SettingsPort: Send + Sync {
     fn driver_again(&self) -> DriverAgain {
         DriverAgain::Off
     }
+    /// A completed run belongs to this visit to the page.
+    fn driver_page_hidden(&self) {}
     fn discovery_check(&self) -> DiscoveryCheck;
     /// A dialog the app needs now (a speaker asks for its code or password
     /// while connecting; Music Assistant is pairing).
@@ -450,7 +452,7 @@ pub type Link<T> = Option<Result<T, T>>;
 
 /// Installing the app's sound driver again on purpose, also where Windows
 /// says it has this one and it works.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DriverAgain {
     /// Not offered: a file it takes is missing beside this copy (or this
     /// isn't Windows).

@@ -469,6 +469,7 @@ fn real() -> (Arc<crate::app::App>, AppSettings, Arc<FakeDesktop>) {
 /// again: Windows' approval comes when `approve` is sent, the end is
 /// `end`.
 struct InstalledDesktop {
+    probe: Option<(crossbeam_channel::Sender<()>, crossbeam_channel::Receiver<()>)>,
     approve: Mutex<crossbeam_channel::Receiver<()>>,
     end: crate::platform::Reinstall,
 }
@@ -482,13 +483,17 @@ impl Desktop for InstalledDesktop {
         0
     }
     fn can_reinstall_driver(&self) -> bool {
+        if let Some((started, resume)) = &self.probe {
+            started.send(()).unwrap();
+            resume.recv().unwrap();
+        }
         true
     }
     fn reinstall_driver(&self, approved: &mut dyn FnMut()) -> crate::platform::Reinstall {
         let _ = self.approve.lock().unwrap().recv();
         approved();
         let _ = self.approve.lock().unwrap().recv();
-        self.end
+        self.end.clone()
     }
 }
 
@@ -506,7 +511,7 @@ fn installing_the_driver_again_asks_windows_first_runs_once_and_keeps_how_it_end
     let (_, port, _) = real();
     assert_eq!(port.driver_again(), DriverAgain::Off);
     let (tx, rx) = crossbeam_channel::unbounded();
-    let desk = Arc::new(InstalledDesktop { approve: Mutex::new(rx), end: Reinstall::Done { restart: false } });
+    let desk = Arc::new(InstalledDesktop { probe: None, approve: Mutex::new(rx), end: Reinstall::Done { restart: false } });
     let port = AppSettings::with_desktop(crate::app::App::for_tests(), desk);
     assert_eq!(port.driver_again(), DriverAgain::Ready);
     port.act(Act::ReinstallDriver);
@@ -517,8 +522,41 @@ fn installing_the_driver_again_asks_windows_first_runs_once_and_keeps_how_it_end
     wait_for(&port, DriverAgain::Running);
     tx.send(()).unwrap();
     wait_for(&port, DriverAgain::Ended(Reinstall::Done { restart: false }));
+    port.driver_page_hidden();
+    assert_eq!(port.driver_again(), DriverAgain::Ready);
     // The one helper ended: nothing waits for a second approval.
     assert!(tx.send(()).is_ok() && tx.len() == 1, "a second helper was started");
+}
+
+#[test]
+fn a_slow_driver_file_probe_leaves_settings_free_and_returns_the_current_run() {
+    use crossbeam_channel::bounded;
+    let (probing, started) = bounded(1);
+    let (resume, gate) = bounded(1);
+    let (approve, rx) = bounded(2);
+    let desk = Arc::new(InstalledDesktop {
+        probe: Some((probing, gate)),
+        approve: Mutex::new(rx),
+        end: crate::platform::Reinstall::Done { restart: false },
+    });
+    let port = Arc::new(AppSettings::with_desktop(crate::app::App::for_tests(), desk));
+    let read = port.clone();
+    let probe = std::thread::spawn(move || read.driver_again());
+    let limit = std::time::Duration::from_secs(5);
+    started.recv_timeout(limit).unwrap();
+    let start = port.clone();
+    let (sent, action) = bounded(1);
+    let click = std::thread::spawn(move || {
+        start.act(Act::ReinstallDriver);
+        sent.send(()).unwrap();
+    });
+    let during_probe = action.recv_timeout(limit);
+    resume.send(()).unwrap();
+    click.join().unwrap();
+    assert!(during_probe.is_ok(), "the file probe held the settings lock");
+    assert_eq!(probe.join().unwrap(), DriverAgain::Asking);
+    approve.send(()).unwrap();
+    approve.send(()).unwrap();
 }
 
 /// A speaker the test app lists: added by address.

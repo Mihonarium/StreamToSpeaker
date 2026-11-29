@@ -1,6 +1,7 @@
 //! The app's own folder and the files Repair uses there.
 
 use anyhow::{ensure, Context, Result};
+use crate::platform::repair_policy::program_path;
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
@@ -26,8 +27,7 @@ pub(super) const REINSTALL_FILES: &[&str] = &[
 
 // ShellExecute and driver tools take ordinary Win32 paths. Check that stripping
 // the extended prefix still opens exactly the object returned by canonicalize.
-fn resolved(path: &Path) -> Result<PathBuf> {
-    let canonical = path.canonicalize()?;
+fn ordinary_path(canonical: &Path) -> Result<PathBuf> {
     let mut name: Vec<_> = canonical.as_os_str().encode_wide().chain(Some(0)).collect();
     // SAFETY: name is terminated and its capacity in UTF-16 units includes that terminator.
     let hr =
@@ -53,7 +53,8 @@ fn resolved(path: &Path) -> Result<PathBuf> {
 /// beside the app, wherever the person installed it. A file that is missing
 /// keeps them from being offered.
 pub(super) fn app_with(files: &[&str]) -> Result<PathBuf> {
-    let exe = resolved(&std::env::current_exe()?)?;
+    let exe = std::env::current_exe()?;
+    let exe = program_path(&exe, exe.canonicalize(), ordinary_path)?;
     let app = exe.parent().context("The app's program is in no folder")?.to_path_buf();
     for name in files {
         ensure!(app.join(name).is_file(), "{name} is missing from {}", app.display());

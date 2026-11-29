@@ -19,6 +19,7 @@ pub(crate) use hotkeys::windows_key_down;
 mod install;
 mod network;
 mod pnp;
+pub(crate) use pnp::topology_handles;
 mod pass;
 mod players;
 mod repair;

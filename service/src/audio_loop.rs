@@ -1189,6 +1189,61 @@ mod tests {
     }
 
     #[test]
+    fn a_removal_notice_releases_every_driver_file_and_capture_resumes() {
+        use crate::driver_removal::{DeviceFiles, Notice, Phase};
+        use std::sync::Mutex;
+
+        for resume in [Notice::Arrived, Notice::QueryFailed, Notice::Removed] {
+            let app = App::for_tests();
+            let hub = app.hub.subscribe();
+            let (first, source) = fed();
+            let (second, next) = fed();
+            let (new_events, event_messages) = unbounded();
+            let (new_volume, volume_messages) = unbounded();
+            let (opened, reopened) = unbounded();
+            let mut next = Some((next, second.items, new_events, new_volume));
+            let mut files = DeviceFiles::new();
+            let audio = files.insert(first.items).unwrap();
+            let (events, event_reader) = unbounded();
+            files.insert(events).unwrap();
+            let (volume, volume_reader) = unbounded();
+            files.insert(volume).unwrap();
+            let files = Arc::new(Mutex::new(files));
+            let retry = files.clone();
+            let done = start(&app, source, Box::new(move || {
+                if retry.lock().unwrap().phase != Phase::Reopen {
+                    return Err(anyhow!("device removal is pending"));
+                }
+                let (source, sound, events, volume) = next.take().expect("one new connection");
+                let mut new_files = DeviceFiles::new();
+                let ids = [sound, events, volume].map(|file| new_files.insert(file).unwrap());
+                opened.send((new_files, ids)).unwrap();
+                Ok(source)
+            }));
+            files.lock().unwrap().get(audio).unwrap().send(Ok(sound())).unwrap();
+            wait_for_sound(&hub);
+
+            files.lock().unwrap().notice(Notice::QueryRemove);
+            assert!(event_reader.recv_timeout(PATIENCE).unwrap_err().is_disconnected());
+            assert!(volume_reader.recv_timeout(PATIENCE).unwrap_err().is_disconnected());
+            assert!(files.lock().unwrap().get(audio).is_err());
+            wait_until("the pending read ended", || app.sound_input_lost());
+            files.lock().unwrap().notice(resume);
+            let (mut new_files, [audio, events, volume]) = reopened.recv_timeout(PATIENCE).expect("the new device was opened");
+            new_files.get(audio).unwrap().send(Ok(sound())).unwrap();
+            wait_for_sound(&hub);
+            wait_until("sound is back", || !app.sound_input_lost());
+            new_files.get(events).unwrap().send(Ok(sound())).unwrap();
+            assert!(event_messages.recv_timeout(PATIENCE).unwrap().is_ok());
+            new_files.get(volume).unwrap().send(Ok(sound())).unwrap();
+            assert!(volume_messages.recv_timeout(PATIENCE).unwrap().is_ok());
+            app.request_shutdown();
+            new_files.close(audio);
+            done.recv_timeout(PATIENCE).expect("capture stopped");
+        }
+    }
+
+    #[test]
     fn a_failed_source_is_opened_again_once_the_old_one_is_closed() {
         let app = App::for_tests();
         let hub = app.hub.subscribe();

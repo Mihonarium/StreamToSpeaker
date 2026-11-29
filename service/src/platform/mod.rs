@@ -26,7 +26,7 @@ pub(crate) mod win;
 #[cfg(windows)]
 pub use win::{reinstall_driver_elevated, repair_output};
 
-// Compile the same process matching, adapter classification and PCM code on test hosts.
+// Exercise the platform-independent parts of the Windows implementation on test hosts.
 #[cfg(all(test, not(windows)))]
 #[path = "win/players.rs"]
 mod players;
@@ -234,7 +234,7 @@ pub enum RepairExit {
 }
 
 /// How installing the sound driver again on purpose ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reinstall {
     /// The driver went onto the device again; `restart`: Windows must restart
     /// before it runs.
@@ -245,7 +245,7 @@ pub enum Reinstall {
 }
 
 /// Why installing the driver again didn't work.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReinstallFailure {
     /// A file it needs is missing from the app's folder, so nothing was run.
     Files,
@@ -261,14 +261,18 @@ pub enum ReinstallFailure {
     NoOutput,
     /// The sound output is turned off in Windows.
     OutputOff,
-    /// Anything else: the helper couldn't start, failed, or ran too long.
-    Other,
+    /// Another repair holds the lock for this sound device.
+    Busy,
+    /// A run log is available when the helper got far enough to create it.
+    Other(Option<std::path::PathBuf>),
 }
+
+pub(crate) const REINSTALL_BUSY: u32 = 27;
 
 impl Reinstall {
     /// From the exit code of the approved helper, which passes on that of
     /// scripts\Install-Driver.ps1.
-    pub fn from_exit_code(code: u32) -> Self {
+    pub fn from_exit_code(code: u32, log: Option<std::path::PathBuf>) -> Self {
         use ReinstallFailure::*;
         match code {
             0 => Reinstall::Done { restart: false },
@@ -279,7 +283,8 @@ impl Reinstall {
             23 => Reinstall::Failed(NoOutput),
             24 => Reinstall::Failed(OutputOff),
             25 => Reinstall::Failed(TestSigning),
-            _ => Reinstall::Failed(Other),
+            REINSTALL_BUSY => Reinstall::Failed(Busy),
+            _ => Reinstall::Failed(Other(log)),
         }
     }
 }
@@ -314,7 +319,7 @@ pub fn reinstall_driver(approved: &mut dyn FnMut()) -> Reinstall {
     #[cfg(not(windows))]
     {
         let _ = approved;
-        Reinstall::Failed(ReinstallFailure::Other)
+        Reinstall::Failed(ReinstallFailure::Other(None))
     }
 }
 
@@ -588,6 +593,21 @@ impl Desk for Passive {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reinstall_exit_codes_keep_the_reason_and_the_unknown_runs_log() {
+        use ReinstallFailure::*;
+        let log = std::path::PathBuf::from("a folder/logs/reinstall-driver-123.log");
+        for (code, expected) in [
+            (0, Reinstall::Done { restart: false }), (3010, Reinstall::Done { restart: true }),
+            (20, Reinstall::Failed(NotAccepted)), (21, Reinstall::Failed(Device)),
+            (22, Reinstall::Failed(NotStarted)), (23, Reinstall::Failed(NoOutput)),
+            (24, Reinstall::Failed(OutputOff)), (25, Reinstall::Failed(TestSigning)),
+            (27, Reinstall::Failed(Busy)), (1, Reinstall::Failed(Other(Some(log.clone())))),
+        ] {
+            assert_eq!(Reinstall::from_exit_code(code, Some(log.clone())), expected);
+        }
+    }
 
     #[test]
     fn an_apps_key_is_its_programs_name_in_lower_case_without_exe() {
