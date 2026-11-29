@@ -8,6 +8,7 @@
 #   -Folders         folders, separated by |
 #   -SetupProcessId  Setup's process: the account that ran it is the person
 #                    whose copies are "mine" (Get-SetupPerson)
+#   -OnlyMine        leave all copies running if another account has an app
 #
 # Prints one "running-copy:" line per copy and, last,
 #   running-copies: mine=<n> other=<n> closed=none|ok|failed|error closed-mine=<n> closed-other=<n>
@@ -21,15 +22,16 @@
 # runs as the original user changes that person's own settings; signin
 # whether the person's start-at-sign-in entry is on, turned off in Task
 # Manager or Settings, or not there. closed=error: the script itself
-# failed, and Setup goes on without it (Windows' Restart Manager still
-# closes a copy that holds a file Setup replaces) and starts no app.
+# failed. An update the app requested stops if it cannot check the close.
+# Other installs use Windows' Restart Manager for files in use.
 #
 # Keep this file ASCII (see InstallerFunctions.ps1).
 
 param(
     [string]$Folders = '',
     [int]$SetupProcessId = 0,
-    [switch]$Close
+    [switch]$Close,
+    [switch]$OnlyMine
 )
 
 $ErrorActionPreference = 'Continue'
@@ -49,12 +51,7 @@ try {
         if (-not $c.Close) { Write-Step "Leaving the copy started from $($c.Path) running: it isn't the installed one." }
     }
     $toClose = @($plan | Where-Object { $_.Close })
-    $still = @()
-    if ($Close -and $toClose.Count) {
-        $still = @(Stop-AppCopies $toClose)
-        foreach ($c in $still) { Write-Step "Process $($c.ProcessId) is still running." }
-    }
-    $line = Format-CopiesResult -Closing $toClose -Tried ([bool]$Close) -Still $still -Person $person -SignIn (Get-SignInState -Sid $person.Sid)
+    $line = Invoke-CopyClose $toClose $person (Get-SignInState -Sid $person.Sid) -Close:$Close -OnlyMine:$OnlyMine
 } catch {
     Write-Host "Find-RunningCopies failed: $($_.Exception.Message)"
 }

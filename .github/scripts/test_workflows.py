@@ -351,7 +351,7 @@ class InstallerLifecycle(unittest.TestCase):
         # Setup packs the scripts, and the installer phase runs their tests.
         for path in ("installer/StreamToSpeaker.iss", "scripts/Install-Driver.ps1",
                      "scripts/InstallerFunctions.ps1", "scripts/Set-FirewallRule.ps1",
-                     "scripts/tests/InstallerFunctions.Tests.ps1"):
+                     "scripts/tests/InstallerFunctions.Tests.ps1", ".github/scripts/InstallerFinishedPage.cs"):
             with self.subTest(path=path):
                 self.assertRegex(path, pattern)
         for path in ("service/src/app.rs", "README.md", "docs/scripts/notes.ps1"):
@@ -365,6 +365,19 @@ class InstallerLifecycle(unittest.TestCase):
         self.assertLess(ids.index("tasks"), index)
         self.assertLess(index, ids.index("uninstall_tasks"))
         self.assertIn("-Phase file-hashes", " ".join(step_script(steps[index])))
+
+    def test_app_update_runs_before_the_watched_uninstall(self):
+        steps = jobs_steps("installer-lifecycle.yml")["lifecycle"]
+        ids = [step_field(step, "id") for step in steps]
+        index = ids.index("app_update")
+        self.assertEqual(ids[index - 1:index + 2], ["other_account", "app_update", "uninstall"])
+        self.assertEqual(step_field(steps[index], "continue-on-error"), "true")
+        self.assertEqual(step_field(steps[index], "shell"), "pwsh")
+        self.assertIn("-Phase app-update", " ".join(step_script(steps[index])))
+        self.assertEqual(step_script(steps[index]), [
+            line.replace("-Phase other-account", "-Phase app-update") for line in step_script(steps[index - 1])
+        ])
+        self.assertIn("-Watched", " ".join(step_script(steps[index + 1])))
 
     def test_lifecycle_runs_output_repair(self):
         job = job_fields("installer-lifecycle.yml")["lifecycle"]

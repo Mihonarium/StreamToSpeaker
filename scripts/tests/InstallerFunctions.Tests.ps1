@@ -715,7 +715,13 @@ Test 'a device that could not be removed is named; beside it nothing waits or sp
 
 Test 'the log names the app''s outputs, and no name a person chose' {
     Assert-Equal "'Stream To Speaker'" (Format-EndpointName 'Stream To Speaker') 'ours'
-    Assert-Equal "'Stream To Speaker $([char]0x2192) Kitchen'" (Format-EndpointName "Stream To Speaker $([char]0x2192) Kitchen") 'the app''s'
+    Assert-Equal "'Stream To Speaker (not running)'" (Format-EndpointName 'Stream To Speaker (not running)') 'after Quit'
+    Assert-Equal "'(Stream To Speaker)'" (Format-EndpointName 'Kitchen (Stream To Speaker)') 'while playing'
+    Assert-Equal "'(Stream To Speaker)'" (Format-EndpointName 'My Internal AUX Jack (Stream To Speaker)') 'a speaker named after a jack'
+    Assert-Equal "'Stream To Speaker $([char]0x2192) (speaker name omitted)'" (Format-EndpointName "Stream To Speaker $([char]0x2192) Kitchen") 'an earlier version'
+    foreach ($n in 'Internal AUX Jack', 'Internal AUX Jack (Stream To Speaker)', 'Speakers (Stream To Speaker)') {
+        Assert-Equal "'$n'" (Format-EndpointName $n) 'named by Windows'
+    }
     Assert-Equal '(a name chosen in Sound settings)' (Format-EndpointName 'Jane''s speakers') 'chosen'
 }
 
@@ -780,9 +786,21 @@ Test 'names Windows made up are replaced; ours and the person''s are kept' {
     foreach ($n in '', 'Speakers (Stream To Speaker)', 'Internal AUX Jack (Stream To Speaker)') {
         Assert-True (Test-ComposedEndpointName $n) "made up: '$n'"
     }
-    foreach ($n in 'Stream To Speaker', "Stream To Speaker $([char]0x2192) Kitchen", 'Living room') {
+    foreach ($n in 'Stream To Speaker', "Stream To Speaker $([char]0x2192) Kitchen", 'Living room', 'Stream To Speaker (not running)') {
         Assert-True (-not (Test-ComposedEndpointName $n)) "kept: '$n'"
     }
+    # Windows' own word for speakers in another language, and the app's name
+    # while it plays (left behind by an app that didn't quit by itself).
+    foreach ($n in 'Lautsprecher (Stream To Speaker)', 'Kitchen (Stream To Speaker)') {
+        Assert-True (Test-ComposedEndpointName $n) "replaced: '$n'"
+    }
+    foreach ($n in 'Stream To Speaker', "Stream To Speaker $([char]0x2192) Kitchen", 'Living room',
+                   'Stream To Speaker (not running)', 'Kitchen (Stream To Speaker)', 'My Internal AUX Jack (Stream To Speaker)') {
+        Assert-True (-not (Test-LegacyEndpointCache (Fake-Endpoint -Name $n))) "the device is kept for '$n'"
+    }
+    $old = Fake-Endpoint -Name 'Kitchen (Stream To Speaker)'
+    $old.DeviceDesc = 'Old Internal AUX Jack device'
+    Assert-True (Test-LegacyEndpointCache $old) 'the legacy device description still identifies the old cache'
 }
 
 Test 'a healthy output needs no writes; a turned-off one is turned on only when asked' {
@@ -1058,8 +1076,24 @@ Test 'a close that fails halfway says which copies are closed' {
         (Format-CopiesResult -Closing @() -Tried $true -Person $nobody) 'nothing to close, nobody known'
 }
 
+Test 'an update asks again if another account started a copy before the close' {
+    $script:stops = 0
+    function Stop-AppCopies($copies) { $script:stops += $copies.Count }
+    $mine = [pscustomobject]@{ ProcessId = 1; Mine = $true; Watcher = $false }
+    $other = [pscustomobject]@{ ProcessId = 2; Mine = $false; Watcher = $false }
+    $person = [pscustomobject]@{ Sid = 'mine'; CanStartAs = $true; CanActAs = $true }
+    $line = Invoke-CopyClose @($mine, $other) $person 'none' -Close -OnlyMine
+    Assert-True ($line.Contains('mine=1 other=1 closed=none closed-mine=0 closed-other=0')) 'both copies still run'
+    Assert-Equal 0 $script:stops 'nothing was closed before asking'
+    $line = Invoke-CopyClose @($mine, $other) $person 'none' -Close
+    Assert-True ($line.Contains('mine=1 other=1 closed=ok closed-mine=1 closed-other=1')) 'both closed after agreement'
+    Assert-Equal 2 $script:stops 'both were asked to stop'
+}
+
 Test 'the app''s watcher is told apart by its command line' {
     Assert-True (Test-WatcherCommandLine '"C:\Program Files\Stream To Speaker\stream-to-speaker.exe" --watch 4120 708 712 --startup') 'a watcher'
+    Assert-True (Test-WatcherCommandLine 'D:\Apps\stream-to-speaker.exe --watch 4120 708 712') 'an unquoted path'
+    Assert-True (-not (Test-WatcherCommandLine 'D:\Apps\stream-to-speaker.exe --player "Kitchen --watch TV"')) 'a speaker name in an ordinary launch'
     Assert-True (-not (Test-WatcherCommandLine '"C:\Program Files\Stream To Speaker\stream-to-speaker.exe" --startup')) 'the app'
     Assert-True (-not (Test-WatcherCommandLine '"C:\Program Files\Stream To Speaker\stream-to-speaker.exe" --startup --restarted 708 712')) 'a copy the watcher started'
     Assert-True (-not (Test-WatcherCommandLine '')) 'no command line'
@@ -1093,6 +1127,23 @@ Test 'the watcher is ended before the app, so that it can''t start the app again
     $still = @(Stop-AppCopies $copies)
     Assert-Equal '22 | 21 | 23' $script:StoppedIds 'the order of the ends'
     Assert-Equal 0 $still.Count 'still running'
+}
+
+Test 'an app keeps running if its watcher could not be closed' {
+    $script:StoppedIds = @()
+    function Stop-Process { param([int]$Id, [switch]$Force, $ErrorAction) $script:StoppedIds += $Id }
+    function Get-Process {
+        param([int]$Id, $ErrorAction)
+        $p = [pscustomobject]@{ Id = $Id }
+        $p | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { param($ms) $false }
+        $p
+    }
+    $copies = @(
+        [pscustomobject]@{ ProcessId = 21; Path = 'app.exe'; Watcher = $false },
+        [pscustomobject]@{ ProcessId = 22; Path = 'app.exe'; Watcher = $true })
+    $still = @(Stop-AppCopies $copies)
+    Assert-Equal '22' $script:StoppedIds 'only the watcher was asked to stop'
+    Assert-Equal 2 $still.Count 'both processes are still running'
 }
 
 Test 'the person''s start-at-sign-in entry is read as on, turned off, or not there' {

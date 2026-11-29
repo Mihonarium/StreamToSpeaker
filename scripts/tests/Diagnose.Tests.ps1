@@ -56,6 +56,8 @@ Test 'user folders are replaced, whoever they belong to' {
 Test 'speaker names in the output''s name are replaced' {
     Assert-Equal "Name       : Stream To Speaker $arrow <speaker>" (Public "Name       : Stream To Speaker $arrow Jane's bedroom") 'speaker'
     Assert-Equal "('Stream To Speaker $arrow <speaker>')" (Public "('Stream To Speaker $arrow Kitchen')") 'quoted'
+    Assert-Equal "Sound output {id} ('(Stream To Speaker)'): nothing to change" (Public "Sound output {id} ('Jane's room (Stream To Speaker)'): nothing to change") 'in an earlier install log'
+    Assert-Equal "Now: '(Stream To Speaker)', on." (Public "Now: 'Kitchen (Stream To Speaker)', on.") 'in an earlier rename log'
     Assert-Equal 'Stream To Speaker' (Public 'Stream To Speaker') 'no speaker'
 }
 
@@ -140,7 +142,10 @@ Test 'a speaker name with a double quote in it is replaced whole' {
 
 Test 'a name chosen for the output in Sound settings isn''t shown' {
     Assert-Equal '(a name chosen in Sound settings)' (Format-OutputName 'Jane''s speakers') 'chosen'
-    Assert-Equal "Stream To Speaker $arrow Kitchen" (Format-OutputName "Stream To Speaker $arrow Kitchen") 'the app''s'
+    Assert-Equal "Stream To Speaker $arrow <speaker>" (Format-OutputName "Stream To Speaker $arrow Kitchen") 'an earlier app name'
+    Assert-Equal '(Stream To Speaker)' (Format-OutputName 'Kitchen (Stream To Speaker)') 'while playing'
+    Assert-Equal 'Stream To Speaker (not running)' (Format-OutputName 'Stream To Speaker (not running)') 'after Quit'
+    Assert-Equal 'Speakers (Stream To Speaker)' (Format-OutputName 'Speakers (Stream To Speaker)') 'named by Windows'
 }
 
 Test 'the blocks PowerShell writes at a transcript''s start and end are left out, in any language' {

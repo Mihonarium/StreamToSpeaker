@@ -125,6 +125,11 @@ function ConvertTo-PublicText {
     # (Microsoft Entra) accounts.
     $t = [regex]::Replace($t, '(?i)\bS-1-(?:5-21|12-1)(?:-\d+)+\b', '<account id>')
     # The app names its sound output after the speaker it plays on.
+    # Older transcripts can include the whole playing name in quotes.
+    $t = [regex]::Replace($t, "(?<open>\('|^Now: ')(?<name>.* \(Stream To Speaker\))(?=')", {
+        param($m)
+        $m.Groups['open'].Value + (Format-OutputName $m.Groups['name'].Value)
+    }, $anyCase)
     # The name ends where a single quote closes it, or at the end of the line.
     $t = [regex]::Replace($t, '(Stream To Speaker ' + [regex]::Escape($DiagArrow) + ' ).*?(?=''[):,]|''\s*$|$)', '$1<speaker>')
     # Hardware (MAC) addresses: with colons or dashes, dotted, and as 12 hex
@@ -165,11 +170,14 @@ function Select-ReportLogLines([string[]]$Lines = @()) {
 # Asked first and last in every report.
 $DiagReadFirst = 'Read the report through before you post it. It replaces the names of accounts, computers, speakers and networks, and e-mail and network addresses, where it finds them; replace any it missed.'
 
-# A sound output's name as the report shows it: the app's own names (whose
-# speaker part is replaced later); a name chosen in Sound settings isn't shown.
+# A sound output's name as the report shows it, without a person's speaker
+# name or a name they chose in Sound settings.
 function Format-OutputName([string]$Name) {
     if (-not $Name) { return '(none)' }
-    if ($Name.IndexOf('Stream To Speaker', [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $Name }
+    if ($Name.Trim() -in 'Stream To Speaker', 'Stream To Speaker (not running)', 'Speakers (Stream To Speaker)',
+                         'Internal AUX Jack', 'Internal AUX Jack (Stream To Speaker)') { return $Name }
+    if ($Name.TrimEnd().EndsWith(' (Stream To Speaker)', [StringComparison]::OrdinalIgnoreCase)) { return '(Stream To Speaker)' }
+    if ($Name.StartsWith("Stream To Speaker $DiagArrow ")) { return "Stream To Speaker $DiagArrow <speaker>" }
     '(a name chosen in Sound settings)'
 }
 
