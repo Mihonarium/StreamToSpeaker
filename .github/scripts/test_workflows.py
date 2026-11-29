@@ -526,6 +526,68 @@ def top_block(name, key):
     return out
 
 
+# What YAML reads as true or false when it isn't quoted.
+YAML_BOOLEAN_RE = re.compile(r"(?i)y|n|yes|no|on|off|true|false")
+
+
+def choice_inputs():
+    """(where, options, default) for every `type: choice` input of every
+    workflow, each value as written, quotes included; default is None when
+    the input has none."""
+    for path in workflow_files():
+        with open(path, encoding="utf-8") as fh:
+            lines = [re.sub(r"\s+#.*$", "", line.rstrip()) for line in fh.read().splitlines()]
+        for n, line in enumerate(lines):
+            if line.strip() != "type: choice":
+                continue
+            # The input's fields are the lines around this one at its depth
+            # or deeper; the input's own name ends them on both sides.
+            depth = _depth(line)
+            first = last = n
+            while first > 0 and (not _content(lines[first - 1]) or _depth(lines[first - 1]) >= depth):
+                first -= 1
+            while last + 1 < len(lines) and (not _content(lines[last + 1]) or _depth(lines[last + 1]) >= depth):
+                last += 1
+            options, default = [], None
+            for at in range(first, last + 1):
+                field = lines[at].strip()
+                if _depth(lines[at]) != depth or not _content(lines[at]):
+                    continue
+                if field.startswith("default:"):
+                    default = field[len("default:"):].strip()
+                elif field.startswith("options:"):
+                    inline = field[len("options:"):].strip()
+                    if inline:
+                        options = [item.strip() for item in inline.strip("[]").split(",")]
+                    else:
+                        at += 1
+                        while at <= last and lines[at].strip().startswith("- "):
+                            options.append(lines[at].strip()[2:].strip())
+                            at += 1
+            yield f"{os.path.relpath(path, GITHUB_DIR)}:{n + 1}", options, default
+
+
+@unittest.skipUnless(HAVE_WORKFLOWS, "the workflow files are not checked out next to this script")
+class ChoiceInputs(unittest.TestCase):
+    # A run started by hand with nothing filled in gets every input's default.
+
+    def test_a_choice_that_yaml_reads_as_true_or_false_is_quoted(self):
+        # `default: on` reaches the workflow as true, which is none of the
+        # options a script then checks it against.
+        inputs = list(choice_inputs())
+        self.assertGreater(len(inputs), 0)
+        bare = [(where, value) for where, options, default in inputs
+                for value in options + ([default] if default is not None else [])
+                if YAML_BOOLEAN_RE.fullmatch(value)]
+        self.assertEqual(bare, [])
+
+    def test_a_choices_default_is_one_of_its_options(self):
+        def plain(value):
+            return value.strip("\"'")
+        self.assertEqual([(where, default) for where, options, default in choice_inputs()
+                          if default is not None and plain(default) not in [plain(o) for o in options]], [])
+
+
 @unittest.skipUnless(HAVE_WORKFLOWS, "the workflow files are not checked out next to this script")
 class PanelClick(unittest.TestCase):
     # panel-click.yml runs the app on hosted Windows machines and clicks its
