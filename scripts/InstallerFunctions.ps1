@@ -884,9 +884,8 @@ function Remove-TestCertificateFromStores([string]$Thumbprint) {
 # hotel's, the second lets in only addresses on this PC's own subnets
 # (LocalSubnet), so that a speaker in the same room plays and nothing from
 # beyond that network reaches the app. Everyone else on those subnets can
-# reach it too: while the app plays to a speaker and "Let any device on this
-# network listen" is on in it (the default), any of them can fetch the
-# sound this PC plays.
+# reach it too: which of them gets the sound this PC plays is the app's own
+# setting, "Let any device on this network listen".
 function Get-FirewallRuleSpec([string]$Program, [switch]$Public) {
     $spec = @{
         Name        = $StsFirewallRuleName
@@ -919,6 +918,10 @@ function Set-AppFirewallRule([string]$Program) {
     $spec = Get-FirewallRuleSpec $Program -Public
     $null = New-NetFirewallRule @spec -ErrorAction Stop
     Write-Step "Added the Windows Firewall rules '$StsProductName' for ${Program}: private and work networks, and public ones from this PC's own subnets."
+    foreach ($rule in @(Get-QuestionBlockRules $Program)) {
+        $rule | Remove-NetFirewallRule -ErrorAction Stop
+        Write-Step "Removed the Windows Firewall rule '$($rule.DisplayName)' ($($rule.Profile)) that Windows' question about the app left: it blocked the app, and a Block rule wins over the rules added now."
+    }
 }
 
 # Whether a firewall rule's program is this one (paths compared as Windows
@@ -941,6 +944,29 @@ function Get-AppFirewallRules([string]$Program, [switch]$OnlyForProgram) {
         Where-Object { Test-SameProgram $_.Program $Program } |
         Get-NetFirewallRule -ErrorAction SilentlyContinue)
     @($rules | Sort-Object Name -Unique)
+}
+
+# The rules Windows' own question about the app leaves for the kinds of
+# network the app wasn't allowed on (the question answered with Cancel, or
+# with "Public networks" unticked): enabled inbound Block rules for the
+# program, one for TCP and one for UDP, for any port and any address, in no
+# group. A Block rule wins over every Allow rule, so while they are there
+# Setup's rules let nothing in on those networks, and Windows doesn't ask
+# again. A Block rule someone made by hand (for every protocol, or for some
+# ports or addresses) is not one of these.
+function Get-QuestionBlockRules([string]$Program) {
+    @(Get-AppFirewallRules $Program -OnlyForProgram | Where-Object {
+        $port = $null
+        $address = $null
+        if ("$($_.Direction)" -eq 'Inbound' -and "$($_.Action)" -eq 'Block' -and "$($_.Enabled)" -eq 'True' -and -not $_.Group) {
+            $port = $_ | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue
+            $address = $_ | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue
+        }
+        $port -and $address -and
+            ("$($port.Protocol)" -in 'TCP', 'UDP') -and
+            ((@($port.LocalPort) -join ',') -eq 'Any') -and ((@($port.RemotePort) -join ',') -eq 'Any') -and
+            ((@($address.RemoteAddress) -join ',') -eq 'Any') -and ((@($address.LocalAddress) -join ',') -eq 'Any')
+    })
 }
 
 # Removes those rules; returns how many went.

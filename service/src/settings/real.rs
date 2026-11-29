@@ -256,10 +256,10 @@ impl AppSettings {
     }
 
     /// The network this PC reaches the connected speaker over, by the name
-    /// the search check gives it, where Windows treats it as public and the
-    /// speaker is on another part of it: there Setup's rule lets in only
-    /// this PC's own subnets.
-    fn public_network_toward_speaker(&self) -> Option<String> {
+    /// the search check gives it, where Windows treats it as public, and
+    /// whether the speaker is on this PC's own part of it: Setup's rule
+    /// lets in only this PC's own subnets there.
+    fn public_network_toward_speaker(&self) -> Option<(String, bool)> {
         let app = &self.app;
         let speaker = app.selected_speaker()?.ip;
         let IpAddr::V4(ours) = app.local_ip_toward(speaker).ok()? else {
@@ -268,7 +268,7 @@ impl AppSettings {
         let adapters = app.network_adapters();
         let adapter = adapters.iter().find(|a| a.ipv4.contains(&ours))?;
         let (network, private) = profile_of(&self.networks(), adapter)?;
-        (!private && beyond_own_subnets(&crate::discovery_net::LanTargets::current(), speaker)).then_some(network)
+        (!private).then(|| (network, !beyond_own_subnets(&crate::discovery_net::LanTargets::current(), speaker)))
     }
 
     /// Every speaker the app lists, hidden ones included, as rows.
@@ -779,6 +779,7 @@ impl SettingsPort for AppSettings {
             taking: None,
             turned_away: None,
             public_network: None,
+            public_network_near: false,
             not_reached: false,
             volume: None,
             untested: false,
@@ -856,11 +857,15 @@ impl SettingsPort for AppSettings {
                         let address = refused.address.to_string();
                         TurnedAway { device: (refused.name != address).then_some(refused.name), address }
                     });
-                    // With no device turned away either, Windows Firewall
-                    // may be what keeps the speaker out: it is stricter on
-                    // a network Windows treats as public.
+                    // With no device turned away either, a network Windows
+                    // treats as public may be why: Windows Firewall is
+                    // stricter there, and such networks often keep their
+                    // devices apart.
                     if c.turned_away.is_none() {
-                        c.public_network = self.public_network_toward_speaker();
+                        if let Some((network, near)) = self.public_network_toward_speaker() {
+                            c.public_network = Some(network);
+                            c.public_network_near = near;
+                        }
                     }
                     // The speaker can be reached by AirPlay as well.
                     Err(Taking::NotAsking { two_ways: scene.speaker(id).is_some_and(|row| row.airplay_way().is_some()) })
@@ -875,7 +880,10 @@ impl SettingsPort for AppSettings {
                     let public = self.public_network_toward_speaker();
                     if says_not_reached(reached, public.is_some()) {
                         c.not_reached = true;
-                        c.public_network = public;
+                        if let Some((network, near)) = public {
+                            c.public_network = Some(network);
+                            c.public_network_near = near;
+                        }
                     }
                 }
                 Ok(Taking::CantTell)

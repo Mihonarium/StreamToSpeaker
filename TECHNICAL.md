@@ -159,10 +159,14 @@ Repair runs from the folder its own program is in. Setup:
    of the same home or office), and one for networks Windows treats as
    public, from addresses on this PC's own subnets only (`LocalSubnet`), so
    that a speaker in the same hotel room plays. Everyone else on those
-   subnets can reach the app too: while it plays to a speaker and *Let any
-   device on this network listen* is on (the default), any device there can
-   fetch the sound this PC plays; with it off, only the speaker the sound
-   goes to (and the devices the person allows);
+   subnets can reach the app too; which of them gets the sound this PC
+   plays is the app's *Let any device on this network listen* setting: with
+   it off, only the speaker the sound goes to (and the devices the person
+   allows). Windows' own question about the app, answered at home, leaves
+   Block rules for public networks, and a Block rule wins over every Allow
+   rule: Setup removes those (enabled inbound Block rules for the program,
+   one for TCP and one for UDP, for any port and address, in no group) and
+   leaves a Block rule made by hand;
 5. writes "start at sign-in" for the account that ran Setup, not the
    administrator who approved it;
 6. when the person chose another folder than the earlier install's, takes

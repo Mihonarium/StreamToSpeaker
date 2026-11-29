@@ -198,6 +198,8 @@ pub enum Open {
     /// The code or password dialog of a speaker.
     Pair(SpeakerId),
     WhatsNew,
+    /// The web page the app's Setup is downloaded from.
+    DownloadPage,
     Donate,
     /// Windows: Sound settings.
     SoundSettings,

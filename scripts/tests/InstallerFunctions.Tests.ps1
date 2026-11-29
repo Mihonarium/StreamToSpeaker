@@ -894,17 +894,48 @@ Test 'a firewall rule Windows refuses to remove is found again afterwards' {
     Assert-Equal 'Asked | Other' ($script:Rules | ForEach-Object { $_.Name }) 'another program''s rule is not touched'
 }
 
-Test 'Setup adds both firewall rules in place of the ones an earlier Setup added' {
+Test 'Setup adds both firewall rules in place of an earlier Setup''s, and removes the Block rules Windows'' question left' {
     $app = 'D:\Apps\Stream To Speaker\stream-to-speaker.exe'
+    $rule = {
+        param([string]$Name, [string]$Action, [string]$Protocol, [string]$Program = $app, [string]$LocalPort = 'Any', [string]$Group = '', [string]$Enabled = 'True')
+        [pscustomobject]@{
+            Name = $Name; DisplayName = $Name; Direction = 'Inbound'; Action = $Action; Enabled = $Enabled; Group = $Group; Profile = 'Public'
+            Program = $Program; Protocol = $Protocol; LocalPort = $LocalPort; RemotePort = 'Any'; RemoteAddress = 'Any'; LocalAddress = 'Any'
+        }
+    }
     $script:Rules = @(
-        [pscustomobject]@{ Name = $StsFirewallRuleName; Program = 'C:\Program Files\Stream To Speaker\stream-to-speaker.exe' },
-        [pscustomobject]@{ Name = 'Asked'; Program = $app })
+        (& $rule $StsFirewallRuleName 'Allow' 'Any' 'C:\Program Files\Stream To Speaker\stream-to-speaker.exe' 'Any' 'Stream To Speaker'),
+        (& $rule 'AskedTcp' 'Block' 'TCP'),
+        (& $rule 'AskedUdp' 'Block' 'UDP'),
+        (& $rule 'AskedAllowed' 'Allow' 'TCP'),
+        (& $rule 'ByHand' 'Block' 'Any'),
+        (& $rule 'ByHandPort' 'Block' 'TCP' $app '8080'),
+        (& $rule 'ByHandOff' 'Block' 'TCP' $app 'Any' '' 'False'),
+        (& $rule 'OtherProgram' 'Block' 'TCP' 'C:\Other\other.exe'))
     $script:Added = @()
     # Stand-ins for Windows' firewall commands, over the list above.
     function Get-NetFirewallRule {
         [CmdletBinding()]
-        param([string]$Name)
-        @($script:Rules | Where-Object { $_.Name -eq $Name })
+        param([string]$Name, [Parameter(ValueFromPipeline = $true)]$Filter)
+        process {
+            $wanted = if ($Filter) { $Filter.Name } else { $Name }
+            @($script:Rules | Where-Object { $_.Name -eq $wanted })
+        }
+    }
+    function Get-NetFirewallApplicationFilter {
+        [CmdletBinding()]
+        param()
+        $script:Rules
+    }
+    function Get-NetFirewallPortFilter {
+        [CmdletBinding()]
+        param([Parameter(ValueFromPipeline = $true)]$Rule)
+        process { $Rule }
+    }
+    function Get-NetFirewallAddressFilter {
+        [CmdletBinding()]
+        param([Parameter(ValueFromPipeline = $true)]$Rule)
+        process { $Rule }
     }
     function Remove-NetFirewallRule {
         [CmdletBinding()]
@@ -916,8 +947,9 @@ Test 'Setup adds both firewall rules in place of the ones an earlier Setup added
         param($Name, $DisplayName, $Group, $Description, $Direction, $Action, $Program, $Profile, $Enabled, $RemoteAddress)
         $script:Added += [pscustomobject]@{ Name = $Name; Profile = $Profile; RemoteAddress = $RemoteAddress; Program = $Program }
     }
+    Assert-Equal 'AskedTcp | AskedUdp' ((@(Get-QuestionBlockRules $app) | ForEach-Object { $_.Name }) -join ' | ') 'the Block rules Windows'' question leaves, and no other'
     Set-AppFirewallRule $app
-    Assert-Equal 'Asked' (@($script:Rules) | ForEach-Object { $_.Name }) 'the earlier Setup''s rule went, the one Windows'' question made stayed'
+    Assert-Equal 'AskedAllowed | ByHand | ByHandPort | ByHandOff | OtherProgram' ((@($script:Rules) | ForEach-Object { $_.Name }) -join ' | ') 'the earlier Setup''s rule and the question''s Block rules went; what the question allowed, rules made by hand and another program''s stayed'
     $added = @($script:Added | ForEach-Object { "$($_.Name) $($_.Profile) $($_.RemoteAddress)".Trim() }) -join ' | '
     Assert-Equal "$StsFirewallRuleName Domain, Private | $StsPublicFirewallRuleName Public LocalSubnet" $added 'both rules'
     Assert-True (-not @($script:Added | Where-Object { $_.Program -ne $app }).Count) 'for the program in the folder it is in now'

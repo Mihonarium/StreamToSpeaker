@@ -779,6 +779,9 @@ fn cant_hear_offers_to_install_the_sound_driver_again_and_says_what_happened() {
             assert!(h.has(detail), "{end:?}");
         }
         assert!(h.has("Install the sound driver again"), "{end:?}");
+        // What running Setup puts right comes with the way to Setup.
+        let needs_setup = matches!(end, Reinstall::Failed(ReinstallFailure::FilesChanged | ReinstallFailure::NoRecord));
+        assert_eq!(h.has("Open the download page"), needs_setup, "{end:?}");
     }
     h.view.hidden();
     h.settle();
@@ -949,6 +952,14 @@ fn cant_hear_says_when_windows_treats_the_speakers_network_as_public() {
     h.click("Open network settings");
     assert_eq!(h.asks(), vec![Asked::Open(Open::NetworkSettings)]);
     assert_eq!(h.acts(), vec![]);
+    // A speaker on this PC's own part of that network isn't kept out by
+    // Windows Firewall: the line says what such networks often do.
+    let port = not_asking(Some("HomeNet"));
+    port.set(|s| s.playback.public_network_near = true);
+    let h = H::new(port.clone(), Box::new(CantHearView::new(port)), snap("kitchen-playing"));
+    assert!(h.has("Windows treats “HomeNet” as a public network."));
+    assert!(h.shows("Public networks, such as a hotel’s, often keep their devices from reaching each other: then Kitchen can’t play this PC’s sound on this network."));
+    assert!(!h.shows("Kitchen is on another part") && h.has("Open network settings"));
     // On a private network, or one Windows says nothing of, the step
     // has nothing to say about the network.
     let port = not_asking(None);

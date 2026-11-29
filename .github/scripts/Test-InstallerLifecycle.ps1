@@ -1645,7 +1645,22 @@ switch ($Phase) {
         # Switched off in the app (or in Windows), then Setup run again with
         # the task asked for: it must be on again.
         Remove-ItemProperty -Path $RunKey -Name $AppName -ErrorAction SilentlyContinue
-        $outcome = Invoke-CurrentSetup "tasks-again" -Extra @($tasks)
+        # Windows' own question about the app, answered at home, leaves Block
+        # rules for public networks (one for TCP, one for UDP), and a Block
+        # rule wins over Setup's Allow rule. Setup removes those two; a Block
+        # rule made by hand, for every protocol, stays.
+        $planted = @{ Direction = "Inbound"; Action = "Block"; Program = (Join-Path (Get-AppDir) $ExeName); Profile = "Public"; Enabled = "True" }
+        $plantedNames = "sts-test-asked-tcp", "sts-test-asked-udp", "sts-test-by-hand"
+        try {
+            $null = New-NetFirewallRule -Name $plantedNames[0] -DisplayName "stream-to-speaker.exe" -Protocol TCP @planted
+            $null = New-NetFirewallRule -Name $plantedNames[1] -DisplayName "stream-to-speaker.exe" -Protocol UDP @planted
+            $null = New-NetFirewallRule -Name $plantedNames[2] -DisplayName "Stream To Speaker, blocked by hand" @planted
+            $outcome = Invoke-CurrentSetup "tasks-again" -Extra @($tasks)
+            $left = @($plantedNames | Where-Object { Get-NetFirewallRule -Name $_ -ErrorAction SilentlyContinue })
+            Check (($left -join ", ") -eq $plantedNames[2]) "Setup removed the Block rules Windows' question leaves and kept the one made by hand (left: $($left -join ', '))"
+        } finally {
+            foreach ($name in $plantedNames) { Remove-NetFirewallRule -Name $name -ErrorAction SilentlyContinue }
+        }
         Assert-Installed -Full -SignInOn -Outcome $outcome
         # Switched off, then a silent update that names no tasks: it stays off.
         Remove-ItemProperty -Path $RunKey -Name $AppName -ErrorAction SilentlyContinue

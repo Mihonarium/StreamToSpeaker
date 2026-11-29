@@ -100,6 +100,10 @@ impl Contents for SettingsContents {
                 self.port.act(Act::Donate);
                 None
             }
+            Open::DownloadPage => {
+                self.port.act(Act::WhatsNew);
+                None
+            }
             Open::ReportProblem => self.dialog(Dialog::Report(Default::default())),
             Open::SoundSettings => {
                 (self.open_windows_page)(WindowsPage::Sound);

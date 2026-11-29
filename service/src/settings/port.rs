@@ -426,10 +426,14 @@ pub struct PlaybackCheck {
     /// While the speaker isn't asking for the sound and no device was
     /// turned away, or while an AirPlay speaker hasn't reached this PC:
     /// the network this PC reaches the speaker over, where Windows treats
-    /// it as public and the speaker is on another part of it than this PC:
-    /// Windows Firewall, which the app doesn't read, lets in only this PC's
-    /// own part there.
+    /// it as public.
     pub public_network: Option<String>,
+    /// With `public_network`: the speaker is on this PC's own part of that
+    /// network, which Setup's firewall rule lets in. What keeps it out is
+    /// then more likely the network: many public networks keep their devices
+    /// from reaching each other. Otherwise the speaker is on another part,
+    /// which Windows Firewall, which the app doesn't read, keeps out there.
+    pub public_network_near: bool,
     /// While the app can't tell whether an AirPlay speaker plays: the
     /// speaker hasn't reached this PC since it was connected, which it
     /// has to do to keep time with it. Said of a speaker known to stay

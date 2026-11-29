@@ -241,7 +241,8 @@ impl ViewContent for CantHearView {
                             ui.add_space(6.0);
                             match &c.public_network {
                                 Some(network) => {
-                                    check_line(ui, Found::Warning, &w!(lang, SetFindPublic, network = network), Some(&w!(lang, SetCheckPublicAirPlayLine, speaker = &speaker)), |ui| {
+                                    let why = if c.public_network_near { w!(lang, SetCheckPublicAirPlayNearLine, speaker = &speaker) } else { w!(lang, SetCheckPublicAirPlayLine, speaker = &speaker) };
+                                    check_line(ui, Found::Warning, &w!(lang, SetFindPublic, network = network), Some(&why), |ui| {
                                         if Button::standard(&w!(lang, SetOpenNetworkSettings)).show(ui).clicked() {
                                             ask(Ask::Open(crate::model::command::Open::NetworkSettings));
                                         }
@@ -298,7 +299,8 @@ impl ViewContent for CantHearView {
                             // search check says of it, and why it matters
                             // for this step.
                             ui.add_space(8.0);
-                            check_line(ui, Found::Warning, &w!(lang, SetFindPublic, network = network), Some(&w!(lang, SetCheckPublicLine, speaker = &speaker)), |ui| {
+                            let why = if c.public_network_near { w!(lang, SetCheckPublicNearLine, speaker = &speaker) } else { w!(lang, SetCheckPublicLine, speaker = &speaker) };
+                            check_line(ui, Found::Warning, &w!(lang, SetFindPublic, network = network), Some(&why), |ui| {
                                 if Button::standard(&w!(lang, SetOpenNetworkSettings)).show(ui).clicked() {
                                     ask(Ask::Open(crate::model::command::Open::NetworkSettings));
                                 }
@@ -436,6 +438,8 @@ fn driver_again(ui: &mut Ui, port: &dyn SettingsPort) {
         DriverAgain::Ended(end) => {
             gap(ui);
             let restart = w!(lang, RestartForOutput);
+            // Both are put right by running Setup, which the download page has.
+            let needs_setup = matches!(end, Reinstall::Failed(ReinstallFailure::FilesChanged | ReinstallFailure::NoRecord));
             let (found, title, detail) = match end {
                 Reinstall::Done { restart: false } => (Found::Good, w!(lang, SetDriverAgainDone), None),
                 Reinstall::Done { restart: true } => (Found::Warning, w!(lang, SetDriverAgainRestart), None),
@@ -460,7 +464,14 @@ fn driver_again(ui: &mut Ui, port: &dyn SettingsPort) {
                     }
                 })),
             };
-            check_line(ui, found, &title, detail.as_deref(), offer);
+            check_line(ui, found, &title, detail.as_deref(), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if needs_setup && Button::standard(&w!(lang, SetOpenDownloadPage)).show(ui).clicked() {
+                        port.act(Act::WhatsNew);
+                    }
+                    offer(ui);
+                });
+            });
         }
     }
 }

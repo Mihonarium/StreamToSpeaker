@@ -336,7 +336,7 @@ function Get-Report {
         }
     }
     foreach ($c in @(Get-NetConnectionProfile -ErrorAction SilentlyContinue)) {
-        "Network in use: $($c.NetworkCategory) (rules for 'Private' apply to private networks)"
+        "Network in use: $($c.NetworkCategory) (on a Public network, Setup's rule lets in only devices on this PC's own subnets)"
     }
 
     Write-Section 'Install log (last 80 lines)'
@@ -378,9 +378,11 @@ Read from the top; the first line that fits is the one that matters.
   "Windows Audio" and "Windows Audio Endpoint Builder" are running (in Services), then
   run Setup again, which makes a new device and output when Windows has none. If it's
   still missing, run Reset-Install.ps1 (below), restart, and run Setup again.
-- A firewall rule blocks the app, or the network in use is Public: speakers can't reach
-  it. Make the network private (Settings > Network & internet), or remove the blocking rule
-  in Windows Defender Firewall.
+- A firewall rule blocks the app: speakers can't reach it. Remove the blocking rule in
+  Windows Defender Firewall (a Block rule wins over every Allow rule).
+- The network in use is Public: only devices on this PC's own subnets reach the app, and
+  many public networks keep their devices apart altogether. If it is your own network, make
+  it private (Settings > Network & internet).
 
 Commands, each from an elevated PowerShell (Run as administrator):
 '@
