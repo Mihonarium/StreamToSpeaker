@@ -651,6 +651,21 @@ mod tests {
     }
 
     #[test]
+    fn the_phone_lists_the_group_and_both_pairs_as_the_panel_does() {
+        let v = view_of("kitchen-pairs");
+        let s = status(&v);
+        let names = s.places.iter().skip(1).map(|r| &r.name).collect::<Vec<_>>();
+        assert_eq!(names, v.panel.list.rows.iter().map(|r| &r.name).collect::<Vec<_>>());
+        let row = |id: &str| s.places.iter().find(|r| r.id == id).unwrap();
+        assert_eq!(row("living").name, "Living Room + Dining Room");
+        assert!(row("den").can_switch);
+        let waiting = row("bedroom");
+        assert_eq!(waiting.state.as_deref(), Some("1 of 2 found · can’t play yet"));
+        assert!(!waiting.can_switch);
+        assert!(!v.scene.situation.speaker(&samples::id("bedroom")).unwrap().can_chime);
+    }
+
+    #[test]
     fn what_the_panel_says_instead_of_the_delay_comes_along() {
         let s = status_of("pc-kitchen-stopped-responding");
         let m = s.message.expect("the note");

@@ -53,6 +53,10 @@ pub enum SpeakerSignal {
     GroupedInto { with: String },
     /// It left that group.
     LeftGroup,
+    /// The sound that played on it goes on at speaker `to`, the Sonos room
+    /// that leads the other rooms of its group now, on that room's own
+    /// word: it left them, or joined the group `to` leads.
+    MovedTo { to: crate::model::state::SpeakerId },
 }
 
 /// What a Sonos topology says of the room that plays this PC's sound.
@@ -133,6 +137,24 @@ pub fn sonos_group(groups: &[ZoneGroup], uuid: &str, before: &[String]) -> Optio
     let members = group.visible_member_names();
     let joined = members.iter().filter(|m| !before.contains(m)).cloned().collect();
     Some(SonosRoom::Leads { members, joined })
+}
+
+/// A room of the group that played this PC's sound (`before`: the units
+/// of its other rooms) that now leads rooms of that group without the room
+/// `uuid` that played it: `uuid` left them, joined the group that room
+/// leads, or joined another. That room may play this PC's stream on, and
+/// only its own word says so. None while `uuid` leads every room of
+/// `before` that the topology names, and where none of them leads.
+pub fn new_leader(groups: &[ZoneGroup], uuid: &str, before: &[String]) -> Option<String> {
+    let uuid = uuid.trim_start_matches("uuid:");
+    let group_of = |unit: &str| groups.iter().find(|g| g.members.iter().any(|m| m.uuid == unit));
+    group_of(uuid)?;
+    before
+        .iter()
+        .filter_map(|b| group_of(b))
+        .map(|g| &g.coordinator_uuid)
+        .find(|leader| *leader != uuid && before.contains(leader))
+        .cloned()
 }
 
 /// Whether something answers a TCP connection at `addr` within `within`:
@@ -235,7 +257,7 @@ mod tests {
     }
 
     fn member(uuid: &str, name: &str) -> ZoneMember {
-        ZoneMember { uuid: uuid.into(), zone_name: name.into(), location: String::new(), invisible: false }
+        ZoneMember { uuid: uuid.into(), zone_name: name.into(), location: String::new(), invisible: false, stereo_pair: false }
     }
 
     /// A Sonos room that plays this PC's sound and is taken into another
@@ -269,6 +291,37 @@ mod tests {
         assert_eq!(sonos_group(&joined, kitchen, &before), leads(&["Kitchen", "Bedroom"], &["Bedroom"]));
         // A topology that doesn't name the room says nothing.
         assert_eq!(sonos_group(&alone[1..], kitchen, &before), None);
+    }
+
+    /// When the room that plays this PC's sound no longer leads the rooms
+    /// it played with, a room of them that leads some of them now is the
+    /// one to ask; while it leads them all, or where none of them leads,
+    /// no room is.
+    #[test]
+    fn the_room_that_leads_the_rest_of_the_group_is_named() {
+        let group = |lead: &str, rooms: &[&str]| ZoneGroup {
+            coordinator_uuid: lead.into(),
+            members: rooms.iter().map(|r| member(r, r)).collect(),
+        };
+        let before = vec!["RINCON_K".to_string(), "RINCON_B".to_string()];
+        // Living Room left; Kitchen leads the rest.
+        let left = vec![group("RINCON_L", &["RINCON_L"]), group("RINCON_K", &["RINCON_K", "RINCON_B"])];
+        assert_eq!(new_leader(&left, "uuid:RINCON_L", &before), Some("RINCON_K".into()));
+        // Living Room joined the group Kitchen leads.
+        let joined = vec![group("RINCON_K", &["RINCON_K", "RINCON_L", "RINCON_B"])];
+        assert_eq!(new_leader(&joined, "RINCON_L", &before), Some("RINCON_K".into()));
+        // Bedroom left; Living Room still leads Kitchen.
+        let one_left = vec![group("RINCON_L", &["RINCON_L", "RINCON_K"]), group("RINCON_B", &["RINCON_B"])];
+        assert_eq!(new_leader(&one_left, "RINCON_L", &before), Some("RINCON_B".into()), "Bedroom is asked: it says no");
+        // Nothing changed.
+        let same = vec![group("RINCON_L", &["RINCON_L", "RINCON_K", "RINCON_B"])];
+        assert_eq!(new_leader(&same, "RINCON_L", &before), None);
+        // Living Room joined Office's group, and Kitchen leads the rest.
+        let elsewhere = vec![group("RINCON_O", &["RINCON_O", "RINCON_L"]), group("RINCON_K", &["RINCON_K", "RINCON_B"])];
+        assert_eq!(new_leader(&elsewhere, "RINCON_L", &before), Some("RINCON_K".into()));
+        // Kitchen and Bedroom joined Office's group.
+        let gone = vec![group("RINCON_L", &["RINCON_L"]), group("RINCON_O", &["RINCON_O", "RINCON_K", "RINCON_B"])];
+        assert_eq!(new_leader(&gone, "RINCON_L", &before), None);
     }
 
     /// The asking after a switch off: every 15 s for two minutes, then

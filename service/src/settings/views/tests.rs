@@ -450,6 +450,27 @@ fn a_speakers_page_lists_its_refused_and_allowed_devices_in_the_checks_words() {
 }
 
 #[test]
+fn allowing_a_room_names_the_device_and_the_room_that_leads_its_group() {
+    let set = |s: &mut State| {
+        s.privacy.refused = Some(vec![Refused {
+            name: Some("Dining Room".into()), address: "192.168.1.53".into(), at: at(20, 40),
+            group_of: Some(("living".into(), "Living Room".into())),
+        }]);
+        s.playback.speaker = Some("Living Room + Dining Room".into());
+        s.playback.group_leader = Some("Living Room".into());
+        s.playback.turned_away = vec![turned_away(Some("Dining Room"), "192.168.1.53", at(20, 40))];
+    };
+    let port = scripted(set);
+    let check = H::new(port.clone(), Box::new(CantHearView::new(port)), snap("living-room-playing"));
+    for mut h in [speaker_in("living", "living-room-playing", set), check] {
+        assert!(h.shows("If that device is part of Living Room,") && h.shows("whenever Living Room plays."));
+        h.click("Allow Dining Room");
+        assert_eq!(h.acts(), [Act::Allow { address: "192.168.1.53".into(), speaker: "living".into() }]);
+        assert!(h.has("Dining Room (192.168.1.53) is allowed: it gets this PC’s sound whenever Living Room plays."));
+    }
+}
+
+#[test]
 fn recording_the_delay_keys_uses_two_separate_presses() {
     use crate::platform::DelayKeys;
     let port = scripted(|_| ());
@@ -658,6 +679,24 @@ fn speaker_missing_adds_by_address_in_place() {
     h.settle();
     assert!(h.shows("Nothing at 192.168.1.20 answered as a speaker."));
     assert!(h.view.holds_unused_text(), "an address typed and not added keeps the view");
+}
+
+#[test]
+fn speaker_missing_says_what_a_pair_waiting_for_a_homepod_is_and_what_to_do() {
+    let port = scripted(|_| ());
+    let h = H::new(port.clone(), Box::new(MissingView::new(port.clone())), snap("kitchen-pairs"));
+    assert!(h.has("Only 1 of Bedroom’s 2 HomePods is found."));
+    assert!(h.shows("Bedroom is a HomePod pair: two HomePods that play as one.") && h.shows("the other HomePod is plugged in"));
+    assert!(h.shows("ungroup the pair in the Home app"));
+    // Where no pair waits, nothing is said of one.
+    let h = H::new(port.clone(), Box::new(MissingView::new(port)), snap("kitchen-playing"));
+    assert!(!h.shows("HomePod"));
+    // The pair's own page leads there instead of offering a switch that
+    // can't work yet.
+    let mut h = speaker_in("bedroom", "kitchen-pairs", |_| ());
+    assert!(h.has("Search again") && !h.has("Switch to Bedroom") && !h.has("Switch"));
+    h.click("Why?");
+    assert_eq!(h.asks(), vec![Asked::Open(Open::SpeakerMissing)]);
 }
 
 #[test]
@@ -1492,6 +1531,8 @@ pub(in crate::settings) fn say_everything() -> Vec<String> {
     cant_hear_says_when_an_airplay_speaker_hasnt_reached_this_pc();
     cant_hear_says_why_the_sound_stayed_on_this_pc();
     tone_name_and_speaker_commands();
+    a_groups_page_says_which_rooms_play_and_what_the_volume_moves();
+    speaker_missing_says_what_a_pair_waiting_for_a_homepod_is_and_what_to_do();
     the_page_uses_the_panel_delay_commands_and_the_selected_ways_limits();
     // Draw the exact-delay row with a saved change so the reset link is covered too.
     let mut editor = speaker_in("kitchen", "kitchen-least-delay", |_| ());
@@ -2148,4 +2189,23 @@ fn the_routing_question_can_be_answered_under_the_setting() {
         h.click(if yes { "Play this PC’s sound on Kitchen" } else { "Cancel" });
         assert_eq!(h.asks(), [Asked::Command(Command::Confirm { yes })]);
     }
+}
+
+/// A Sonos group's page says whose settings these are, which rooms play
+/// along and what the volume moves; a Sonos speaker's says how to play in
+/// more rooms, any other speaker's that the sound plays on one at a time.
+#[test]
+fn a_groups_page_says_which_rooms_play_and_what_the_volume_moves() {
+    let h = speaker("living");
+    assert!(h.shows("These are Living Room’s settings. Dining Room plays along while the two are grouped. The volume moves both."));
+    assert!(h.shows("To play in more rooms, group them in the Sonos app. The group shows here as one row."));
+    assert!(h.shows("Sonos keeps the group’s volume as the average of its rooms"));
+    let three = speaker_in("living", "kitchen-playing", |s| {
+        let page = s.pages.iter_mut().find(|p| p.row.id == "living").unwrap();
+        page.group = Some(GroupRooms { leader: "Living Room".into(), others: vec!["Dining Room".into(), "Kitchen".into(), "Patio".into()] });
+    });
+    assert!(three.shows("These are Living Room’s settings. Dining Room, Kitchen and Patio play along while they are grouped. The volume moves all of them."));
+    let pair = speaker("bedroom");
+    assert!(pair.shows("This PC’s sound plays on one speaker, or one Sonos group, at a time."));
+    assert!(!pair.shows("These are"));
 }

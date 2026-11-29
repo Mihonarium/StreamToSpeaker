@@ -788,3 +788,17 @@ fn repair_can_launch_again_at_five_minutes_and_ignores_the_old_prompt() {
     r.event(Event::RepairApproved(second));
     assert_eq!(r.core.repair_note(&r.w), RepairNow::Running);
 }
+
+/// A stereo pair with a speaker missing says so on its row, grey: from
+/// the start, and also in the minute after it.
+#[test]
+fn a_pair_with_a_speaker_missing_is_grey_with_its_count() {
+    let mut w = world();
+    w.speakers[1].found = false;
+    w.speakers[1].pair_waiting = Some((1, 2));
+    let mut r = Rig::starting(Kept { place: Some(id(K)), first_run_done: true, ..Kept::default() }, w, StartKind::Normal, false);
+    assert_eq!(row(&r, B), RowState::PairWaiting { found: 1, of: 2 });
+    r.wait(61_000);
+    assert_eq!(row(&r, B), RowState::PairWaiting { found: 1, of: 2 });
+    assert!(row(&r, B).grey());
+}

@@ -216,7 +216,7 @@ pub fn stored_or_new_secret(
 /// reach the settings (a config.json this account can't write, say): the
 /// app would refuse that link. The port is `port` (`--port`), else the one
 /// the app recorded in those settings as it last started, else the
-/// default; never one a program on the network claims.
+/// default. With `--port 0`, the system chose the port, so a saved one is needed.
 pub fn link_from_settings(
     host: &str,
     port: Option<u16>,
@@ -224,7 +224,12 @@ pub fn link_from_settings(
     save: impl FnOnce(&UserConfig),
 ) -> Result<String, String> {
     let mut config = load();
-    let port = port.or(config.stream_port).unwrap_or(crate::http_server::DEFAULT_PORT);
+    let recorded = config.stream_port.filter(|p| *p != 0);
+    let port = match port {
+        Some(0) => recorded.ok_or("start Stream To Speaker first so it can record which port it uses")?,
+        Some(port) => port,
+        None => recorded.unwrap_or(crate::http_server::DEFAULT_PORT),
+    };
     // Just loaded: config.json holds nothing newer for `stored` to read.
     let key = stored_or_new_secret(&mut config, |_| None, save)?.to_hex();
     let kept = load().web_secret.as_deref().and_then(WebSecret::parse);
@@ -457,6 +462,8 @@ mod tests {
             link_from_settings("192.168.1.10", asked, || c.clone(), |_| panic!("saved")).unwrap()
         };
         assert_eq!(link(None, Some(5902)), format!("http://192.168.1.10:5902/r/{HEX}/"));
+        assert_eq!(link(Some(0), Some(5902)), format!("http://192.168.1.10:5902/r/{HEX}/"));
+        assert!(link_from_settings("192.168.1.10", Some(0), UserConfig::default, |_| panic!("saved")).is_err());
         assert_eq!(link(Some(6000), Some(5902)), format!("http://192.168.1.10:6000/r/{HEX}/"));
         assert_eq!(link(None, None), format!("http://192.168.1.10:5901/r/{HEX}/"));
     }

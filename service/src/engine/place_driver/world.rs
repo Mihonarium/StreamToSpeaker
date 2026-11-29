@@ -34,7 +34,7 @@ fn airplay(s: &SpeakerFacts) -> bool {
 }
 
 fn upnp(s: &SpeakerFacts) -> bool {
-    matches!(s.kind, SpeakerKind::Sonos | SpeakerKind::SonosGroup | SpeakerKind::Other { .. })
+    matches!(s.kind, SpeakerKind::Sonos | SpeakerKind::SonosPair | SpeakerKind::SonosGroup | SpeakerKind::Other { .. })
 }
 
 /// A pair keeps the UPnP row's place in the list, even when its AirPlay
@@ -71,6 +71,10 @@ pub(super) fn fold(list: &[SpeakerFacts], mut choice: impl FnMut(&str) -> Option
                 shows_doing: upnp(s),
                 can_chime: (upnp(s) && s.presence == Presence::Found) || ap.is_some_and(|t| t.presence == Presence::Found),
                 level_unreadable: airplay(s),
+                pair_waiting: match s.presence {
+                    Presence::WaitingForPair { found, of } => Some((found, of)),
+                    _ => None,
+                },
                 ..SpeakerWorld::found(s.id.as_str())
             },
         ));
@@ -122,6 +126,7 @@ impl PlaceDriver {
         let app = &self.app;
         if self.list_at.is_none_or(|at| clock.mono_ms.saturating_sub(at) >= 1000) {
             self.list = facts::speaker_list(app);
+            self.grouped = facts::grouped_members(app);
             self.list_at = Some(clock.mono_ms);
         }
         let binding = app.session.lock().unwrap().as_ref().map(|session| {
@@ -213,6 +218,18 @@ impl PlaceDriver {
                         changed = true;
                     }
                 }
+                // The name it is listed under, for its row and notes while it
+                // isn't found.
+                if remember_network && s.found && used && !s.id.is_music_assistant() {
+                    let own = self.list.iter().find(|f| f.id == s.id).map(|f| f.own_name.trim()).filter(|n| !n.is_empty());
+                    if let Some(own) = own {
+                        let entry = cfg.speaker_settings.entry(key.into()).or_default();
+                        if entry.seen_name.as_deref() != Some(own) {
+                            entry.seen_name = Some(own.to_string());
+                            changed = true;
+                        }
+                    }
+                }
                 s.network = cfg.speaker_settings.get(key).and_then(|v| v.network.clone());
                 let active = bound.as_deref().filter(|id| ids.has(id)).unwrap_or(key);
                 s.max_level = cfg
@@ -232,8 +249,13 @@ impl PlaceDriver {
             absent.dedup();
             for id in absent {
                 let saved = cfg.speaker_settings.get(id);
+                // A Sonos room inside another room's group is on the
+                // network, reached through that room: it has no way of its
+                // own until it leaves the group.
+                let grouped_with = self.grouped.get(&SpeakerId::new(id)).cloned();
                 speakers.push(SpeakerWorld {
-                    found: false,
+                    found: grouped_with.is_some(),
+                    grouped_with,
                     can_chime: self.core.connected_speaker().is_some_and(|k| k.as_str() == id && bound_speaker.as_ref() == Some(k)),
                     level_unreadable: local_level && bound_speaker.as_ref().is_some_and(|k| k.as_str() == id && kept.levels.contains_key(k)),
                     ways: Vec::new(),
@@ -241,6 +263,13 @@ impl PlaceDriver {
                     max_level: saved.and_then(|s| s.volume_limit),
                     ..SpeakerWorld::found(id)
                 });
+            }
+            // The HomePod pairs seen, for the next run.
+            if let Some(pairs) = app.airplay_discovery.as_ref().map(|a| a.pair_memory()) {
+                if cfg.homepod_pairs != pairs {
+                    cfg.homepod_pairs = pairs;
+                    changed = true;
+                }
             }
             if changed {
                 cfg.save();

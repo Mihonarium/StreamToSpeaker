@@ -560,6 +560,32 @@ impl Core {
         out.push(Do::Save);
     }
 
+    /// The sound at the place goes on at speaker `to`: the Sonos room that
+    /// leads the rest of the place's group says it plays this PC's stream,
+    /// after the place's own room left them or joined another group. The
+    /// place follows the sound there; nothing is sent to either room, and
+    /// the sound goes on as it was.
+    pub(super) fn sound_moved(&mut self, to: SpeakerId, w: &World, now: Clock, out: &mut Vec<Do>) {
+        let Some(from) = self.place.replace(to.clone()) else { return };
+        if let Some(way) = self.ways.get(&from).copied() {
+            self.ways.insert(to.clone(), way);
+        }
+        self.named = Some(to.clone());
+        {
+            let rec = self.rec(&to);
+            rec.may_be_in_use = None;
+            rec.last_try = None;
+            rec.away = None;
+            rec.busy = None;
+            rec.grouped = None;
+            rec.answered_ms = Some(now.mono_ms);
+        }
+        self.listening.remove(&to);
+        self.place_changed(now);
+        self.raise_popup(Popup::PlayingOn { speaker: to }, w, now);
+        out.push(Do::Save);
+    }
+
     fn chime_ended(&mut self, (job, by, from): (Job, SwitchBy, SwitchFrom), ended: Ended, w: &World, now: Clock, out: &mut Vec<Do>) {
         let k = job.speaker;
         let in_window = job.in_window;

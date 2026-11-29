@@ -216,6 +216,7 @@ impl ViewContent for CantHearView {
             // the step has no such button of its own.
             let turned_away = |ui: &mut Ui, ask: &mut dyn FnMut(Ask), retry: bool| {
                 let Some(id) = &id else { return };
+                let owner = c.group_leader.as_deref().unwrap_or(&speaker);
                 for (i, t) in c.turned_away.iter().enumerate() {
                     if i > 0 {
                         ui.add_space(6.0);
@@ -223,13 +224,13 @@ impl ViewContent for CantHearView {
                     let device = Device { name: t.device.as_deref(), address: &t.address };
                     let target = || id.as_str().to_owned();
                     if !t.allowed {
-                        if devices::refused(ui, lang, device, t.at, &speaker, standard) {
+                        if devices::refused(ui, lang, device, t.at, owner, standard) {
                             self.port.act(Act::Allow { address: t.address.clone(), speaker: target() });
                         }
                     } else {
                         let detail = w!(lang, SetAllowedLine, speaker = &speaker);
                         let again = w!(lang, TrySpeakerAgain, speaker = &speaker);
-                        match devices::allowed(ui, lang, device, &speaker, Some(&detail), standard, retry.then_some(again.as_str())) {
+                        match devices::allowed(ui, lang, device, owner, Some(&detail), standard, retry.then_some(again.as_str())) {
                             AllowedClick::First => ask(Ask::Command(Command::Reconnect(id.clone()))),
                             AllowedClick::StopAllowing => self.port.act(Act::StopAllowing { address: t.address.clone(), speaker: target() }),
                             AllowedClick::Nothing => {}

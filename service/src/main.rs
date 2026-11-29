@@ -788,18 +788,19 @@ fn run(cli: Cli) -> Result<Ran> {
     info!("audio source: {}", source.name());
 
     let app = setup_app(&cli)?;
-    if cli.no_sendspin {
-        app.disable_sendspin();
-    } else {
-        app.init_sendspin(!cli.no_discovery, cli.sendspin_source);
-    }
-
     // Always start the full HTTP server (audio + API + UI). The page and
     // /api/* routes check app.web_access at request time, so the GUI can
     // flip the web UI on and off without re-binding the socket. The
     // initial state mirrors --web.
     let port_chosen = start_http(&app, cli.port.is_some())?;
     info!("stream server listening on port {}", port_chosen);
+    app.start_discovery(search_interval(&cli));
+    if cli.no_sendspin {
+        app.disable_sendspin();
+    } else {
+        app.init_sendspin(!cli.no_discovery, cli.sendspin_source);
+    }
+
     match app.web_link() {
         // The link is the web UI's credential: printed once for a headless
         // run, which has no window to show it in, and never logged. A run
@@ -1025,9 +1026,7 @@ fn setup_app(cli: &Cli) -> Result<Arc<App>> {
         ssdp_iface,
     };
 
-    let app = App::new(config, discovery, airplay_discovery);
-    app.start_discovery(search_interval(cli));
-    Ok(app)
+    Ok(App::new(config, discovery, airplay_discovery))
 }
 
 // -----------------------------------------------------------------------------
@@ -1139,6 +1138,7 @@ fn cmd_list_speakers(cli: &Cli) -> Result<()> {
     // The same discovery a run with these flags and settings has, without
     // the stream server or the audio: another copy may be running.
     let app = setup_app(cli)?;
+    app.start_discovery(search_interval(cli));
     if !cli.no_sendspin {
         app.browse_sendspin_speakers();
     }

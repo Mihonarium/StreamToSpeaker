@@ -82,6 +82,7 @@ pub fn scene() -> Scene {
         outputs: vec![output],
         outputs_open: false,
         speakers: vec![seen(kitchen(), "Kitchen")],
+        unlisted: Vec::new(),
         volume: VolumeFacts {
             pc: Some(Level::at(62)),
             place: Some(Level::at(35)),
@@ -199,12 +200,11 @@ pub fn offer(installs_here: bool) -> UpdateOffer {
 }
 
 fn row_state(s: &mut Scene, id: &SpeakerId, state: RowState) {
-    s.situation
-        .speakers
-        .iter_mut()
-        .find(|r| r.id == *id)
-        .unwrap()
-        .state = state;
+    let row = s.situation.speakers.iter_mut().find(|r| r.id == *id).unwrap();
+    row.state = state;
+    if matches!(state, RowState::PairWaiting { .. }) {
+        row.can_chime = false;
+    }
 }
 
 fn speaker_mut<'a>(s: &'a mut Scene, id: &SpeakerId) -> &'a mut SpeakerSeen {
@@ -329,6 +329,12 @@ pub fn named(name: &str) -> Scene {
         }
         "office-playing" => on_speaker(&mut s, id("office")),
         "living-room-playing" => on_speaker(&mut s, id("living")),
+        "kitchen-pairs" => {
+            row_state(&mut s, &id("bedroom"), RowState::PairWaiting { found: 1, of: 2 });
+            let mut den = seen(id("den"), "Den");
+            den.kind = SpeakerKind::SonosPair;
+            add_speaker(&mut s, den);
+        }
         "kitchen-changing-way" => {
             s.situation.picking = Some(Picking {
                 way: WayChoice::AirPlaySteady,
@@ -634,6 +640,7 @@ macro_rules! with_sample_names {
             "pc-long-name-didnt-respond",
             "office-playing",
             "living-room-playing",
+            "kitchen-pairs",
             "kitchen-changing-way",
             "kitchen-removing",
             "kitchen-least-delay",

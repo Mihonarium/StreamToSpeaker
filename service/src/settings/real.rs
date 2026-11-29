@@ -252,6 +252,21 @@ impl AppSettings {
         })
     }
 
+    /// A Sonos group's settings and device allowances belong to its leading room.
+    fn group_rooms(&self, id: &str) -> Option<GroupRooms> {
+        let rooms = |r: &crate::ssdp::Renderer| r.is_group().then(|| GroupRooms {
+            leader: r.room_name().to_owned(),
+            others: r.group_members.clone(),
+        });
+        self.app.discovery.as_ref().and_then(|d| d.find_by_id(id)).as_ref().and_then(rooms).or_else(|| {
+            let bound = self.app.session.lock().unwrap();
+            match bound.as_ref().filter(|s| s.stable_id() == id) {
+                Some(crate::app::ActiveSession::Upnp(s)) => rooms(&s.renderer),
+                _ => None,
+            }
+        })
+    }
+
     /// The devices allowed for the speaker whose page is `id`: those kept
     /// under any id the panel shows as that speaker.
     fn allowed_on_page(&self, id: &str) -> Vec<(String, crate::user_config::AllowedDevice)> {
@@ -289,7 +304,7 @@ impl AppSettings {
             .filter(|s| s.id != MA_OUTPUT_ID)
             .map(|s| {
                 let (name, unsupported) = clean_name(&s.friendly_name);
-                let kind = self.kind_of(&s.id, &name);
+                let kind = self.kind_of(&s.id);
                 let presence = if s.active {
                     if sending {
                         Presence::PlayingNow
@@ -316,7 +331,7 @@ impl AppSettings {
     }
 
     /// What kind of speaker `id` is, from what discovery announced.
-    fn kind_of(&self, id: &str, name: &str) -> SpeakerKind {
+    fn kind_of(&self, id: &str) -> SpeakerKind {
         let app = &self.app;
         if is_sendspin_id(id) {
             return SpeakerKind::Sendspin;
@@ -333,8 +348,10 @@ impl AppSettings {
         }
         match app.discovery.as_deref().and_then(|d| d.find_by_id(id)) {
             Some(r) if r.is_sonos() && r.is_group() => SpeakerKind::SonosGroup,
+            Some(r) if r.is_sonos() && r.stereo_pair => SpeakerKind::SonosPair,
             Some(r) if r.is_sonos() => SpeakerKind::Sonos,
-            _ if name.contains(" + ") => SpeakerKind::SonosGroup,
+            // What discovery says of it, never a guess from its name: many
+            // a speaker's own name has a " + " in it.
             _ => SpeakerKind::Other { maker: None },
         }
     }
@@ -545,9 +562,12 @@ impl SettingsPort for AppSettings {
             let stored = cfg.speaker_settings.get(id);
             let remembered = cfg.sound_place.as_ref().is_some_and(|p| p.named.iter().chain(&p.place).any(|k| k.as_str() == id));
             if stored.is_none() && !remembered { return None; }
-            let name = stored.and_then(|s| s.show_as.clone()).unwrap_or_else(|| id.into());
+            // Never its id: the name it was last listed under, else the word.
+            let name = stored
+                .and_then(|s| s.show_as.clone().filter(|n| !n.trim().is_empty()).or_else(|| s.seen_name.clone()))
+                .unwrap_or_else(|| w!(self.lang(), KindSpeaker));
             drop(cfg);
-            Some(SpeakerRow { id: id.into(), kind: self.kind_of(id, &name), name, presence: Presence::NotFound { last_seen: None },
+            Some(SpeakerRow { id: id.into(), kind: self.kind_of(id), name, presence: Presence::NotFound { last_seen: None },
                 added_by_address: false, cant_play: None })
         })?;
         let shown_name = row.name.clone();
@@ -564,8 +584,8 @@ impl SettingsPort for AppSettings {
         let song_titles = titles.then(|| stored.song_titles.unwrap_or(app.is_forward_now_playing()));
         let tone = self.tone_of(id);
         let connection = match &row.kind {
-            SpeakerKind::Sonos | SpeakerKind::SonosGroup if twin.is_some() => "Sonos / AirPlay",
-            SpeakerKind::Sonos | SpeakerKind::SonosGroup => "UPnP, Sonos",
+            SpeakerKind::Sonos | SpeakerKind::SonosPair | SpeakerKind::SonosGroup if twin.is_some() => "Sonos / AirPlay",
+            SpeakerKind::Sonos | SpeakerKind::SonosPair | SpeakerKind::SonosGroup => "UPnP, Sonos",
             SpeakerKind::Other { .. } => "UPnP",
             SpeakerKind::Sendspin => "Sendspin",
             SpeakerKind::HomePodPair => "AirPlay 2",
@@ -585,6 +605,7 @@ impl SettingsPort for AppSettings {
             song_titles,
             show_as: Some(stored.show_as.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| shown_name.clone())),
             allowed: self.allowed_on_page(id).into_iter().map(|(_, d)| Allowed { name: d.name, address: d.address.to_string() }).collect(),
+            group: self.group_rooms(id),
         })
     }
 
@@ -685,7 +706,8 @@ impl SettingsPort for AppSettings {
                         let address = r.address.to_string();
                         let group_of = beside.map(|id| {
                             let id = id.as_str().to_owned();
-                            let name = app.speaker_name(&id).unwrap_or_else(|| id.clone());
+                            let name = self.group_rooms(&id).map(|g| g.leader)
+                                .or_else(|| app.speaker_name(&id)).unwrap_or_else(|| w!(self.lang(), KindSpeaker));
                             (id, name)
                         });
                         Some(Refused { name: (r.name != address).then_some(r.name), address, at, group_of })
@@ -791,6 +813,7 @@ impl SettingsPort for AppSettings {
             windows: None,
             connected: None,
             taking: None,
+            group_leader: None,
             turned_away: Vec::new(),
             public_network: None,
             not_reached: false,
@@ -865,6 +888,9 @@ impl SettingsPort for AppSettings {
                 // part of it (its sub, a room grouped with it), or all of
                 // it. Whether one does, the app can't tell.
                 c.turned_away = self.turned_away_now(id);
+                if !c.turned_away.is_empty() {
+                    c.group_leader = self.group_rooms(id.as_str()).map(|g| g.leader);
+                }
                 if app.subscriber_count() > 0 {
                     Ok(Taking::Yes)
                 } else {

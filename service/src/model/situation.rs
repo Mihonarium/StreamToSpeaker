@@ -463,6 +463,9 @@ pub enum RowState {
     MayBeInUse,
     /// The app's sound output is missing.
     RepairFirst,
+    /// Grey: a stereo pair with `found` of its `of` speakers present; it
+    /// can't play until they all are.
+    PairWaiting { found: u8, of: u8 },
 }
 
 /// A speaker as the list shows it.

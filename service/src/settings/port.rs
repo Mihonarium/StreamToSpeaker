@@ -182,6 +182,17 @@ pub struct SpeakerView {
     /// whenever the speaker plays. In the order they were allowed.
     pub allowed: Vec<Allowed>,
     pub details: Details,
+    /// A Sonos group's rooms; `None` for any other speaker.
+    pub group: Option<GroupRooms>,
+}
+
+/// The rooms of a Sonos group, for its page.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroupRooms {
+    /// The room that leads it: the page's settings are this room's.
+    pub leader: String,
+    /// The rooms that play along with it.
+    pub others: Vec<String>,
 }
 
 /// A device allowed for a speaker.
@@ -489,6 +500,8 @@ pub struct PlaybackCheck {
     pub windows: Link<WindowsSends>,
     pub connected: Link<()>,
     pub taking: Link<Taking>,
+    /// The room whose allowances apply when a device asked beside a Sonos group.
+    pub group_leader: Option<String>,
     /// While a speaker that fetches the sound itself (Sonos and other UPnP
     /// speakers) is connected, whether it takes the sound or not: the
     /// devices that asked for the sound today during this connection and

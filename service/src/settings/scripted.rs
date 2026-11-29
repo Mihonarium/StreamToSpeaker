@@ -401,6 +401,7 @@ fn page(row: SpeakerRow, model: Option<&str>) -> SpeakerView {
         show_as: Some(name),
         allowed: Vec::new(),
         details: Details { model: model.map(Into::into), ..Default::default() },
+        group: None,
     }
 }
 
@@ -428,6 +429,7 @@ pub fn example() -> State {
     };
 
     let mut living_p = page(living.clone(), None);
+    living_p.group = Some(GroupRooms { leader: "Living Room".into(), others: vec!["Dining Room".into()] });
     living_p.song_titles = Some(true);
     living_p.show_as = Some("Living Room + Dining Room".into());
 
@@ -547,6 +549,7 @@ pub fn example() -> State {
             windows: Some(Ok(WindowsSends::ToUs)),
             connected: Some(Ok(())),
             taking: Some(Ok(Taking::Yes)),
+            group_leader: None,
             turned_away: Vec::new(),
             public_network: None,
             not_reached: false,

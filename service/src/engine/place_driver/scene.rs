@@ -33,12 +33,21 @@ impl PlaceDriver {
             }
         }
         let place = situation.place_speaker();
+        // A Sonos room inside another room's group has no row of its own
+        // (while it is still the place, line 1 names it by its row); a
+        // note about it still names it.
+        let mut unlisted = Vec::new();
         let speakers = w
             .speakers
             .iter()
             .zip(&situation.speakers)
             .enumerate()
             .filter_map(|(i, (row, state))| {
+                if row.grouped_with.is_some() && Some(&row.id) != place {
+                    let name = self.app.speaker_name(row.id.as_str()).unwrap_or_else(|| t!(self.lang, KindSpeaker));
+                    unlisted.push((row.id.clone(), name));
+                    return None;
+                }
                 let keep = Some(&row.id) == place || Some(&row.id) == self.core.named();
                 self.scene_row(self.ids.get(i), row, state, keep, &obs)
             })
@@ -103,6 +112,7 @@ impl PlaceDriver {
             start_at_sign_in: matches!(situation.first_run, Some(crate::model::situation::FirstRunStep::Three { .. })) && crate::autostart::is_enabled(),
             situation,
             speakers,
+            unlisted,
             outputs: obs.outputs,
             outputs_open: self.app.user_config.lock().unwrap().pc_outputs_open,
             volume: VolumeFacts {
@@ -171,12 +181,12 @@ impl PlaceDriver {
                 if !keep && (saved.hidden || elsewhere) {
                     return None;
                 }
+                // Its name, or the name it was last listed under; never its
+                // id.
                 let name = if ma {
                     t!(lang, MaName)
                 } else {
-                    self.app
-                        .speaker_name(id.as_str())
-                        .unwrap_or_else(|| id.as_str().to_string())
+                    self.app.speaker_name(id.as_str()).unwrap_or_else(|| t!(lang, KindSpeaker))
                 };
                 let kind = if ma {
                     SpeakerKind::Sendspin
