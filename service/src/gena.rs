@@ -191,6 +191,8 @@ pub struct GenaManager {
     /// Wakes the renewer when the subscription closes, so its thread ends
     /// with the session instead of sleeping out the renewal interval.
     wake: Condvar,
+    #[cfg(test)]
+    waiting: AtomicBool,
 }
 
 impl GenaManager {
@@ -200,6 +202,8 @@ impl GenaManager {
             callback_url,
             closed: AtomicBool::new(false),
             wake: Condvar::new(),
+            #[cfg(test)]
+            waiting: AtomicBool::new(false),
         })
     }
 
@@ -238,13 +242,13 @@ impl GenaManager {
     /// Background renewer loop. Renews well before the timeout expires.
     /// Exits once [`GenaManager::unsubscribe`] has run.
     pub fn spawn_renewer(self: Arc<Self>) {
-        self.spawn_renewer_on(thread::Builder::new());
+        let _ = self.spawn_renewer_on(thread::Builder::new());
     }
 
     /// [`Self::spawn_renewer`] on a thread `builder` makes. One that can't
     /// be made is said in the log: the subscription then runs out at the
     /// speaker's timeout and its events stop, and the session goes on.
-    fn spawn_renewer_on(self: Arc<Self>, builder: thread::Builder) {
+    fn spawn_renewer_on(self: Arc<Self>, builder: thread::Builder) -> Option<thread::JoinHandle<()>> {
         let spawned = builder
             .name("stream-to-speaker-gena-renew".to_string())
             .spawn(move || loop {
@@ -258,6 +262,8 @@ impl GenaManager {
                         if left.is_zero() {
                             break;
                         }
+                        #[cfg(test)]
+                        self.waiting.store(true, Ordering::Release);
                         st = self.wake.wait_timeout(st, left).unwrap().0;
                     }
                 }
@@ -286,9 +292,9 @@ impl GenaManager {
                     }
                 }
             });
-        if let Err(e) = spawned {
+        spawned.map_err(|e| {
             warn!("GENA: couldn't start renewing the subscription ({}); its events stop when it runs out", e);
-        }
+        }).ok()
     }
 
     /// UNSUBSCRIBE on shutdown / speaker switch.  Best-effort. NOTIFYs
@@ -734,20 +740,25 @@ mod tests {
         // the thread, as when either runs short of memory or threads.
         assert!(thread::Builder::new().stack_size(1 << 47).spawn(|| ()).is_err(), "this host makes such a thread");
         let gena = GenaManager::new("http://127.0.0.1:9/gena".into());
-        gena.clone().spawn_renewer_on(thread::Builder::new().stack_size(1 << 47));
+        assert!(gena.clone().spawn_renewer_on(thread::Builder::new().stack_size(1 << 47)).is_none());
         gena.unsubscribe();
     }
 
     #[test]
     fn an_unsubscribed_renewer_ends_at_once() {
         let gena = GenaManager::new("http://127.0.0.1:9/gena".into());
-        let before = crate::engine::thread_count();
-        gena.clone().spawn_renewer();
+        let renewer = gena.clone().spawn_renewer_on(thread::Builder::new()).unwrap();
+        let start = Instant::now();
+        while !gena.waiting.load(Ordering::Acquire) {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::yield_now();
+        }
         gena.unsubscribe();
         let started = Instant::now();
-        while crate::engine::thread_count() > before && started.elapsed() < Duration::from_secs(5) {
+        while !renewer.is_finished() && started.elapsed() < Duration::from_secs(5) {
             std::thread::yield_now();
         }
-        assert!(started.elapsed() < Duration::from_secs(5), "the renewer thread outlived its subscription");
+        assert!(renewer.is_finished(), "the renewer thread outlived its subscription");
+        renewer.join().unwrap();
     }
 }

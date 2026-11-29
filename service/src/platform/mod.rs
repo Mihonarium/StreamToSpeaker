@@ -15,6 +15,8 @@ use std::sync::Arc;
 pub use crate::model::facts::OutputKind;
 pub use crate::model::PcOutputId;
 
+mod ending;
+pub(crate) use ending::OutputEnding;
 pub mod fake;
 #[cfg(any(windows, test))]
 #[path = "win/repair_policy.rs"]
@@ -297,13 +299,18 @@ impl HandbackPlan {
     /// A crash can happen before the driver has read the person's saved place.
     #[cfg(any(windows, test))]
     fn before_driver(outputs: &dyn Outputs) -> Self {
+        let default: Vec<_> = outputs.default_output().into_iter().collect();
+        Self::for_outputs(outputs, &default, outputs.calls_output(), crate::model::view::device_name_not_running(crate::model::text::Lang::English))
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn for_outputs(outputs: &dyn Outputs, used_last: &[PcOutputId], saved_calls: Option<PcOutputId>, name: String) -> Self {
         let ours = outputs.our_output();
         let active: Vec<_> = outputs.list().into_iter().filter(|o| Some(&o.id) != ours.as_ref())
             .map(|o| crate::engine::place::OutputWorld { id: o.id, kind: o.kind, name: o.name }).collect();
-        let default: Vec<_> = outputs.default_output().into_iter().collect();
-        let pc = crate::engine::place::outputs::pc_own_output(&default, &active);
-        let calls = outputs.calls_output().filter(|id| active.iter().any(|o| o.id == *id)).or_else(|| pc.clone());
-        Self { our_output: ours, calls, playback: pc, name: crate::model::view::device_name_not_running(crate::model::text::Lang::English) }
+        let pc = crate::engine::place::outputs::pc_own_output(used_last, &active);
+        let calls = saved_calls.filter(|id| active.iter().any(|o| o.id == *id)).or_else(|| pc.clone());
+        Self { our_output: ours, calls, playback: pc, name }
     }
 
     fn return_roles(&self, lookup: impl FnOnce() -> Option<PcOutputId>,
@@ -363,6 +370,7 @@ pub trait SystemEvents: Send + Sync {
 /// Everything the engine asks of Windows.
 #[derive(Clone)]
 pub struct Platform {
+    pub(crate) ending: Arc<OutputEnding>,
     pub outputs: Arc<dyn Outputs>,
     pub hotkeys: Arc<dyn Hotkeys>,
     pub sessions: Arc<dyn AudioSessions>,
@@ -401,6 +409,7 @@ impl Platform {
     pub fn passive() -> Self {
         let p = Arc::new(Passive);
         Platform {
+            ending: Arc::default(),
             outputs: p.clone(),
             hotkeys: p.clone(),
             sessions: p.clone(),

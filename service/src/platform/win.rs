@@ -63,6 +63,7 @@ pub(crate) fn platform() -> Platform {
     PLATFORM
         .get_or_init(|| {
             let mut p = Platform::passive();
+            p.ending = output_ending().clone();
             let audio = Shared::start();
             p.device = Arc::new(WindowsDevice(audio.clone()));
             if let Some(shared) = audio {
@@ -388,7 +389,7 @@ impl Worker {
         loop {
             match rx.recv_timeout(LOOK_EVERY) {
                 Ok(Job::SetDefault(id, roles, reply)) => {
-                    let r = set_default(&id, &roles);
+                    let r = output_ending().change(|| set_default(&id, &roles));
                     self.look(shared);
                     let _ = reply.send(r);
                 }
@@ -900,25 +901,36 @@ static LAST_RENAME: Mutex<u64> = Mutex::new(0);
 
 /// Where the sound goes back to, and the device's name, if the app ends
 /// without quitting.
-static HANDBACK: Mutex<Option<super::HandbackPlan>> = Mutex::new(None);
+static HANDBACK: OnceLock<super::ending::HandbackPlans> = OnceLock::new();
+
+fn output_ending() -> &'static Arc<super::OutputEnding> {
+    static ENDING: OnceLock<Arc<super::OutputEnding>> = OnceLock::new();
+    ENDING.get_or_init(Arc::default)
+}
 
 impl Handback for Windows {
     fn hand_back_now(&self) {
-        let plan = HANDBACK.lock().unwrap().clone();
-        if let Some(plan) = plan { return_roles(&plan); }
+        if let Some(plans) = HANDBACK.get() { return_roles(&plans.current()); }
     }
     fn prepare(&self, plan: &super::HandbackPlan) {
-        *HANDBACK.lock().unwrap() = Some(plan.clone());
+        if let Some(plans) = HANDBACK.get() { plans.publish(plan.clone()); }
     }
 }
 
-/// Give each role back only if it still belongs to this app.
-fn hand_back_now() {
-    let Ok(guard) = HANDBACK.try_lock() else { return };
-    let Some(plan) = guard.clone() else { return };
-    drop(guard);
+fn crash_handback() {
+    let Some(plan) = HANDBACK.get().and_then(|plans| plans.try_current()) else { return };
     return_roles(&plan);
     let _ = crate::endpoint_name::rename_endpoint_now(&plan.name);
+}
+
+fn session_handback() {
+    let ending = output_ending();
+    ending.begin();
+    if let Some(plans) = HANDBACK.get() {
+        let plan = plans.current();
+        ending.finish(|| return_roles(&plan));
+        let _ = crate::endpoint_name::rename_endpoint_now(&plan.name);
+    }
 }
 
 fn return_roles(plan: &super::HandbackPlan) {
@@ -944,11 +956,11 @@ fn return_roles(plan: &super::HandbackPlan) {
 fn install_crash_handback(windows: &Windows) {
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(|| {
-        windows.prepare(&super::HandbackPlan::before_driver(windows));
+        let _ = HANDBACK.set(super::ending::HandbackPlans::new(super::HandbackPlan::before_driver(windows)));
         let earlier = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             if !crate::watcher::watcher_takes_over() {
-                hand_back_now();
+                crash_handback();
             }
             earlier(info);
         }));
@@ -959,11 +971,12 @@ fn install_crash_handback(windows: &Windows) {
 /// after the app has ended (by a panic, a fault, a kill: nothing is
 /// expected of the app), as Quit does: give each of Windows' defaults that
 /// is the app's output the PC's own output (the one Windows used last,
-/// `used_last` most recent first, else by kind), and name the app's output
+/// `used_last` most recent first, else by kind), return calls to their saved
+/// output while it is present, and name the app's output
 /// `name`. Nothing is paused. Returns where Windows plays afterwards;
 /// `None`, having changed nothing more, once `alone` says a copy of the app
 /// runs again (a person started one meanwhile: the sound is that copy's).
-pub(crate) fn hand_back_for_watcher(used_last: &[PcOutputId], name: &str, alone: &dyn Fn() -> bool) -> Option<crate::watcher::SoundAfter> {
+pub(crate) fn hand_back_for_watcher(used_last: &[PcOutputId], saved_calls: Option<PcOutputId>, name: &str, alone: &dyn Fn() -> bool) -> Option<crate::watcher::SoundAfter> {
     use crate::watcher::SoundAfter;
     let Some(shared) = Shared::start() else { return Some(SoundAfter::MayBeOnApp) };
     // Shared::start waits for the worker's first look only so long: until
@@ -985,19 +998,9 @@ pub(crate) fn hand_back_for_watcher(used_last: &[PcOutputId], name: &str, alone:
     if !alone() {
         return None;
     }
-    if let (Some(ours), false) = (&ours, held.is_empty()) {
-        let active: Vec<crate::engine::place::OutputWorld> = w
-            .list()
-            .into_iter()
-            .filter(|o| &o.id != ours)
-            .map(|o| crate::engine::place::OutputWorld { id: o.id, kind: o.kind, name: o.name })
-            .collect();
-        let playback = crate::engine::place::outputs::pc_own_output(used_last, &active);
-        let calls = w
-            .calls_output()
-            .filter(|c| c != ours && active.iter().any(|o| &o.id == c))
-            .or_else(|| playback.clone());
-        return_roles(&super::HandbackPlan { our_output: Some(ours.clone()), playback, calls, name: name.to_string() });
+    if !held.is_empty() {
+        let plan = super::HandbackPlan::for_outputs(&w, used_last, saved_calls, name.to_string());
+        return_roles(&plan);
     }
     if !alone() {
         return None;
@@ -1121,7 +1124,7 @@ unsafe extern "system" fn session_window_proc(
             // back here, then let the engine do the rest if it still can.
             crate::watcher::announce(crate::watcher::Announced::SessionEnd);
             info!("Windows is ending the session: giving the sound back");
-            hand_back_now();
+            session_handback();
             notices().tell(SystemEvent::SessionEnding);
             0
         }

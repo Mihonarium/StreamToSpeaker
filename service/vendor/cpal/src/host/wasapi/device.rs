@@ -91,11 +91,7 @@ impl DeviceTrait for Device {
         E: FnMut(StreamError) + Send + 'static,
     {
         let stream_inner = self.build_input_stream_raw_inner(config, sample_format)?;
-        Ok(Stream::new_input(
-            stream_inner,
-            data_callback,
-            error_callback,
-        ))
+        Stream::new_input(stream_inner, data_callback, error_callback)
     }
 
     fn build_output_stream_raw<D, E>(

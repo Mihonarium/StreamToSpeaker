@@ -1,8 +1,8 @@
 use super::windows_err_to_cpal_err;
 use crate::traits::StreamTrait;
 use crate::{
-    BackendSpecificError, Data, InputCallbackInfo, OutputCallbackInfo, PauseStreamError,
-    PlayStreamError, SampleFormat, StreamError,
+    BackendSpecificError, BuildStreamError, Data, InputCallbackInfo, OutputCallbackInfo,
+    PauseStreamError, PlayStreamError, SampleFormat, StreamError,
 };
 use std::mem;
 use std::ptr;
@@ -84,33 +84,45 @@ impl Stream {
         stream_inner: StreamInner,
         mut data_callback: D,
         mut error_callback: E,
-    ) -> Stream
+    ) -> Result<Stream, BuildStreamError>
     where
         D: FnMut(&Data, &InputCallbackInfo) + Send + 'static,
         E: FnMut(StreamError) + Send + 'static,
     {
-        let pending_scheduled_event = unsafe {
+        let event = unsafe {
             Threading::CreateEventA(None, false, false, windows::core::PCSTR(ptr::null()))
-        }
-        .expect("cpal: could not create input stream event");
-        let (tx, rx) = channel();
-
-        let run_context = RunContext {
-            handles: vec![pending_scheduled_event, stream_inner.event],
-            stream: stream_inner,
-            commands: rx,
         };
+        Self::start_input(event, |pending, commands| {
+            let run_context = RunContext {
+                handles: vec![pending, stream_inner.event],
+                stream: stream_inner,
+                commands,
+            };
+            thread::Builder::new()
+                .name("cpal_wasapi_in".to_owned())
+                .spawn(move || run_input(run_context, &mut data_callback, &mut error_callback))
+        })
+    }
 
-        let thread = thread::Builder::new()
-            .name("cpal_wasapi_in".to_owned())
-            .spawn(move || run_input(run_context, &mut data_callback, &mut error_callback))
-            .unwrap();
-
-        Stream {
+    fn start_input(
+        event: windows::core::Result<HANDLE>,
+        spawn: impl FnOnce(HANDLE, Receiver<Command>) -> std::io::Result<JoinHandle<()>>,
+    ) -> Result<Stream, BuildStreamError> {
+        let pending_scheduled_event = event.map_err(windows_err_to_cpal_err::<BuildStreamError>)?;
+        let (commands, rx) = channel();
+        let thread = spawn(pending_scheduled_event, rx).map_err(|err| {
+            unsafe {
+                let _ = Foundation::CloseHandle(pending_scheduled_event);
+            }
+            BackendSpecificError {
+                description: format!("could not start WASAPI input thread: {}", err),
+            }
+        })?;
+        Ok(Stream {
             thread: Some(thread),
-            commands: tx,
+            commands,
             pending_scheduled_event,
-        }
+        })
     }
 
     pub(crate) fn new_output<D, E>(
@@ -161,9 +173,9 @@ impl Drop for Stream {
     fn drop(&mut self) {
         if self.push_command(Command::Terminate).is_ok() {
             self.thread.take().unwrap().join().unwrap();
-            unsafe {
-                let _ = Foundation::CloseHandle(self.pending_scheduled_event);
-            }
+        }
+        unsafe {
+            let _ = Foundation::CloseHandle(self.pending_scheduled_event);
         }
     }
 }
@@ -556,4 +568,48 @@ fn output_timestamp(
         .add(buffer_duration)
         .expect("`playback` occurs beyond representation supported by `StreamInstant`");
     Ok(crate::OutputStreamTimestamp { callback, playback })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event() -> HANDLE {
+        unsafe {
+            Threading::CreateEventA(None, false, false, windows::core::PCSTR(ptr::null())).unwrap()
+        }
+    }
+
+    fn closed(handle: HANDLE) -> bool {
+        let mut flags = 0;
+        unsafe { Foundation::GetHandleInformation(handle, &mut flags).is_err() }
+    }
+
+    #[test]
+    fn input_event_and_thread_allocation_failures_return_build_errors() {
+        let refused = Err(windows::core::Error::from(Foundation::E_OUTOFMEMORY));
+        assert!(Stream::start_input(refused, |_, _| panic!("no event to wait on")).is_err());
+        let pending = event();
+        assert!(
+            Stream::start_input(Ok(pending), |_, _| Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "thread refused"
+            )))
+            .is_err()
+        );
+        assert!(closed(pending));
+    }
+
+    #[test]
+    fn dropping_a_stream_after_the_capture_worker_ended_closes_its_event() {
+        let pending = event();
+        let (commands, receiver) = channel();
+        drop(receiver);
+        drop(Stream {
+            thread: None,
+            commands,
+            pending_scheduled_event: pending,
+        });
+        assert!(closed(pending));
+    }
 }

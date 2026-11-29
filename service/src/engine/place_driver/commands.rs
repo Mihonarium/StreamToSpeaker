@@ -21,6 +21,7 @@ impl PlaceDriver {
     }
 
     pub(crate) fn command(&mut self, from: Surface, cmd: &Command) -> Result<Effect, Refusal> {
+        if *cmd == Command::Quit { self.platform.ending.begin(); }
         let now = self.clock();
         let obs = self.observe(now, false);
         let app = self.app.clone();
@@ -203,11 +204,11 @@ impl PlaceDriver {
                 }
                 self.execute(actions);
                 if matches!(cmd, Command::Quit) {
-                    let deadline = Instant::now() + crate::engine::driver::QUIT_MOVE_WAIT;
+                    let deadline = self.platform.ending.begin();
                     for done in self.releases.drain(..) {
                         let _ = done.recv_deadline(deadline);
                     }
-                    self.platform.handback.hand_back_now();
+                    self.platform.ending.finish(|| self.platform.handback.hand_back_now());
                 }
                 self.follow_calls(&obs.world);
                 if result.is_ok() {

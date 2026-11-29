@@ -687,6 +687,8 @@ pub struct LinkMove {
     pub phone: bool,
     /// The scripts key is new.
     pub scripts: bool,
+    /// Whether the new port and credentials reached the settings file at startup.
+    pub saved: bool,
 }
 
 /// Stable summary of the runtime config that the GUI / tray can render.
@@ -4885,69 +4887,44 @@ impl App {
     /// this one, both are made again: whatever listens on the old port now
     /// would be handed the old ones by every phone and script that still
     /// uses them. Settings then says why ([`App::link_move`]).
-    pub fn stream_server_started(&self, listening: &crate::http_server::Listening) {
+    pub fn stream_server_started(&self, listening: &crate::http_server::Listening) -> anyhow::Result<()> {
         let port = listening.port;
-        self.set_stream_port(port);
-        let (old, phone_key, scripts_key) = {
-            let cfg = self.user_config.lock().unwrap();
-            let old = cfg.stream_port.or(listening.refused.as_ref().map(|(wanted, _)| *wanted));
-            (old, cfg.web_secret.is_some() || cfg.stored_web_secret().is_some(), cfg.scripts_key.is_some())
-        };
+        let mut cfg = self.user_config.lock().unwrap();
+        let old = cfg.stream_port.or(listening.refused.as_ref().map(|(wanted, _)| *wanted));
         let moved = old.filter(|old| *old != port);
-        let renewed = |what: &str, done: Result<(), String>| match done {
-            Ok(()) => true,
-            Err(e) => {
-                warn!("port {port}: the {what} couldn't be replaced ({e})");
-                false
+        if cfg.stream_port != Some(port) {
+            let mut notice = None;
+            if let Some(old) = moved {
+                let locked = |path| cfg.locked_secrets.iter().any(|n| n.pointer.as_deref() == Some(path));
+                let phone = cfg.web_secret.is_some() || locked("/web_secret") || cfg.stored_web_secret().is_some();
+                let scripts = cfg.scripts_key.is_some() || locked("/scripts_key");
+                // Replace both slots even if an old key could not be read.
+                let phone_key = WebSecret::generate().map_err(anyhow::Error::msg)?;
+                let scripts_key = WebSecret::generate().map_err(anyhow::Error::msg)?;
+                cfg.web_secret = Some(phone_key.to_hex());
+                cfg.scripts_key = Some(scripts_key.to_hex());
+                self.web_access.set_secret(phone_key);
+                self.web_access.set_scripts_key(cfg.scripts_enabled.then_some(scripts_key));
+                if phone || scripts {
+                    let refused = listening.refused.clone().filter(|(wanted, _)| *wanted == old).map(|(_, why)| why);
+                    notice = Some(LinkMove { old, new: port, refused, phone, scripts, saved: true });
+                }
             }
-        };
-        let phone = moved.is_some() && phone_key && renewed("phone link", self.new_web_link());
-        let scripts = moved.is_some() && scripts_key && renewed("scripts key", self.renew_scripts_key());
-        {
-            let mut cfg = self.user_config.lock().unwrap();
-            if cfg.stream_port != Some(port) {
-                cfg.stream_port = Some(port);
-                cfg.save();
+            cfg.stream_port = Some(port);
+            if let Err(e) = cfg.try_save() {
+                warn!("couldn't save stream port {port} and its keys: {e}");
+                if let Some(change) = &mut notice { change.saved = false; }
             }
+            *self.link_move.lock().unwrap() = notice;
         }
-        let Some(old) = moved else { return };
-        warn!(
-            "the stream server listens on port {port}, not on port {old}, which the phone link and scripts \
-             key named; {}",
-            match (phone, scripts) {
-                (false, false) => "there were none to replace",
-                (true, false) => "made a new phone link",
-                (false, true) => "made a new scripts key",
-                (true, true) => "made a new phone link and scripts key",
-            }
-        );
-        if phone || scripts {
-            let refused = listening.refused.clone().filter(|(wanted, _)| *wanted == old).map(|(_, why)| why);
-            *self.link_move.lock().unwrap() = Some(LinkMove { old, new: port, refused, phone, scripts });
-        }
+        self.set_stream_port(port);
+        Ok(())
     }
 
     /// What this start did to the phone's link and the scripts key because
     /// the port changed, if anything.
     pub fn link_move(&self) -> Option<LinkMove> {
         self.link_move.lock().unwrap().clone()
-    }
-
-    /// Replace the scripts key, saved; in force when scripts may control the
-    /// app. A key that isn't in force is replaced too: turned on again, it
-    /// would be one that scripts already sent elsewhere.
-    fn renew_scripts_key(&self) -> Result<(), String> {
-        let key = WebSecret::generate()?;
-        let mut cfg = self.user_config.lock().unwrap();
-        let old = cfg.scripts_key.replace(key.to_hex());
-        if let Err(e) = cfg.try_save() {
-            cfg.scripts_key = old;
-            return Err(e.to_string());
-        }
-        let enabled = cfg.scripts_enabled;
-        drop(cfg);
-        self.web_access.set_scripts_key(enabled.then_some(key));
-        Ok(())
     }
 
     /// A separate bearer key for scripts. Rotating it never invalidates a phone link.
@@ -5463,6 +5440,22 @@ impl App {
     /// flight and `teardown_wait` for the speaker to answer; a second
     /// Ctrl+C ([`App::quit_without_waiting`]) ends both waits.
     pub(crate) fn shut_down_within(self: &Arc<Self>, connect_wait: Duration, teardown_wait: Duration) {
+        self.shut_down_with(connect_wait, teardown_wait, |app, done_tx| {
+            std::thread::Builder::new().name("stream-to-speaker-quit".into()).spawn(move || {
+                app.stop_sendspin();
+                let s = app.session.lock().unwrap().take().map(|s| app.releasing(s, None));
+                if let Some(s) = s { s.stop(); }
+                let _ = done_tx.send(());
+            })
+        });
+    }
+
+    fn shut_down_with(
+        self: &Arc<Self>,
+        connect_wait: Duration,
+        teardown_wait: Duration,
+        spawn: impl FnOnce(Arc<Self>, crossbeam_channel::Sender<()>) -> std::io::Result<std::thread::JoinHandle<()>>,
+    ) {
         // A connect still in flight binds only while streaming is enabled
         // (it checks under the session lock): with it off, it stops what
         // it set up instead of leaving the speaker with an abandoned
@@ -5474,15 +5467,7 @@ impl App {
         }
         info!("shutdown: tearing down active session");
         let (done_tx, done) = crossbeam_channel::bounded::<()>(1);
-        let app = self.clone();
-        let spawned = std::thread::Builder::new().name("stream-to-speaker-quit".into()).spawn(move || {
-            app.stop_sendspin();
-            let s = app.session.lock().unwrap().take().map(|s| app.releasing(s, None));
-            if let Some(s) = s {
-                s.stop();
-            }
-            let _ = done_tx.send(());
-        });
+        let spawned = spawn(self.clone(), done_tx);
         match spawned {
             Ok(_) => {
                 // A speaker that answers is told at once; one that has gone
@@ -5490,7 +5475,8 @@ impl App {
                 // lock until it ends, and a new launch waits for it.
                 let end = Instant::now() + teardown_wait;
                 loop {
-                    match done.recv_timeout(Duration::from_millis(20)) {
+                    let left = end.saturating_duration_since(Instant::now());
+                    match done.recv_timeout(left.min(Duration::from_millis(20))) {
                         Err(crossbeam_channel::RecvTimeoutError::Timeout)
                             if Instant::now() < end && !self.quitting_now() => {}
                         Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
@@ -5501,13 +5487,7 @@ impl App {
                     }
                 }
             }
-            Err(_) => {
-                self.stop_sendspin();
-                let s = self.session.lock().unwrap().take().map(|s| self.releasing(s, None));
-                if let Some(s) = s {
-                    s.stop();
-                }
-            }
+            Err(e) => warn!("shutdown: couldn't start speaker teardown ({e}); ending the process"),
         }
         info!("shutdown: complete");
     }
@@ -8749,6 +8729,17 @@ mod tests {
     }
 
     #[test]
+    fn quit_keeps_its_deadline_when_the_teardown_thread_is_refused() {
+        let app = test_app();
+        let (session, _got) = unanswering_upnp_session();
+        bind(&app, session);
+        let started = Instant::now();
+        app.shut_down_with(Duration::ZERO, Duration::from_millis(100), |_, _| Err(std::io::Error::other("thread refused")));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(!app.is_streaming_enabled());
+    }
+
+    #[test]
     fn a_pick_from_the_web_while_quitting_is_refused() {
         let app = test_app();
         app.request_shutdown();
@@ -9308,14 +9299,57 @@ mod tests {
         };
         // Another program has the port the link and key were made for.
         let vnc = PortRefused::InUse(Some("vncserver.exe (process 3120)".into()));
-        app.stream_server_started(&Listening { port: 5902, refused: Some((5901, vnc.clone())) });
+        app.stream_server_started(&Listening { port: 5902, refused: Some((5901, vnc.clone())) }).unwrap();
         let c = app.user_config.lock().unwrap().clone();
         assert_ne!(c.web_secret.as_deref(), Some(phone.as_str()), "a new phone key");
         assert_ne!(c.scripts_key.as_deref(), Some(scripts.as_str()), "a new scripts key");
         assert_eq!(c.stream_port, Some(5902), "recorded for --web-link and the next start");
         assert!(!app.web_access.path_key_ok(&phone), "the old link no longer works");
         assert!(app.web_link().unwrap().contains(":5902/r/"));
-        assert_eq!(app.link_move(), Some(LinkMove { old: 5901, new: 5902, refused: Some(vnc), phone: true, scripts: true }));
+        assert_eq!(app.link_move(), Some(LinkMove { old: 5901, new: 5902, refused: Some(vnc), phone: true, scripts: true, saved: true }));
+    }
+
+    #[test]
+    fn a_restart_after_an_unsaved_port_move_rotates_both_disk_keys_again() {
+        use crate::http_server::Listening;
+        let dir = std::env::temp_dir().join(format!("sts-port-move-{}", std::process::id()));
+        let settings = dir.join("settings");
+        let aside = dir.join("original");
+        std::fs::create_dir_all(&settings).unwrap();
+        let path = settings.join("config.json");
+        let mut cfg = UserConfig::at_path(path.clone());
+        cfg.phone_enabled = true;
+        cfg.scripts_enabled = true;
+        cfg.web_secret = Some(WebSecret::generate().unwrap().to_hex());
+        cfg.scripts_key = Some(WebSecret::generate().unwrap().to_hex());
+        cfg.stream_port = Some(5901);
+        cfg.try_save().unwrap();
+        let original = UserConfig::load_at_path(path.clone());
+        let start = |cfg| App::with_settings(App::test_config(), cfg, None, None);
+        let app = start(original.clone());
+        std::fs::rename(&settings, &aside).unwrap();
+        std::fs::write(&settings, b"not a directory").unwrap();
+        let moved = Listening { port: 5902, refused: None };
+        app.stream_server_started(&moved).unwrap();
+        assert!(!app.link_move().unwrap().saved);
+        std::fs::remove_file(&settings).unwrap();
+        std::fs::rename(&aside, &settings).unwrap();
+        let disk = UserConfig::load_at_path(path.clone());
+        assert_eq!(disk.stream_port, original.stream_port);
+        assert_eq!(disk.web_secret, original.web_secret);
+        assert_eq!(disk.scripts_key, original.scripts_key);
+        let restarted = start(disk);
+        restarted.stream_server_started(&moved).unwrap();
+        assert!(restarted.link_move().unwrap().saved);
+        let saved = UserConfig::load_at_path(path);
+        assert_eq!(saved.stream_port, Some(5902));
+        for run in [app, restarted.clone()] {
+            assert!(!run.web_access.path_key_ok(original.web_secret.as_ref().unwrap()));
+            assert!(!run.web_access.bearer_ok(Some(&format!("Bearer {}", original.scripts_key.as_ref().unwrap()))));
+        }
+        assert!(restarted.web_access.path_key_ok(saved.web_secret.as_ref().unwrap()));
+        assert!(restarted.web_access.bearer_ok(Some(&format!("Bearer {}", saved.scripts_key.unwrap()))));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -9326,7 +9360,7 @@ mod tests {
             app.user_config.lock().unwrap().stream_port = recorded;
             app.set_web_ui_enabled(true).unwrap();
             let before = app.user_config.lock().unwrap().web_secret.clone();
-            app.stream_server_started(&listening);
+            app.stream_server_started(&listening).unwrap();
             let after = app.user_config.lock().unwrap().clone();
             (after.web_secret != before, after.stream_port, app.link_move().is_some())
         };

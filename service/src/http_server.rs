@@ -556,14 +556,21 @@ pub fn start_http_server(cfg: HttpServerConfig) -> Result<u16> {
 /// The socket is the port's only one on Windows (see
 /// `platform::bind_tcp_listener`).
 pub fn start_stream_server(cfg: HttpServerConfig) -> Result<Listening> {
+    start_stream_server_with(cfg, |_| Ok(()))
+}
+
+/// Run `bound` once the port is ours and before the first request is read.
+pub fn start_stream_server_with(cfg: HttpServerConfig, bound: impl FnOnce(&Listening) -> Result<()>) -> Result<Listening> {
     let bind = cfg.bind;
     let (listener, refused) =
         bind_stream_listener(bind, cfg.port_asked, &crate::platform::bind_tcp_listener, &crate::platform::tcp_port_holder)?;
     let port = listener.local_addr().map(|a| a.port()).unwrap_or(bind.port());
     info!("HTTP server listening on {}", port);
 
+    let listening = Listening { port, refused };
+    bound(&listening)?;
     serve_on(listener, cfg, || false)?;
-    Ok(Listening { port, refused })
+    Ok(listening)
 }
 
 /// A port another program uses, or one Windows keeps for other uses (it
@@ -3403,6 +3410,46 @@ mod tests {
         fn act(&self, act: &str) -> Result<(), Declined> {
             self.answer(format!("act {act}"))
         }
+    }
+
+    #[test]
+    fn first_requests_on_a_moved_port_refuse_old_keys_even_if_saving_fails() {
+        use crate::app::App;
+        use crate::settings::{real::AppSettings, SettingsPort};
+        use crate::user_config::UserConfig;
+        let mut saved = UserConfig::unsaveable();
+        let script = "ffeeddccbbaa99887766554433221100";
+        saved.phone_enabled = true;
+        saved.web_secret = Some(KEY.into());
+        saved.scripts_enabled = true;
+        saved.scripts_key = Some(script.into());
+        saved.stream_port = Some(1);
+        let app = App::with_settings(App::test_config(), saved, None, None);
+        let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), app.hub.clone());
+        cfg.web_access = Some(app.web_access.clone());
+        let mut queued = Vec::new();
+        start_stream_server_with(cfg, |listening| {
+            for (path, auth) in [(format!("/r/{KEY}/"), String::new()), ("/api/speakers".into(), format!("Authorization: Bearer {script}\r\n"))] {
+                let mut client = connect(listening.port);
+                write!(client, "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{auth}\r\n")?;
+                client.set_read_timeout(Some(Duration::from_millis(100)))?;
+                let err = client.peek(&mut [0]).expect_err("a request was served before the keys changed");
+                assert!(matches!(err.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut));
+                client.set_read_timeout(Some(Duration::from_secs(5)))?;
+                queued.push(client);
+            }
+            app.stream_server_started(listening)
+        }).unwrap();
+        for mut client in queued {
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+        }
+        let privacy = AppSettings::new(app.clone()).privacy();
+        assert!(privacy.phone.unwrap().moved.unwrap().contains("This link is new, and it works until the app closes"));
+        assert!(privacy.api.unwrap().moved.unwrap().contains("This key is new, and it works until the app closes"));
+        let key = app.web_access.secret_hex().unwrap();
+        assert!(get(app.stream_port(), &format!("/r/{key}/"), "").starts_with("HTTP/1.1 200"));
     }
 
     fn api_server() -> ApiServer {

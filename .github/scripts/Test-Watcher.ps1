@@ -483,6 +483,15 @@ try {
     # 1. A panic: started again.
     $first = Start-Watched "the run"
     Check "the watcher is a child of the app" ((Get-Watchers | Where-Object { $_.Id -eq $first.Watcher }).Parent -eq $first.App) "watcher $($first.Watcher), app $($first.App)"
+    $starts = Count-InLog "engine: start "
+    $duplicateArgs = @($AppArgs | Where-Object { $_ -ne "--startup" }) + @("--headless", "--no-interactive")
+    $duplicate = Start-Process -FilePath $Exe -ArgumentList $duplicateArgs -PassThru
+    $exited = $duplicate.WaitForExit(10000)
+    Check "a headless launch hands over to the running app" ($exited -and $duplicate.ExitCode -eq 0) "pid $($duplicate.Id), exited=$exited"
+    $activated = Wait-For { (Read-Log).Contains("another launch asked this instance to show itself") } 5
+    Check "the running tray app receives the request to show its window" ([bool]$activated) "activation event in the log"
+    Check "the duplicate never starts an engine" ((Count-InLog "engine: start ") -eq $starts) "engine starts before launch: $starts"
+    if (-not $exited) { Stop-Process -Id $duplicate.Id -Force }
     $before = Get-DefaultOutput
     Invoke-Panic $first.App "the app"
     $line = Wait-For { Get-EndLine $first.App } 15

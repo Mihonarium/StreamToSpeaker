@@ -77,6 +77,11 @@ pub const STOPS_AGAIN_WITHIN: Duration = Duration::from_secs(60);
 /// What the ending copy wrote, in the app's local folder.
 pub const RECORD_FILE: &str = "ended.json";
 
+// A restarted copy reports an ownership conflict through its process exit,
+// even when the settings folder cannot be written.
+pub const INSTANCE_BUSY_EXIT: i32 = 0x5354_5301;
+pub const INSTANCE_CLOSING_EXIT: i32 = 0x5354_5302;
+
 /// A copy started again that hasn't said it runs within this time (its
 /// engine started) is ended, and the watcher gives up: until then Windows
 /// stays on the app's output.
@@ -688,6 +693,7 @@ pub enum SoundAfter {
 pub(crate) enum Window {
     /// It gave up: the app stopped and won't be started again by itself.
     Stopped { sound: SoundAfter },
+    InstanceBusy { closing: bool },
     /// The copy a person started couldn't start.
     CouldntStart { why: StartFailure, sound: SoundAfter },
 }
@@ -747,6 +753,13 @@ pub(crate) fn window_text(lang: Lang, window: &Window, details: String) -> Windo
         log_folder: t!(lang, WatchLogFolder),
     };
     match window {
+        Window::InstanceBusy { closing } => common(
+            t!(lang, AppName),
+            t!(lang, WatchCouldntStart),
+            if *closing { crate::single_instance::STILL_CLOSING.to_string() } else { t!(lang, WatchInstanceBusy) },
+            vec![(Choice::Close, t!(lang, Close))],
+            None,
+        ),
         Window::Stopped { sound: s } => common(
             t!(lang, WatchStoppedTitle),
             t!(lang, WatchStopped),
@@ -867,6 +880,15 @@ pub(crate) fn details_of_build(lang: Lang, seen: &[SeenEnd], commit: Option<&str
     lines.join("\n")
 }
 
+/// Playback history and the output that held calls before the app took them.
+fn saved_outputs(json: &serde_json::Value) -> (Vec<crate::model::PcOutputId>, Option<crate::model::PcOutputId>) {
+    use crate::model::PcOutputId;
+    let playback = json.pointer("/sound_place/last_outputs").and_then(|v| v.as_array())
+        .into_iter().flatten().filter_map(|v| v.as_str()).map(PcOutputId::new).collect();
+    let calls = json.get("calls_back").and_then(|v| v.as_str()).map(PcOutputId::new);
+    (playback, calls)
+}
+
 /// The record the watcher leaves when it gives up: the next start begins
 /// on this PC, and its log says why.
 pub(crate) fn gave_up_record(lang: Lang, last: &SeenEnd, pid: u32, time: u64) -> EndRecord {
@@ -902,6 +924,8 @@ pub(crate) trait Host {
     fn local_time(&self) -> String;
     fn session_ending(&self) -> bool;
     fn another_copy_runs(&self) -> bool;
+    /// A tray copy in the session can take over recovery with its own watcher.
+    fn another_window_runs(&self) -> bool { self.another_copy_runs() }
     /// Start a copy again and watch it from now on; why it couldn't be.
     fn start_again(&mut self) -> Result<(), String>;
     /// Give the sound back as Quit does: Windows gets the PC's own output
@@ -954,10 +978,17 @@ pub(crate) fn watch(host: &mut dyn Host, lang: Lang) {
         let facts = Facts {
             ended,
             session_ending: host.session_ending(),
-            another_copy: host.another_copy_runs(),
+            another_copy: host.another_window_runs(),
             since_restart: restarted_at.map(|t| at.saturating_sub(t)),
             recent_ends: ends.len(),
         };
+        if restarted_at.is_some() && matches!(ending.exit_code, Some(code) if code == INSTANCE_BUSY_EXIT as u32 || code == INSTANCE_CLOSING_EXIT as u32) {
+            if !facts.session_ending {
+                let closing = ending.exit_code == Some(INSTANCE_CLOSING_EXIT as u32);
+                host.show(&window_text(lang, &Window::InstanceBusy { closing }, details(lang, &seen)));
+            }
+            return;
+        }
         match decide(&facts) {
             Step::Leave => {
                 let why = if facts.session_ending { "Windows is ending the session" } else { "another copy of the app runs" };

@@ -740,7 +740,7 @@ impl SettingsPort for AppSettings {
                 Api {
                     on: cfg.scripts_enabled,
                     key: cfg.scripts_key.clone(),
-                    moved: moved.map(|m| w!(self.lang(), SetKeyMoved, old = m.old, new = m.new)),
+                    moved: moved.map(|m| if m.saved { w!(self.lang(), SetKeyMoved, old = m.old, new = m.new) } else { w!(self.lang(), SetKeyMoveUnsaved) }),
                 }
             }),
         }
@@ -1468,6 +1468,7 @@ fn subnet(ip: &str) -> String {
 /// listens on another port now (see `App::stream_server_started`).
 fn link_moved_line(lang: Lang, m: &crate::app::LinkMove) -> String {
     use crate::http_server::PortRefused;
+    if !m.saved { return w!(lang, SetLinkMoveUnsaved); }
     match &m.refused {
         Some(PortRefused::InUse(Some(holder))) => {
             w!(lang, SetLinkMovedInUse, old = m.old, new = m.new, holder = holder)

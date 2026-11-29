@@ -37,7 +37,7 @@ use stream_to_speaker::app::{App, AppConfig};
 use stream_to_speaker::audio_source::AudioSource;
 use stream_to_speaker::gena::parse_rendering_notify;
 use stream_to_speaker::http_server::{
-    start_stream_server, HttpServerConfig, LatencyAdjustCallback, ResyncCallback, SpeakerInfo,
+    start_stream_server_with, HttpServerConfig, LatencyAdjustCallback, ResyncCallback, SpeakerInfo,
     SpeakerListCallback, SpeakerSelectCallback, StreamClientAllowedCallback,
 };
 use stream_to_speaker::picker;
@@ -397,20 +397,10 @@ fn main() {
         log::error!("{}", full);
     }));
 
-    // Single-instance gate. If another instance is already running in
-    // this session, ask it to show its window and exit — same pattern as
-    // Slack / Discord / OBS. Without this, the duplicate launch races to
-    // bind port 5901, the HTTP bind fails with WSAEADDRINUSE, run()
-    // returns Err, the process exits silently — and the user sees the FIRST
-    // instance in task manager and assumes the new install "doesn't
-    // open". The hand-off goes through a named event the first instance
-    // listens on from here on, so it works before that instance has a
-    // window too; a copy that is quitting is waited for instead. Skipped in
-    // --headless: headless is for service / CLI runs where multiple
-    // invocations against the same port are the caller's problem. Skipped
-    // for --web-link and --list-speakers too (see below).
-    if !cli.console() {
-        match stream_to_speaker::single_instance::claim_for_launch(!cli.startup) {
+    // Both ways of running claim the session before opening the port. A
+    // manual launch asks an existing window to come forward.
+    if !cli.one_shot() {
+        match stream_to_speaker::single_instance::claim_for_mode(!cli.startup, !cli.headless) {
             stream_to_speaker::single_instance::Claim::First => {
                 // This copy is the one that writes the log from now on.
                 if let Some(path) = log_path() {
@@ -418,14 +408,24 @@ fn main() {
                 }
             }
             stream_to_speaker::single_instance::Claim::Another => {
-                info!("another instance is running; asked it to show its window, exiting");
+                info!("another copy is running; exiting");
+                if cli.restarted.is_some() {
+                    std::process::exit(stream_to_speaker::watcher::INSTANCE_BUSY_EXIT);
+                }
                 stream_to_speaker::watcher::announce(stream_to_speaker::watcher::Announced::NotStarted);
+                // Nothing came forward: say why instead of doing nothing.
+                if !cli.console() && !cli.startup && !stream_to_speaker::single_instance::session_has_window() {
+                    show_info_dialog(stream_to_speaker::single_instance::RUNNING_WITHOUT_WINDOW);
+                }
                 return;
             }
             stream_to_speaker::single_instance::Claim::StillClosing => {
                 info!("the copy that is quitting hasn't ended yet; exiting");
+                if cli.restarted.is_some() {
+                    std::process::exit(stream_to_speaker::watcher::INSTANCE_CLOSING_EXIT);
+                }
                 stream_to_speaker::watcher::announce(stream_to_speaker::watcher::Announced::NotStarted);
-                if !cli.startup {
+                if !cli.console() && !cli.startup {
                     show_info_dialog(stream_to_speaker::single_instance::STILL_CLOSING);
                 }
                 return;
@@ -433,20 +433,8 @@ fn main() {
         }
     }
 
-    // Create the singleton mutex (one call, one process) AND get the
-    // "was another instance already holding it?" signal in the same
-    // round-trip — CreateMutexA reports both atomically via the
-    // returned handle + GetLastError(). The handle is intentionally
-    // leaked: it lives for the process lifetime so the Inno Setup
-    // installer's AppMutex check (and our own duplicate-launch gate
-    // below, for FUTURE launches) keep seeing the kernel object.
-    // The Global\ mutex is what the installer watches for a running copy;
-    // its answer also covers a copy that never takes the per-session
-    // claim above: a --headless one, one in another session or account,
-    // or one running elevated. After the claim, so a copy that was quitting
-    // has let go of it. --web-link and --list-speakers are not a running
-    // copy — they print and exit, usually while the app runs — so they take
-    // no part in either.
+    // Setup and copies in other Windows sessions see the machine mutex.
+    // A one-shot command only reads or prints information.
     #[cfg(windows)]
     let (_mutex_handle, machine_lock) = if cli.one_shot() {
         (None, stream_to_speaker::single_instance::MachineLock::Unavailable)
@@ -456,15 +444,16 @@ fn main() {
     #[cfg(not(windows))]
     let machine_lock = stream_to_speaker::single_instance::MachineLock::Created;
 
-    // Running, but not as a GUI in this session we could hand over to.
-    // Starting anyway would only fail to bind the stream port.
-    if !cli.console() {
+    if !cli.one_shot() {
         if let stream_to_speaker::single_instance::Launch::Exit { log, tell } =
             stream_to_speaker::single_instance::launch(machine_lock, cli.startup)
         {
             info!("{}; exiting", log);
+            if cli.restarted.is_some() {
+                std::process::exit(stream_to_speaker::watcher::INSTANCE_BUSY_EXIT);
+            }
             stream_to_speaker::watcher::announce(stream_to_speaker::watcher::Announced::NotStarted);
-            if let Some(message) = tell {
+            if let Some(message) = tell.filter(|_| !cli.console()) {
                 show_info_dialog(message);
             }
             return;
@@ -895,10 +884,10 @@ fn run(cli: Cli) -> Result<Ran> {
     // for not coming up.
     stream_to_speaker::watcher::ready();
     let quitting = engine.clone();
-    let headless = cli.headless;
     app.on_quit_from(move |from| {
+        quitting.begin_quit();
         stream_to_speaker::watcher::announce(stream_to_speaker::watcher::Announced::Quit);
-        if !headless { stream_to_speaker::single_instance::announce_closing(); }
+        stream_to_speaker::single_instance::announce_closing();
         quitting.quit_from(from);
     });
     install_signal_handler(app.clone());
@@ -1104,7 +1093,7 @@ fn start_http(app: &Arc<App>, port_asked: bool) -> Result<u16> {
         Arc::new(move |ip| app2.check_open_stream(ip))
     };
 
-    let listening = start_stream_server(HttpServerConfig {
+    let listening = start_stream_server_with(HttpServerConfig {
         bind: app.config.bind,
         port_asked,
         hub: app.hub.clone(),
@@ -1125,8 +1114,7 @@ fn start_http(app: &Arc<App>, port_asked: bool) -> Result<u16> {
             Arc::new(move |ip| app2.is_speaker_peer(ip))
         }),
         catch_up: Some(app.delay.catch_up()),
-    })?;
-    app.stream_server_started(&listening);
+    }, |listening| app.stream_server_started(listening))?;
     Ok(listening.port)
 }
 

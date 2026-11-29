@@ -19,7 +19,6 @@ use crate::platform::Platform;
 /// the driver's push. `false` is the fallback if Windows' slider doesn't
 /// follow it.
 pub const LEVEL_THROUGH_WINDOWS: bool = true;
-pub(super) const QUIT_MOVE_WAIT: Duration = Duration::from_secs(2);
 /// A UPnP speaker that stopped fetching the stream for this long has
 /// dropped out (its own reconnects take far less).
 pub(super) const UPNP_GONE_AFTER: Duration = Duration::from_secs(4);
@@ -106,7 +105,8 @@ impl Engine {
         let port = first.recv()?;
         let _ = app.engine_port.set(Arc::downgrade(&port));
         let sink = tx.clone();
-        app.set_command_sink(Box::new(move |from, cmd| enqueue(&sink, from, cmd)));
+        let ending = platform.ending.clone();
+        app.set_command_sink(Box::new(move |from, cmd| enqueue(&sink, &ending, from, cmd)));
         Ok(Arc::new(Engine { port, tx, platform, opener }))
     }
 
@@ -128,11 +128,17 @@ impl Engine {
         self.quit_from(Surface::Panel);
     }
 
+    /// Stop admitting queued output changes before announcing Quit to Windows and the watcher.
+    pub fn begin_quit(&self) {
+        self.platform.ending.begin();
+    }
+
     /// Send the single quit command with the origin of the shutdown request.
     pub fn quit_from(&self, from: Surface) {
+        let until = self.platform.ending.begin();
         let ticket = self.send(from, Command::Quit);
-        if ticket.wait(QUIT_MOVE_WAIT).is_none() {
-            self.platform.handback.hand_back_now();
+        if ticket.wait(until.saturating_duration_since(std::time::Instant::now())).is_none() {
+            self.platform.ending.finish(|| self.platform.handback.hand_back_now());
         }
         let lang = self.port.snapshot().lang;
         let _ = self.platform.device.rename(&crate::model::view::device_name_not_running(lang));
@@ -140,7 +146,8 @@ impl Engine {
     }
 }
 
-fn enqueue(tx: &Sender<PlaceInput>, from: Surface, command: Command) -> Ticket {
+fn enqueue(tx: &Sender<PlaceInput>, ending: &crate::platform::OutputEnding, from: Surface, command: Command) -> Ticket {
+    if command == Command::Quit { ending.begin(); }
     let (reply, ticket) = ticket();
     let _ = tx.send(PlaceInput::Command(from, command, Some(Box::new(move |result, snapshot| {
         reply.send(Outcome { result, snapshot });
@@ -164,7 +171,7 @@ impl Port for Engine {
     }
 
     fn send(&self, from: Surface, command: Command) -> Ticket {
-        enqueue(&self.tx, from, command)
+        enqueue(&self.tx, &self.platform.ending, from, command)
     }
 
     fn level(&self) -> f32 {
@@ -304,17 +311,23 @@ mod tests {
 
     #[test]
     fn after_a_give_up_the_start_begins_on_this_pc() {
-        let mut saved = UserConfig::in_memory();
-        saved.last_speaker_id = Some("kitchen".into());
-        let app = App::with_settings(App::test_config(), saved, None, None);
-        let engine = Engine::start_after(app.clone(), FakePlatform::new().platform(), Previous::GaveUp).unwrap();
-        assert_eq!(engine.snapshot().scene.situation.place_speaker(), None);
-        assert_eq!(app.user_config.lock().unwrap().sound_place.as_ref().unwrap().place, None);
-        engine.quit();
+        for some in [false, true] {
+            let dir = std::env::temp_dir().join(format!("sts-give-up-{}-{some}", std::process::id()));
+            let file = dir.join("config.json");
+            let mut saved = UserConfig::at_path(file.clone());
+            saved.only_some_apps = some;
+            saved.last_speaker_id = Some("kitchen".into());
+            let app = App::with_settings(App::test_config(), saved, None, None);
+            let engine = Engine::start_after(app.clone(), FakePlatform::new().platform(), Previous::GaveUp).unwrap();
+            assert_eq!(engine.snapshot().scene.situation.place_speaker(), None);
+            assert_eq!(UserConfig::load_at_path(file).sound_place.unwrap().place, None);
+            engine.quit();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
-    fn quit_returns_the_roles_when_the_driver_never_reads_the_ticket() {
+    fn quit_returns_the_roles_once_even_when_the_driver_reads_the_command_late() {
         use crate::model::{samples, view::view};
         use crate::platform::{fake::{OURS, SPEAKERS}, Handback, HandbackPlan, Outputs, PcOutputId};
         let windows = FakePlatform::new();
@@ -326,7 +339,14 @@ mod tests {
         let engine = Engine { tx, platform: windows.platform(), opener: Default::default(),
             port: Arc::new(PortCore::new(view(samples::scene(), None, false, 1))) };
         engine.quit_from(Surface::Settings);
-        assert!(matches!(unread.try_recv(), Ok(PlaceInput::Command(Surface::Settings, Command::Quit, Some(_)))));
+        assert_eq!(windows.handbacks(), 1);
+        let late = unread.try_recv().unwrap();
+        assert!(matches!(late, PlaceInput::Command(Surface::Settings, Command::Quit, Some(_))));
+        let mut driver = super::super::place_driver::PlaceDriver::new(
+            App::for_tests(), engine.platform.clone(), Arc::default(), std::time::Instant::now(),
+        );
+        let (_, outcome) = driver.input(late).unwrap();
+        outcome.unwrap();
         assert_eq!(windows.handbacks(), 1);
         assert_eq!(windows.default_output(), pc);
         assert_eq!(windows.calls_output(), pc);

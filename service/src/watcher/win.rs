@@ -464,6 +464,10 @@ impl Host for WindowsHost {
         crate::single_instance::session_copy_runs()
     }
 
+    fn another_window_runs(&self) -> bool {
+        crate::single_instance::session_has_window()
+    }
+
     fn start_again(&mut self) -> Result<(), String> {
         // SAFETY: every handle made here is kept in `current` or closed.
         unsafe {
@@ -528,7 +532,8 @@ impl Host for WindowsHost {
     fn hand_back(&mut self) -> Option<SoundAfter> {
         let name = crate::model::view::device_name_not_running(Lang::English);
         let alone = || !crate::single_instance::session_copy_runs();
-        let sound = crate::platform::win::hand_back_for_watcher(&used_last(), &name, &alone);
+        let (playback, calls) = saved_outputs();
+        let sound = crate::platform::win::hand_back_for_watcher(&playback, calls, &name, &alone);
         match &sound {
             Some(sound) => self.log(&format!("gave the sound back: {sound:?}")),
             None => self.log("a copy of the app runs again: the sound is left to it"),
@@ -568,15 +573,11 @@ impl Host for WindowsHost {
 
 /// The outputs Windows used last, other than the app's, as the app kept
 /// them in its settings: where the sound goes back to.
-fn used_last() -> Vec<crate::model::PcOutputId> {
-    let Some(path) = crate::folders::settings_dir().map(|d| d.join("config.json")) else { return Vec::new() };
-    let Some(json) = std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else {
-        return Vec::new();
-    };
-    json.pointer("/sound_place/last_outputs")
-        .and_then(|v| v.as_array())
-        .map(|ids| ids.iter().filter_map(|v| v.as_str()).map(crate::model::PcOutputId::new).collect())
-        .unwrap_or_default()
+fn saved_outputs() -> (Vec<crate::model::PcOutputId>, Option<crate::model::PcOutputId>) {
+    let json = crate::folders::settings_dir()
+        .and_then(|d| std::fs::read(d.join("config.json")).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok());
+    json.as_ref().map(super::saved_outputs).unwrap_or_default()
 }
 
 /// A line in the app's log, written by the watcher (which holds the file

@@ -475,6 +475,23 @@ fn a_clean_requested_restart_opens_one_fresh_copy_unless_windows_or_another_copy
 }
 
 #[test]
+fn giving_up_returns_calls_to_the_saved_headset_when_it_is_present() {
+    use crate::platform::{fake::{FakePlatform, HEADPHONES, OURS, SPEAKERS}, Handback, HandbackPlan, Outputs, PcOutputId};
+    let windows = FakePlatform::new();
+    for present in [true, false] {
+        windows.choose_in_windows(OURS);
+        windows.set_output_on(HEADPHONES, present);
+        let settings = serde_json::json!({ "sound_place": { "last_outputs": [SPEAKERS] }, "calls_back": HEADPHONES });
+        let (playback, calls) = saved_outputs(&settings);
+        let plan = HandbackPlan::for_outputs(&*windows, &playback, calls, String::new());
+        windows.prepare(&plan);
+        windows.hand_back_now();
+        assert_eq!(windows.default_output(), Some(PcOutputId::new(SPEAKERS)));
+        assert_eq!(windows.calls_output(), Some(PcOutputId::new(if present { HEADPHONES } else { SPEAKERS })));
+    }
+}
+
+#[test]
 fn quitting_ends_the_watcher_without_a_start() {
     let mut w = FakeWindows::with_ends(vec![(300, quit(1))]);
     assert_eq!(run(&mut w), ["end 1"]);
@@ -490,6 +507,16 @@ fn a_crash_starts_the_app_again_after_the_grace_and_a_second_soon_after_gives_up
     assert!(w.kept[0].gave_up && w.kept[0].pid == 2);
     // The details name both ends.
     assert_eq!(w.shown[0].details.lines().count(), 3, "{}", w.shown[0].details);
+}
+
+#[test]
+fn a_restart_that_loses_the_instance_claim_shows_why_and_leaves_the_sound_alone() {
+    for (code, reason) in [(INSTANCE_BUSY_EXIT, "Another copy"), (INSTANCE_CLOSING_EXIT, "still closing")] {
+        let blocked = Ending { exit_code: Some(code as u32), ..kill(2) };
+        let mut w = FakeWindows::with_ends(vec![(300, crash(1)), (1, blocked)]);
+        assert_eq!(run(&mut w), ["end 1", "pause 2", "start again", "end 2", "pause 2", SHOW_COULDNT]);
+        assert!(w.shown[0].content.contains(reason));
+    }
 }
 
 #[test]

@@ -384,6 +384,8 @@ const REAL_ONLY: &[Key] = &[
     Key::SetLinkMovedKept,
     Key::SetLinkMoved,
     Key::SetKeyMoved,
+    Key::SetLinkMoveUnsaved,
+    Key::SetKeyMoveUnsaved,
 ];
 
 #[test]
@@ -504,7 +506,7 @@ fn the_phone_section_says_why_its_link_and_key_are_new() {
         app.user_config.lock().unwrap().stream_port = Some(recorded);
         app.set_web_ui_enabled(true).unwrap();
         app.set_scripts_access(true, false).unwrap();
-        app.stream_server_started(&Listening { port: 5902, refused: refused.map(|why| (5901, why)) });
+        app.stream_server_started(&Listening { port: 5902, refused: refused.map(|why| (5901, why)) }).unwrap();
         let p = port.privacy();
         (p.phone.unwrap().moved.unwrap_or_default(), p.api.unwrap().moved.unwrap_or_default())
     };
@@ -527,7 +529,7 @@ fn the_phone_section_says_why_its_link_and_key_are_new() {
     let (app, port, _) = real();
     app.user_config.lock().unwrap().stream_port = Some(5902);
     app.set_web_ui_enabled(true).unwrap();
-    app.stream_server_started(&Listening { port: 5902, refused: None });
+    app.stream_server_started(&Listening { port: 5902, refused: None }).unwrap();
     assert_eq!(port.privacy().phone.unwrap().moved, None);
 }
 

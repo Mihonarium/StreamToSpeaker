@@ -131,6 +131,7 @@ impl FakePlatform {
     /// This fake as the engine's platform.
     pub fn platform(self: &Arc<Self>) -> Platform {
         Platform {
+            ending: Arc::default(),
             outputs: self.clone(),
             hotkeys: self.clone(),
             sessions: self.clone(),
