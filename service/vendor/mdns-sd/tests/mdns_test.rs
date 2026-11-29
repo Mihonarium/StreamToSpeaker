@@ -1133,11 +1133,11 @@ fn service_new_publish_after_browser() {
 fn instance_name_two_dots() {
     // Create a daemon for the server.
     let server_daemon = ServiceDaemon::new().expect("Failed to create server daemon");
-    let monitor = server_daemon.monitor().unwrap();
 
-    // Register an instance name with a ending dot.
-    // Then the full name will have two dots in the middle.
-    // This would create a PTR record RDATA with a skewed name field.
+    // An instance name with an ending dot gives a full name with two dots
+    // in the middle: an empty label, which can't be written into a DNS
+    // name. The daemon refuses it instead of sending a PTR record whose
+    // name field nobody can read.
     let service_type = "_two-dots._udp.local.";
     let instance_name = "my_instance.";
     let host_ipv4 = "";
@@ -1153,48 +1153,13 @@ fn instance_name_two_dots() {
     )
     .expect("valid service info")
     .enable_addr_auto();
-    let result = server_daemon.register(my_service.clone());
-    assert!(result.is_ok());
+    assert!(server_daemon.register(my_service).is_err());
 
-    // Verify that the service was published successfully.
-    let mut published = false;
-    let publish_timeout = 1200;
-    while let Ok(event) = monitor.recv_timeout(Duration::from_millis(publish_timeout)) {
-        match event {
-            DaemonEvent::Announce(_, _) => {
-                published = true;
-                break;
-            }
-            other => {
-                println!("other daemon events: {:?}", other);
-            }
-        }
-    }
-    assert!(published);
-
-    // Browse the service.
-    let receiver = server_daemon.browse(service_type).unwrap();
-    let mut resolved = false;
-    let timeout = Duration::from_secs(2);
-    loop {
-        match receiver.recv_timeout(timeout) {
-            Ok(event) => match event {
-                ServiceEvent::ServiceResolved(_) => {
-                    resolved = true;
-                    break;
-                }
-                e => {
-                    println!("Received event {:?}", e);
-                }
-            },
-            Err(e) => {
-                println!("browse error: {}", e);
-                break;
-            }
-        }
-    }
-
-    assert!(!resolved);
+    // The same instance without the ending dot is registered.
+    let my_service = ServiceInfo::new(service_type, "my_instance", host_name, host_ipv4, port, None)
+        .expect("valid service info")
+        .enable_addr_auto();
+    assert!(server_daemon.register(my_service).is_ok());
     server_daemon.shutdown().unwrap();
 }
 
