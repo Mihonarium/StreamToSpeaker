@@ -448,10 +448,16 @@ pub fn named(name: &str) -> Scene {
             on_pc(&mut s);
             s.situation.doing = Doing::NothingToPlayOn;
         }
-        "twelve-speakers" | "first-speakers" | "many-speakers" | "many-speakers-far" | "many-speakers-notice" => {
+        "twelve-speakers" | "first-speakers" | "many-speakers" | "many-speakers-far" | "many-speakers-notice"
+        | "six-speakers" | "six-speakers-on-office" | "twelve-speakers-on-office" | "thirty-speakers"
+        | "thirty-speakers-notice" | "thirty-speakers-on-room-15" | "thirty-speakers-on-room-15-notice"
+        | "thirty-speakers-connecting-kitchen" | "thirty-speakers-on-kitchen"
+        | "thirty-speakers-connecting-room-7" | "thirty-speakers-on-room-7" => {
             let (count, used) = match name {
                 "first-speakers" => (6, 0),
-                "twelve-speakers" => (12, 7),
+                n if n.starts_with("six-") => (6, 6),
+                n if n.starts_with("twelve-") => (12, 7),
+                n if n.starts_with("thirty-") => (30, 14),
                 _ => (14, 14),
             };
             on_pc(&mut s);
@@ -466,10 +472,25 @@ pub fn named(name: &str) -> Scene {
                 // Nothing used from this PC yet: nothing remembered either.
                 row_state(&mut s, &id("garage"), RowState::Plain);
             }
+            let connecting = |s: &mut Scene, to: SpeakerId| {
+                s.situation.picking = Some(pick(to.clone()));
+                row_state(s, &to, RowState::Connecting);
+            };
             match name {
                 // The place far down the list.
                 "many-speakers-far" => on_speaker(&mut s, id("Room 12")),
-                "many-speakers-notice" => s.notices.update = Some(offer(false)),
+                "many-speakers-notice" | "thirty-speakers-notice" => s.notices.update = Some(offer(false)),
+                "six-speakers-on-office" | "twelve-speakers-on-office" => on_speaker(&mut s, id("office")),
+                "thirty-speakers-on-room-15" => on_speaker(&mut s, id("Room 15")),
+                "thirty-speakers-on-room-15-notice" => {
+                    on_speaker(&mut s, id("Room 15"));
+                    s.notices.update = Some(offer(false));
+                }
+                // A click on a row, and that speaker once it plays.
+                "thirty-speakers-connecting-kitchen" => connecting(&mut s, k.clone()),
+                "thirty-speakers-on-kitchen" => on_speaker(&mut s, k.clone()),
+                "thirty-speakers-connecting-room-7" => connecting(&mut s, id("Room 7")),
+                "thirty-speakers-on-room-7" => on_speaker(&mut s, id("Room 7")),
                 _ => {}
             }
         }
@@ -664,6 +685,17 @@ macro_rules! with_sample_names {
             "many-speakers",
             "many-speakers-far",
             "many-speakers-notice",
+            "six-speakers",
+            "six-speakers-on-office",
+            "twelve-speakers-on-office",
+            "thirty-speakers",
+            "thirty-speakers-notice",
+            "thirty-speakers-on-room-15",
+            "thirty-speakers-on-room-15-notice",
+            "thirty-speakers-connecting-kitchen",
+            "thirty-speakers-on-kitchen",
+            "thirty-speakers-connecting-room-7",
+            "thirty-speakers-on-room-7",
             "notice-update",
             "notice-update-here",
             "notice-updated",

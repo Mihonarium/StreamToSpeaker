@@ -51,6 +51,28 @@ pub fn scenes() -> Vec<Scene> {
         Scene { name: "popup-window-closed-speaker", size: [368.0, 0.0], draw: |ui, _| closed(ui, "kitchen-playing") },
         Scene { name: "popup-window-closed-pc", size: [368.0, 0.0], draw: |ui, _| closed(ui, "pc-plain") },
     ]);
+    // The window at its tallest on 1366 × 768 at 125 % (the work area less
+    // its title bar) and at its smallest.
+    const SMALL: f32 = 532.0;
+    const SMALLEST: f32 = super::main_window::MIN_HEIGHT;
+    macro_rules! cases {
+        ($($name:literal => ($sample:literal, $body:expr)),* $(,)?) => {
+            scenes.extend([$(Scene { name: concat!("case-window-", $name), size: [super::main_window::WIDTH + 42.0, 0.0],
+                draw: |ui, _| ordinary_in(ui, $sample, None, $body) }),*]);
+        };
+    }
+    cases! {
+        "6-pc-small" => ("six-speakers", Some(SMALL)),
+        "12-pc-large" => ("twelve-speakers", None),
+        "12-pc-small" => ("twelve-speakers", Some(SMALL)),
+        "30-pc-small" => ("thirty-speakers", Some(SMALL)),
+        "30-room-15-small" => ("thirty-speakers-on-room-15", Some(SMALL)),
+        "30-pc-small-notice" => ("thirty-speakers-notice", Some(SMALL)),
+        "30-room-15-small-notice" => ("thirty-speakers-on-room-15-notice", Some(SMALL)),
+        "30-pc-smallest-notice" => ("thirty-speakers-notice", Some(SMALLEST)),
+        "30-room-15-smallest-notice" => ("thirty-speakers-on-room-15-notice", Some(SMALLEST)),
+        "6-pc-smallest-notice" => ("six-speakers", Some(SMALLEST)),
+    }
     scenes
 }
 
@@ -76,6 +98,12 @@ fn closed(ui: &mut Ui, sample: &str) {
 }
 
 fn ordinary(ui: &mut Ui, sample: &str, page: Option<crate::model::Open>) {
+    ordinary_in(ui, sample, page, None)
+}
+
+/// The window with `sample`; its client area `body` points tall, or as tall
+/// as the panel wants up to what a usual display gives.
+fn ordinary_in(ui: &mut Ui, sample: &str, page: Option<crate::model::Open>, body: Option<f32>) {
     use super::main_window::{MainWindow, TITLE_HEIGHT, WIDTH};
     use super::Views;
     let t = Theme::of(ui.ctx());
@@ -111,9 +139,9 @@ fn ordinary(ui: &mut Ui, sample: &str, page: Option<crate::model::Open>) {
                 p.rect_stroke(Rect::from_center_size(egui::pos2(x+46.0,cy),Vec2::splat(9.0)),0.0,egui::Stroke::new(1.0_f32,t.c.text_disabled));
                 crate::ui::icon::Icon::Close.paint(p,Rect::from_center_size(egui::pos2(x+92.0,cy),Vec2::splat(16.0)),t.c.text);
                 let cap = if sample.starts_with("many-speakers") { 620.0 } else { 1024.0 };
-                let body = if window.welcome.is_some() {
+                let body = body.unwrap_or_else(|| if window.welcome.is_some() {
                     ui.ctx().data(|d| d.get_temp::<f32>(page_state.with("height"))).unwrap_or(500.0)
-                } else { window.natural_height(ui, &snap, true) }.min(cap);
+                } else { window.natural_height(ui, &snap, true) }.min(cap));
                 ui.allocate_ui_with_layout(egui::vec2(WIDTH, body), egui::Layout::top_down(egui::Align::Min), |ui| {
                     if window.welcome.is_some() { ui.set_min_height(body); }
                     let drawn = window.draw(ui, &snap, true, body);

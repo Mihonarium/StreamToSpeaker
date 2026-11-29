@@ -33,6 +33,12 @@ pub(super) fn least() -> f32 {
     ROW + MIN_SCROLL + 2.0 * TIGHT
 }
 
+/// The least the list part keeps beside the notice line: This PC and three
+/// rows. Where that doesn't fit, the notice line waits.
+pub(super) fn least_beside_a_notice() -> f32 {
+    2.0 * TIGHT + 4.0 * ROW
+}
+
 /// The list part's height in `room`: all of it where it fits; otherwise
 /// This PC and as many whole rows under it as fit, so that where the list
 /// scrolls it opens on no row cut in half.
@@ -119,6 +125,8 @@ pub(super) struct Keyboard {
     pub(super) reveal: bool,
     prefix: String,
     typed_at: f64,
+    /// How far the rows under This PC were scrolled in the last frame.
+    offset: f32,
 }
 impl Keyboard {
     pub(super) fn focus_place(&mut self) {
@@ -602,6 +610,23 @@ impl ChimePicker {
     }
 }
 
+/// Where the list scrolls to so that the row of `place` stays whole above
+/// the list's lower edge, after that edge moved up by `grew` points while
+/// the list was scrolled to `offset`: the least scroll that does it. `None`
+/// where that row stays in view anyway, or wasn't in view before.
+fn keep_offset(entries: &[Entry<'_>], place: &crate::model::state::Place, offset: f32, viewport: f32, grew: f32) -> Option<f32> {
+    let mut top = 0.0;
+    for e in entries {
+        let bottom = top + e.height();
+        if matches!(e, Entry::Speaker(r) if r.place == *place) {
+            let was_in_view = top >= offset - 0.5 && top < offset + viewport + grew;
+            return (was_in_view && bottom > offset + viewport + 0.5).then_some(bottom - viewport);
+        }
+        top = bottom;
+    }
+    None
+}
+
 /// Where the list opens scrolled to so that the place's row is in view,
 /// with the row after it: from the top of a row, so that no row is cut in
 /// half at either edge of `viewport` points. `None` while it is in view
@@ -623,12 +648,16 @@ fn reveal_offset(entries: &[Entry<'_>], viewport: f32) -> Option<f32> {
     tops.iter().copied().find(|top| end - top <= viewport + 0.5).or(Some(tops[i]))
 }
 
+/// The list part in `r`. `keep`: a row to keep in view, the list's lower
+/// edge having just moved up by that many points.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw(
     ui: &mut Ui,
     r: Rect,
     list: &ListPart,
     state: &mut PanelUi,
     reveal: bool,
+    keep: Option<&(crate::model::state::Place, f32)>,
     t: &Theme,
     out: &mut Drawn,
 ) {
@@ -657,6 +686,7 @@ pub(super) fn draw(
         r.height() - ROW - 2.0 * TIGHT,
     );
     if content_h <= viewport.height() {
+        state.keyboard.offset = 0.0;
         rows(
             ui,
             viewport.min,
@@ -683,6 +713,10 @@ pub(super) fn draw(
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
     if reveal {
         area = area.vertical_scroll_offset(reveal_offset(&entries[1..], viewport.height()).unwrap_or(0.0));
+    } else if let Some(to) = keep.and_then(|(place, grew)| {
+        keep_offset(&entries[1..], place, state.keyboard.offset, viewport.height(), *grew)
+    }) {
+        area = area.vertical_scroll_offset(to);
     }
     let area = area.show_viewport(&mut scroll, |u, visible| {
         // The pan gesture and scrollbar leave keyboard focus on the row.
@@ -717,6 +751,7 @@ pub(super) fn draw(
     // and at the list's end, against the part under it, while more rows
     // are below.
     let offset = area.state.offset.y;
+    state.keyboard.offset = offset;
     for i in 0..TIGHT as u8 {
         let alpha = 0.08 * (1.0 - f32::from(i) / TIGHT);
         let line = |y: f32| {
