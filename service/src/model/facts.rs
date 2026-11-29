@@ -147,6 +147,7 @@ pub enum SearchPhase {
 /// panel shows the first that applies.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NoticeFacts {
+    pub listening: Option<ListeningNotice>,
     /// The network adapter the app is set to look for speakers on isn't
     /// connected, so the app isn't looking: the adapter's name.
     pub adapter_off: Option<String>,
@@ -160,6 +161,19 @@ pub struct NoticeFacts {
     /// The line about donations is due: two weeks after the app first
     /// played on a speaker, then at most once a month.
     pub donation_due: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListeningNotice {
+    pub speaker: SpeakerId,
+    pub session: u64,
+    pub address: crate::stream_gate::Peer,
+    pub name: Option<String>,
+    pub temporary: bool,
+    pub allowed: bool,
+    pub any: bool,
+    pub more: usize,
+    pub ambiguous: bool,
 }
 
 /// A newer version than the one that runs.

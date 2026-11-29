@@ -108,6 +108,8 @@ impl PlaceDriver {
         // the scene is made, and these facts take that lock too.
         let notices = self.notices();
         let scene = Scene {
+            connection: place.and_then(|id| self.session_of(id)).map_or(0, |(_, n)| n),
+            attempt: self.core.switch_generation(),
             lang: self.lang,
             start_at_sign_in: matches!(situation.first_run, Some(crate::model::situation::FirstRunStep::Three { .. })) && crate::autostart::is_enabled(),
             situation,
@@ -133,6 +135,10 @@ impl PlaceDriver {
     fn notices(&self) -> NoticeFacts {
         let app = &self.app;
         NoticeFacts {
+            listening: self.core.place_speaker().and_then(|id| {
+                let (key, session) = app.listening_connection()?;
+                (self.speaker_of(&key) == *id).then(|| app.listening_notice(id, &key, session)).flatten()
+            }),
             adapter_off: match app.current_discovery_scope() {
                 crate::discovery_net::Resolved::Paused { name } => Some(name),
                 _ => None,

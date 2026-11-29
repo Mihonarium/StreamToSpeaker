@@ -49,7 +49,8 @@ pub(crate) fn longer(s: &str) -> String {
 /// block of the table, which starts with *About*).
 #[cfg(test)]
 pub(crate) fn is_settings_key(k: Key) -> bool {
-    k >= Key::SetNavAbout || matches!(k, Key::Unmute | Key::ReadyLine | Key::NoticeUpdate | Key::DelayLabel | Key::MsUnit | Key::Reset)
+    (k >= Key::SetNavAbout && !matches!(k, Key::ListeningAsked | Key::ListeningScope | Key::ListeningAllowed |
+        Key::ListeningAny | Key::ListeningUndo | Key::ListeningMore)) || matches!(k, Key::Unmute | Key::ReadyLine | Key::NoticeUpdate | Key::DelayLabel | Key::MsUnit | Key::Reset)
 }
 
 /// The kind of a speaker as its row says it: *Sonos*, *AirPlay*.

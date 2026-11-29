@@ -953,6 +953,8 @@ impl Core {
 
     // ----- small helpers shared by the parts
 
+    pub(crate) fn switch_generation(&self) -> Option<u64> { self.switch.as_ref().map(|s| s.gen) }
+
     fn next_gen(&mut self) -> u64 {
         self.gen += 1;
         self.gen

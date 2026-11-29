@@ -203,8 +203,8 @@ pub fn refusal_text(lang: Lang, refusal: &Refusal, snap: &View) -> String {
         Refusal::OnlyFromWindow { speaker } => {
             t!(lang, RefuseOnlyFromWindow, speaker = &snap.scene.speaker_name(speaker))
         }
-        // Only the app's own windows send these commands; no other surface
-        // has words for refusing them yet.
+        Refusal::ControlChanged => super::phone::act_gone(lang),
+        // Only the app's own windows send these commands.
         Refusal::WindowOnly => String::new(),
     }
 }

@@ -135,6 +135,7 @@ fn view(s: &Scene) -> Panel {
     if let Some(n) = &p.notice {
         check(&n.text);
         action(&n.link);
+        for a in &n.other_links { check_act(a, &check); }
         action(&n.close);
     }
     for act in &p.links {
@@ -1352,6 +1353,7 @@ fn the_notice_line_says_one_thing_in_order() {
     let mut s = scene();
     assert_eq!(view(&s).notice, None);
     s.notices = NoticeFacts {
+        listening: None,
         adapter_off: Some("Wi-Fi".into()),
         lab_on: true,
         update: Some(offer(false)),

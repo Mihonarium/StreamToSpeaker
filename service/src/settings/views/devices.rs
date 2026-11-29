@@ -6,7 +6,7 @@
 use egui::Ui;
 
 use crate::model::text::Lang;
-use crate::settings::port::Seen;
+use crate::settings::port::{ListeningScope, Seen};
 use crate::settings::widgets::{check_line, fitting, Found};
 use crate::settings::words::{self, w};
 use crate::ui::button::Button;
@@ -21,13 +21,38 @@ pub(super) type MakeButton = for<'a> fn(&'a str) -> Button<'a>;
 pub(super) struct Device<'a> {
     pub name: Option<&'a str>,
     pub address: &'a str,
+    pub scope: ListeningScope,
+    pub ambiguous: bool,
+    pub anyone: bool,
 }
 
 impl Device<'_> {
     /// As a button names it: by its name, or else its address.
     fn short(&self) -> &str {
-        self.name.unwrap_or(self.address)
+        if self.ambiguous { self.address } else { self.name.unwrap_or(self.address) }
     }
+}
+
+pub(super) fn device<'a>(name: Option<&'a str>, address: &'a str, speaker: &str, allowed: bool, p: &crate::settings::port::PrivacyView, snap: &crate::model::Snapshot) -> Device<'a> {
+    let ambiguous = name.is_some_and(|name| snap.scene.speakers.iter().any(|s| s.name == name)
+        || p.refused.iter().flatten().any(|r| r.address != address && r.name.as_deref() == Some(name))
+        || p.permissions.iter().any(|r| r.device.address != address && r.device.name.as_deref() == Some(name)));
+    let scope = match p.permissions.iter().find(|r| allowed && r.speaker == speaker && r.device.address == address && !r.unsaved) {
+        Some(r) => r.scope,
+        None if p.refused.iter().flatten().any(|r| r.address == address && r.temporary
+            && r.group_of.as_ref().map_or("", |(s,_)| s) == speaker) => ListeningScope::UntilClose,
+        None => ListeningScope::Remembered,
+    };
+    Device { name, address, scope, ambiguous, anyone: !p.only_playing }
+}
+
+pub(super) fn listening_switch(ui: &mut Ui, port: &dyn crate::settings::SettingsPort, private: bool, speaker_page: bool) {
+    let lang = port.lang();
+    if let Some(on) = super::parts::switch_line(ui, &w!(lang, SetAnyoneListens), !private) {
+        port.act(crate::settings::port::Act::OnlyPlaying(!on));
+    }
+    if !private { super::parts::marked(ui, crate::ui::text::Mark::Warning, crate::ui::text::Tone::Primary, &w!(lang, SetAnyDeviceLine), &[]); }
+    if speaker_page { crate::settings::widgets::note(ui, &w!(lang, ListeningAllSpeakers)); }
 }
 
 /// When a device asked, as the end of a sentence: *at 20:40*, *yesterday
@@ -52,11 +77,15 @@ pub(super) fn refused(ui: &mut Ui, lang: Lang, device: Device, at: Seen, speaker
         None => w!(lang, SetCheckRefusedUnnamed, address = device.address, when = &when),
     };
     let mut clicked = false;
-    check_line(ui, Found::Info, &title, Some(&w!(lang, SetCheckRefusedLine, speaker = speaker)), |ui| {
+    let scope = if speaker.is_empty() { w!(lang, ListeningRunScope) } else if device.scope == ListeningScope::UntilClose {
+        w!(lang, ListeningTempScope, speaker = speaker)
+    } else if device.anyone { w!(lang, ListeningScope, speaker = speaker) }
+    else { w!(lang, SetCheckRefusedLine, speaker = speaker) };
+    ui.push_id(("refused", speaker, device.address), |ui| check_line(ui, Found::Info, &title, Some(&scope), |ui| {
         let label = w!(lang, SetAllowNamed, who = device.short());
         let short = w!(lang, SetAllow);
-        clicked = button(fitting(ui, &label, &short)).accessible_name(&label).show(ui).clicked();
-    });
+        clicked = button(if device.ambiguous { &label } else { fitting(ui, &label, &short) }).accessible_name(&label).show(ui).clicked();
+    }));
     clicked
 }
 
@@ -78,14 +107,23 @@ pub(super) fn allowed(ui: &mut Ui, lang: Lang, device: Device, speaker: &str, de
         Some(name) => w!(lang, SetAllowedNamed, device = name, address = device.address, speaker = speaker),
         None => w!(lang, SetAllowedUnnamed, address = device.address, speaker = speaker),
     };
+    let who = match device.name {
+        Some(name) => w!(lang, ListeningNamed, name = name, address = device.address),
+        None => w!(lang, ListeningUnknown, address = device.address),
+    };
+    let title = if speaker.is_empty() { w!(lang, ListeningRunAllowed, device = &who) } else if device.scope == ListeningScope::UntilClose {
+        w!(lang, ListeningTempAllowed, device = &who, speaker = speaker)
+    } else if device.scope == ListeningScope::AwaitingIdentity {
+        w!(lang, ListeningUnconfirmed, device = &who, speaker = speaker)
+    } else { title };
     let mut clicked = AllowedClick::Nothing;
-    check_line(ui, Found::Good, &title, detail, |ui| {
+    ui.push_id(("allowed", speaker, device.address), |ui| check_line(ui, Found::Good, &title, detail, |ui| {
         let label = w!(lang, SetStopAllowingNamed, who = device.short());
         let short = w!(lang, SetStopAllowing);
         // The two buttons are alternatives: they share a line, the second
         // one without the device's name when the line can't hold it.
         let room = ui.available_width() - first.map_or(0.0, |f| width(ui, f) + BUTTON_GAP);
-        let shown = if width(ui, &label) <= room { &label } else { &short };
+        let shown = if device.ambiguous || width(ui, &label) <= room { &label } else { &short };
         super::parts::buttons(ui, |ui| {
             if first.is_some_and(|f| button(f).max_width(ui.max_rect().width()).show(ui).clicked()) {
                 clicked = AllowedClick::First;
@@ -94,7 +132,7 @@ pub(super) fn allowed(ui: &mut Ui, lang: Lang, device: Device, speaker: &str, de
                 clicked = AllowedClick::StopAllowing;
             }
         });
-    });
+    }));
     clicked
 }
 

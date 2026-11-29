@@ -191,7 +191,10 @@ fn part_heights_and_dividers() {
                 let link = get(&f, spoken(a));
                 link.rect.center().y > words.row_rects.last().unwrap().bottom()
             });
-            assert_eq!(notice.height(), 26.0 + 18.0 * (rows + f32::from(extra)), "{name}");
+            let y = |a: &Act| get(&f, spoken(a)).rect.center().y;
+            let links: Vec<_> = n.link.iter().chain(&n.other_links).map(y).collect();
+            let wraps = links.windows(2).filter(|ys| ys[1] > ys[0] + 1.0).count();
+            assert_eq!(notice.height(), 26.0 + 18.0 * (rows + f32::from(extra)) + wraps as f32 * 24.0, "{name}");
         }
         let parts = parts(&f);
         for pair in parts.windows(2) {
@@ -318,7 +321,7 @@ fn expected(p: &Panel, tab: bool) -> Vec<(String, bool, Option<Command>)> {
         _ => {}
     }
     if let Some(n) = &p.notice {
-        if let Some(a) = &n.link { v.push(action(a, true)); }
+        for a in n.link.iter().chain(&n.other_links) { v.push(action(a, true)); }
         if let Some(a) = &n.close {
             v.push(action(a, true));
         }
@@ -502,7 +505,7 @@ fn text_runs_share_the_grid() {
                     // The notice line's link follows its words, on their
                     // last line where it fits.
                     && !(f.out.parts[3].contains(t.rect.center())
-                        && h.view.notice.as_ref().and_then(|n| n.link.as_ref()).is_some_and(|a| t.words == a.label))
+                        && h.view.notice.as_ref().is_some_and(|n| n.link.iter().chain(&n.other_links).any(|a| t.words == a.label)))
             })
             .collect();
         fragments.sort_by(|a, b| a.rect.left().total_cmp(&b.rect.left()));
@@ -706,7 +709,7 @@ fn lengthen(p: &mut Panel) {
     }
     if let Some(n) = &mut p.notice {
         longer(&mut n.text);
-        if let Some(a) = &mut n.link { longer_act(a); }
+        for a in n.link.iter_mut().chain(&mut n.other_links) { longer_act(a); }
         if let Some(a) = &mut n.close {
             longer_act(a);
         }
@@ -1362,6 +1365,23 @@ fn a_notice_that_comes_while_the_pointer_is_on_the_panel_waits_until_it_leaves()
         h.state.focus_place();
         let f = h.frame(vec![Event::PointerMoved(at)]);
         assert_eq!(f.out.parts[3].height(), shown.height());
+    }
+}
+
+#[test]
+fn a_press_on_the_listening_note_keeps_its_target_when_another_device_asks() {
+    for scale in SCALES {
+        let mut h = named("listening-refused", scale);
+        let waiting = h.view.notice.as_mut().unwrap().other_links.pop().unwrap();
+        let first = h.view.notice.clone().unwrap();
+        for act in [first.link.as_ref().unwrap(), first.close.as_ref().unwrap()] {
+            h.view.notice = Some(first.clone());
+            let frame = h.settle();
+            let point = get(&frame, spoken(act)).rect.center();
+            h.frame(vec![Event::PointerMoved(point), press(point, true)]);
+            h.view.notice.as_mut().unwrap().other_links.push(waiting.clone());
+            assert_eq!(h.frame(vec![press(point, false)]).out.commands, [act.command.clone()]);
+        }
     }
 }
 

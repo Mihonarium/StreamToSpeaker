@@ -13,7 +13,7 @@ use crate::settings::{exact_delay::ExactDelay, port::*, words::w, widgets, PageS
 use crate::shell::{Ask, ViewBar, ViewContent, WindowContent};
 use crate::ui::theme::{size, Theme};
 
-use super::devices::{self, Device};
+use super::devices;
 use super::parts::{page_button, page_link, buttons, edit_field, gap, plain, sentence, slider_line, switch_line, thin};
 
 pub struct SpeakerOptions {
@@ -197,7 +197,7 @@ impl ViewContent for SpeakerOptions {
         widgets::note(ui, &reach);
         gap(ui);
         let owner = v.group.as_ref().map_or(name, |g| g.leader.as_str());
-        self.devices(ui, lang, owner, &v.allowed);
+        self.devices(ui, lang, owner, &v.allowed, snap);
         if let Some(value) = &v.show_as {
             let label = w!(lang, SetNameInApp);
             ui.horizontal(|ui| {
@@ -284,22 +284,29 @@ impl SpeakerOptions {
     /// any, in the words of *Can't hear it?*: those privacy refused, each
     /// with what allowing it does and the button, then those allowed, each
     /// with the way to take that back.
-    fn devices(&self, ui: &mut Ui, lang: Lang, name: &str, allowed: &[Allowed]) {
+    fn devices(&self, ui: &mut Ui, lang: Lang, name: &str, allowed: &[Allowed], snap: &Snapshot) {
         let privacy = self.port.privacy();
         let refused: Vec<&Refused> = privacy.refused.iter().flatten().filter(|r| r.group_of.as_ref().is_some_and(|(id, _)| id == &self.id)).collect();
         for r in &refused {
-            let device = Device { name: r.name.as_deref(), address: &r.address };
+            let device = devices::device(r.name.as_deref(), &r.address, &self.id, false, &privacy, snap);
             if devices::refused(ui, lang, device, r.at, name, page_button) {
                 self.port.act(Act::Allow { address: r.address.clone(), speaker: self.id.clone() });
             }
         }
         for a in allowed {
-            let device = Device { name: a.name.as_deref(), address: &a.address };
+            let device = devices::device(a.name.as_deref(), &a.address, &self.id, true, &privacy, snap);
             if devices::allowed(ui, lang, device, name, None, page_button, None) == devices::AllowedClick::StopAllowing {
                 self.port.act(Act::StopAllowing { address: a.address.clone(), speaker: self.id.clone() });
             }
         }
-        if !refused.is_empty() || !allowed.is_empty() {
+        for p in privacy.permissions.iter().filter(|p| p.speaker == self.id && p.unsaved) {
+            if super::settings_list::retry_revocation(ui, lang, p) {
+                self.port.act(Act::StopAllowing { address: p.device.address.clone(), speaker: self.id.clone() });
+            }
+        }
+        let here = snap.scene.situation.place_speaker().is_some_and(|id| id.as_str() == self.id);
+        if here { devices::listening_switch(ui, self.port.as_ref(), privacy.only_playing, true); }
+        if here || !refused.is_empty() || !allowed.is_empty() {
             gap(ui);
         }
     }

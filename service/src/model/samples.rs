@@ -54,6 +54,7 @@ pub fn output(name: &str, kind: OutputKind) -> PcOutput {
 pub fn scene() -> Scene {
     let output = output("Speakers", OutputKind::Speakers);
     Scene {
+        connection: 1, attempt: None,
         lang: Lang::English,
         start_at_sign_in: true,
         situation: Situation {
@@ -502,6 +503,15 @@ pub fn named(name: &str) -> Scene {
                 _ => {}
             }
         }
+        "listening-refused" | "listening-allowed" | "listening-any" | "listening-unknown" => {
+            let address = if name == "listening-unknown" { "fe80::1234:abcd:5678:90ab%12" } else { "192.168.1.51" };
+            s.notices.listening = Some(super::facts::ListeningNotice {
+                speaker: k, session: 3, address: address.parse().unwrap(),
+                name: (name != "listening-unknown").then(|| "Kitchen Sub".into()),
+                temporary: name == "listening-unknown", any: name == "listening-any", allowed: name == "listening-allowed",
+                more: usize::from(name == "listening-refused") * 2, ambiguous: false,
+            });
+        }
         "notice-update" => s.notices.update = Some(offer(false)),
         "notice-update-here" => s.notices.update = Some(offer(true)),
         "notice-updated" => s.notices.updated_to = Some("0.2.1".into()),
@@ -705,6 +715,7 @@ macro_rules! with_sample_names {
             "thirty-speakers-on-kitchen",
             "thirty-speakers-connecting-room-7",
             "thirty-speakers-on-room-7",
+            "listening-refused", "listening-allowed", "listening-any", "listening-unknown",
             "notice-update",
             "notice-update-here",
             "notice-updated",

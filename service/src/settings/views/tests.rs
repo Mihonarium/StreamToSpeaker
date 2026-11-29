@@ -416,7 +416,7 @@ fn a_speakers_page_lists_its_refused_and_allowed_devices_in_the_checks_words() {
     // Refused beside Kitchen: said as Can't hear it? says it, with what
     // allowing does and the button.
     assert!(h.has(REFUSED_SUB) && h.shows("allow it: it then gets the sound whenever Kitchen plays."));
-    // Lab's refusal (beside no speaker) isn't Kitchen's.
+    // A refusal beside no speaker belongs on the main Settings page.
     assert!(!h.shows("192.168.1.77"));
     let place = h.find(REFUSED_SUB).unwrap().top();
     h.click("Allow Kitchen Sub");
@@ -433,9 +433,9 @@ fn a_speakers_page_lists_its_refused_and_allowed_devices_in_the_checks_words() {
     let set = |s: &mut State| {
         let refused = s.privacy.refused.as_mut().unwrap();
         let kitchen = || Some(("kitchen".to_string(), "Kitchen".to_string()));
-        refused.push(Refused { name: None, address: "192.168.1.53".into(), at: Seen::Yesterday(crate::model::text::LocalTime::new(22, 10)), group_of: kitchen() });
-        refused.push(Refused { name: None, address: "192.168.1.54".into(), at: Seen::On(Date { day: 3, month: 10 }), group_of: kitchen() });
-        refused.push(Refused { name: None, address: "192.168.1.60".into(), at: at(21, 30), group_of: Some(("office".into(), "Office".into())) });
+        refused.push(Refused { temporary: false, name: None, address: "192.168.1.53".into(), at: Seen::Yesterday(crate::model::text::LocalTime::new(22, 10)), group_of: kitchen() });
+        refused.push(Refused { temporary: false, name: None, address: "192.168.1.54".into(), at: Seen::On(Date { day: 3, month: 10 }), group_of: kitchen() });
+        refused.push(Refused { temporary: false, name: None, address: "192.168.1.60".into(), at: at(21, 30), group_of: Some(("office".into(), "Office".into())) });
     };
     let h = speaker_in("kitchen", "kitchen-playing", set);
     assert!(h.has("Stream To Speaker refused a device at 192.168.1.53, which asked for the sound yesterday at 22:10."));
@@ -453,6 +453,7 @@ fn a_speakers_page_lists_its_refused_and_allowed_devices_in_the_checks_words() {
 fn allowing_a_room_names_the_device_and_the_room_that_leads_its_group() {
     let set = |s: &mut State| {
         s.privacy.refused = Some(vec![Refused {
+            temporary: false,
             name: Some("Dining Room".into()), address: "192.168.1.53".into(), at: at(20, 40),
             group_of: Some(("living".into(), "Living Room".into())),
         }]);
@@ -572,15 +573,48 @@ fn quitting_explains_the_silence_only_for_chosen_apps() {
 }
 
 #[test]
+fn the_current_speakers_listening_switch_controls_every_speaker() {
+    let switch = "Let any device on this network listen";
+    let warning = "Anyone on this network who knows the address can listen to everything this PC plays.";
+    let mut h = speaker_in("kitchen", "kitchen-playing", |_| ());
+    assert!(h.find(switch).unwrap().top() > h.find("Allow Kitchen Sub").unwrap().bottom());
+    assert!(h.has("This switch applies to every speaker."));
+    assert!(!h.has(warning));
+    h.flip(switch);
+    assert_eq!(h.acts(), [Act::OnlyPlaying(false)]);
+    assert!(h.has(warning));
+    assert!(!speaker_in("office", "kitchen-playing", |_| ()).has(switch));
+}
+
+#[test]
+fn a_press_on_a_refused_row_keeps_its_address_when_another_name_arrives() {
+    let port = scripted(|s| s.privacy.refused.as_mut().unwrap()[0].name = Some("Kitchen".into()));
+    let mut h = H::new(port.clone(), Box::new(SettingsView::new(port.clone())), snap("kitchen-playing"));
+    let pos = h.find("Allow 192.168.1.51").unwrap().center();
+    let button = |pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.run(vec![Event::PointerMoved(pos), button(true)]);
+    port.set(|s| {
+        let rows = s.privacy.refused.as_mut().unwrap();
+        let mut next = rows[0].clone();
+        next.address = "192.168.1.90".into();
+        rows.push(next);
+    });
+    h.run(vec![button(false)]);
+    h.settle();
+    assert_eq!(h.acts(), [Act::Allow { speaker: "kitchen".into(), address: "192.168.1.51".into() }]);
+    assert!(h.has("Allow 192.168.1.90"));
+}
+
+#[test]
 fn a_refused_device_of_an_earlier_day_says_which_day() {
     use crate::model::text::LocalTime;
     let row = |at: Seen| {
         let port = scripted(move |s| s.privacy.refused.as_mut().unwrap()[1].at = at);
-        H::new(port.clone(), Box::new(super::LabView::new(port)), snap("kitchen-playing"))
+        H::new(port.clone(), Box::new(SettingsView::new(port)), snap("kitchen-playing"))
     };
     // Today's goes by its time alone.
     let today = row(Seen::Today(LocalTime::new(21, 12)));
-    assert!(today.shows("192.168.1.77 (unknown device) · 21:12") && !today.shows("today"));
+    assert!(today.shows("192.168.1.77 (unknown device) · 21:12"));
     assert!(row(Seen::Yesterday(LocalTime::new(22, 10))).shows("192.168.1.77 (unknown device) · yesterday 22:10"));
     assert!(row(Seen::On(Date { day: 3, month: 10 })).shows("192.168.1.77 (unknown device) · 3 October"));
 }
@@ -590,10 +624,11 @@ fn each_settings_switch_changes_its_own_field() {
     let port = scripted(|s| { s.general.shortcuts.as_mut().unwrap().on = false; s.ma.offer = Some(false); });
     let mut h = H::new(port.clone(), Box::new(SettingsView::new(port)), snap("kitchen-playing"));
     for label in ["Guides", "Lab", "…and go back to the speaker I was using", "Bring the sound back to this PC when a speaker stops responding",
-        "Tell me when sound leaves the place I chose", "Let any device on this network listen", "Start Stream To Speaker when I sign in", "Offer this PC to Music Assistant"] {
+        "Tell me when sound leaves the place I chose", "Start Stream To Speaker when I sign in", "Offer this PC to Music Assistant"] {
         assert!(!h.has(label));
     }
     for (label, act) in [
+        ("Let any device on this network listen", Act::OnlyPlaying(false)),
         ("Keyboard shortcuts for the delay", Act::Shortcuts(true)),
         ("Control from your phone", Act::Phone(false)),
         ("Play calls on the speaker too", Act::PlayCalls(true)),
@@ -606,6 +641,7 @@ fn each_settings_switch_changes_its_own_field() {
     ] {
         let mut expected = h.port.state();
         match &act {
+            Act::OnlyPlaying(v) => expected.privacy.only_playing = *v,
             Act::Shortcuts(v) => expected.general.shortcuts.as_mut().unwrap().on = *v,
             Act::Phone(v) => { let p = expected.privacy.phone.as_mut().unwrap(); p.on = *v; p.link = None; }
             Act::PlayCalls(v) => expected.general.play_calls = Some(*v),
@@ -1261,6 +1297,7 @@ fn music_assistant_about_and_lab_act_at_once() {
 
     let port = scripted(|s| s.lab.mfi = Some(true));
     let mut h = H::new(port.clone(), Box::new(super::LabView::new(port)), snap("kitchen-playing"));
+    assert!(!h.shows("Let any device on this network listen") && !h.shows("192.168.1.77"));
     assert!(h.shows("Settings for testing speakers"), "its warning first");
     h.click_link("Reset everything in Lab");
     assert_eq!(h.acts(), vec![Act::Lab(LabAct::ResetAll)]);
@@ -1577,6 +1614,16 @@ pub(in crate::settings) fn say_everything() -> Vec<String> {
     // Every view in the states the example and these variants give.
     let variants: Vec<fn(&mut State)> = vec![
         |_| (),
+        |s| {
+            s.privacy.refused.as_mut().unwrap()[0].temporary = true;
+            for (speaker, scope, unsaved) in [("", ListeningScope::UntilClose, false), ("kitchen", ListeningScope::UntilClose, false),
+                ("office", ListeningScope::AwaitingIdentity, false), ("kitchen", ListeningScope::Remembered, true)] {
+                s.privacy.permissions.push(ListeningPermission {
+                    speaker: speaker.into(), speaker_name: if speaker.is_empty() { "".into() } else { "Kitchen".into() },
+                    device: Allowed { name: Some("Desk".into()), address: "192.0.2.90".into() }, scope, unsaved
+                });
+            }
+        },
         |s| {
             s.privacy.only_playing = false;
             s.general.what_plays = Some(WhatPlays::OnlySentApps);

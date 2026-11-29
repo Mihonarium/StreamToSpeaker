@@ -11,6 +11,7 @@
 
 pub use crate::equalizer::{EqSettings, EQ_BANDS};
 pub use crate::model::facts::SpeakerKind;
+pub use crate::user_config::ListeningScope;
 use crate::model::text::{Lang, LocalTime};
 
 /// Everything the Settings window and its dialogs read and do.
@@ -301,25 +302,34 @@ pub struct Elsewhere {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PrivacyView {
+    pub permissions: Vec<ListeningPermission>,
     /// `true`: only the speaker you're playing on.
     pub only_playing: bool,
-    /// Whether a fresh install's default is shown as recommended.
+    /// Devices in the order they first asked.
     pub refused: Option<Vec<Refused>>,
     pub phone: Option<Phone>,
     pub api: Option<Api>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct ListeningPermission {
+    pub speaker: String,
+    pub speaker_name: String,
+    pub device: Allowed,
+    pub scope: ListeningScope,
+    pub unsaved: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Refused {
+    /// Allowing it lasts for this run because its identity cannot be verified.
+    pub temporary: bool,
     /// The device's name, when it said one.
     pub name: Option<String>,
     pub address: String,
     /// When it asked.
     pub at: Seen,
-    /// The speaker it asked beside, which it can be allowed for (its id
-    /// and name): the one the app played on when it asked, where that
-    /// speaker fetches the sound itself (Sonos and other UPnP speakers).
-    /// A device allowed for it since is no longer listed as refused.
+    /// The id and name of the speaker it asked beside, if one was playing.
     pub group_of: Option<(String, String)>,
 }
 

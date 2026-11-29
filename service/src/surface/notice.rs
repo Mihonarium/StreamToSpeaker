@@ -5,10 +5,10 @@
 
 use super::{
     grid::*,
-    links::link,
+    links::draw_link,
     panel::{hit, Drawn},
 };
-use crate::model::panel::NoticeLine;
+use crate::model::{panel::{Act, NoticeLine}, Command};
 use crate::ui::{icon::Icon, theme::Theme};
 use egui::{text::Galley, vec2, Rect, Sense, Ui, WidgetInfo, WidgetType};
 use std::sync::Arc;
@@ -23,6 +23,7 @@ pub(super) struct Layout<'a> {
     /// The link's left edge and the centre of its line, from the part's
     /// top-left corner, and its width.
     link: (f32, f32, f32),
+    others: Vec<(f32, f32, f32)>,
     h: f32,
 }
 
@@ -42,8 +43,22 @@ impl<'a> Layout<'a> {
         } else {
             (TEXT, words.size().y + SMALL_LINE / 2.0, (lines + 1.0) * SMALL_LINE)
         };
+        let mut others = Vec::new();
+        let mut right = x + w;
+        let mut y = center;
+        let mut height = height;
+        for a in &n.other_links {
+            let w = width(ui, &a.label, t.font(SMALL)).min(end - TEXT);
+            if right + GAP + w > end {
+                right = TEXT;
+                y += SMALL_LINE + TIGHT;
+                height += SMALL_LINE + TIGHT;
+            } else { right += GAP; }
+            others.push((right, NOTE_PAD + y, w));
+            right += w;
+        }
         Self {
-            n,
+            n, others,
             words,
             link: (x, NOTE_PAD + center, w),
             h: 2.0 * NOTE_PAD + height,
@@ -67,11 +82,26 @@ impl<'a> Layout<'a> {
             .widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, &self.n.text));
         paint(ui, words, self.words.clone());
         let (x, line_y, w) = self.link;
+        let action_hit = |ui: &mut Ui, area: Rect, act: &Act| {
+            match &act.command {
+                Command::Listening { session, address, action } => {
+                    ui.interact(area, ui.make_persistent_id(("listening", session, address, action)), Sense::click())
+                }
+                _ => hit(ui, area, true),
+            }
+        };
         if let Some(a) = &self.n.link {
-            link(ui, line(o, x, x + w, line_y, LINK_HIT), 0.0, a, SMALL, t, out);
+            let area = line(o, x, x + w, line_y, LINK_HIT);
+            let response = action_hit(ui, area, a);
+            draw_link(ui, response, area, a, SMALL, t, out);
+        }
+        for (a, &(x,y,w)) in self.n.other_links.iter().zip(&self.others) {
+            let area = line(o, x, x + w, y, SMALL_LINE);
+            let response = action_hit(ui, area, a);
+            draw_link(ui, response, area, a, SMALL, t, out);
         }
         if let Some(a) = &self.n.close {
-            let close = hit(ui, square(o + vec2(ACTION, cy), HIT), true);
+            let close = action_hit(ui, square(o + vec2(ACTION, cy), HIT), a);
             out.icon(ui, close, a, Icon::Close, MARK, t.c.text_secondary, t);
         }
     }

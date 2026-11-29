@@ -88,6 +88,7 @@ fn every_surface_word_is_used() {
     super::phone::act_gone(Lang::English);
     device_name_not_running(Lang::English);
     crate::watcher::tests::say_everything();
+    crate::watcher::window_text(Lang::English, &crate::watcher::Window::InstanceBusy { closing: false }, String::new());
     for pc in [None, Some("Laptop")] { busy_reply(Lang::English, "Kitchen", pc); }
     let mut scene = samples::named("kitchen-playing");
     let k = samples::kitchen();
@@ -113,7 +114,11 @@ fn every_surface_word_is_used() {
         super::facts::SpeakerKind::Sendspin] {
         crate::settings::words::kind_short(Lang::English, &kind);
     }
+    // The native menu is built on Windows. Count the words its production
+    // menu builder requests, alongside the surfaces drawn by this test.
+    let native_menu = include_str!("../shell/tray.rs").split("#[cfg(test)]").next().unwrap();
     let unused: Vec<_> = USED.with(|used| Key::ALL.iter()
-        .filter(|k| !crate::settings::words::is_settings_key(**k) && !used.borrow().contains(k)).collect());
+        .filter(|k| !crate::settings::words::is_settings_key(**k) && !used.borrow().contains(k)
+            && !native_menu.contains(&format!("t!(lang, {k:?})"))).collect());
     assert!(unused.is_empty(), "sentences no surface uses: {unused:?}");
 }
