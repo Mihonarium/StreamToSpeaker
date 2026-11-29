@@ -69,6 +69,23 @@ fn a_start_that_fails_is_never_tried_again() {
         decide(&facts(Ended::CouldntStart(StartFailure::NotReady), Some(20))),
         Step::GiveUp(Say::CouldntStart(StartFailure::NotReady))
     );
+    // Graphics that can't draw the windows: said as that, also for a copy
+    // the watcher started, where "stopped" would offer to start it again.
+    let graphics = StartFailure::Graphics;
+    assert_eq!(decide(&facts(Ended::CouldntStart(graphics.clone()), None)), Step::CouldntStart(graphics.clone()));
+    assert_eq!(decide(&facts(Ended::CouldntStart(graphics.clone()), Some(1))), Step::GiveUp(Say::CouldntStart(graphics)));
+}
+
+#[test]
+fn graphics_that_cant_draw_the_windows_are_told_from_other_window_errors() {
+    let e = anyhow::Error::new(crate::shell::GraphicsCantDraw).context("the windows couldn't start: egui_glow requires opengl 2.0+");
+    assert_eq!(start_failure(&e), StartFailure::Graphics);
+    assert_eq!(start_failure(&anyhow::anyhow!("the windows couldn't start: the display is unavailable")), StartFailure::Other);
+    let w = window_text(Lang::English, &Window::CouldntStart { why: StartFailure::Graphics, sound: SoundAfter::NoOutput }, String::new());
+    assert_eq!(
+        w.content,
+        "This PC’s graphics can’t draw the app’s windows. A graphics driver from the maker of the PC or of its graphics card usually fixes this; in a virtual machine, turn on 3D acceleration."
+    );
 }
 
 #[test]
@@ -643,7 +660,7 @@ pub(crate) fn say_everything() {
     window_text(en, &Window::InstanceBusy { closing: false }, String::new());
     for sound in [SoundAfter::On { output: "Speakers".into(), moved: true }, SoundAfter::MayBeOnApp, SoundAfter::NoOutput] {
         window_text(en, &Window::Stopped { sound: sound.clone() }, String::new());
-        for why in [port(), StartFailure::NotReady, StartFailure::Other] {
+        for why in [port(), StartFailure::NotReady, StartFailure::Graphics, StartFailure::Other] {
             window_text(en, &Window::CouldntStart { why, sound: sound.clone() }, String::new());
         }
     }

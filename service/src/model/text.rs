@@ -496,6 +496,7 @@ keys! {
     WatchStartAgain,
     WatchStartAgainQuestion,
     WatchNotReady,
+    WatchGraphics,
     WatchCouldntStart,
     WatchInstanceBusy,
     WatchReasonInDetails,
@@ -1315,6 +1316,9 @@ pub fn english(key: Key) -> Template {
         WatchStartAgain => text("Start it again"),
         WatchStartAgainQuestion => text("Start Stream To Speaker again?"),
         WatchNotReady => text("It didn’t finish starting within {seconds} seconds."),
+        WatchGraphics => text(
+            "This PC’s graphics can’t draw the app’s windows. A graphics driver from the maker of the PC or of its graphics card usually fixes this; in a virtual machine, turn on 3D acceleration.",
+        ),
         WatchInstanceBusy => text("Another copy of Stream To Speaker is running on this PC. Close it before starting the app again."),
         WatchCouldntStart => text("Stream To Speaker couldn’t start."),
         WatchReasonInDetails => text("The details say what went wrong."),
