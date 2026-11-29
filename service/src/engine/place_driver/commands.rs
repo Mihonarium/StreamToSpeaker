@@ -152,10 +152,6 @@ impl PlaceDriver {
             Command::Listening { session, address, action } => {
                 if app.listening_action(*session, *address, *action) { Ok(Effect::Done) } else { Err(Refusal::ControlChanged) }
             }
-            Command::TurnOffLab => {
-                app.turn_off_lab();
-                Ok(Effect::Done)
-            }
             Command::DismissNotice(NoticeKind::Updated) => {
                 app.version_seen();
                 Ok(Effect::Done)

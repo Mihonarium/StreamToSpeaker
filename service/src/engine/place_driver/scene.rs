@@ -144,7 +144,6 @@ impl PlaceDriver {
                 crate::discovery_net::Resolved::Paused { name } => Some(name),
                 _ => None,
             },
-            lab_on: app.lab_on(),
             update: app.update_offer(),
             updated_to: app.updated_to(),
             donation_due: self.donation_showing || app.should_show_donation_prompt(),

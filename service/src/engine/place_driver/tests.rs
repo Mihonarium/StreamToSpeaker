@@ -1240,7 +1240,7 @@ fn a_device_allowed_from_the_playback_check_gets_the_sound_whenever_its_speaker_
     assert_eq!(found(), said(&[("192.0.2.77", false)]));
     // Only a device that was refused can be allowed, and only for the
     // speaker it asked beside: not for another, nor for this run from
-    // Lab's list of devices refused beside no speaker.
+    // Settings’ list of devices refused beside no speaker.
     settings.act(Act::Allow { address: "192.0.2.99".into(), speaker: DEN.into() });
     assert!(!r.app.is_speaker_peer("192.0.2.99".parse().unwrap()));
     settings.act(Act::Allow { address: "192.0.2.77".into(), speaker: "uuid:another".into() });

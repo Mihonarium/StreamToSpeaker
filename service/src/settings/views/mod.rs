@@ -1,6 +1,6 @@
 //! What the app lets people change, as views of the panel: a speaker's
 //! options (from the *›* at the end of its row), Settings (from the gear),
-//! *Speaker missing?*, *Can't hear it?*, Music Assistant, and About, Lab
+//! *Speaker missing?*, *Can't hear it?*, Music Assistant, and About
 //! and the guides from the bottom of Settings.
 //!
 //! A thing is changed where it is: no sections to search, no second level.
@@ -9,6 +9,7 @@
 //! for the engine) goes out as an [`Ask`].
 
 mod about;
+mod advanced;
 mod cant_hear;
 mod devices;
 mod first_run;
@@ -31,7 +32,7 @@ use crate::model::Snapshot;
 use crate::shell::{Ask, ViewContent, Views};
 
 pub(crate) use about::update_words;
-pub use about::{AboutView, LabView};
+pub use about::AboutView;
 pub use cant_hear::CantHearView;
 pub use missing::{CheckView, MissingView};
 pub use music_assistant::MusicAssistantView;

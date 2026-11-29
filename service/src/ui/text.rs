@@ -69,8 +69,6 @@ pub enum Mark {
     Done,
     /// Something is happening now (a turning ring).
     Busy,
-    /// Lab settings (amber flask).
-    Lab,
     /// A request from the people who make the app (a person).
     Person,
 }
@@ -87,7 +85,6 @@ impl Mark {
             Mark::Error => Icon::ErrorCross.paint_weight(p, rect, t.c.red, 1.7),
             Mark::Done => Icon::Check.paint_weight(p, rect, t.c.green, 2.0),
             Mark::Busy => paint_spinner(p, rect.shrink(rect.width() * 0.08), t.c.accent, ui.input(|i| i.time)),
-            Mark::Lab => Icon::Flask.paint_weight(p, rect, t.c.amber, 1.6),
             Mark::Person => Icon::User.paint(p, rect, t.c.text_secondary),
         }
     }

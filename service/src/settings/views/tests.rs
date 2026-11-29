@@ -62,6 +62,7 @@ struct H {
     vs: ViewState,
     asked: Vec<Asked>,
     texts: Vec<Text>,
+    tree: Option<egui::accesskit::TreeUpdate>,
     width: f32,
     scale: f32,
     frame: u32,
@@ -74,7 +75,7 @@ impl H {
 
     fn sized(port: Arc<ScriptedSettings>, view: Box<dyn crate::shell::ViewContent>, snap: Arc<Snapshot>, width: f32, scale: f32) -> Self {
         let ctx = preview::context(crate::fonts::definitions(&[], &mut |_| None).0, Mode::Light);
-        let mut h = H { ctx, port, view, snap, vs: ViewState::default(), asked: Vec::new(), texts: Vec::new(), width, scale, frame: 0 };
+        let mut h = H { ctx, port, view, snap, vs: ViewState::default(), asked: Vec::new(), texts: Vec::new(), tree: None, width, scale, frame: 0 };
         h.settle();
         h
     }
@@ -103,6 +104,7 @@ impl H {
                 }
             });
         });
+        self.tree = out.platform_output.accesskit_update;
         self.asked.extend(asked);
         self.texts.clear();
         for cs in &out.shapes {
@@ -624,7 +626,7 @@ fn a_refused_device_of_an_earlier_day_says_which_day() {
 fn each_settings_switch_changes_its_own_field() {
     let port = scripted(|s| { s.general.shortcuts.as_mut().unwrap().on = false; s.ma.offer = Some(false); });
     let mut h = H::new(port.clone(), Box::new(SettingsView::new(port)), snap("kitchen-playing"));
-    for label in ["Guides", "Lab", "…and go back to the speaker I was using", "Bring the sound back to this PC when a speaker stops responding",
+    for label in ["Guides", "…and go back to the speaker I was using", "Bring the sound back to this PC when a speaker stops responding",
         "Tell me when sound leaves the place I chose", "Start Stream To Speaker when I sign in", "Offer this PC to Music Assistant"] {
         assert!(!h.has(label));
     }
@@ -1359,7 +1361,7 @@ fn music_assistant_on_another_network_is_told_what_it_needs_while_it_hasnt_found
 }
 
 #[test]
-fn music_assistant_about_and_lab_act_at_once() {
+fn music_assistant_and_about_act_at_once() {
     let port = scripted(|s| s.ma.paused = true);
     let mut h = H::new(port.clone(), Box::new(MusicAssistantView::new(port)), snap("kitchen-playing"));
     h.click_link("Allow pairing again");
@@ -1373,13 +1375,9 @@ fn music_assistant_about_and_lab_act_at_once() {
     let port = scripted(|s| s.about.updates.state = UpdateState::UpToDate { at: Seen::Today(crate::model::text::LocalTime::new(9, 12)) });
     let mut h = H::new(port.clone(), Box::new(super::AboutView::new(port)), snap("kitchen-playing"));
     h.click("Check now");
-    assert!(!h.has("Lab"));
-    h.flip("Show Lab");
-    h.click("Lab");
-    assert_eq!(h.asks(), vec![Asked::View("Lab".into())]);
     h.click("Licences and source");
     h.click("Show the welcome again");
-    assert_eq!(h.acts(), vec![Act::CheckNow, Act::ShowLab(true), Act::LicenceAndSource]);
+    assert_eq!(h.acts(), vec![Act::CheckNow, Act::LicenceAndSource]);
     assert_eq!(h.asks(), vec![Asked::Command(Command::FirstRunAction(crate::model::command::FirstRunAction::ShowAgain))]);
 
     // About says the same about an update as Settings does: the app opens
@@ -1392,12 +1390,6 @@ fn music_assistant_about_and_lab_act_at_once() {
     h.click("Open the download page");
     assert_eq!(h.acts(), vec![Act::WhatsNew]);
 
-    let port = scripted(|s| s.lab.mfi = Some(true));
-    let mut h = H::new(port.clone(), Box::new(super::LabView::new(port)), snap("kitchen-playing"));
-    assert!(!h.shows("Let any device on this network listen") && !h.shows("192.168.1.77"));
-    assert!(h.shows("Settings for testing speakers"), "its warning first");
-    h.click_link("Reset everything in Lab");
-    assert_eq!(h.acts(), vec![Act::Lab(LabAct::ResetAll)]);
 }
 
 #[test]
@@ -1526,6 +1518,217 @@ fn settings_update_now_opens_about_where_the_download_shows() {
 // Layout, keyboard, words
 // -------------------------------------------------------------------------
 
+fn advanced_view(port: Arc<dyn SettingsPort>, counters: bool) -> SettingsView {
+    let mut view = SettingsView::new(port);
+    view.advanced.open = true;
+    view.advanced.counters_open = counters;
+    view
+}
+
+#[test]
+fn advanced_reset_restores_every_value_and_expires_on_edit_or_close() {
+    let port = scripted(|s| {
+        s.advanced = AdvancedSettings {
+            at_once: Some(true), realtime: Some(true), mfi: Some(true), uncompressed_alac: None,
+            catch_up_frames: Some(17), drift_ppm: Some(-137), silence_pace_ms: Some(21),
+        };
+        s.carried_over = Some(CarriedOver { airplay_ms: Some(500), homepod_ms: None, homepod_buffered: false, speakers: vec![] });
+    });
+    let before = port.advanced();
+    let mut h = H::new(port.clone(), Box::new(SettingsView::new(port.clone())), snap("kitchen-playing"));
+    h.click("Advanced settings · 6 changed");
+    assert!(h.shows("6 of these differ from their defaults.") && h.shows("None has been found yet."));
+    assert!(!h.has("Send AirPlay sound uncompressed"));
+    for default in ["Gradually", "off", "4 frames", "0 ppm", "10 ms"] {
+        assert!(h.shows(&format!("Changed. The default is {default}.")));
+    }
+    h.click_link("Reset them");
+    assert_eq!(port.advanced(), before.defaults());
+    assert!(port.carried_over().is_some() && h.shows("Reset."));
+    h.click("Advanced settings");
+    h.click("Advanced settings");
+    h.click_link("Undo");
+    assert_eq!(port.advanced(), before);
+    h.click_link("Reset them");
+    h.flip("Never use AirPlay 2’s buffered stream");
+    assert!(h.has("Advanced settings · 1 changed") && !h.shows("Reset."));
+    h.click_link("Reset them");
+    h.view.hidden();
+    h.settle();
+    assert!(!h.has("Catch-up step"));
+    h.click("Advanced settings");
+    assert!(!h.shows("Reset.") && !h.shows("differ from their defaults."));
+    h.click("Use the defaults");
+    assert!(port.carried_over().is_none());
+    h.click("Show live counters");
+    assert!(h.has("Hide live counters"));
+}
+
+fn bounds(node: &egui::accesskit::Node) -> Rect {
+    let b = node.bounds().unwrap();
+    Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32))
+}
+
+fn assert_whole_value(text: &Text, control: Rect, scale: f32) {
+    let full = Rect::from_min_size(text.pos, text.galley.size());
+    assert_eq!(text.galley.rows.len(), 1, "{:?} wraps at {scale}", text.text);
+    assert!(!text.galley.elided, "{:?} ends in an ellipsis at {scale}", text.text);
+    assert!(text.rect.expand(0.01).contains_rect(full), "{:?} is clipped at {scale}", text.text);
+    // The accessible target is in points. Buttons snap their painted rectangle to the nearest pixel.
+    assert!(control.expand(0.5 / scale + 0.001).contains_rect(full), "{:?} spills out of {control:?} at {scale}", text.text);
+}
+
+fn assert_drop_down_value(text: &Text, control: Rect, scale: f32) {
+    assert_whole_value(text, control, scale);
+    // With some fonts a wrapping layout happens to fit at every sampled scale.
+    // The painted value must still be a single-line layout if font metrics round differently.
+    let wrap = &text.galley.job.wrap;
+    assert!(wrap.max_rows == 1 || wrap.max_width.is_infinite(),
+        "{:?} permits wrapping at {} points at scale {scale}", text.text, wrap.max_width);
+}
+
+#[test]
+fn settings_control_values_fit_at_every_display_scale() {
+    use egui::accesskit::Role;
+    for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+        for (open, changed) in [(false, false), (true, false), (true, true)] {
+            let port = scripted(|s| {
+                if changed {
+                    s.advanced.at_once = Some(true);
+                    s.advanced.realtime = Some(true);
+                    s.advanced.catch_up_frames = Some(8);
+                }
+            });
+            let mut view = SettingsView::new(port.clone());
+            view.advanced.open = open;
+            let mut h = H::sized(port, Box::new(view), snap("kitchen-playing"), crate::surface::panel::WIDTH, scale);
+            h.ctx.enable_accesskit();
+            h.settle();
+            let mut combos = 0;
+            for (_, node) in &h.tree.as_ref().unwrap().nodes {
+                match node.role() {
+                    Role::ComboBox => {
+                        let control = bounds(node);
+                        let (_, value) = node.name().unwrap().split_once(": ").unwrap();
+                        let text = h.texts.iter().find(|t| t.text == value && control.contains(t.pos))
+                            .unwrap_or_else(|| panic!("missing painted value {value} at {scale}"));
+                        assert_drop_down_value(text, control, scale);
+                        combos += 1;
+                    }
+                    Role::Button | Role::Link => {
+                        let control = bounds(node);
+                        // Inline links share a paragraph with prose. Only the link sits inside the target.
+                        for t in h.texts.iter().filter(|t| control.contains(t.rect.center())
+                            && !(node.role() == Role::Link && t.galley.job.sections.len() > 1)) {
+                            assert_whole_value(t, control, scale);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(combos, if open { 5 } else { 1 });
+        }
+    }
+}
+
+#[test]
+fn the_advanced_row_exposes_its_state_and_toggles_from_the_keyboard() {
+    use egui::accesskit::{Action, ActionRequest, Role};
+    let port = scripted(|_| ());
+    let mut h = H::new(port.clone(), Box::new(SettingsView::new(port)), snap("kitchen-playing"));
+    h.ctx.enable_accesskit();
+    h.settle();
+    let header = |h: &H| {
+        let (id, node) = h.tree.as_ref().unwrap().nodes.iter().find(|(_, n)| n.name() == Some("Advanced settings")).unwrap();
+        assert_eq!(node.role(), Role::Button);
+        (*id, node.is_expanded(), bounds(node))
+    };
+    let (id, state, r) = header(&h);
+    assert_eq!(state, Some(false));
+    h.run(vec![Event::AccessKitActionRequest(ActionRequest { target: id, action: Action::Focus, data: None })]);
+    h.key(egui::Key::Enter);
+    assert_eq!(header(&h).1, Some(true));
+    h.key(egui::Key::Space);
+    assert_eq!(header(&h).1, Some(false));
+    h.click_at(egui::pos2(r.right() - 1.0, r.center().y));
+    assert_eq!(header(&h).1, Some(true));
+}
+
+/// Read each menu from the same pages and ports that supply the real controls.
+fn menu_options(mut h: H, expected_menus: usize) -> Vec<Vec<String>> {
+    use egui::accesskit::Role;
+    h.ctx.enable_accesskit();
+    h.settle();
+    let combos: Vec<_> = h.tree.as_ref().unwrap().nodes.iter().filter(|(_, n)| n.role() == Role::ComboBox)
+        .map(|(_, n)| bounds(n).center()).collect();
+    assert_eq!(combos.len(), expected_menus);
+    let mut menus = Vec::new();
+    for pos in combos {
+        let before: std::collections::HashSet<_> = h.tree.as_ref().unwrap().nodes.iter().map(|(id, _)| *id).collect();
+        h.click_at(pos);
+        let options: Vec<_> = h.tree.as_ref().unwrap().nodes.iter()
+            .filter(|(id, n)| !before.contains(id) && n.role() == Role::Button && n.toggled().is_some())
+            .map(|(_, n)| n.name().unwrap().to_owned()).collect();
+        assert!(!options.is_empty(), "empty drop-down at {pos:?}");
+        menus.push(options);
+        h.key(egui::Key::Escape);
+    }
+    menus
+}
+
+#[test]
+fn every_drop_down_option_fits_its_natural_width_at_seven_scales() {
+    use crate::ui::inputs::DropDown;
+    let p = scripted(|s| {
+        s.advanced.catch_up_frames = Some(4096);
+        s.advanced.drift_ppm = Some(-9999);
+        s.advanced.silence_pace_ms = Some(1000);
+    });
+    let page = |view| H::new(p.clone(), view, snap("kitchen-playing"));
+    let mut menus = menu_options(page(Box::new(advanced_view(p.clone(), false))), 5);
+    menus.extend(menu_options(page(Box::new(SpeakerOptions::new(p.clone(), "kitchen").with_open("bands"))), 1));
+    menus.extend(menu_options(page(Box::new(MissingView::new(p.clone()).by_hand())), 2));
+
+    for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 3.0] {
+        let ctx = preview::context(crate::fonts::definitions(&[], &mut |_| None).0, Mode::Light);
+        let mut expected = Vec::new();
+        let out = ctx.run(preview::input(Vec2::new(480.0, 5000.0), scale, 0.0), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                for (menu, options) in menus.iter().enumerate() {
+                    let refs: Vec<_> = options.iter().map(String::as_str).collect();
+                    for (i, value) in options.iter().enumerate() {
+                        let response = ui.scope(|ui| DropDown::new((menu, i), "Choice", &refs, i).min_width(0.0).show(ui));
+                        expected.push((value, response.response.rect));
+                    }
+                }
+            });
+        });
+        let mut texts = vec![];
+        for s in out.shapes { collect(&s.shape, s.clip_rect, &mut texts); }
+        assert_eq!(texts.len(), expected.len());
+        for (t, (value, mut rect)) in texts.iter().zip(expected) {
+            assert_eq!(&t.text, value);
+            rect.set_right(rect.right() - 26.0); // Left edge of the chevron.
+            assert_drop_down_value(t, rect, scale);
+        }
+    }
+}
+
+#[test]
+fn a_constrained_drop_down_paints_an_ellipsis() {
+    let ctx = preview::context(crate::fonts::definitions(&[], &mut |_| None).0, Mode::Light);
+    let out = ctx.run(preview::input(Vec2::new(100.0, 80.0), 1.25, 0.0), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let _ = crate::ui::inputs::DropDown::new("network", "Network", &["An unusually long network name"], 0).show(ui);
+        });
+    });
+    let mut texts = vec![];
+    for s in out.shapes { collect(&s.shape, s.clip_rect, &mut texts); }
+    let [t] = texts.as_slice() else { panic!("expected one value") };
+    assert_eq!(t.galley.rows.len(), 1);
+    assert!(t.galley.rows[0].text().ends_with('…'));
+}
+
 fn every_view(port: Arc<ScriptedSettings>) -> Vec<(String, Box<dyn crate::shell::ViewContent>)> {
     let p: Arc<dyn SettingsPort> = port;
     let mut v: Vec<(String, Box<dyn crate::shell::ViewContent>)> = vec![
@@ -1536,7 +1739,7 @@ fn every_view(port: Arc<ScriptedSettings>) -> Vec<(String, Box<dyn crate::shell:
         ("cant hear".into(), Box::new(CantHearView::new(p.clone()))),
         ("music assistant".into(), Box::new(MusicAssistantView::new(p.clone()))),
         ("about".into(), Box::new(super::AboutView::new(p.clone()))),
-        ("lab".into(), Box::new(super::LabView::new(p.clone()).with_counters())),
+        ("advanced settings".into(), Box::new(advanced_view(p.clone(), true))),
     ];
     for id in ["kitchen", "living", "bedroom", "office", "garage", "den", "desk"] {
         v.push((id.into(), Box::new(SpeakerOptions::new(p.clone(), id).with_open("bands").with_open("details"))));
@@ -1620,7 +1823,7 @@ fn every_view_holds_at_the_panels_width_at_200_percent_with_longer_words_and_lon
         for names in [Names::Long, Names::Chinese] {
             let port = Arc::new(ScriptedSettings::with_names(names));
             port.set(|s| {
-                s.lab.carried_over = Some(CarriedOver {
+                s.carried_over = Some(CarriedOver {
                     airplay_ms: Some(500),
                     homepod_ms: Some(150),
                     homepod_buffered: true,
@@ -1691,6 +1894,7 @@ fn tab_goes_through_a_speakers_view_in_reading_order() {
 /// the table's Settings block is said: what they drew.
 pub(in crate::settings) fn say_everything() -> Vec<String> {
     let lang = crate::model::text::Lang::English;
+    advanced_reset_restores_every_value_and_expires_on_edit_or_close();
     recording_keeps_shift_for_the_large_step();
     reset_and_remove_only_act_after_confirmation();
     a_busy_chime_asks_in_the_page_before_playing();
@@ -1744,11 +1948,11 @@ pub(in crate::settings) fn say_everything() -> Vec<String> {
             s.ma.paired_with = vec!["Music Assistant (Home)".into()];
             s.ma.played = Some(Some(Date { day: 12, month: 10 }));
             s.about.updates.state = UpdateState::Failed { why: "no network".into() };
-            s.lab.carried_over = Some(CarriedOver { airplay_ms: Some(500), homepod_ms: Some(150), homepod_buffered: true, speakers: vec![] });
+            s.carried_over = Some(CarriedOver { airplay_ms: Some(500), homepod_ms: Some(150), homepod_buffered: true, speakers: vec![] });
             s.playback.volume = Some(Err(Volume::Zero));
             s.playback.taking = Some(Err(Taking::NotAsking { two_ways: true }));
             s.playback.public_network = Some("HomeNet".into());
-            // Lab's list of devices refused beside no speaker, with one the
+            // Settings’ list of devices refused beside no speaker, with one the
             // search knows.
             s.privacy.refused.as_mut().unwrap()[1].name = Some("Guest Room TV".into());
             s.speakers.networks.as_mut().unwrap().looking = Looking::AdapterOff { adapter: "Wi-Fi".into() };
@@ -1832,7 +2036,7 @@ pub(in crate::settings) fn say_everything() -> Vec<String> {
             s.playback.windows = Some(Err(WindowsSends::InputLost));
             s.ma.found_by = None;
             s.ma.paired_with.clear();
-            s.lab.carried_over = Some(CarriedOver { airplay_ms: Some(500), homepod_ms: None, homepod_buffered: false, speakers: vec!["Office".into()] });
+            s.carried_over = Some(CarriedOver { airplay_ms: Some(500), homepod_ms: None, homepod_buffered: false, speakers: vec!["Office".into()] });
         },
         |s| {
             s.about.updates.state = UpdateState::Available { version: "0.2.1".into(), at: None };
@@ -1940,7 +2144,7 @@ pub(in crate::settings) fn say_everything() -> Vec<String> {
         drawn.extend(h.texts.iter().map(|t| t.text.clone()));
     }
     // A speaker that left the list, one hidden from it, one that wants its
-    // password; the shortcut being recorded; Lab with its counters closed.
+    // password; the shortcut being recorded; advanced settings with its counters closed.
     let port = scripted(|_| ());
     let mut look = |h: &H| drawn.extend(h.texts.iter().map(|t| t.text.clone()));
     look(&H::new(port.clone(), Box::new(SpeakerOptions::new(port.clone(), "gone")), snap("kitchen-playing")));
@@ -1948,7 +2152,7 @@ pub(in crate::settings) fn say_everything() -> Vec<String> {
     look(&H::new(port.clone(), Box::new(SpeakerOptions::new(port.clone(), &hidden)), snap("kitchen-playing")));
     let engine = ScriptedEngine::new("pc-office-needs-password");
     look(&H::new(port.clone(), Box::new(SpeakerOptions::new(port.clone(), "office")), engine.snapshot()));
-    look(&H::new(port.clone(), Box::new(super::LabView::new(port.clone())), snap("kitchen-playing")));
+    look(&H::new(port.clone(), Box::new(advanced_view(port.clone(), false)), snap("kitchen-playing")));
     // Can't hear it? with the sound driver being installed again, in each
     // of its states.
     for state in driver_again_states() {

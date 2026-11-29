@@ -20,6 +20,7 @@ use crate::settings::{PageState, SettingsPort};
 pub struct SettingsView {
     port: Arc<dyn SettingsPort>,
     st: PageState,
+    pub(super) advanced: super::advanced::AdvancedGroup,
     recording: Option<Recording>,
     rejected_keys: Option<RejectedKeys>,
 }
@@ -37,7 +38,7 @@ enum Recording {
 
 impl SettingsView {
     pub fn new(port: Arc<dyn SettingsPort>) -> Self {
-        SettingsView { port, st: PageState::default(), recording: None, rejected_keys: None }
+        SettingsView { port, st: PageState::default(), advanced: Default::default(), recording: None, rejected_keys: None }
     }
 
     fn end_recording(&mut self) {
@@ -63,6 +64,7 @@ fn setting(ui: &mut Ui, label: &str, help: Option<String>, value: bool) -> Optio
 impl ViewContent for SettingsView {
     fn hidden(&mut self) {
         self.end_recording();
+        self.advanced = Default::default();
     }
 
     fn bar(&self, _snap: &Snapshot) -> ViewBar {
@@ -213,6 +215,8 @@ impl ViewContent for SettingsView {
             }
         }
 
+        thin(ui);
+        self.advanced.show(ui, self.port.as_ref());
         thin(ui);
         super::parts::buttons(ui, |ui| {
             if page_link(&w!(lang, SetReportProblem)).show(ui).clicked() { super::open_dialog(&self.port, Dialog::Report(ReportDialog::default()), ask); }

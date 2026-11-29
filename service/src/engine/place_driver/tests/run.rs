@@ -1,6 +1,6 @@
 use super::*;
 use crate::engine::place_driver::run::{spawn, Outlet};
-use crate::model::command::Open;
+use crate::model::command::{NoticeKind, Open};
 use crate::model::view::View;
 use crate::platform::fake::MONITOR;
 
@@ -97,12 +97,11 @@ impl Running {
 #[test]
 fn only_changed_views_publish_and_commands_answer_with_the_current_arc() {
     let app = App::for_tests();
-    // A Lab setting away from its default, for a command that changes the view.
-    app.user_config.lock().unwrap().delay_at_once = true;
+    app.user_config.lock().unwrap().last_version_seen = Some("0.0.1".into());
     let r = Running::on(app);
     let v = r.views.recv_timeout(WAIT).unwrap();
     assert_eq!(v.version, 1);
-    assert!(v.scene.notices.lab_on);
+    assert!(v.scene.notices.updated_to.is_some());
     for _ in 0..4 {
         assert_eq!(r.levels.recv_timeout(WAIT).unwrap(), 0.0);
     }
@@ -111,14 +110,14 @@ fn only_changed_views_publish_and_commands_answer_with_the_current_arc() {
     let next = r.views.recv_timeout(WAIT).unwrap();
     assert_eq!(next.version, 2);
     assert!(next.scene.outputs.iter().any(|o| o.id == output(MONITOR)));
-    let (result, reset) = r.command(Command::TurnOffLab);
+    let (result, reset) = r.command(Command::DismissNotice(NoticeKind::Updated));
     assert_eq!(result, Ok(Effect::Done));
-    assert!(!reset.scene.notices.lab_on);
+    assert!(reset.scene.notices.updated_to.is_none());
     assert_eq!(reset.version, 3);
     assert!(Arc::ptr_eq(&reset, &r.views.recv_timeout(WAIT).unwrap()));
     assert!(Arc::ptr_eq(
         &reset,
-        &r.command(Command::TurnOffLab).1
+        &r.command(Command::DismissNotice(NoticeKind::Updated)).1
     ));
     assert_eq!(
         r.command(Command::Open(Open::SoundSettings)).0,
@@ -164,7 +163,7 @@ fn names_and_handback_follow_only_changes_of_their_inputs() {
         })
     );
     // A command that changes none of their inputs prepares nothing.
-    r.command(Command::TurnOffLab).0.unwrap();
+    r.command(Command::DismissNotice(NoticeKind::Updated)).0.unwrap();
     assert_eq!(r.windows.preparations(), 4);
     app.user_config.lock().unwrap().only_some_apps = true;
     r.wait_view(|v| v.scene.situation.only_some_apps);
@@ -369,11 +368,11 @@ fn handback_uses_playback_when_the_call_device_leaves() {
     r.windows.set_default(&output(OURS), &[Role::Communications]).unwrap();
     app.user_config.lock().unwrap().calls_back = Some(output(HEADPHONES));
     // Any command: the answer comes after the driver has looked again.
-    r.command(Command::TurnOffLab).0.unwrap();
+    r.command(Command::DismissNotice(NoticeKind::Updated)).0.unwrap();
     let prepared = r.windows.handback().unwrap();
     assert_eq!(prepared.calls, Some(output(HEADPHONES)));
     r.windows.set_output_on(HEADPHONES, false);
-    r.command(Command::TurnOffLab).0.unwrap();
+    r.command(Command::DismissNotice(NoticeKind::Updated)).0.unwrap();
     assert_eq!(r.windows.handback().unwrap().calls, Some(output(SPEAKERS)));
     r.finish(true);
     // Unplugging after preparation leaves the old headset in the plan.

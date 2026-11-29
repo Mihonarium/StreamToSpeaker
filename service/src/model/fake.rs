@@ -123,12 +123,11 @@ impl Port for ScriptedEngine {
                 self.publish(scene);
             }
             (Command::FirstRunAction(_) | Command::Confirm { .. }, Surface::Panel | Surface::Settings) => self.first_run(&command),
-            (Command::DismissNotice(_) | Command::HideUpdate(_) | Command::TurnOffLab, _) => {
+            (Command::DismissNotice(_) | Command::HideUpdate(_), _) => {
                 use super::command::NoticeKind;
                 let mut scene = self.snapshot().scene.clone();
                 let n = &mut scene.notices;
                 match command {
-                    Command::TurnOffLab => n.lab_on = false,
                     Command::HideUpdate(ref v) if n.update.as_ref().is_some_and(|u| u.version == *v) => n.update = None,
                     Command::DismissNotice(NoticeKind::SettingsLoad) => n.settings_load = None,
                     Command::DismissNotice(NoticeKind::Updated) => n.updated_to = None,

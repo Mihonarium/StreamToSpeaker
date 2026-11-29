@@ -322,7 +322,7 @@ pub struct DelayView<'a> {
     /// change applies.
     pub change_ms: i32,
     pub limits: Limits,
-    /// The two step sizes: 25 and 100 unless the Lab changed them.
+    /// The two step sizes: usually 25 and 100.
     pub small_step_ms: u32,
     pub large_step_ms: u32,
     pub note: Option<DelayNote>,

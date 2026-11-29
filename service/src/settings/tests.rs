@@ -708,28 +708,28 @@ fn the_real_app_keeps_general_privacy_about_and_lab() {
     let keys = g.shortcuts.unwrap();
     assert!(!keys.on);
     assert_eq!(keys.add, ["Alt", "F9"]);
-    port.act(Act::ShowLab(true));
-    assert!(port.general().switch_back_after_quiet && !port.general().notes_by_clock && port.about().show_lab);
+    assert!(port.general().switch_back_after_quiet && !port.general().notes_by_clock);
     {
         let cfg = app.user_config.lock().unwrap();
         assert!(cfg.switch_back_after_quiet && !cfg.notes_by_clock);
     }
     port.act(Act::OnlyPlaying(true));
     assert!(port.privacy().only_playing && app.is_privacy_mode());
-    port.act(Act::Lab(LabAct::AtOnce(true)));
-    port.act(Act::Lab(LabAct::Mfi(true)));
-    port.act(Act::Lab(LabAct::Realtime(true)));
-    port.act(Act::Lab(LabAct::UncompressedAlac(true)));
-    port.act(Act::Lab(LabAct::CatchUpFrames(8)));
-    let lab = port.lab();
-    assert_eq!((lab.at_once, lab.mfi, lab.realtime, lab.uncompressed_alac, lab.catch_up_frames), (Some(true), Some(true), Some(true), Some(true), Some(8)));
-    assert!(lab.differs());
+    let values = AdvancedSettings {
+        at_once: Some(true), mfi: Some(true), realtime: Some(true), uncompressed_alac: Some(true), catch_up_frames: Some(8),
+        ..port.advanced()
+    };
+    port.act(Act::Advanced(values));
+    assert_eq!(port.advanced(), values);
+    assert_eq!(port.advanced().changed_count(), 5);
     {
         let uc = app.user_config.lock().unwrap();
         assert!(uc.delay_at_once && uc.airplay_mfi_encryption && uc.prefer_realtime_airplay && uc.airplay_uncompressed_alac);
     }
-    port.act(Act::Lab(LabAct::ResetAll));
-    assert!(!port.lab().differs());
+    port.act(Act::Advanced(values.defaults()));
+    assert_eq!(port.advanced().changed_count(), 0);
+    port.act(Act::Advanced(values));
+    assert_eq!(port.advanced(), values);
     port.act(Act::Donate);
     port.act(Act::LicenceAndSource);
     assert_eq!(desk.opened.lock().unwrap().len(), 2);
@@ -786,21 +786,20 @@ fn about_shows_a_download_or_setup_under_way_before_what_the_check_found() {
 }
 
 #[test]
-fn values_from_an_earlier_version_are_carried_over_not_lab_settings() {
+fn values_from_an_earlier_version_are_carried_over_separately_from_advanced_settings() {
     let (app, port, _) = real();
     let id = with_speaker(&app);
-    assert!(port.lab().carried_over.is_none());
+    assert!(port.carried_over().is_none());
     app.user_config.lock().unwrap().airplay_latency_ms = 500;
-    let lab = port.lab();
-    let c = lab.carried_over.clone().expect("shown as carried over");
+    let c = port.carried_over().expect("shown as carried over");
     assert_eq!(c.airplay_ms, Some(500));
     assert!(c.speakers.contains(&"Garage".to_string()), "the AirPlay speaker whose sound changes");
-    assert!(!lab.differs(), "it doesn't turn on the line that Lab settings are on");
+    assert_eq!(port.advanced().changed_count(), 0);
     // A speaker with a delay of its own isn't named.
     app.change_delay(Some(&id), crate::delay::Request::Remove(100)).unwrap();
-    assert!(port.lab().carried_over.unwrap().speakers.is_empty());
-    port.act(Act::Lab(LabAct::ResetCarriedOver));
-    assert!(port.lab().carried_over.is_none());
+    assert!(port.carried_over().unwrap().speakers.is_empty());
+    port.act(Act::ResetCarriedOver);
+    assert!(port.carried_over().is_none());
     assert_eq!(app.user_config.lock().unwrap().airplay_latency_ms, 2000);
 }
 

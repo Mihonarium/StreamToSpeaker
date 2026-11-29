@@ -452,11 +452,9 @@ fn the_notice_line_follows_the_app_and_its_links_and_x_reach_it() {
     use crate::model::Open;
     let mut r = Rig::on(App::for_tests());
     assert_eq!(r.driver.scene().notices, crate::model::facts::NoticeFacts::default());
-    // A Lab setting away from its default; the line's link resets it.
+    // Advanced settings have no panel notice.
     r.app.user_config.lock().unwrap().delay_at_once = true;
-    assert!(r.driver.scene().notices.lab_on);
-    r.send(Command::TurnOffLab);
-    assert!(!r.driver.scene().notices.lab_on);
+    assert_eq!(r.driver.scene().notices, crate::model::facts::NoticeFacts::default());
     // After an update, until the line is closed or its notes opened (no
     // window opens them here).
     for cmd in [Command::DismissNotice(NoticeKind::Updated), Command::Open(Open::WhatsNew)] {

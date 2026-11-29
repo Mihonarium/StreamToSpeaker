@@ -151,8 +151,6 @@ pub struct NoticeFacts {
     /// The network adapter the app is set to look for speakers on isn't
     /// connected, so the app isn't looking: the adapter's name.
     pub adapter_off: Option<String>,
-    /// A Lab setting differs from its default.
-    pub lab_on: bool,
     /// A newer version is on offer and its line isn't hidden.
     pub update: Option<UpdateOffer>,
     /// The version the app was updated to, until its line is closed or its
@@ -287,7 +285,7 @@ pub enum DelayNote {
     ChoiceSwitched { other_kept_ms: i32 },
 }
 
-/// The delay buttons' step sizes (25 and 100 unless the Lab changed them).
+/// The delay buttons' step sizes (usually 25 and 100).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DelaySteps {
     pub small_ms: u32,

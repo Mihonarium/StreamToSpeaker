@@ -246,10 +246,8 @@ impl AppSettings {
             Some(view.scene.speaker_name(id))
         };
         let (state, stopped) = update_view(checked, progress, stop);
-        let show_lab = app.user_config.lock().unwrap().show_lab;
         AboutView {
             version: crate::display_version().to_string(),
-            show_lab,
             updates: Updates { speaker: speaker(), daily: (!dev).then(|| app.is_check_for_updates()), state, installs_here: app.installs_here(), stopped },
         }
     }
@@ -825,12 +823,29 @@ impl SettingsPort for AppSettings {
         self.about_as(crate::release_version().is_none())
     }
 
-    fn lab(&self) -> LabView {
+    fn advanced(&self) -> AdvancedSettings {
         let app = &self.app;
-        let uc = app.user_config.lock().unwrap().clone();
+        let uc = app.user_config.lock().unwrap();
+        AdvancedSettings {
+            at_once: Some(uc.delay_at_once),
+            catch_up_frames: Some(app.latency_adjust_step_frames.load(Ordering::Relaxed)),
+            drift_ppm: Some(app.rate_fudge_ppm.load(Ordering::Relaxed)),
+            silence_pace_ms: Some(app.silence_pace_ms.load(Ordering::Relaxed) as u32),
+            realtime: Some(uc.prefer_realtime_airplay),
+            mfi: Some(uc.airplay_mfi_encryption),
+            uncompressed_alac: Some(uc.airplay_uncompressed_alac),
+        }
+    }
+
+    fn live_counters(&self) -> Option<Vec<(String, String)>> {
+        Some(self.app.diagnostics_snapshot().rows().into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+    }
+
+    fn carried_over(&self) -> Option<CarriedOver> {
+        let uc = self.app.user_config.lock().unwrap().clone();
         let earlier = uc.earlier_delays();
         let default = crate::delay::Earlier::default();
-        let carried_over = (earlier != default).then(|| {
+        (earlier != default).then(|| {
             let speakers = self
                 .rows()
                 .into_iter()
@@ -844,19 +859,7 @@ impl SettingsPort for AppSettings {
                 homepod_buffered: earlier.homepod_buffered,
                 speakers,
             }
-        });
-        let counters = app.diagnostics_snapshot().rows().into_iter().map(|(k, v)| (k.to_string(), v)).collect();
-        LabView {
-            at_once: Some(uc.delay_at_once),
-            catch_up_frames: Some(app.latency_adjust_step_frames.load(Ordering::Relaxed)),
-            drift_ppm: Some(app.rate_fudge_ppm.load(Ordering::Relaxed)),
-            silence_pace_ms: Some(app.silence_pace_ms.load(Ordering::Relaxed) as u32),
-            realtime: Some(uc.prefer_realtime_airplay),
-            mfi: Some(uc.airplay_mfi_encryption),
-            uncompressed_alac: Some(uc.airplay_uncompressed_alac),
-            counters: Some(counters),
-            carried_over,
-        }
+        })
     }
 
     fn driver_again(&self) -> DriverAgain {
@@ -1200,15 +1203,14 @@ impl SettingsPort for AppSettings {
                 cfg.delay_keys = keys;
                 cfg.save();
             }
-            Act::SwitchBackAfterQuiet(on) | Act::NotesByClock(on) | Act::ShowLab(on)
+            Act::SwitchBackAfterQuiet(on) | Act::NotesByClock(on)
             | Act::PlayCalls(on) | Act::Shortcuts(on) => {
                 let mut cfg = app.user_config.lock().unwrap();
                 match act {
                     Act::SwitchBackAfterQuiet(_) => cfg.switch_back_after_quiet = on,
                     Act::NotesByClock(_) => cfg.notes_by_clock = on,
                     Act::PlayCalls(_) => cfg.play_calls = on,
-                    Act::Shortcuts(_) => cfg.delay_shortcuts = on,
-                    _ => cfg.show_lab = on,
+                    _ => cfg.delay_shortcuts = on,
                 }
                 cfg.save();
             }
@@ -1333,7 +1335,14 @@ impl SettingsPort for AppSettings {
             }
             Act::Donate => self.desktop.open_url(DONATE),
             Act::LicenceAndSource => self.desktop.open_url(REPOSITORY),
-            Act::Lab(l) => self.lab_act(l),
+            Act::Advanced(values) => self.set_advanced(values),
+            Act::ResetCarriedOver => {
+                let mut uc = app.user_config.lock().unwrap();
+                uc.airplay_latency_ms = crate::user_config::AIRPLAY_LATENCY_MS_DEFAULT;
+                uc.airplay_homepod_latency_ms = crate::user_config::HOMEPOD_LATENCY_MS_DEFAULT;
+                uc.airplay_homepod_buffered = false;
+                uc.save();
+            }
             Act::SubmitCode { id, code } => {
                 if !app.submit_pin(&id, Some(code)) {
                     app.record_error(w!(self.lang(), SetPairingEnded));
@@ -1479,30 +1488,22 @@ impl AppSettings {
         self.change_speaker(id, |s| s.hidden = hidden);
     }
 
-    fn lab_act(&self, l: LabAct) {
+    fn set_advanced(&self, values: AdvancedSettings) {
         let app = &self.app;
-        let set_config = |f: &dyn Fn(&mut crate::user_config::UserConfig)| {
-            let mut uc = app.user_config.lock().unwrap();
-            f(&mut uc);
+        if let Some(f) = values.catch_up_frames { app.set_latency_adjust_step_frames(f); }
+        if let Some(p) = values.drift_ppm { app.set_rate_fudge_ppm(p); }
+        if let Some(ms) = values.silence_pace_ms { app.set_silence_pace_ms(ms.into()); }
+
+        let mut uc = app.user_config.lock().unwrap();
+        if let Some(on) = values.at_once {
+            app.delay.catch_up().set_at_once(on);
+            uc.delay_at_once = on;
+        }
+        if let Some(on) = values.realtime { uc.prefer_realtime_airplay = on; }
+        if let Some(on) = values.mfi { uc.airplay_mfi_encryption = on; }
+        if let Some(on) = values.uncompressed_alac { uc.airplay_uncompressed_alac = on; }
+        if [values.at_once, values.realtime, values.mfi, values.uncompressed_alac].iter().any(Option::is_some) {
             uc.save();
-        };
-        match l {
-            LabAct::AtOnce(on) => {
-                set_config(&|uc| uc.delay_at_once = on);
-                app.delay.catch_up().set_at_once(on);
-            }
-            LabAct::CatchUpFrames(f) => app.set_latency_adjust_step_frames(f),
-            LabAct::DriftPpm(p) => app.set_rate_fudge_ppm(p),
-            LabAct::SilencePace(ms) => app.set_silence_pace_ms(ms as u64),
-            LabAct::Realtime(on) => set_config(&|uc| uc.prefer_realtime_airplay = on),
-            LabAct::Mfi(on) => set_config(&|uc| uc.airplay_mfi_encryption = on),
-            LabAct::UncompressedAlac(on) => set_config(&|uc| uc.airplay_uncompressed_alac = on),
-            LabAct::ResetAll => app.turn_off_lab(),
-            LabAct::ResetCarriedOver => set_config(&|uc| {
-                uc.airplay_latency_ms = crate::user_config::AIRPLAY_LATENCY_MS_DEFAULT;
-                uc.airplay_homepod_latency_ms = crate::user_config::HOMEPOD_LATENCY_MS_DEFAULT;
-                uc.airplay_homepod_buffered = false;
-            }),
         }
     }
 

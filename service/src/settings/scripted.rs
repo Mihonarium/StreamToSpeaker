@@ -35,7 +35,9 @@ pub struct State {
     pub ma_elsewhere: Option<Elsewhere>,
     pub privacy: PrivacyView,
     pub about: AboutView,
-    pub lab: LabView,
+    pub advanced: AdvancedSettings,
+    pub carried_over: Option<CarriedOver>,
+    pub counters: Option<Vec<(String, String)>>,
     pub playback: PlaybackCheck,
     pub driver_again: DriverAgain,
     pub report_save: ReportSave,
@@ -162,8 +164,14 @@ impl SettingsPort for ScriptedSettings {
     fn about(&self) -> AboutView {
         self.state.lock().unwrap().about.clone()
     }
-    fn lab(&self) -> LabView {
-        self.state.lock().unwrap().lab.clone()
+    fn advanced(&self) -> AdvancedSettings {
+        self.state.lock().unwrap().advanced
+    }
+    fn carried_over(&self) -> Option<CarriedOver> {
+        self.state.lock().unwrap().carried_over.clone()
+    }
+    fn live_counters(&self) -> Option<Vec<(String, String)>> {
+        self.state.lock().unwrap().counters.clone()
     }
     fn playback_check(&self) -> PlaybackCheck {
         self.state.lock().unwrap().playback.clone()
@@ -313,7 +321,6 @@ fn apply(s: &mut State, act: &Act) {
         Act::StartAtSignIn(on) => s.general.start_at_sign_in = Some(Ok(*on)),
         Act::SwitchBackAfterQuiet(on) => s.general.switch_back_after_quiet = *on,
         Act::NotesByClock(on) => s.general.notes_by_clock = *on,
-        Act::ShowLab(on) => s.about.show_lab = *on,
         Act::Shortcuts(on) => {
             if let Some(k) = &mut s.general.shortcuts {
                 k.on = *on;
@@ -376,21 +383,16 @@ fn apply(s: &mut State, act: &Act) {
             }
         }
         Act::DailyUpdateCheck(on) => s.about.updates.daily = Some(*on),
-        Act::Lab(l) => match l {
-            LabAct::AtOnce(v) => s.lab.at_once = Some(*v),
-            LabAct::CatchUpFrames(v) => s.lab.catch_up_frames = Some(*v),
-            LabAct::DriftPpm(v) => s.lab.drift_ppm = Some(*v),
-            LabAct::SilencePace(v) => s.lab.silence_pace_ms = Some(*v),
-            LabAct::Realtime(v) => s.lab.realtime = Some(*v),
-            LabAct::Mfi(v) => s.lab.mfi = Some(*v),
-            LabAct::UncompressedAlac(v) => s.lab.uncompressed_alac = Some(*v),
-            LabAct::ResetAll => {
-                let carried = s.lab.carried_over.take();
-                s.lab = example().lab;
-                s.lab.carried_over = carried;
-            }
-            LabAct::ResetCarriedOver => s.lab.carried_over = None,
-        },
+        Act::Advanced(v) => {
+            if let Some(n) = v.at_once { s.advanced.at_once = Some(n); }
+            if let Some(n) = v.realtime { s.advanced.realtime = Some(n); }
+            if let Some(n) = v.mfi { s.advanced.mfi = Some(n); }
+            if let Some(n) = v.uncompressed_alac { s.advanced.uncompressed_alac = Some(n); }
+            if let Some(n) = v.catch_up_frames { s.advanced.catch_up_frames = Some(n); }
+            if let Some(n) = v.drift_ppm { s.advanced.drift_ppm = Some(n); }
+            if let Some(n) = v.silence_pace_ms { s.advanced.silence_pace_ms = Some(n); }
+        }
+        Act::ResetCarriedOver => s.carried_over = None,
         Act::Find { address, .. } => s.probe = Probe::Checking { address: address.clone() },
         Act::AddFound { .. } | Act::AddByHand { .. } => s.probe = Probe::Added,
         Act::ResetProbe => s.probe = Probe::Idle,
@@ -539,7 +541,6 @@ pub fn example() -> State {
         },
         about: AboutView {
             version: "0.2.0".into(),
-            show_lab: false,
             updates: Updates {
                 speaker: None,
                 daily: Some(true),
@@ -548,7 +549,7 @@ pub fn example() -> State {
                 stopped: None,
             },
         },
-        lab: LabView {
+        advanced: AdvancedSettings {
             at_once: Some(false),
             catch_up_frames: Some(4),
             drift_ppm: Some(0),
@@ -556,15 +557,15 @@ pub fn example() -> State {
             realtime: Some(false),
             mfi: Some(false),
             uncompressed_alac: Some(false),
-            counters: Some(vec![
-                ("Packets sent".into(), "1 284 220".into()),
-                ("Listeners".into(), "1".into()),
-                ("Resent".into(), "12".into()),
-                ("Up for".into(), "2 h 14 min".into()),
-                ("Last problem".into(), "none".into()),
-            ]),
-            carried_over: None,
         },
+        counters: Some(vec![
+            ("Packets sent".into(), "1 284 220".into()),
+            ("Listeners".into(), "1".into()),
+            ("Resent".into(), "12".into()),
+            ("Up for".into(), "2 h 14 min".into()),
+            ("Last problem".into(), "none".into()),
+        ]),
+        carried_over: None,
         report_save: ReportSave::Opened,
         reports_made: 0,
         playback: PlaybackCheck {

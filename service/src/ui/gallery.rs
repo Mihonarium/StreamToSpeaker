@@ -529,12 +529,6 @@ fn notices(ui: &mut Ui, st: &mut Stage) {
                 board_caption(ui, "Bars at the top of a page or dialog");
                 ui.spacing_mut().item_spacing.y = 10.0;
                 let bars = [
-                    InfoBar {
-                        kind: BarKind::Warning,
-                        title: Some("Settings for testing speakers that aren't fully supported yet."),
-                        text: "They can stop a speaker from playing. While any of them differs from its default, the panel says “Lab settings are on”.",
-                        action: Some("Reset everything in Lab"),
-                    },
                     InfoBar { kind: BarKind::Error, title: None, text: "That password didn't work. You can check it in the speaker's own settings.", action: None },
                     InfoBar {
                         kind: BarKind::Warning,
@@ -643,7 +637,7 @@ fn cards(ui: &mut Ui, st: &mut Stage) {
             .description("It waits by the clock without opening anything.")
             .show(ui, |ui| Switch::new(true, "Start Stream To Speaker when I sign in").show(ui));
         let _ = SettingRow::new("Sendspin speakers (experimental)")
-            .icon(Icon::Flask)
+            .icon(Icon::Speaker)
             .description("ESPHome and other speakers that play from Music Assistant. This PC plays to them directly. Music Assistant has its own page.")
             .show(ui, |ui| Switch::new(false, "Sendspin speakers (experimental)").show(ui));
         section_heading(ui, "What plays on your speaker");
@@ -718,7 +712,7 @@ fn icons(ui: &mut Ui, st: &mut Stage) {
             Icon::Mute, Icon::Check, Icon::Warning, Icon::Error, Icon::ErrorCross, Icon::Info, Icon::Close, Icon::Back,
             Icon::Search, Icon::Copy, Icon::Refresh, Icon::Reset, Icon::Wifi, Icon::Bell, Icon::Phone, Icon::Lock,
             Icon::Shield, Icon::Play, Icon::Music, Icon::Clock, Icon::Timer, Icon::List, Icon::Wrench, Icon::User,
-            Icon::Plus, Icon::Sliders, Icon::Flask, Icon::Help, Icon::External, Icon::Keyboard,
+            Icon::Plus, Icon::Sliders, Icon::Help, Icon::External, Icon::Keyboard,
         ];
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);

@@ -1411,7 +1411,6 @@ fn the_notice_line_says_one_thing_in_order() {
     s.notices = NoticeFacts {
         listening: None,
         adapter_off: Some("Wi-Fi".into()),
-        lab_on: true,
         update: Some(offer(false)),
         updated_to: Some("0.2.0".into()),
         donation_due: true,
@@ -1421,7 +1420,6 @@ fn the_notice_line_says_one_thing_in_order() {
     for (kind, text, link, close) in [
         (K::AdapterOff, "Not looking for speakers: Wi-Fi isn’t connected.", ("Choose where to look", Command::Open(Open::SpeakerMissing)), None),
         (K::UpdateReady, "Version 0.2.1 is available.", ("Open the download page", Command::Open(Open::DownloadPage)), Some("Hide for a week")),
-        (K::LabOn, "Lab settings are on.", ("Reset everything in Lab", Command::TurnOffLab), None),
         (K::Updated, "Updated to 0.2.0.", ("What’s new", Command::Open(Open::WhatsNew)), Some("Close")),
         (K::Donation, "Stream To Speaker is free. Donations pay for signing its sound driver.", ("Donate", Command::Open(Open::Donate)), Some("Don’t ask me to donate again")),
     ] {
@@ -1432,7 +1430,6 @@ fn the_notice_line_says_one_thing_in_order() {
         assert_button(n.close.as_ref(), close.map(|label| (label, if kind == K::UpdateReady { Command::HideUpdate("0.2.1".into()) } else { Command::DismissNotice(kind) })));
         match kind {
             K::AdapterOff => s.notices.adapter_off = None,
-            K::LabOn => s.notices.lab_on = false,
             K::UpdateReady => s.notices.update = None,
             K::Updated => s.notices.updated_to = None,
             _ => s.notices.donation_due = false,

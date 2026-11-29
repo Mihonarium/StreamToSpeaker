@@ -246,6 +246,14 @@ fn mark_row(ui: &mut Ui, title: &str, description: Option<&str>, enabled: bool, 
     (rect, l, resp)
 }
 
+/// Horizontal space reserved for the chevron and the margins around the value.
+const DROP_DOWN_CHROME: f32 = 46.0;
+
+// Galley::size rounds to whole points. Measure the single painted row before rounding.
+fn value_width(galley: &egui::Galley) -> f32 {
+    galley.rows.first().map_or(0.0, |row| row.rect.width())
+}
+
 /// A drop-down: the chosen value in a box with a chevron; a click opens
 /// the list.
 #[must_use = "call .show(ui)"]
@@ -275,16 +283,20 @@ impl<'a> DropDown<'a> {
         self
     }
 
+    pub(crate) fn natural_width(&self, ui: &Ui) -> f32 {
+        let font = Theme::of(ui.ctx()).font(size::CONTROL);
+        let widest = self.options.iter().map(|o| {
+            let g = ui.painter().layout_no_wrap(o.replace(['\r', '\n'], " "), font.clone(), Color32::PLACEHOLDER);
+            value_width(&g)
+        }).fold(0.0, f32::max);
+        widest.ceil() + DROP_DOWN_CHROME
+    }
+
     /// Draw it; the index the person picked, when they picked one.
     pub fn show(self, ui: &mut Ui) -> Option<usize> {
         let t = Theme::of(ui.ctx());
         let font = t.font(size::CONTROL);
-        let widest = self
-            .options
-            .iter()
-            .map(|o| ui.painter().layout_no_wrap((*o).to_owned(), font.clone(), Color32::PLACEHOLDER).size().x)
-            .fold(0.0, f32::max);
-        let width = (widest + 20.0 + 26.0).max(self.min_width).min(ui.available_width());
+        let width = self.natural_width(ui).max(self.min_width).min(ui.available_width());
         let sense = if self.enabled { Sense::click() } else { Sense::hover() };
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, space::BUTTON_HEIGHT), sense);
         let current = self.options.get(self.chosen).copied().unwrap_or("");
@@ -305,7 +317,14 @@ impl<'a> DropDown<'a> {
         p.rect_filled(rect, radius::CONTROL, fill);
         p.rect_stroke(rect.shrink(0.5), radius::CONTROL, Stroke::new(1.0_f32, t.c.control_border));
         let color = if self.enabled { t.c.text } else { t.c.text_disabled };
-        let g = p.layout(current.to_owned(), font, color, width - 46.0);
+        let mut g = p.layout_no_wrap(current.replace(['\r', '\n'], " "), font, color);
+        let room = (width - DROP_DOWN_CHROME).max(0.0);
+        if value_width(&g) > room {
+            let mut job = (*g.job).clone();
+            job.round_output_size_to_nearest_ui_point = false;
+            job.wrap = egui::text::TextWrapping::truncate_at_width(room.floor());
+            g = ui.fonts(|f| f.layout_job(job));
+        }
         p.galley(egui::pos2(rect.left() + 10.0, rect.center().y - g.size().y / 2.0), g, color);
         Icon::ChevronDown.paint(p, Rect::from_center_size(egui::pos2(rect.right() - 18.0, rect.center().y), Vec2::splat(16.0)), t.c.text_secondary);
         if l.focused {

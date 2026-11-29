@@ -32,8 +32,7 @@ pub struct Panel {
     pub notice: Option<NoticeLine>,
     pub links: [Act; 3],
 }
-/// Something in the background (a newer version, Lab settings that are
-/// on), in one line above the links: at most one at a time.
+/// Something in the background (such as a newer version), in one line above the links: at most one at a time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NoticeLine {
     pub kind: NoticeKind,
@@ -686,15 +685,6 @@ fn notice(scene: &Scene, place: &PlacePart, list: &ListPart, about: &About) -> O
             .then(|| Act::new(t!(lang, HideForAWeek), Command::HideUpdate(offer.version.clone())));
         return Some(NoticeLine { kind: NoticeKind::UpdateReady, mark: Some(Mark::Info), text, link, other_links: vec![], close: hide });
     }
-    if facts.lab_on {
-        return Some(line(
-            NoticeKind::LabOn,
-            Some(Mark::Info),
-            t!(lang, NoticeLab),
-            Act::new(t!(lang, SetLabReset), Command::TurnOffLab),
-            None,
-        ));
-    }
     if let Some(version) = &facts.updated_to {
         return Some(line(
             NoticeKind::Updated,
@@ -843,7 +833,7 @@ pub fn delay_figure(lang: Lang, delay: SpeakerDelay) -> String {
 fn format_delay(lang: Lang, ms: i64, measured: bool) -> String {
     if ms < 1000 {
         if measured {
-            t!(lang, SetLabMs, ms = ms)
+            t!(lang, SetMs, ms = ms)
         } else {
             t!(lang, AboutMs, ms = ms)
         }
@@ -892,7 +882,7 @@ pub(crate) fn delay_about(scene: &Scene, id: &SpeakerId) -> About {
                 (DelayStep::Add(ms), t!(lang, AddMs, ms = ms))
             };
             Act::new(
-                t!(lang, SetLabMs, ms = ms),
+                t!(lang, SetMs, ms = ms),
                 Command::ChangeDelay {
                     speaker: id.clone(),
                     step,

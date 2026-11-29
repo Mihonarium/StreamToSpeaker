@@ -83,8 +83,6 @@ pub struct UserConfig {
     pub delay_shortcuts: bool,
     #[serde(default)]
     pub delay_keys: crate::platform::DelayKeys,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub show_lab: bool,
     /// The person chose This PC last: at the next start nothing goes back
     /// to `last_speaker_id` (which still names Windows' device).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -126,12 +124,11 @@ pub struct UserConfig {
     /// without auto-binding at startup.
     #[serde(default = "default_auto_reconnect")]
     pub auto_reconnect_on_launch: bool,
-    /// AirPlay 2 stream-mode experiment switch: `true` skips buffered
+    /// AirPlay realtime stream switch: `true` skips buffered
     /// (type 103) and uses the low-latency realtime stream (type 96)
     /// even on receivers that advertise buffered support. Realtime is
     /// architecturally ~250 ms vs buffered's 1-2 s, but some receivers
     /// (current Sonos fw) appear to only actually *play* buffered.
-    /// Edit config.json by hand to flip; no GUI yet.
     #[serde(default)]
     pub prefer_realtime_airplay: bool,
     /// Auto-reconnect when a live session drops mid-stream (speaker
@@ -339,7 +336,7 @@ pub struct UserConfig {
     /// entry falls back to the default rather than failing the file.
     #[serde(default)]
     pub equalizer: EqSettings,
-    /// Lab: Sonos and other UPnP speakers apply a delay change at once,
+    /// Sonos and other UPnP speakers apply a delay change at once,
     /// with a short skip, instead of gradually (see `delay::catch_up`).
     #[serde(default)]
     pub delay_at_once: bool,
@@ -1223,7 +1220,6 @@ const SETTING_LABELS: &[(&str, &str, bool)] = &[
     ("play_calls", "Play calls on the speaker too", true),
     ("delay_shortcuts", "Keyboard shortcuts for the delay", true),
     ("delay_keys", "Keyboard shortcuts for the delay", true),
-    ("show_lab", "Show Lab", true),
     ("notes_by_clock", "Show pop-ups by the clock about where the sound is playing", true),
     ("calls_back", "The output calls return to", false),
     ("pc_output", "The output This PC plays on", false),
@@ -1238,9 +1234,9 @@ const SETTING_LABELS: &[(&str, &str, bool)] = &[
     ("update_banner_wait", "Check for updates", true),
     ("donation_prompt_hidden_until", "The donation reminder", false),
     ("auto_reconnect_on_launch", "…and go back to the speaker I was using", false),
-    ("prefer_realtime_airplay", "AirPlay 2 stream", true),
+    ("prefer_realtime_airplay", "Never use AirPlay 2’s buffered stream", true),
     ("auto_reconnect_on_drop", "Bring the sound back to this PC when a speaker stops responding", false),
-    ("airplay_mfi_encryption", "Try MFi encryption (et=4) first", true),
+    ("airplay_mfi_encryption", "Try MFi encryption first", true),
     ("airplay_passwords", "AirPlay password", true),
     ("airplay_pairings", "AirPlay pairing", false),
     ("airplay_controller_id", "This PC's AirPlay pairing identity", false),
@@ -1253,9 +1249,9 @@ const SETTING_LABELS: &[(&str, &str, bool)] = &[
     // What a speaker without a choice of its own does (*Show song titles
     // on Kitchen*).
     ("forward_now_playing", "Show song titles", true),
-    ("airplay_uncompressed_alac", "Send uncompressed ALAC", true),
+    ("airplay_uncompressed_alac", "Send AirPlay sound uncompressed", true),
     // Its switch says the opposite: on, privacy mode is off.
-    ("airplay_latency_ms", "AirPlay buffer", true),
+    ("airplay_latency_ms", "AirPlay delay", true),
     ("airplay_homepod_buffered", "Single HomePods use the buffered stream", true),
     ("airplay_homepod_latency_ms", "HomePod delay", true),
     ("check_for_updates", "Check for updates once a day", true),
@@ -2393,7 +2389,6 @@ mod tests {
             levels: [(speaker.clone(), KeptLevel { level: 47, at })].into(), first_run_done: true,
             window_close_explained: true, last_outputs: vec![output], screen_reader_answered: [speaker].into(),
         });
-        c.show_lab = true;
         c.phone_enabled = true;
         c.scripts_enabled = true;
         c.scripts_key = Some("112233445566778899aabbccddeeff00".into());
@@ -2960,7 +2955,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.json");
         let text = r#"{"last_speaker_id":"uuid:RINCON_1","onboarding_dismissed":true,
-            "always_minimise_to_tray":true,"auto_reconnect_on_launch":false,
+            "always_minimise_to_tray":true,"show_lab":true,"auto_reconnect_on_launch":false,
             "auto_reconnect_on_drop":false,"forward_now_playing":true}"#;
         std::fs::write(&path, text).unwrap();
         let mut c = UserConfig::load_from(&path);
@@ -3015,7 +3010,7 @@ mod tests {
         let names = |id: &str| (id == "uuid:RINCON_1").then(|| "Kitchen".to_string());
         assert_eq!(
             some.describe(&names).unwrap(),
-            "Some settings couldn't be read and were reset or left out: AirPlay 2 stream; \
+            "Some settings couldn't be read and were reset or left out: Never use AirPlay 2’s buffered stream; \
              Kitchen: When it gets the sound by itself; Kitchen: Hide from the list; A speaker: \
              AirPlay password. The file as it was is kept as config.json.before-reset-7 in the \
              settings folder."

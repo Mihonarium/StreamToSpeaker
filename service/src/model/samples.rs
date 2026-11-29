@@ -536,7 +536,6 @@ pub fn named(name: &str) -> Scene {
             };
             s.notices.settings_load = n.panel_text(s.lang, &|id| Some(s.speaker_name(&SpeakerId::new(id))));
         }
-        "notice-lab" => s.notices.lab_on = true,
         "notice-not-looking" => {
             on_pc(&mut s);
             s.speakers.clear();
@@ -757,7 +756,6 @@ macro_rules! with_sample_names {
             "notice-donation",
             "notice-settings-save",
             "notice-settings-load",
-            "notice-lab",
             "notice-not-looking",
             "notice-not-looking-listed",
             "notice-with-problem",

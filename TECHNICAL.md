@@ -270,7 +270,7 @@ Speaker (not running)" (`endpoint_name.rs`).
 
 `/stream.raw` is always served — the speaker pulls from it: to this PC, and to
 other devices while the app runs (with *Let any device on this network
-listen* turned off in Lab, only to the speaker being played on and its Sonos
+listen* turned off in Settings, only to the speaker being played on and its Sonos
 group). The API is available with either switch in Settings, *Control from
 your phone* or *Let scripts and home automation control this app*, or with
 `--web` ([HTTP API](#http-api)).
@@ -351,7 +351,7 @@ How a change reaches the speaker depends on how it is reached:
 
 | Speaker | Its own delay | Range | A change applies |
 |---|---|---|---|
-| Sonos and other UPnP speakers | 200 ms (the speaker's prebuffer, ~150-200 ms) | up to 200 ms removed, 1000 ms added | while it plays: the stream drops or repeats single frames, a few per packet, without a gap (Lab: or at once, with a short skip) |
+| Sonos and other UPnP speakers | 200 ms (the speaker's prebuffer, ~150-200 ms) | up to 200 ms removed, 1000 ms added | while it plays: the stream drops or repeats single frames, a few per packet, without a gap (choose *At once* in Advanced settings for a short skip) |
 | AirPlay, **Less delay** | 300 ms | the speaker's own minimum (20 ms at least) to 999 ms | by connecting again: a few seconds of silence |
 | AirPlay speaker or HomePod, **Steadier** | 2000 ms | 1000–3000 ms | by connecting again; over the AirPlay 2 buffered stream the speaker keeps its own delay (~2 s), which nothing here changes |
 | HomePod on **Less delay**, or a HomePod stereo pair | 200 ms | 20–2000 ms | by connecting again |
@@ -364,8 +364,8 @@ Over AirPlay:
   floor: a speaker that reports its minimum is never asked for less, and a
   big-DSP AVR asking for more than 2 s still gets it.
 - An AirPlay 2 speaker plays **Less delay** over the realtime stream, and
-  **Steadier** over the buffered stream where it offers one. Lab's *AirPlay 2
-  stream* → *Realtime* (`prefer_realtime_airplay`) keeps every AirPlay 2
+  **Steadier** over the buffered stream where it offers one. *Never use AirPlay 2’s buffered stream*
+  in Advanced settings (`prefer_realtime_airplay`) keeps every AirPlay 2
   speaker on the realtime stream.
 - Realistic floors on **Less delay**: a recent Apple TV accepts very small
   values on a good network; AirPort Express and most AirPlay speakers need
@@ -393,24 +393,24 @@ Earlier versions had one AirPlay buffer for every AirPlay speaker
 (`airplay_homepod_latency_ms`, default 200), and a switch that sent single
 HomePods the buffered stream (`airplay_homepod_buffered`). An AirPlay
 speaker or HomePod whose delay hasn't been changed in this version still
-gets its delay from them. While any of them differs from its default, Lab
-lists them under *Carried over from an earlier version*, with *Use the
+gets its delay from them. While any of them differs from its default, Advanced settings
+lists them under *Kept from an earlier version*, with *Use the
 defaults*.
 
 ### Tuning notes
 
-Lab (Settings → About → *Show Lab*) changes the first three of these while
-the app runs, until it quits.
+Under Settings → *Advanced settings*, the three controls in *Until Stream To
+Speaker quits* apply for the current run.
 
 - `--latency-adjust-step-frames` caps frames added or dropped per packet
-  while a change applies on a UPnP speaker (Lab: *Catch-up step*). Default 4
+  while a change applies on a UPnP speaker (*Catch-up step*). Default 4
   (≈0.09 ms per packet); higher is snappier at the cost of audible clicks.
-- For *ongoing* drift (typically ±10-100 ppm), `--rate-fudge-ppm` (Lab:
-  *Clock drift*): positive duplicates a frame every `1 000 000 / N` frames
+- For *ongoing* drift (typically ±10-100 ppm), `--rate-fudge-ppm` (*Clock
+  drift correction*): positive duplicates a frame every `1 000 000 / N` frames
   (speaker crystal faster than the host), negative drops one. Start at 0 and
   tune until the speaker's buffer level holds steady.
 - `--silence-pace-ms` is wall-clock ms between silence packets while the
-  audio engine is paused (Lab: *Silence pacing*). Default 10 = real-time;
+  audio engine is paused (*Silence pacing*). Default 10 = real-time;
   higher under-produces, draining the speaker's prebuffer between tracks so
   the delay after a pause is smaller. Useful range 12-25; above 30 risks
   underrun.
@@ -515,7 +515,7 @@ read the stream through DNS rebinding.
 `/stream.raw` and the speakers' event callbacks take no key: speakers can't
 send one. Who may fetch the stream is decided by the app instead
 (`stream_gate.rs`): this PC always; other devices while the app runs, and
-with *Let any device on this network listen* turned off in Lab, only the
+with *Let any device on this network listen* turned off in Settings, only the
 speaker that plays and its Sonos group.
 
 ## Continuous integration
@@ -570,7 +570,7 @@ StreamToSpeaker/
     │                    panel, notes, tray menu and pop-ups
     ├── surface/         drawing the panel · ui/  look and controls
     ├── settings/        the pages: a speaker's, Settings, Can't hear it?,
-    │                    Speaker missing?, Music Assistant, About, Lab
+    │                    Speaker missing?, Music Assistant, About
     ├── platform/        what Windows does for the engine: outputs, apps,
     │                    players, networks, power
     ├── delay/           each speaker's delay and how a change applies

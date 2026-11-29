@@ -186,9 +186,12 @@ Each of these is off until you turn it on, except the pop-ups:
 - **Let scripts and home automation control this app**: see
   [Phone, scripts and the command line](#phone-scripts-and-the-command-line).
 
-**About**, at the bottom of Settings, shows the version and the daily update
-check. Its **Show Lab** switch adds **Lab**: settings for testing speakers
-that aren't fully supported yet.
+**Advanced settings**, at the bottom of Settings, has delay and AirPlay
+options for speakers that don’t play right with the usual settings. Expand
+it to see which values have changed or to reset them. You can undo the reset
+until you change an advanced setting or leave Settings.
+
+**About** shows the version and the daily update check.
 
 ## Music Assistant and Sendspin speakers (experimental)
 
@@ -330,8 +333,8 @@ The sound:
   count as silence. Default 50, about half a second.
 - `--silence-pace-ms <ms>`, `--rate-fudge-ppm <ppm>`,
   `--latency-adjust-step-frames <frames>`: fine tuning of the delay; see
-  [TECHNICAL.md](TECHNICAL.md#tuning-notes). Lab changes them while the app
-  runs.
+  [TECHNICAL.md](TECHNICAL.md#tuning-notes). The controls in **Advanced
+  settings** change these values for the current run.
 - `--log-level <error|warn|info|debug|trace>`: how much goes in the log.
   Default `info` (`warn` for `--list-speakers` and `--web-link`).
 

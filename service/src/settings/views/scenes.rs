@@ -42,7 +42,11 @@ pub fn scenes() -> Vec<Scene> {
         s("view-speaker-busy-chime", 1510.0, speaker_busy),
         s("view-speaker-long-name", 1500.0, speaker_long),
         s("view-speaker-chinese-name", 1460.0, speaker_chinese),
-        s("view-settings-all-off", 1040.0, settings_start),
+        s("view-settings-all-off", 0.0, settings_start),
+        s("view-settings-advanced", 0.0, |ui, _| advanced(ui, AdvancedScene::Defaults)),
+        s("view-settings-advanced-changed", 0.0, |ui, _| advanced(ui, AdvancedScene::Changed)),
+        s("view-settings-advanced-reset", 0.0, |ui, _| advanced(ui, AdvancedScene::Reset)),
+        s("view-settings-advanced-earlier", 0.0, |ui, _| advanced(ui, AdvancedScene::Earlier)),
         s("view-settings-all-on", 1590.0, settings_open),
         s("view-settings-listening", 0.0, |ui, _| settings_view(ui, "settings-listening", |s| {
             s.general.shortcuts.as_mut().unwrap().on = false;
@@ -114,7 +118,7 @@ pub fn scenes() -> Vec<Scene> {
         s("view-music-assistant-public-network", 1100.0, ma_public_network),
         s("view-music-assistant-elsewhere", 1300.0, ma_elsewhere),
         s("view-music-assistant-elsewhere-port-in-use", 1400.0, ma_elsewhere_port_in_use),
-        s("view-about", 880.0, about),
+        s("view-about", 0.0, about),
         s("view-about-up-to-date", 760.0, about_latest),
         s("view-about-update-offered", 900.0, about_update_offered),
         s("view-about-update-downloading", 820.0, about_update_downloading),
@@ -132,7 +136,6 @@ pub fn scenes() -> Vec<Scene> {
         s("view-about-update-setup-cancelled", 940.0, about_update_cancelled),
         s("view-about-update-broke-off", 860.0, about_update_broke_off),
         s("view-about-update-not-signed", 820.0, about_update_not_signed),
-        s("view-lab", 1300.0, lab),
     ]
 }
 
@@ -860,7 +863,6 @@ fn about(ui: &mut Ui, _: &mut Stage) {
 
 fn about_latest(ui: &mut Ui, _: &mut Stage) {
     let mut v = super::AboutView::new(port(Names::Usual, |s| {
-        s.about.show_lab = true;
         s.about.updates.state = UpdateState::UpToDate { at: Seen::Today(LocalTime::new(9, 12)) };
     }));
     frame(ui, "about-latest", &mut v, &snap("kitchen-playing"));
@@ -914,12 +916,25 @@ fn about_update_not_signed(ui: &mut Ui, _: &mut Stage) {
     about_update(ui, "about-update-not-signed", |s| s.about.updates.state = UpdateState::NotSigned { version: "0.2.1".into() });
 }
 
-fn lab(ui: &mut Ui, _: &mut Stage) {
-    let mut v = super::LabView::new(port(Names::Usual, |s| {
-        s.lab.catch_up_frames = Some(8);
-        s.lab.carried_over =
-            Some(CarriedOver { airplay_ms: Some(500), homepod_ms: None, homepod_buffered: false, speakers: vec!["Office".into(), "Garage".into()] });
-    }))
-    .with_counters();
-    frame(ui, "lab", &mut v, &snap("kitchen-playing"));
+enum AdvancedScene { Defaults, Changed, Reset, Earlier }
+
+fn advanced(ui: &mut Ui, scene: AdvancedScene) {
+    let p = port(Names::Usual, |s| {
+        starting(s);
+        s.about.updates.state = UpdateState::UpToDate { at: Seen::Today(LocalTime::new(9, 12)) };
+        if matches!(scene, AdvancedScene::Changed | AdvancedScene::Reset) {
+            s.advanced.at_once = Some(true);
+            s.advanced.realtime = Some(true);
+            s.advanced.catch_up_frames = Some(8);
+        }
+        if matches!(scene, AdvancedScene::Earlier) {
+            s.carried_over = Some(CarriedOver {
+                airplay_ms: Some(500), homepod_ms: Some(150), homepod_buffered: true, speakers: vec!["Office".into(), "Garage".into()]
+            });
+        }
+    });
+    let mut v = SettingsView::new(p.clone());
+    v.advanced.open = true;
+    if matches!(scene, AdvancedScene::Reset) { v.advanced.reset(p.as_ref(), p.advanced()); }
+    frame(ui, "settings-advanced", &mut v, &snap("kitchen-playing"));
 }

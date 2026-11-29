@@ -1,6 +1,6 @@
 //! What the app lets people change: the panel's views (a speaker's
 //! options, Settings, *Speaker missing?*, *Can't hear it?*, Music
-//! Assistant, About, Lab and the guides) and the dialogs that keep a
+//! Assistant, About and the guides) and the dialogs that keep a
 //! window of their own because they wait on another device or program (a
 //! TV's code, a password, Music Assistant's code, a Sendspin speaker's
 //! code, the problem report).

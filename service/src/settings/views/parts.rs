@@ -33,21 +33,17 @@ pub fn control_line<R>(ui: &mut Ui, label: &str, under: Option<&str>, control: i
 /// longest choice; otherwise the sentence comes first and the drop-down
 /// takes the whole width under it, so no choice is cut off.
 pub fn drop_line(ui: &mut Ui, id: impl std::hash::Hash, label: &str, under: Option<&str>, options: &[&str], chosen: usize) -> Option<usize> {
-    let t = Theme::of(ui.ctx());
-    let font = t.font(size::CONTROL);
-    let widest = options.iter().map(|o| ui.painter().layout_no_wrap((*o).to_owned(), font.clone(), t.c.text).size().x).fold(0.0, f32::max);
-    // The drop-down's arrow and padding; the room a line leaves its
-    // control (see `widgets::row`).
-    let natural = widest + 46.0;
+    let dropdown = DropDown::new(id, label, options, chosen);
     let width = ui.available_width();
-    if natural <= width - 154.0 {
-        return control_line(ui, label, under, |ui| DropDown::new(id, label, options, chosen).min_width(natural).show(ui));
+    // A side-by-side row keeps 140 points for its label and 14 for the gap.
+    if dropdown.natural_width(ui) <= width - 154.0 {
+        return control_line(ui, label, under, |ui| dropdown.min_width(0.0).show(ui));
     }
     plain(ui, label);
     if let Some(u) = under {
         sentence(ui, u);
     }
-    DropDown::new(id, label, options, chosen).min_width(width).show(ui)
+    dropdown.min_width(width).show(ui)
 }
 
 /// Words in the main colour, wrapping.

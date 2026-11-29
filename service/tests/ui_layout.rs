@@ -209,7 +209,7 @@ fn the_delay_control_fits_the_speakers_page_and_the_panel_in_every_state() {
                     assert_text_inside_controls(&d, control, &what);
                 }
             }
-            // Large steps from the Lab, and the field for any amount.
+            // Large delay steps, and the field for any amount.
             let big = DelayView { small_step_ms: 500, large_step_ms: 1000, ..view(speaker, -150, None) };
             let d = draw(width, scale, |ui| {
                 let _ = DelayControl::new(&big, &mut DelayState::default()).show(ui);
@@ -518,12 +518,12 @@ fn a_click_on_a_row_chooses_it() {
 fn notices_and_bars_wrap_cleanly_in_the_panel_and_in_dialogs() {
     use stream_to_speaker::model::{panel::panel, samples};
     use stream_to_speaker::surface::{grid, panel::{show, PanelUi}};
-    let lab = "They can stop a speaker from playing. While any of them differs from its default, the panel says \"Lab settings are on\".";
+    let warning = "Pairing with a code is paused because wrong codes were entered too many times.";
     for scale in SCALES {
         // The panel's notice line, each of them, also with words a third
         // longer: its words and its link stay in its part and clear of
         // each other, and of the × after them.
-        for sample in ["listening-refused", "listening-allowed", "listening-any", "listening-unknown", "notice-update", "notice-update-here", "notice-updated", "notice-donation", "notice-lab", "notice-not-looking-listed"] {
+        for sample in ["listening-refused", "listening-allowed", "listening-any", "listening-unknown", "notice-update", "notice-update-here", "notice-updated", "notice-donation", "notice-not-looking-listed"] {
             let base = panel(&samples::named(sample));
             let words = base.notice.as_ref().unwrap().text.clone();
             for text in [words.clone(), longer(&words)] {
@@ -545,9 +545,9 @@ fn notices_and_bars_wrap_cleanly_in_the_panel_and_in_dialogs() {
             }
         }
         for width in [360.0, SETTINGS_CONTENT] {
-            for text in [lab.to_string(), longer(lab)] {
+            for text in [warning.to_string(), longer(warning)] {
                 let d = draw(width, scale, |ui| {
-                    let b = InfoBar { kind: BarKind::Warning, title: Some("Settings for testing speakers that aren't fully supported yet."), text: &text, action: Some("Reset everything in Lab") };
+                    let b = InfoBar { kind: BarKind::Warning, title: Some("Pairing is paused."), text: &text, action: Some("Allow pairing again") };
                     let _ = info_bar(ui, &b);
                 });
                 assert_clean(&d, &format!("bar at {width}"));

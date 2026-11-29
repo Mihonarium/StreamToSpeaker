@@ -37,7 +37,9 @@ pub trait SettingsPort: Send + Sync {
     }
     fn privacy(&self) -> PrivacyView;
     fn about(&self) -> AboutView;
-    fn lab(&self) -> LabView;
+    fn advanced(&self) -> AdvancedSettings;
+    fn carried_over(&self) -> Option<CarriedOver>;
+    fn live_counters(&self) -> Option<Vec<(String, String)>>;
     fn playback_check(&self) -> PlaybackCheck;
     /// Installing the sound driver again, offered at the end of *Can't hear
     /// it?*; [`DriverAgain::Off`] where this copy can't.
@@ -370,7 +372,6 @@ pub struct Api {
 #[derive(Clone, Debug, PartialEq)]
 pub struct AboutView {
     pub version: String,
-    pub show_lab: bool,
     pub updates: Updates,
 }
 
@@ -457,11 +458,12 @@ pub enum UpdateState {
 }
 
 // -------------------------------------------------------------------------
-// Lab
+// Advanced settings
 // -------------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct LabView {
+/// Available values on read. In an edit, only supplied values are applied.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AdvancedSettings {
     /// Sonos and other UPnP speakers apply a change at once, with a short
     /// skip, instead of gradually.
     pub at_once: Option<bool>,
@@ -476,10 +478,6 @@ pub struct LabView {
     pub realtime: Option<bool>,
     pub mfi: Option<bool>,
     pub uncompressed_alac: Option<bool>,
-    pub counters: Option<Vec<(String, String)>>,
-    /// Values from an earlier version that still give some speakers their
-    /// delay, when they aren't the defaults.
-    pub carried_over: Option<CarriedOver>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -494,24 +492,35 @@ pub struct CarriedOver {
     pub speakers: Vec<String>,
 }
 
-impl LabView {
-    /// Whether a Lab setting differs from its default (what makes the
-    /// panel say *Lab settings are on*). Values carried over from an
-    /// earlier version are not Lab settings and don't count.
-    pub fn differs(&self) -> bool {
-        self.at_once == Some(true)
-            || self.catch_up_frames.is_some_and(|v| v != LAB_CATCH_UP_DEFAULT)
-            || self.drift_ppm.is_some_and(|v| v != 0)
-            || self.silence_pace_ms.is_some_and(|v| v != LAB_SILENCE_PACE_DEFAULT)
-            || self.realtime == Some(true)
-            || self.mfi == Some(true)
-            || self.uncompressed_alac == Some(true)
+impl AdvancedSettings {
+    pub fn changed_count(&self) -> usize {
+        [
+            self.at_once == Some(true),
+            self.realtime == Some(true),
+            self.mfi == Some(true),
+            self.uncompressed_alac == Some(true),
+            self.catch_up_frames.is_some_and(|v| v != CATCH_UP_DEFAULT),
+            self.drift_ppm.is_some_and(|v| v != 0),
+            self.silence_pace_ms.is_some_and(|v| v != SILENCE_PACE_DEFAULT),
+        ].into_iter().filter(|changed| *changed).count()
+    }
+
+    /// Defaults for just the settings offered here.
+    pub fn defaults(&self) -> Self {
+        Self {
+            at_once: self.at_once.map(|_| false),
+            realtime: self.realtime.map(|_| false),
+            mfi: self.mfi.map(|_| false),
+            uncompressed_alac: self.uncompressed_alac.map(|_| false),
+            catch_up_frames: self.catch_up_frames.map(|_| CATCH_UP_DEFAULT),
+            drift_ppm: self.drift_ppm.map(|_| 0),
+            silence_pace_ms: self.silence_pace_ms.map(|_| SILENCE_PACE_DEFAULT),
+        }
     }
 }
 
-/// The defaults of the Lab's numbers.
-pub const LAB_CATCH_UP_DEFAULT: u32 = 4;
-pub const LAB_SILENCE_PACE_DEFAULT: u32 = 10;
+pub const CATCH_UP_DEFAULT: u32 = 4;
+pub const SILENCE_PACE_DEFAULT: u32 = 10;
 
 // -------------------------------------------------------------------------
 // Help: the two checks
@@ -820,7 +829,6 @@ pub enum Act {
     StartAtSignIn(bool),
     SwitchBackAfterQuiet(bool),
     NotesByClock(bool),
-    ShowLab(bool),
     Shortcuts(bool),
     RecordShortcuts(bool),
     ShortcutKeys(crate::platform::DelayKeys),
@@ -835,7 +843,7 @@ pub enum Act {
     // Privacy & remote
     OnlyPlaying(bool),
     /// Let a refused device get the sound whenever `speaker` (the id of
-    /// the page that lists it) plays; from Lab's list of devices refused
+    /// the page that lists it) plays; from Settings’ list of devices refused
     /// beside no speaker (`speaker` empty), for the rest of this run.
     Allow {
         address: String,
@@ -873,8 +881,9 @@ pub enum Act {
     ReleaseNotes,
     Donate,
     LicenceAndSource,
-    // Lab
-    Lab(LabAct),
+    // Advanced settings
+    Advanced(AdvancedSettings),
+    ResetCarriedOver,
     // Dialogs
     SubmitCode {
         id: String,
@@ -922,19 +931,4 @@ pub enum ToneAct {
     Preamp(f32),
     Preset(usize),
     Flat,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum LabAct {
-    AtOnce(bool),
-    CatchUpFrames(u32),
-    DriftPpm(i32),
-    SilencePace(u32),
-    Realtime(bool),
-    Mfi(bool),
-    UncompressedAlac(bool),
-    ResetAll,
-    /// Return the values carried over from an earlier version to the
-    /// defaults.
-    ResetCarriedOver,
 }

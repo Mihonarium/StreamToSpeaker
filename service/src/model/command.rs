@@ -51,8 +51,6 @@ pub enum Command {
     HideFromList(SpeakerId),
     /// A click on the note about a particular device and connection.
     Listening { session: u64, address: crate::stream_gate::Peer, action: ListeningAction },
-    /// Every Lab setting back to its default (the notice line's link).
-    TurnOffLab,
     /// Dismiss the displayed notice. Closing the donation line is permanent.
     DismissNotice(NoticeKind),
     /// The version shown beside the close button when the person pressed it.
@@ -182,7 +180,6 @@ pub enum NoticeKind {
     RestartPending,
     AdapterOff,
     RefusedInGroup,
-    LabOn,
     UpdateReady,
     Updated,
     Donation,
