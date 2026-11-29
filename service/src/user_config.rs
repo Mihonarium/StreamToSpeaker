@@ -90,9 +90,6 @@ pub struct UserConfig {
     /// back to, and what the person picked under This PC.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pc_output: Option<String>,
-    /// The list of This PC's outputs is open in the panel.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub pc_outputs_open: bool,
     /// The ordinary window’s inner height after a person resizes it, in points.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_height: Option<f32>,
@@ -1225,7 +1222,6 @@ const SETTING_LABELS: &[(&str, &str, bool)] = &[
     ("pc_output", "The output This PC plays on", false),
     ("window_height", "Window height", false),
     ("window_zoom", "Window zoom", false),
-    ("pc_outputs_open", "This PC's outputs shown in the panel", false),
     ("ma_level", "The level sent to Music Assistant", false),
     ("last_version_seen", "What's new after an update", false),
     // Whether first run is done: nothing shows it as a setting.
@@ -2401,7 +2397,6 @@ mod tests {
         c.calls_back = Some(crate::model::state::PcOutputId::new("call-headset"));
         c.delay_shortcuts = true;
         c.delay_keys.0 = ["F8", "F9"].map(|key| vec!["Alt".into(), "Ctrl".into(), key.into()]);
-        c.pc_outputs_open = true;
         c.window_height = Some(512.0);
         c.window_zoom = Some(1.3);
         c.ma_level = Some(60);

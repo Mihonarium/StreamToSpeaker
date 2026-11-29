@@ -408,10 +408,7 @@ fn windows_outputs_and_networks_follow_the_observation() {
     use crate::platform::fake::HOME_ADAPTER;
     let mut r = Rig::on(App::for_tests());
     r.windows.set_output_on(HEADPHONES, true);
-    assert!(!r.driver.scene().outputs_open);
-    r.send(Command::ShowPcOutputs(true));
     let scene = r.driver.scene();
-    assert!(scene.outputs_open);
     assert_eq!(
         scene
             .outputs

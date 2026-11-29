@@ -96,9 +96,13 @@ impl Running {
 
 #[test]
 fn only_changed_views_publish_and_commands_answer_with_the_current_arc() {
-    let r = Running::on(App::for_tests());
+    let app = App::for_tests();
+    // A Lab setting away from its default, for a command that changes the view.
+    app.user_config.lock().unwrap().delay_at_once = true;
+    let r = Running::on(app);
     let v = r.views.recv_timeout(WAIT).unwrap();
     assert_eq!(v.version, 1);
+    assert!(v.scene.notices.lab_on);
     for _ in 0..4 {
         assert_eq!(r.levels.recv_timeout(WAIT).unwrap(), 0.0);
     }
@@ -107,14 +111,14 @@ fn only_changed_views_publish_and_commands_answer_with_the_current_arc() {
     let next = r.views.recv_timeout(WAIT).unwrap();
     assert_eq!(next.version, 2);
     assert!(next.scene.outputs.iter().any(|o| o.id == output(MONITOR)));
-    let (result, open) = r.command(Command::ShowPcOutputs(true));
+    let (result, reset) = r.command(Command::TurnOffLab);
     assert_eq!(result, Ok(Effect::Done));
-    assert!(open.scene.outputs_open);
-    assert_eq!(open.version, 3);
-    assert!(Arc::ptr_eq(&open, &r.views.recv_timeout(WAIT).unwrap()));
+    assert!(!reset.scene.notices.lab_on);
+    assert_eq!(reset.version, 3);
+    assert!(Arc::ptr_eq(&reset, &r.views.recv_timeout(WAIT).unwrap()));
     assert!(Arc::ptr_eq(
-        &open,
-        &r.command(Command::ShowPcOutputs(true)).1
+        &reset,
+        &r.command(Command::TurnOffLab).1
     ));
     assert_eq!(
         r.command(Command::Open(Open::SoundSettings)).0,
@@ -159,7 +163,8 @@ fn names_and_handback_follow_only_changes_of_their_inputs() {
             playback: Some(output(HEADPHONES)), calls: Some(output(HEADPHONES)), name: "Stream To Speaker (not running)".into()
         })
     );
-    r.command(Command::ShowPcOutputs(true)).0.unwrap();
+    // A command that changes none of their inputs prepares nothing.
+    r.command(Command::TurnOffLab).0.unwrap();
     assert_eq!(r.windows.preparations(), 4);
     app.user_config.lock().unwrap().only_some_apps = true;
     r.wait_view(|v| v.scene.situation.only_some_apps);
@@ -363,11 +368,12 @@ fn handback_uses_playback_when_the_call_device_leaves() {
     r.wait_view(|_| true);
     r.windows.set_default(&output(OURS), &[Role::Communications]).unwrap();
     app.user_config.lock().unwrap().calls_back = Some(output(HEADPHONES));
-    r.command(Command::ShowPcOutputs(true)).0.unwrap();
+    // Any command: the answer comes after the driver has looked again.
+    r.command(Command::TurnOffLab).0.unwrap();
     let prepared = r.windows.handback().unwrap();
     assert_eq!(prepared.calls, Some(output(HEADPHONES)));
     r.windows.set_output_on(HEADPHONES, false);
-    r.command(Command::ShowPcOutputs(false)).0.unwrap();
+    r.command(Command::TurnOffLab).0.unwrap();
     assert_eq!(r.windows.handback().unwrap().calls, Some(output(SPEAKERS)));
     r.finish(true);
     // Unplugging after preparation leaves the old headset in the plan.

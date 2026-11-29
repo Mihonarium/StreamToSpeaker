@@ -21,8 +21,6 @@ pub struct Scene {
     pub start_at_sign_in: bool,
     /// Windows' enabled outputs, in list order.
     pub outputs: Vec<PcOutput>,
-    /// Whether the list of outputs under This PC is open.
-    pub outputs_open: bool,
     /// Visible speakers, in list order.
     pub speakers: Vec<SpeakerSeen>,
     /// Speakers that have no row but that a note can name: a Sonos room

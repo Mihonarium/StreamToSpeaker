@@ -1504,7 +1504,6 @@ fn an_output_goes_by_its_own_name_until_another_output_shares_it() {
     let mut s = scene();
     s.outputs.push(output("Headphones", OutputKind::Headphones));
     on_pc(&mut s);
-    s.outputs_open = true;
     let names = |s: &Scene| view(s).list.this_pc.outputs.iter().map(|o| o.name.clone()).collect::<Vec<_>>();
     assert_eq!(names(&s), ["Speakers", "Headphones"]);
     assert_eq!(view(&s).place.output.as_deref(), Some("Speakers"));

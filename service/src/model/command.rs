@@ -35,8 +35,6 @@ pub enum Command {
     /// the answer to the row's question, or *Play on Kitchen again* after
     /// a takeover.
     PlayTakingOver(SpeakerId),
-    /// Open or close the list of This PC's outputs under its row.
-    ShowPcOutputs(bool),
     /// Keep the sound on this PC and stop waiting to return or asking.
     StayOnThisPc,
     /// Set the volume the volume row shows. `owner` guards against a slider
