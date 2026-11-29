@@ -497,6 +497,9 @@ fn main() {
     }
 
     match run(cli) {
+        Ok(Ran::Through) if stream_to_speaker::watcher::restart_requested() => {
+            std::process::exit(stream_to_speaker::watcher::RESTART_EXIT_CODE);
+        }
         Ok(Ran::Through) => {}
         Ok(Ran::IntoAnError) => std::process::exit(1),
         Err(e) => {

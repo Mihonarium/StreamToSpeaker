@@ -104,6 +104,9 @@ pub trait WinitApp {
 pub enum EventResult {
     Wait,
 
+    /// Retry graphics initialization even when there is no visible window.
+    RetryStartAt(Instant),
+
     /// Causes a synchronous repaint inside the event handler. This should only
     /// be used in special situations if the window must be repainted while
     /// handling a specific event. This occurs on Windows when handling resizes.

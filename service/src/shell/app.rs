@@ -75,6 +75,8 @@ pub fn run_scripted(opts: ShellOptions, scenario: &str) -> anyhow::Result<()> {
         opts,
         Wiring {
             window_height: None,
+            zoom: 1.0,
+            save_zoom: Box::new(|_| {}),
             save_height: Box::new(|_| {}),
             port: engine.clone(),
             views,
@@ -85,7 +87,7 @@ pub fn run_scripted(opts: ShellOptions, scenario: &str) -> anyhow::Result<()> {
             }),
             route_opens: None,
             quit: Box::new(move |from| { engine.send(from, Command::Quit); }),
-            quitting: Box::new(|| false),
+            quitting: std::rc::Rc::new(|| false),
 
             tick: Box::new(move || clock.tick()),
         },
@@ -99,11 +101,24 @@ pub fn run_app(app: Arc<crate::app::App>, engine: Arc<crate::engine::Engine>, op
     let settings: Arc<dyn crate::settings::SettingsPort> = Arc::new(crate::settings::real::AppSettings::new(app.clone()));
     let (quit, quitting) = (app.clone(), app.clone());
     let route = engine.clone();
-    let window_height = app.user_config.lock().unwrap().window_height;
+    migrate_window_state(&app);
+    let (window_height, zoom) = {
+        let cfg = app.user_config.lock().unwrap();
+        (cfg.window_height, cfg.window_zoom.filter(|z| (0.2..=5.0).contains(z)).unwrap_or(1.0))
+    };
     run(
         opts,
         Wiring {
             window_height,
+            zoom,
+            save_zoom: {
+                let app = app.clone();
+                Box::new(move |zoom| {
+                    let mut cfg = app.user_config.lock().unwrap();
+                    cfg.window_zoom = Some(zoom);
+                    cfg.save();
+                })
+            },
             save_height: {
                 let app = app.clone();
                 Box::new(move |height| {
@@ -124,7 +139,7 @@ pub fn run_app(app: Arc<crate::app::App>, engine: Arc<crate::engine::Engine>, op
             }),
             route_opens: Some(Box::new(move |opener| route.on_open_from(opener))),
             quit: Box::new(move |from| quit.request_shutdown_from(from)),
-            quitting: Box::new(move || quitting.is_shutting_down()),
+            quitting: std::rc::Rc::new(move || quitting.is_shutting_down()),
 
             tick: {
                 let app = app.clone();
@@ -146,14 +161,15 @@ pub fn run(opts: ShellOptions, wiring: Wiring) -> anyhow::Result<()> {
         if opts.tray { "on" } else { "off" },
         if opts.open_at_start { "yes" } else { "no" }
     );
-    remove_old_window_state();
-    let native = native_options(opts.root);
+    let mut native = native_options(opts.root);
+    native.startup_cancelled = Some(wiring.quitting.clone());
     eframe::run_native(
         ROOT_TITLE,
         native,
         Box::new(move |cc| {
             crate::fonts::install(&cc.egui_ctx);
-            let Wiring { window_height, save_height, port, views, contents, route_opens, quit, quitting, tick } = wiring;
+            let Wiring { window_height, save_height, zoom, save_zoom, port, views, contents, route_opens, quit, quitting, tick } = wiring;
+            cc.egui_ctx.set_zoom_factor(zoom);
             let ctx = cc.egui_ctx.clone();
             let watch = port.watch(Arc::new(move || ctx.request_repaint()));
             let (open_tx, open_rx) = channel::<(Surface, Open)>();
@@ -199,6 +215,8 @@ pub fn run(opts: ShellOptions, wiring: Wiring) -> anyhow::Result<()> {
                 window_height,
                 save_height,
                 pending_height: None,
+                zoom,
+                save_zoom,
                 toggle: Toggle::default(),
                 dialog: None,
                 waiting: VecDeque::new(),
@@ -223,23 +241,30 @@ pub fn run(opts: ShellOptions, wiring: Wiring) -> anyhow::Result<()> {
 }
 
 /// eframe's options for the windows. eframe keeps nothing on disk for
-/// them: the windows' state lives in the app and in `config.json`, and a
-/// store would only bring back egui's zoom (which the panel's size doesn't
-/// follow) and, from files of earlier versions, another window's place and
-/// size for the root.
+/// them: the app keeps the ordinary window's height and zoom in config.json.
 fn native_options(root: RootMode) -> eframe::NativeOptions {
     eframe::NativeOptions { viewport: root_builder(root).with_icon(app_icon()), persist_window: false, storage: false, ..Default::default() }
 }
 
-/// Remove the files earlier versions let eframe keep: beside the log, and
+/// Keep the zoom before removing the files earlier versions saved beside the log and
 /// in the roaming profile where `APPDATA` points and where eframe itself
 /// looked (the folder Windows reports), when the two differ.
-fn remove_old_window_state() {
+fn migrate_window_state(app: &crate::app::App) {
     let Some(local_file) = crate::folders::old_window_state_file() else { return };
     let mut bases: Vec<std::path::PathBuf> = Vec::new();
     for base in [crate::folders::roaming_base().filter(|p| p.is_absolute()), crate::folders::known_roaming()] {
         if let Some(base) = base.filter(|b| !bases.contains(b)) {
             bases.push(base);
+        }
+    }
+    if app.user_config.lock().unwrap().window_zoom.is_none() {
+        if let Some(zoom) = crate::folders::old_window_zoom(&local_file, &bases) {
+            let mut cfg = app.user_config.lock().unwrap();
+            cfg.window_zoom = Some(zoom);
+            if let Err(error) = cfg.try_save() {
+                log::warn!("Keeping the old window settings until the zoom can be saved: {error}");
+                return;
+            }
         }
     }
     for roaming in &bases {
@@ -257,7 +282,7 @@ struct Shell {
     now: f64,
     contents: Box<dyn super::Contents>,
     quit: Box<dyn Fn(Surface)>,
-    quitting: Box<dyn Fn() -> bool>,
+    quitting: std::rc::Rc<dyn Fn() -> bool>,
     tick: Box<dyn Fn()>,
     opts: ShellOptions,
     desktop: WindowsDesktop,
@@ -277,6 +302,8 @@ struct Shell {
     window_height: Option<f32>,
     save_height: Box<dyn Fn(f32)>,
     pending_height: Option<(f32, f64)>,
+    zoom: f32,
+    save_zoom: Box<dyn Fn(f32)>,
     toggle: Toggle,
     dialog: Option<Box<dyn WindowContent>>,
     /// Dialogs asked for while one was open.
@@ -358,15 +385,16 @@ impl Shell {
         if self.windows.main.is_some() { self.monitors = self.desktop.monitors(); }
     }
 
-    fn sync_tray(&mut self, ctx: &egui::Context, snap: &Snapshot) {
+    fn sync_tray(&mut self, ctx: &egui::Context, snap: &Snapshot, stalled: bool) {
         if !self.opts.tray {
             return;
         }
+        let stalled = stalled.then(|| (snap.lang, crate::watcher::can_restart()));
         match &mut self.tray {
-            Some(tray) => tray.sync(&snap.tray, self.dark_taskbar),
+            Some(tray) => tray.sync(&snap.tray, stalled, self.dark_taskbar),
             None => {
                 let ctx = ctx.clone();
-                match Tray::new(&snap.tray, self.dark_taskbar, self.tray_tx.clone(), move || ctx.request_repaint()) {
+                match Tray::new(&snap.tray, stalled, self.dark_taskbar, self.tray_tx.clone(), move || ctx.request_repaint()) {
                     Ok(t) => self.tray = Some(t),
                     Err(e) => {
                         // Nothing to open the panel from: it becomes a
@@ -717,6 +745,10 @@ impl eframe::App for Shell {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frames += 1;
+        if self.zoom != ctx.zoom_factor() {
+            self.zoom = ctx.zoom_factor();
+            (self.save_zoom)(self.zoom);
+        }
         self.now = ctx.input(|i| i.time);
         let stalled = eframe::drawing_stalled();
         if let Some((level, line)) = self.stall.note(stalled.as_ref().map(|s| (s.window.as_str(), s.undrawn_for, s.failed_tries))) {
@@ -733,7 +765,6 @@ impl eframe::App for Shell {
         self.keep_root_away();
         self.follow_settings(ctx, now);
         let snap = self.port.snapshot();
-        self.sync_tray(ctx, &snap);
         let first_run = snap.scene.situation.first_run.is_some();
         if self.first_run == Some(false) && first_run {
             self.open_window(ctx, true);
@@ -767,6 +798,11 @@ impl eframe::App for Shell {
                         }
                     }
                 }
+                TrayEvent::Menu(id) if id.0 == super::tray::RESTART_ITEM => {
+                    if crate::watcher::request_restart() {
+                        self.quit_now(Surface::Tray);
+                    }
+                }
                 TrayEvent::Menu(id) => {
                     if let Some(c) = self.tray.as_ref().and_then(|t| t.command(&id)) {
                         sent.push((Surface::Tray, c));
@@ -774,6 +810,7 @@ impl eframe::App for Shell {
                 }
             }
         }
+        self.sync_tray(ctx, &snap, stalled.is_some());
         // From other surfaces, through the engine.
         while let Ok((from, open)) = self.opens.try_recv() {
             self.open(ctx, &open, &snap, matches!(from, Surface::Panel | Surface::Settings), false);

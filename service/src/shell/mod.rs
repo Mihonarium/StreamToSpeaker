@@ -174,6 +174,7 @@ pub fn root_builder(mode: RootMode) -> ViewportBuilder {
         .with_taskbar(false)
         .with_decorations(false)
         .with_resizable(false)
+        .with_clamp_size_to_monitor_size(false)
         .with_inner_size([1.0, 1.0]);
     match mode {
         RootMode::Hidden => base.with_visible(false),
@@ -207,20 +208,20 @@ pub fn panel_builder(mode: PanelMode) -> ViewportBuilder {
 }
 
 /// What the shell does with eframe's word that a window which should be
-/// shown hasn't been drawn for a while (`eframe::drawing_stalled`): for now,
-/// one line in the log when that starts and one when it ends.
+/// shown hasn't been drawn for a while (`eframe::drawing_stalled`):
+/// log the start of a stall, a change of window, and its end.
 #[derive(Debug, Default)]
 pub struct StallWatch {
-    told: bool,
+    told: Option<String>,
 }
 
 impl StallWatch {
     /// This frame's word from eframe (the window's title, for how long it
     /// had gone undrawn, the tries that failed): what to log, if anything.
     pub fn note(&mut self, stalled: Option<(&str, std::time::Duration, u32)>) -> Option<(log::Level, String)> {
-        match (stalled, self.told) {
-            (Some((window, undrawn_for, tries)), false) => {
-                self.told = true;
+        match (stalled, self.told.as_deref()) {
+            (Some((window, undrawn_for, tries)), told) if told != Some(window) => {
+                self.told = Some(window.to_owned());
                 Some((
                     log::Level::Warn,
                     format!(
@@ -229,9 +230,9 @@ impl StallWatch {
                     ),
                 ))
             }
-            (None, true) => {
-                self.told = false;
-                Some((log::Level::Info, "shell: every window that should be shown is drawn again".to_string()))
+            (None, Some(_)) => {
+                self.told = None;
+                Some((log::Level::Info, "shell: no visible window has been waiting ten seconds for a frame".to_string()))
             }
             _ => None,
         }
@@ -357,6 +358,9 @@ pub struct Wiring {
     /// The last height chosen by dragging the ordinary window, in points.
     pub window_height: Option<f32>,
     pub save_height: Box<dyn Fn(f32)>,
+    /// The zoom chosen with the keyboard and where to keep changes to it.
+    pub zoom: f32,
+    pub save_zoom: Box<dyn Fn(f32)>,
     /// The engine (or the scripted one).
     pub port: std::sync::Arc<dyn crate::model::port::Port>,
     /// The panel's views (asked first).
@@ -370,7 +374,7 @@ pub struct Wiring {
     /// Quit for good: give the sound back and end the app.
     pub quit: Box<dyn Fn(crate::model::Surface)>,
     /// The app is quitting another way (Ctrl+C, an update): close.
-    pub quitting: Box<dyn Fn() -> bool>,
+    pub quitting: std::rc::Rc<dyn Fn() -> bool>,
     /// Called every frame (at least four times a second): what the app
     /// does while its windows run (a settings save that failed is tried
     /// again).
@@ -744,6 +748,7 @@ mod tests {
     fn the_root_is_hidden_or_a_transparent_pixel_that_takes_no_clicks() {
         let hidden = root_builder(RootMode::Hidden);
         assert_eq!(hidden.visible, Some(false));
+        assert_eq!(hidden.clamp_size_to_monitor_size, Some(false));
         let tool = root_builder(RootMode::ToolWindow);
         assert_eq!((tool.transparent, tool.taskbar, tool.inner_size), (Some(true), Some(false), Some(Vec2::new(1.0, 1.0))));
         assert_eq!((tool.mouse_passthrough, tool.active), (Some(true), Some(false)));
@@ -774,9 +779,10 @@ mod tests {
         // Not again while it lasts.
         assert_eq!(watch.note(stalled), None);
         assert_eq!(watch.note(Some(("Stream To Speaker", Duration::from_secs(10), 9))), None);
+        assert!(watch.note(Some(("Settings", Duration::from_secs(11), 8))).unwrap().1.contains("Settings"));
         let (level, line) = watch.note(None).expect("told when it ends");
         assert_eq!(level, log::Level::Info);
-        assert!(line.contains("drawn again"), "{line}");
+        assert!(line.contains("no visible window"), "{line}");
         assert_eq!(watch.note(None), None);
     }
 }

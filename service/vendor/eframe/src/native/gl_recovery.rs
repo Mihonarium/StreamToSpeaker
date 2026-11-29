@@ -12,7 +12,7 @@
 //! again after a wait that doubles with each failure in a row, from a tenth
 //! of a second up to two seconds; before the try that follows its second
 //! failure in a row, and its 4th, 8th, 16th and so on, it gets a new surface
-//! (a new device context, with its pixel format set again), in case the old
+//! (another GetDC for the window on Windows), in case the old
 //! one went bad. The failures come in powers of two so that a long outage
 //! makes few new surfaces: glutin leaks one device context of the window each
 //! time it makes one.
@@ -70,6 +70,21 @@ pub(crate) enum Attempt {
 }
 
 impl DrawHealth {
+    /// Discard actions meant for the old picture, including a button or key
+    /// held before the first refusal. Keep focus, time and viewport events.
+    pub(crate) fn filter_input(&self, ctx: &egui::Context, input: &mut egui::RawInput, has_size: bool) {
+        if self.failures > 0 || !has_size {
+            input.events.retain(|e| matches!(e, egui::Event::WindowFocused(_)));
+            input.modifiers = Default::default();
+            input.hovered_files.clear();
+            input.dropped_files.clear();
+            ctx.input_mut_for(input.viewport_id, |state| {
+                state.pointer = Default::default();
+                state.keys_down.clear();
+            });
+        }
+    }
+
     /// What to do about a frame of this window at `now`.
     pub(crate) fn attempt(&self, now: Instant) -> Attempt {
         match self.next_try {
@@ -164,7 +179,7 @@ pub(crate) fn needs_drawing(
 
 /// Add the texture changes of a pass, `newer`, to those waiting for a frame
 /// to be drawn (`pending`), keeping only what still matters, so that the
-/// queue stays as small as the textures that live: while windows are at two
+/// queue discards superseded uploads: while windows are at two
 /// scales egui sends the whole font atlas on every pass, and a window that
 /// isn't drawn (minimized, blank, refused) would otherwise gather a copy per
 /// pass without end.
@@ -173,16 +188,29 @@ pub(crate) fn needs_drawing(
 /// freed in an earlier pass has its queued images dropped and its free kept
 /// (it may have been uploaded before); one freed in this pass keeps them,
 /// since this pass's frame may still show it (egui frees textures after
-/// the frame is painted). Parts of an image keep their order after its whole
+/// the frame is painted). A new part replaces any parts it covers. Other
+/// parts of an image keep their order after its whole
 /// image. Applying the queue gives the textures that applying every change in
 /// order gives. (egui never gives a freed texture's id to another texture.)
 pub(crate) fn queue_textures(pending: &mut egui::TexturesDelta, newer: egui::TexturesDelta) {
     let freed_before = &pending.free;
     pending.set.retain(|(id, _)| !freed_before.contains(id));
     for (id, delta) in newer.set {
-        if delta.pos.is_none() {
-            pending.set.retain(|(queued, _)| *queued != id);
-        }
+        pending.set.retain(|(queued, older)| {
+            if *queued != id {
+                return true;
+            }
+            match (delta.pos, older.pos) {
+                (None, _) => false,
+                (Some([x, y]), Some([ox, oy])) => {
+                    let covered = x <= ox && y <= oy
+                        && ox + older.image.width() <= x + delta.image.width()
+                        && oy + older.image.height() <= y + delta.image.height();
+                    !covered
+                }
+                (Some(_), None) => true,
+            }
+        });
         pending.set.push((id, delta));
     }
     for id in newer.free {
@@ -192,11 +220,28 @@ pub(crate) fn queue_textures(pending: &mut egui::TexturesDelta, newer: egui::Tex
     }
 }
 
-/// How long the first context switch, the one the app makes as it starts,
-/// is tried before starting fails: the painter can't be made without it,
-/// and a start at sign-in or as a display wakes is a likely moment for the
-/// driver to refuse.
-pub(crate) const FIRST_SWITCH_PATIENCE: Duration = Duration::from_secs(10);
+/// Keep the latest size and each of its bounds, in request order, until
+/// Windows can read the current size. Other commands can run now.
+pub(crate) fn ready_commands(
+    pending: &mut Vec<egui::ViewportCommand>,
+    can_size: impl FnOnce() -> bool,
+) -> Vec<egui::ViewportCommand> {
+    let mut ready = std::mem::take(pending);
+    use egui::ViewportCommand::{InnerSize, MaxInnerSize, MinInnerSize};
+    let reads_size = |c: &egui::ViewportCommand| matches!(c, InnerSize(_) | MinInnerSize(_) | MaxInnerSize(_));
+    if ready.iter().any(reads_size) && !can_size() {
+        ready.retain(|command| {
+            if reads_size(command) {
+                pending.retain(|old| std::mem::discriminant(old) != std::mem::discriminant(command));
+                pending.push(command.clone());
+                false
+            } else {
+                true
+            }
+        });
+    }
+    ready
+}
 
 /// Driver refusals made up, for trying all this on a machine whose driver
 /// never refuses. Only a build with debug assertions makes them:
@@ -207,7 +252,7 @@ pub(crate) const FIRST_SWITCH_PATIENCE: Duration = Duration::from_secs(10);
 ///   after each one between them isn't shown, as when `SwapBuffers` is
 ///   refused;
 /// - with `EFRAME_FAIL_FIRST_GL_SWITCHES=<n>`: the first `n` context
-///   switches fail, the one the app makes as it starts among them.
+///   switches to app windows fail, starting with the root's surface.
 ///
 /// While they are made up, every frame switches the context, even to the
 /// surface it is current on already, so that they reach every frame: a
@@ -306,6 +351,54 @@ mod tests {
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
+    }
+
+    #[test]
+    fn a_refused_window_drops_actions_and_held_input_until_a_frame_is_shown() {
+        use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, ViewportId};
+        let ctx = egui::Context::default();
+        let id = ViewportId::from_hash_of("panel");
+        let now = Instant::now();
+        let mut health = DrawHealth::default();
+        let mut input = RawInput { viewport_id: id, ..Default::default() };
+        input.viewports.entry(id).or_default();
+        input.events = vec![
+            Event::PointerButton { pos: Pos2::ZERO, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+            Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
+        ];
+        let _ = ctx.run(input.clone(), |_| {});
+        assert!(ctx.input_for(id, |i| i.pointer.any_down() && i.key_down(Key::Enter)));
+        health.failed(now);
+        input.modifiers = Modifiers::CTRL;
+        health.filter_input(&ctx, &mut input, true);
+        assert!(input.events.is_empty());
+        assert_eq!(input.modifiers, Modifiers::NONE);
+        assert!(ctx.input_for(id, |i| !i.pointer.any_down() && !i.key_down(Key::Enter)));
+        health.worked(now);
+        input.events.push(Event::Text("a".into()));
+        health.filter_input(&ctx, &mut input, true);
+        assert_eq!(input.events, [Event::Text("a".into())]);
+        input.time = Some(12.0);
+        input.viewports.get_mut(&id).unwrap().events.push(egui::ViewportEvent::Close);
+        health.filter_input(&ctx, &mut input, false);
+        assert!(input.events.is_empty());
+        assert_eq!(input.time, Some(12.0));
+        assert!(input.viewport().close_requested());
+    }
+
+    #[test]
+    fn unreadable_rectangles_defer_only_the_latest_size_and_let_quit_through() {
+        use egui::ViewportCommand::{Close, InnerSize, MaxInnerSize, MinInnerSize};
+        let last = [
+            MaxInnerSize(egui::vec2(300.0, 800.0)), MinInnerSize(egui::vec2(10.0, 20.0)),
+            InnerSize(egui::vec2(50.0, 80.0)),
+        ];
+        let mut commands = vec![InnerSize(egui::vec2(1.0, 1.0)), MinInnerSize(egui::Vec2::ZERO), Close];
+        commands.extend_from_slice(&last);
+        assert_eq!(ready_commands(&mut commands, || false), [Close]);
+        assert!(ready_commands(&mut commands, || false).is_empty());
+        assert_eq!(ready_commands(&mut commands, || true), last);
+        assert!(commands.is_empty());
     }
 
     #[test]
@@ -506,6 +599,18 @@ mod tests {
                 d
             })
             .collect()
+    }
+
+    #[test]
+    fn patches_to_the_same_pixels_do_not_accumulate_during_a_refusal() {
+        let mut pending = TexturesDelta::default();
+        for n in 0..250 {
+            queue_textures(&mut pending, TexturesDelta {
+                set: vec![(TextureId::User(1), part([3, 4], [2, 2], n))], free: vec![],
+            });
+        }
+        assert_eq!(pending.set.len(), 1);
+        assert!(pending.set[0].1.image == part([3, 4], [2, 2], 249).image);
     }
 
     #[test]

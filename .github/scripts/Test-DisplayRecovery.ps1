@@ -15,9 +15,9 @@
       seconds, every other context switch fails, and the frame after each
       switch that works isn't shown (a refused SwapBuffers);
     - EFRAME_FAIL_FIRST_GL_SWITCHES=<n>: the first n context switches fail,
-      the very first one the app makes at start among them.
-    A build that doesn't read them is run all the same; the summary then
-    says no refusals were made up.
+      starting with the switch to the app's root window.
+    Both runs require logged refusals. Use -AllowMissingRefusals to compare
+    a build that predates these switches.
 
     OpenGL here is Mesa's, drawn in software, not a PC's display driver:
     the run shows how the app gets through these moments and through
@@ -30,7 +30,8 @@ param(
     [Parameter(Mandatory = $true)] [string]$Exe,
     [Parameter(Mandatory = $true)] [string]$Out,
     [string]$FailPattern = "2/6",
-    [int]$FailFirst = 4
+    [ValidateRange(1, 2147483647)] [int]$FailFirst = 10,
+    [switch]$AllowMissingRefusals
 )
 
 $ErrorActionPreference = "Stop"
@@ -314,6 +315,14 @@ function Get-Watchers {
 # Ends the watchers first and waits until they are gone, so that this run's
 # end leaves nothing in the next run's log or start, then ends the app.
 function Stop-App($proc, [string]$keepLogAs) {
+    # With --no-tray, closing the ordinary window asks the app to Quit.
+    $hwnd = Find-Window $proc
+    $asked = ($hwnd -ne [IntPtr]::Zero) -and [DisplayRig]::PostMessageW($hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+    $closed = $asked -and $proc.WaitForExit(15000)
+    $code = if ($proc.HasExited) { $proc.ExitCode } else { "still running" }
+    $shutdown = (Get-AppLogText).Contains("shutdown: complete")
+    Add-Result "Quit" ($closed -and $code -eq 0 -and $shutdown) "closed on request: $closed, exit code: $code, shutdown completed: $shutdown"
+    # A watcher that outlived the app would start it again when it is ended below.
     Get-Watchers | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     $deadline = (Get-Date).AddSeconds(15)
     while ((Get-Watchers).Count -gt 0 -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
@@ -396,25 +405,29 @@ $switches = ([regex]::Matches($log2, "couldn't be made current on its window")).
 $swaps = ([regex]::Matches($log2, "its frame couldn't be shown")).Count
 $recovered = ([regex]::Matches($log2, "works again, after")).Count
 Say "run 2: refusals made up: $madeUp; refused switches: $switches; frames not shown: $swaps; drawn again after failing: $recovered"
-if ($madeUp) {
+if ($madeUp -or -not $AllowMissingRefusals) {
     # Refusals that never reached a frame, or windows never drawn again
     # after one, would make the run above prove nothing.
-    $reached = ($switches -gt 0) -and ($swaps -gt 0) -and ($recovered -gt 0)
+    $reached = $madeUp -and ($switches -gt 0) -and ($swaps -gt 0) -and ($recovered -gt 0)
     Add-Result "refusals reaching frames" $reached "$switches refused switches and $swaps frames not shown were logged; $recovered windows were drawn again after failing"
+} else {
+    Add-Result "refusals reaching frames" $true "Comparison build did not inject frame refusals."
 }
 Stop-App $app "app-run2.log"
 
-# Run 3: the first context switches refused, the very first one the app
-# makes at start among them: the app must start all the same.
+# Run 3: refuse switches to the root window for longer than ten seconds.
 $env3 = $common.Clone()
 $env3["EFRAME_FAIL_FIRST_GL_SWITCHES"] = "$FailFirst"
 $app = Start-App $env3
 Start-Sleep -Seconds 5
 $null = Test-App "refused at start" $app
 $log3 = Get-AppLogText
-if ($log3.Contains("EFRAME_FAIL_FIRST_GL_SWITCHES: ")) {
+$startupInjection = $log3.Contains("EFRAME_FAIL_FIRST_GL_SWITCHES: ")
+if ($startupInjection -or -not $AllowMissingRefusals) {
     $refusedAtStart = ([regex]::Matches($log3, "couldn't be made current on its window")).Count
-    Add-Result "refusals at start" ($refusedAtStart -gt 0) "$refusedAtStart refused switches were logged before the app drew"
+    Add-Result "refusals at start" ($startupInjection -and $refusedAtStart -ge $FailFirst) "$refusedAtStart refused switches were logged before the app drew"
+} else {
+    Add-Result "refusals at start" $true "Comparison build did not inject startup refusals."
 }
 
 # Last, as nothing can unlock the session again: lock it with the app running.

@@ -20,7 +20,9 @@
 //! [`announce`] at Quit, when Windows ends the session or the Restart
 //! Manager closes the app, when another copy runs, and
 //! [`closing_for_update`] when the app closes for an update, until
-//! [`withdraw_announced_end`]. Any other end counts as unannounced. What
+//! [`withdraw_announced_end`]. A restart from the tray announces Quit and
+//! ends with [`RESTART_EXIT_CODE`] after its shutdown; the watcher then
+//! opens one fresh copy. Any other end counts as unannounced. What
 //! happened (a panic's message and place, a start that failed and why) is
 //! written by the ending copy to a small file, [`RECORD_FILE`], for the
 //! watcher's window and the next start's log. A copy the watcher started
@@ -43,7 +45,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -107,6 +109,33 @@ pub enum Announced {
     NotStarted,
 }
 
+/// Exit status for a clean, announced Quit followed by a requested restart.
+/// The watcher waits for process exit, so the singleton and audio port are free.
+pub const RESTART_EXIT_CODE: i32 = 75;
+
+const ORDINARY: u8 = 0;
+const REQUESTED: u8 = 1;
+const SESSION_OR_UPDATE: u8 = 2;
+static RESTART: AtomicU8 = AtomicU8::new(ORDINARY);
+
+/// The tray can offer a restart when the process that will do it is alive.
+pub fn can_restart() -> bool {
+    #[cfg(windows)]
+    { win::watcher_alive() && RESTART.load(Ordering::Acquire) == ORDINARY }
+    #[cfg(not(windows))]
+    { false }
+}
+
+/// Request a fresh launch after the tray's ordinary Quit path finishes.
+pub fn request_restart() -> bool {
+    can_restart() && RESTART.compare_exchange(ORDINARY, REQUESTED, Ordering::AcqRel, Ordering::Acquire).is_ok()
+}
+
+/// Read only after an orderly shutdown has finished.
+pub fn restart_requested() -> bool {
+    RESTART.load(Ordering::Acquire) == REQUESTED
+}
+
 /// What this copy has told its watcher about its end.
 pub(crate) struct EndNotice {
     /// An end is announced (and not withdrawn).
@@ -161,6 +190,9 @@ pub fn closing_for_update() {
 /// announced, so that it doesn't start the app again. From then on a crash
 /// of this copy hands the sound back itself. Returns at once.
 pub fn announce(how: Announced) {
+    if matches!(how, Announced::SessionEnd | Announced::Update) {
+        RESTART.store(SESSION_OR_UPDATE, Ordering::Release);
+    }
     if !NOTICE.announce() {
         return;
     }
@@ -183,6 +215,8 @@ pub fn withdraw_announced_end() {
     if NOTICE.withdraw() {
         log::info!("watcher: the announced end is withdrawn");
     }
+    // The tray may offer a restart again.
+    let _ = RESTART.compare_exchange(SESSION_OR_UPDATE, ORDINARY, Ordering::AcqRel, Ordering::Acquire);
 }
 
 /// This copy runs: its engine has started. A copy the watcher started again
@@ -892,6 +926,10 @@ pub(crate) fn watch(host: &mut dyn Host, lang: Lang) {
         let ended = ending.kind();
         if ended == Ended::Announced {
             host.log(&format!("process {} ended as it said it would", ending.pid));
+            if ending.exit_code == Some(RESTART_EXIT_CODE as u32) && !host.session_ending() && !host.another_copy_runs() {
+                host.log("starting a fresh copy at the person's request");
+                host.start_fresh();
+            }
             return;
         }
         let what = What::of(&ending);

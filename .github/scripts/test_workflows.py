@@ -746,6 +746,17 @@ class DisplayRecoveryWorkflow(unittest.TestCase):
         self.assertIn('$env2["EFRAME_FAIL_GL_SWITCH"] = $FailPattern', script)
         self.assertIn('$env3["EFRAME_FAIL_FIRST_GL_SWITCHES"] = "$FailFirst"', script)
 
+    def test_both_injections_are_required_for_the_current_build(self):
+        step = next(s for s in jobs_steps(self.NAME)["recover"] if step_field(s, "name") == "Put the app through the display's moments")
+        self.assertIn("APP_REF: ${{ inputs.app_ref }}", step_text(step))
+        self.assertIn("-AllowMissingRefusals:([bool]$env:APP_REF)", step_text(step))
+        script = self.script()
+        self.assertIn("if ($madeUp -or -not $AllowMissingRefusals)", script)
+        self.assertIn("$reached = $madeUp -and ($switches -gt 0) -and ($swaps -gt 0)", script)
+        self.assertIn('Add-Result "refusals reaching frames" $reached', script)
+        self.assertIn("if ($startupInjection -or -not $AllowMissingRefusals)", script)
+        self.assertIn('Add-Result "refusals at start" ($startupInjection -and $refusedAtStart -ge $FailFirst)', script)
+
     def test_it_judges_the_app_by_its_own_window_answering_and_drawing(self):
         script = self.script()
         # Found by process id, window class and title (the app's message

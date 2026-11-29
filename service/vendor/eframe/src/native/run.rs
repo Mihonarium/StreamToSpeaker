@@ -57,6 +57,7 @@ fn with_event_loop<R>(
 /// some events, but otherwise forwards events to the [`WinitApp`].
 struct WinitAppWrapper<T: WinitApp> {
     windows_next_repaint_times: HashMap<WindowId, Instant>,
+    retry_start: Option<Instant>,
     winit_app: T,
     return_result: Result<(), crate::Error>,
     run_and_return: bool,
@@ -66,6 +67,7 @@ impl<T: WinitApp> WinitAppWrapper<T> {
     fn new(winit_app: T, run_and_return: bool) -> Self {
         Self {
             windows_next_repaint_times: HashMap::default(),
+            retry_start: None,
             winit_app,
             return_result: Ok(()),
             run_and_return,
@@ -83,6 +85,10 @@ impl<T: WinitApp> WinitAppWrapper<T> {
 
         let combined_result = event_result.and_then(|event_result| {
             match event_result {
+                EventResult::RetryStartAt(when) => {
+                    self.retry_start = Some(when);
+                    Ok(event_result)
+                }
                 EventResult::Wait => {
                     event_loop.set_control_flow(ControlFlow::Wait);
                     Ok(event_result)
@@ -166,7 +172,7 @@ impl<T: WinitApp> WinitAppWrapper<T> {
                 false
             });
 
-        let next_repaint_time = self.windows_next_repaint_times.values().min().copied();
+        let next_repaint_time = self.windows_next_repaint_times.values().copied().chain(self.retry_start).min();
         if let Some(next_repaint_time) = next_repaint_time {
             event_loop.set_control_flow(ControlFlow::WaitUntil(next_repaint_time));
         };
@@ -178,6 +184,7 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
         crate::profile_function!("Event::Suspended");
 
         event_loop_context::with_event_loop_context(event_loop, move || {
+            self.retry_start = None;
             let event_result = self.winit_app.suspended(event_loop);
             self.handle_event_result(event_loop, event_result);
         });
@@ -188,6 +195,7 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
 
         // Nb: Make sure this guard is dropped after this function returns.
         event_loop_context::with_event_loop_context(event_loop, move || {
+            self.retry_start = None;
             let event_result = self.winit_app.resumed(event_loop);
             self.handle_event_result(event_loop, event_result);
         });
@@ -265,6 +273,9 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
             log::trace!("Woke up to check next_repaint_time");
         }
 
+        if self.retry_start.is_some_and(|when| when <= Instant::now()) {
+            self.resumed(event_loop);
+        }
         self.check_redraw_requests(event_loop);
     }
 

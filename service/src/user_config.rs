@@ -76,6 +76,9 @@ pub struct UserConfig {
     /// The ordinary window’s inner height after a person resizes it, in points.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_height: Option<f32>,
+    /// The scale chosen with the window’s zoom shortcuts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_zoom: Option<f32>,
     /// The level this PC sends to Music Assistant (0–100); full when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ma_level: Option<u8>,
@@ -1085,6 +1088,7 @@ const SETTING_LABELS: &[(&str, &str, bool)] = &[
     ("calls_back", "The output calls return to", false),
     ("pc_output", "The output This PC plays on", false),
     ("window_height", "Window height", false),
+    ("window_zoom", "Window zoom", false),
     ("pc_outputs_open", "This PC's outputs shown in the panel", false),
     ("ma_level", "The level sent to Music Assistant", false),
     ("last_version_seen", "What's new after an update", false),
@@ -2246,6 +2250,7 @@ mod tests {
         c.delay_keys.0 = ["F8", "F9"].map(|key| vec!["Alt".into(), "Ctrl".into(), key.into()]);
         c.pc_outputs_open = true;
         c.window_height = Some(512.0);
+        c.window_zoom = Some(1.3);
         c.ma_level = Some(60);
         c.last_version_seen = Some("0.1.9".into());
         c.prefer_realtime_airplay = true;

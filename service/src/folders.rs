@@ -88,6 +88,39 @@ pub fn old_window_state_file() -> Option<PathBuf> {
     local_dir().or_else(settings_dir).map(|d| d.join(WINDOW_STATE_FILE))
 }
 
+/// Read only the zoom from eframe's former key-value store. Its "egui"
+/// entry is itself RON. Prefer the most recent location and skip links.
+pub fn old_window_zoom(local_file: &Path, roaming: &[PathBuf]) -> Option<f32> {
+    #[derive(serde::Deserialize)]
+    struct Memory { options: Options }
+    #[derive(serde::Deserialize)]
+    struct Options { zoom_factor: f32 }
+
+    let read = |file: &Path| -> Option<f32> {
+        if !std::fs::symlink_metadata(file).ok()?.file_type().is_file() {
+            return None;
+        }
+        let store: std::collections::HashMap<String, String> = ron::de::from_reader(std::fs::File::open(file).ok()?).ok()?;
+        let zoom = ron::from_str::<Memory>(store.get("egui")?).ok()?.options.zoom_factor;
+        (0.2..=5.0).contains(&zoom).then_some(zoom)
+    };
+    if let Some(zoom) = local_file.parent().filter(|dir| is_real_folder_at(dir)).and_then(|_| read(local_file)) {
+        return Some(zoom);
+    }
+    for base in roaming {
+        for name in OLD_WINDOW_FOLDERS {
+            let folder = base.join(name);
+            let data = folder.join(OLD_WINDOW_DATA);
+            if is_real_folder_at(&folder) && is_real_folder_at(&data) {
+                if let Some(zoom) = read(&data.join(OLD_WINDOW_FILE)) {
+                    return Some(zoom);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Remove what earlier versions let the window's framework keep: `app.ron`
 /// in its folders under `roaming` (then `data` and the folder, each only if
 /// that leaves it empty), and `local_file`, their `window-state.ron` beside
@@ -307,6 +340,17 @@ mod tests {
     fn write(file: &Path, body: &str) {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(file, body).unwrap();
+    }
+
+    #[test]
+    fn zoom_is_read_from_the_newest_valid_egui_store() {
+        let p = Profile::new("zoom");
+        let bases = [p.roaming()];
+        write(&p.old_file(), r#"{"egui":"(options:(zoom_factor:1.3),data:())"}"#);
+        write(&p.local_file(), r#"{"egui":"(options:(zoom_factor:0.0))"}"#);
+        assert_eq!(old_window_zoom(&p.local_file(), &bases), Some(1.3));
+        write(&p.local_file(), r#"{"window":"()", "egui":"(options:(zoom_factor:1.5))"}"#);
+        assert_eq!(old_window_zoom(&p.local_file(), &bases), Some(1.5));
     }
 
     #[test]

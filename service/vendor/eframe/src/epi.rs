@@ -312,6 +312,11 @@ pub struct NativeOptions {
     /// When `false`, [`winit::event_loop::EventLoop::run`] is used.
     pub run_and_return: bool,
 
+    /// Whether a background app has been asked to quit while its first
+    /// OpenGL window is waiting for the driver.
+    #[cfg(feature = "glow")]
+    pub startup_cancelled: Option<std::rc::Rc<dyn Fn() -> bool>>,
+
     /// Hook into the building of an event loop before it is run.
     ///
     /// Specify a callback here in case you need to make platform specific changes to the
@@ -378,6 +383,8 @@ impl Clone for NativeOptions {
     fn clone(&self) -> Self {
         Self {
             viewport: self.viewport.clone(),
+            #[cfg(feature = "glow")]
+            startup_cancelled: self.startup_cancelled.clone(),
 
             #[cfg(any(feature = "glow", feature = "wgpu"))]
             event_loop_builder: None, // Skip any builder callbacks if cloning
@@ -411,6 +418,8 @@ impl Default for NativeOptions {
             renderer: Renderer::default(),
 
             run_and_return: true,
+            #[cfg(feature = "glow")]
+            startup_cancelled: None,
 
             #[cfg(any(feature = "glow", feature = "wgpu"))]
             event_loop_builder: None,

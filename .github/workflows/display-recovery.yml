@@ -125,12 +125,13 @@ jobs:
         shell: powershell
         env:
           FAIL_PATTERN: ${{ inputs.fail_pattern || '2/6' }}
+          APP_REF: ${{ inputs.app_ref }}
         run: >
           .github/scripts/Test-DisplayRecovery.ps1
           -Exe $env:APP_EXE
           -Out (Join-Path $env:RUNNER_TEMP "display-recovery")
           -FailPattern $env:FAIL_PATTERN
-          -FailFirst 4
+          -AllowMissingRefusals:([bool]$env:APP_REF)
 
       - name: Keep the pictures and logs
         if: always()

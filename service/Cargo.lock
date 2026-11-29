@@ -3679,6 +3679,7 @@ dependencies = [
  "png 0.17.16",
  "rand",
  "raw-window-handle",
+ "ron",
  "roxmltree",
  "rsa",
  "semver",

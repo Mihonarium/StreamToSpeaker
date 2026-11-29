@@ -464,6 +464,17 @@ const SHOW_STOPPED: &str = "show Stream To Speaker stopped because of an error."
 const SHOW_COULDNT: &str = "show Stream To Speaker couldn’t start.";
 
 #[test]
+fn a_clean_requested_restart_opens_one_fresh_copy_unless_windows_or_another_copy_took_over() {
+    let ending = Ending { exit_code: Some(RESTART_EXIT_CODE as u32), ..quit(3) };
+    for (session_ending, another_copy, starts) in [(false, false, true), (true, false, false), (false, true, false)] {
+        let mut w = FakeWindows::with_ends(vec![(10, ending.clone())]);
+        w.session_ending = session_ending;
+        w.another_copy = another_copy;
+        assert_eq!(run(&mut w).contains(&"start fresh".to_string()), starts);
+    }
+}
+
+#[test]
 fn quitting_ends_the_watcher_without_a_start() {
     let mut w = FakeWindows::with_ends(vec![(300, quit(1))]);
     assert_eq!(run(&mut w), ["end 1"]);
