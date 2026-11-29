@@ -81,7 +81,6 @@ pub fn scene() -> Scene {
             first_run: None,
         },
         outputs: vec![output],
-        outputs_open: false,
         speakers: vec![seen(kitchen(), "Kitchen")],
         unlisted: Vec::new(),
         volume: VolumeFacts {
@@ -449,7 +448,6 @@ pub fn named(name: &str) -> Scene {
                 "Digital Audio (High Definition Audio Device on DisplayPort)",
                 OutputKind::Display,
             ));
-            s.outputs_open = true;
         }
         "pc-no-output" => {
             s.outputs.clear();

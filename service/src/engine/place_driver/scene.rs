@@ -116,7 +116,6 @@ impl PlaceDriver {
             speakers,
             unlisted,
             outputs: obs.outputs,
-            outputs_open: self.app.user_config.lock().unwrap().pc_outputs_open,
             volume: VolumeFacts {
                 pc,
                 place: place_level,

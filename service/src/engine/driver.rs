@@ -390,10 +390,13 @@ mod tests {
     fn the_port_answers_with_the_published_view() {
         let mut saved = UserConfig::in_memory();
         saved.last_speaker_id = Some("kitchen".into());
+        // A Lab setting away from its default: the view says so until the
+        // command below resets it.
+        saved.delay_at_once = true;
         let app = App::with_settings(App::test_config(), saved, None, None);
         let engine = Engine::start(app.clone(), FakePlatform::new().platform()).unwrap();
         let first = engine.snapshot();
-        assert!(first.version > 0 && !first.scene.outputs_open);
+        assert!(first.version > 0 && first.scene.notices.lab_on);
         assert_eq!(first.scene.situation.place_speaker().unwrap().as_str(), "kitchen");
         {
             let saved = app.user_config.lock().unwrap();
@@ -402,11 +405,11 @@ mod tests {
             assert_eq!(kept.place.as_ref().unwrap().as_str(), "kitchen");
             assert!(!kept.last_outputs.is_empty());
         }
-        let answer = engine.send(Surface::Panel, Command::ShowPcOutputs(true)).wait(Duration::from_secs(2)).unwrap();
+        let answer = engine.send(Surface::Panel, Command::TurnOffLab).wait(Duration::from_secs(2)).unwrap();
         assert_eq!(answer.result, Ok(crate::model::Effect::Done));
-        assert!(answer.snapshot.version > first.version && answer.snapshot.scene.outputs_open);
-        assert!(app.engine_view().unwrap().scene.outputs_open);
-        assert!(engine.snapshot().scene.outputs_open);
+        assert!(answer.snapshot.version > first.version && !answer.snapshot.scene.notices.lab_on);
+        assert!(!app.engine_view().unwrap().scene.notices.lab_on);
+        assert!(!engine.snapshot().scene.notices.lab_on);
         engine.quit();
     }
 }

@@ -116,14 +116,6 @@ impl PlaceDriver {
                 self.list_at = None;
                 Ok(Effect::Done)
             }
-            Command::ShowPcOutputs(open) => {
-                let mut uc = app.user_config.lock().unwrap();
-                if uc.pc_outputs_open != *open {
-                    uc.pc_outputs_open = *open;
-                    uc.save();
-                }
-                Ok(Effect::Done)
-            }
             Command::DonationShown => {
                 if !self.donation_showing && app.should_show_donation_prompt() {
                     self.donation_showing = true;
