@@ -1258,15 +1258,93 @@ enum PacketState {
     Finished = 1,
 }
 
+// A name is kept as text: its labels joined by dots. A dot or a backslash
+// inside a label (an instance called "Dr. Who's room") is written with a
+// backslash before it, as DNS-SD has it (RFC 6763, section 4.3), so that
+// the name goes back on the wire with the labels it came with. Without
+// that, such an instance could be listed but never asked for by name.
+
+/// `label`, as it came off the wire, as it stands in a name's text.
+pub(crate) fn escape_label(label: &str) -> std::borrow::Cow<'_, str> {
+    if !label.contains(['.', '\\']) {
+        return label.into();
+    }
+    let mut text = String::with_capacity(label.len() + 2);
+    for c in label.chars() {
+        if matches!(c, '.' | '\\') {
+            text.push('\\');
+        }
+        text.push(c);
+    }
+    text.into()
+}
+
+/// A name's text (or one label of it) without the backslashes that mark a
+/// dot or a backslash as part of a label: a label as it goes on the wire,
+/// and a name as people read it.
+pub fn unescape_name(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('\\') {
+        return text.into();
+    }
+    let mut plain = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => plain.extend(chars.next()),
+            c => plain.push(c),
+        }
+    }
+    plain.into()
+}
+
+/// Where the first label of `name` ends: at its first dot that has no
+/// backslash before it, or at the end of the text.
+fn label_end(name: &str) -> usize {
+    let bytes = name.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'.' => return i,
+            _ => i += 1,
+        }
+    }
+    bytes.len()
+}
+
+/// `name` without the dot of the root at its end (a dot with a backslash
+/// before it belongs to the last label).
+fn without_root(name: &str) -> &str {
+    match name.strip_suffix('.') {
+        Some(rest) if rest.bytes().rev().take_while(|b| *b == b'\\').count() % 2 == 0 => rest,
+        _ => name,
+    }
+}
+
 pub(crate) fn valid_name(name: &str) -> bool {
-    let labels = name.strip_suffix('.').unwrap_or(name);
-    labels.is_empty() || (labels.len() <= 253 && labels.split('.').all(|s| (1..=63).contains(&s.len())))
+    let mut rest = without_root(name);
+    // On the wire: a length byte before each label, and the root's zero.
+    let mut wire = 1;
+    while !rest.is_empty() {
+        let end = label_end(rest);
+        let label = unescape_name(&rest[..end.min(rest.len())]);
+        if !(1..=63).contains(&label.len()) {
+            return false;
+        }
+        wire += 1 + label.len();
+        // A dot at the very end here is one more, empty, label.
+        rest = match rest.get(end + 1..) {
+            Some("") => return false,
+            Some(next) => next,
+            None => "",
+        };
+    }
+    wire <= 255
 }
 
 /// Whether every name of `record` can be written into a packet (see
-/// [`valid_name`]). A name read from the network can fail this: the labels
-/// of a name are kept joined by dots, so a label that itself ends in a dot
-/// reads back as an empty label after it.
+/// [`valid_name`]): a guard for a name that was put together here, since
+/// a name read from the network can always be written back.
 fn writable(record: &dyn DnsRecordExt) -> bool {
     let mut trial = DnsOutPacket::new();
     trial.write_record(record, 0);
@@ -1389,7 +1467,7 @@ impl DnsOutPacket {
             self.invalid_name = true;
             return;
         }
-        let end = name.strip_suffix('.').unwrap_or(name).len();
+        let end = without_root(name).len();
         if end == 0 {
             self.write_byte(0);
             return;
@@ -1418,8 +1496,8 @@ impl DnsOutPacket {
                     // println!("set offset {} for {}", self.size, remaining);
 
                     // Find the current label to write into the packet
-                    let stop = remaining.find('.').map_or(end, |i| here + i);
-                    let label = &name[here..stop];
+                    let stop = here + label_end(remaining);
+                    let label = unescape_name(&name[here..stop]);
                     self.write_byte(label.len() as u8);
                     self.write_bytes(label.as_bytes());
 
@@ -2234,6 +2312,9 @@ impl DnsIncoming {
         // growing by a label each time.
         let mut limit = start_offset;
         let mut jumps = 0;
+        // The name's length as labels (the text can be longer: it marks a
+        // dot inside a label).
+        let mut on_wire = 0;
 
         // From RFC1035:
         // "...Domain names in messages are expressed in terms of a sequence of labels.
@@ -2282,11 +2363,13 @@ impl DnsIncoming {
                         )));
                     }
 
-                    if name.len() + length as usize + 2 > 255 {
+                    if on_wire + length as usize + 2 > 255 {
                         return Err(Error::Msg("expanded DNS name exceeds 255 bytes".into()));
                     }
-                    name += str::from_utf8(&data[offset..ending])
+                    on_wire += length as usize + 1;
+                    let label = str::from_utf8(&data[offset..ending])
                         .map_err(|e| Error::Msg(format!("read_name: from_utf8: {}", e)))?;
+                    name += &escape_label(label);
                     name += ".";
                     offset += length as usize;
                 }
@@ -2381,7 +2464,7 @@ mod tests {
 
     #[test]
     fn a_known_answer_that_cant_be_written_is_left_out_of_the_query() {
-        // A speaker's label ending in a dot reads back with an empty label.
+        // A name put together with an empty label in it.
         let ty = "_airplay._tcp.local.";
         let mut out = DnsOutgoing::new(FLAGS_QR_QUERY);
         out.add_question(ty, RRType::PTR);
@@ -2399,6 +2482,57 @@ mod tests {
         let mut out = DnsOutgoing::new(FLAGS_QR_QUERY);
         out.add_question("Studio.._airplay._tcp.local.", RRType::SRV);
         assert!(out.to_data_on_wire().is_empty());
+    }
+
+    #[test]
+    fn a_dot_inside_a_label_stays_inside_it_through_reading_and_writing() {
+        let ty = "_raop._tcp.local.";
+        for (label, text) in [
+            ("AA@Dr. Who", r"AA@Dr\. Who"),
+            ("Studio.", r"Studio\."),
+            (r"back\slash", r"back\\slash"),
+            (r"ends in \", r"ends in \\"),
+            ("1.2.3", r"1\.2\.3"),
+            ("Küche. 2", r"Küche\. 2"),
+        ] {
+            // An answer listing the instance, as a speaker sends it: the
+            // instance is one label, whatever it holds.
+            let mut answer = header([0; 2], [0x84, 0], 0, 1);
+            for part in ["_raop", "_tcp", "local"] {
+                answer.push(part.len() as u8);
+                answer.extend_from_slice(part.as_bytes());
+            }
+            answer.push(0);
+            let mut alias = vec![label.len() as u8];
+            alias.extend_from_slice(label.as_bytes());
+            alias.extend_from_slice(&[0xC0, 12]);
+            answer.extend(record_fields(12, alias.len() as u16));
+            answer.extend(&alias);
+            let read = parse(answer).unwrap();
+            let listed = read.answers[0].any().downcast_ref::<DnsPointer>().unwrap().alias().to_string();
+            assert_eq!(listed, format!("{text}.{ty}"));
+            assert!(valid_name(&listed), "{}", listed);
+            assert_eq!(unescape_name(text), label);
+
+            // Asking for it by name puts the same one label on the wire.
+            let mut out = DnsOutgoing::new(FLAGS_QR_QUERY);
+            out.add_question(&listed, RRType::SRV);
+            let sent = out.to_data_on_wire().pop().expect("the question goes");
+            assert_eq!(sent[12] as usize, label.len(), "{label}");
+            assert_eq!(&sent[13..13 + label.len()], label.as_bytes());
+            assert_eq!(parse(sent).unwrap().questions[0].entry.name, listed);
+        }
+
+        // Names without a root dot, an empty label, and labels and names
+        // that are too long on the wire, whatever their text's length.
+        assert!(valid_name(r"a\.b.local") && valid_name("local.") && valid_name(""));
+        assert!(!valid_name("a..local.") && !valid_name(".local.") && !valid_name("a.local.."));
+        let dots = r"\.".repeat(63);
+        assert!(valid_name(&format!("{dots}.local.")));
+        assert!(!valid_name(&format!("{dots}a.local.")));
+        let long = format!("{0}.{0}.{0}.{1}.", "a".repeat(63), "b".repeat(61));
+        assert!(valid_name(&long));
+        assert!(!valid_name(&format!("{0}.{0}.{0}.{1}.", "a".repeat(63), "b".repeat(62))));
     }
 
     #[test]

@@ -1157,6 +1157,7 @@ pub fn spawn_airplay_discovery_on(
 
 /// A goodbye (or expiry) of one instance.
 fn ingest_removal(state: &AirPlayDiscoveryState, service: &str, fullname: &str) {
+    let fullname = &*mdns_sd::unescape_name(fullname);
     debug!("AirPlay removed ({}): {}", service, fullname);
     if service == RAOP_SERVICE {
         state.remove_raop_instance(fullname);
@@ -1166,18 +1167,20 @@ fn ingest_removal(state: &AirPlayDiscoveryState, service: &str, fullname: &str) 
 }
 
 fn ingest_resolution(state: &AirPlayDiscoveryState, service: &str, info: &ServiceInfo) {
+    // The name as people read it: discovery marks a dot inside a label.
+    let fullname = &*mdns_sd::unescape_name(info.get_fullname());
     let addresses = v4_addresses(info);
     let txt = info.get_properties();
-    report_refused(state, &state.lan.get(), info.get_fullname(), &addresses);
+    report_refused(state, &state.lan.get(), fullname, &addresses);
 
     if service == RAOP_SERVICE {
         // Service name: "<MAC>@<FriendlyName>._raop._tcp.local."
-        let Some((mac, friendly)) = split_raop_name(info.get_fullname()) else {
-            debug!("AirPlay RAOP: can't parse name {}", info.get_fullname());
+        let Some((mac, friendly)) = split_raop_name(fullname) else {
+            debug!("AirPlay RAOP: can't parse name {}", fullname);
             return;
         };
         let r = RaopInfo {
-            fullname: info.get_fullname().to_ascii_lowercase(),
+            fullname: fullname.to_ascii_lowercase(),
             metadata: read_txt_int_list(txt, "md"),
             mac,
             // An empty `tp` says nothing, like none.
@@ -1208,12 +1211,12 @@ fn ingest_resolution(state: &AirPlayDiscoveryState, service: &str, info: &Servic
         // _airplay._tcp: MAC is in the `deviceid` TXT key; the service
         // instance name is the friendly name.
         let Some(mac) = read_txt_string(txt, "deviceid").map(|s| normalise_mac(&s)) else {
-            debug!("AirPlay v2: no deviceid in {}", info.get_fullname());
+            debug!("AirPlay v2: no deviceid in {}", fullname);
             return;
         };
         let a = AirPlayInfo {
             status_flags: read_txt_string(txt, "flags").and_then(|v| parse_flags(&v)),
-            friendly_name: airplay_instance_name(info.get_fullname()),
+            friendly_name: airplay_instance_name(fullname),
             addresses,
             port: info.get_port(),
             features: read_features(txt),
@@ -1229,7 +1232,7 @@ fn ingest_resolution(state: &AirPlayDiscoveryState, service: &str, info: &Servic
             "AirPlay v2 resolved: {} @ {:?}:{} ft={:?} model={:?} group={:?}",
             a.friendly_name, a.addresses, a.port, a.features, a.model, a.group
         );
-        state.upsert_airplay(mac, info.get_fullname(), a);
+        state.upsert_airplay(mac, fullname, a);
     }
 }
 
@@ -1544,6 +1547,19 @@ mod tests {
         next.pair_members.lock().unwrap().get_mut("pair").unwrap().last_seen = crate::watcher::unix_now() - PAIR_RETENTION_SECS;
         let current = next.pair_memory();
         assert_eq!(current["pair"].members.iter().map(String::as_str).collect::<Vec<_>>(), ["DD", "EE"]);
+    }
+
+    #[test]
+    fn a_speaker_with_a_dot_in_its_name_is_shown_and_removed_by_that_name() {
+        let state = AirPlayDiscoveryState::with_lan(home_lan());
+        // As discovery hands it over: the dot inside the label is marked.
+        let info = raop_info(r"B8E93735AC11@Dr\. Who's room", "192.168.1.65", &[]);
+        ingest_resolution(&state, RAOP_SERVICE, &info);
+        let listed = state.renderers();
+        assert_eq!(listed.iter().map(|r| r.friendly_name.as_str()).collect::<Vec<_>>(), ["Dr. Who's room"]);
+        assert_eq!(listed[0].raop.instance.as_deref(), Some("b8e93735ac11@dr. who's room._raop._tcp.local."));
+        ingest_removal(&state, RAOP_SERVICE, info.get_fullname());
+        assert!(state.renderers().is_empty());
     }
 
     #[test]
