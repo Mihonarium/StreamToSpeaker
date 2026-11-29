@@ -711,39 +711,7 @@ impl SettingsPort for AppSettings {
     }
 
     fn about(&self) -> AboutView {
-        let app = &self.app;
-        let dev = crate::release_version().is_none();
-        let st = app.update_state();
-        let checked = if dev {
-            UpdateState::DevBuild
-        } else if st.checking {
-            UpdateState::Checking
-        } else {
-            match st.last {
-                Some((UpdateOutcome::UpToDate, at)) => UpdateState::UpToDate { at: self.seen(at) },
-                Some((UpdateOutcome::Available(r), at)) => {
-                    UpdateState::Available { version: r.tag.trim_start_matches('v').to_string(), at: Some(self.seen(at)) }
-                }
-                Some((UpdateOutcome::Failed(why), _)) => UpdateState::Failed { why },
-                Some((UpdateOutcome::DevBuild, _)) => UpdateState::DevBuild,
-                None => match app.update_banner() {
-                    Some(r) => UpdateState::Available { version: r.tag.trim_start_matches('v').to_string(), at: None },
-                    None => UpdateState::NeverChecked,
-                },
-            }
-        };
-        let (progress, stop) = app.update_install.view();
-        let speaker = || {
-            let view = app.engine_view()?;
-            let id = view.scene.situation.place_speaker()?;
-            Some(view.scene.speaker_name(id))
-        };
-        let (state, stopped) = update_view(checked, progress, stop, speaker);
-        AboutView {
-            version: crate::display_version().to_string(),
-            show_lab: app.user_config.lock().unwrap().show_lab,
-            updates: Updates { daily: (!dev).then(|| app.is_check_for_updates()), state, installs_here: app.installs_here(), stopped },
-        }
+        self.about_as(crate::release_version().is_none())
     }
 
     fn lab(&self) -> LabView {
@@ -1335,6 +1303,50 @@ pub(crate) fn volume_found(level: u8, muted: bool) -> Result<Volume, Volume> {
 }
 
 impl AppSettings {
+    /// What About shows. `dev`: this is a development build, which doesn't
+    /// check for updates by itself (a release build is one built for a tag).
+    pub(super) fn about_as(&self, dev: bool) -> AboutView {
+        let app = &self.app;
+        let st = app.update_state();
+        let checked = if dev {
+            UpdateState::DevBuild
+        } else if st.checking {
+            UpdateState::Checking
+        } else {
+            match st.last {
+                Some((UpdateOutcome::UpToDate, at)) => UpdateState::UpToDate { at: self.seen(at) },
+                Some((UpdateOutcome::Available(r), at)) => {
+                    UpdateState::Available { version: r.tag.trim_start_matches('v').to_string(), at: Some(self.seen(at)) }
+                }
+                Some((UpdateOutcome::Failed(why), _)) => UpdateState::Failed { why },
+                Some((UpdateOutcome::DevBuild, _)) => UpdateState::DevBuild,
+                None => match app.update_banner() {
+                    Some(r) => UpdateState::Available { version: r.tag.trim_start_matches('v').to_string(), at: None },
+                    None => UpdateState::NeverChecked,
+                },
+            }
+        };
+        let (progress, stop) = app.update_install.view();
+        let speaker = || {
+            let view = app.engine_view()?;
+            let id = view.scene.situation.place_speaker()?;
+            Some(view.scene.speaker_name(id))
+        };
+        let (state, stopped) = update_view(checked, progress, stop, speaker);
+        // Both settings in one look, released before anything else is asked:
+        // a second look at the settings while the first is held never
+        // returns.
+        let (show_lab, daily) = {
+            let settings = app.user_config.lock().unwrap();
+            (settings.show_lab, settings.check_for_updates)
+        };
+        AboutView {
+            version: crate::display_version().to_string(),
+            show_lab,
+            updates: Updates { daily: (!dev).then_some(daily), state, installs_here: app.installs_here(), stopped },
+        }
+    }
+
     pub(super) fn save_report_in(&self, dir: Option<&std::path::Path>, text: &str) -> ReportSave {
         let Some(dir) = dir else { return ReportSave::Failed };
         let path = dir.join(format!("report-{}.txt", now_unix()));

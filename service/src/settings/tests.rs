@@ -688,6 +688,21 @@ fn about_shows_a_download_or_setup_under_way_before_what_the_check_found() {
     assert_eq!(desk.opened.lock().unwrap().len(), 1);
 }
 
+/// Only a release build reads "check for updates" for About, and the tests
+/// are a development build, so this asks as a release build does. The answer
+/// has to come: About once held the settings while it asked for them again,
+/// which froze the window on Settings and on About.
+#[test]
+fn about_answers_in_a_release_build() {
+    let (_keep, port, _desk) = real();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(port.about_as(false).updates.daily);
+    });
+    let daily = rx.recv_timeout(std::time::Duration::from_secs(10));
+    assert!(matches!(daily, Ok(Some(_))), "About didn't answer as a release build: {daily:?}");
+}
+
 #[test]
 fn values_from_an_earlier_version_are_carried_over_not_lab_settings() {
     let (app, port, _) = real();
