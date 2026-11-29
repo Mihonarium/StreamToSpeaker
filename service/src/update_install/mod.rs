@@ -333,6 +333,9 @@ pub enum Stop {
     Withdrawn(String),
     /// The release of that version lists no Setup this app downloads.
     NoSetup(String),
+    /// The release of that version lists another Setup now than the one
+    /// that was downloaded and checked.
+    Replaced(String),
     /// What arrived isn't the file the release lists (size or digest).
     Damaged,
     /// Windows doesn't accept the signature on Setup for this version.
@@ -653,6 +656,8 @@ pub struct Prepared {
     dir: Option<RunDir>,
     /// The release's tag.
     tag: String,
+    /// The Setup as the release listed it when this one was downloaded.
+    listed: Option<update_check::SetupAsset>,
     publisher: Publisher,
     /// The version as people read it.
     version: String,
@@ -704,7 +709,7 @@ fn hold_and_check(trust: &dyn Trust, d: Downloaded, dir: RunDir, own: &Publisher
                 warn!("update: the download's version is {version:?}, the release's {}, this app's {current}", release.version);
                 return Err(Stop::WrongVersion(update_check::shown_version(&release.tag)));
             }
-            Ok(Prepared { file: Some(file), path: Some(d.file), dir: Some(dir), tag: release.tag.clone(), publisher, version: update_check::shown_version(&release.tag) })
+            Ok(Prepared { file: Some(file), path: Some(d.file), dir: Some(dir), tag: release.tag.clone(), listed: release.installer.clone(), publisher, version: update_check::shown_version(&release.tag) })
         }
     }
 }
@@ -1016,8 +1021,20 @@ impl Pipeline {
                 }
                 if let Some(r) = newest {
                     host.release_seen(&r);
-                    if r.tag != p.tag {
-                        st.stopped = Some(Stop::Withdrawn(p.version.clone()));
+                    // The held Setup is run only while the release still
+                    // lists that very file: a Setup taken down or replaced
+                    // under the same version isn't run from the copy here.
+                    let stop = if r.tag != p.tag {
+                        Some(Stop::Withdrawn(p.version.clone()))
+                    } else if r.installer.is_none() {
+                        Some(Stop::NoSetup(p.version.clone()))
+                    } else if r.installer != p.listed {
+                        Some(Stop::Replaced(p.version.clone()))
+                    } else {
+                        None
+                    };
+                    if let Some(stop) = stop {
+                        st.stopped = Some(stop);
                         st.stage = Stage::Idle;
                         return;
                     }

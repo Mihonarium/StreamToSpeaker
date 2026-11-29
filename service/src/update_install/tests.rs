@@ -675,6 +675,22 @@ fn a_withdrawn_release_isnt_downloaded_or_installed() {
     assert!(w.system.started.lock().unwrap().is_empty());
     assert!(w.events().is_empty(), "the app wasn't told Setup would close it: {:?}", w.events());
     assert!(w.files().is_empty());
+    // Taken down, or replaced by another file, under the same version after
+    // it was checked: Setup isn't started from the copy here either.
+    for (replace, stop) in [(false, Stop::NoSetup("0.2.1".into())), (true, Stop::Replaced("0.2.1".into()))] {
+        let w = World::new();
+        assert!(w.update_now());
+        assert_eq!(w.settled().0, ready("0.2.1"));
+        let mut other = w.setup.clone();
+        other.push(0);
+        let listed = if replace { release_json("v0.2.1", &other, other.len() as u64) } else { release_json("v0.2.1", &other, 0).replace("StreamToSpeakerSetup", "Notes") };
+        w.set(|g| g.api = (200, listed));
+        assert!(w.install());
+        assert_eq!(w.settled(), (Progress::Idle, Some(stop)));
+        assert!(w.system.started.lock().unwrap().is_empty());
+        assert!(w.events().is_empty(), "the app wasn't told Setup would close it: {:?}", w.events());
+        assert!(w.files().is_empty());
+    }
     // GitHub can't be asked at Install: the checked Setup still installs.
     let w = World::new();
     assert!(w.update_now());

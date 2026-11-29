@@ -1349,6 +1349,7 @@ pub(crate) fn update_view(
             Stop::CantSave(why) => UpdateStopped::CantSave { why },
             Stop::Withdrawn(version) => UpdateStopped::Withdrawn { version },
             Stop::NoSetup(version) => UpdateStopped::NoSetup { version },
+            Stop::Replaced(version) => UpdateStopped::Replaced { version },
             Stop::Damaged => UpdateStopped::Damaged,
             Stop::CouldntCheck(why) => UpdateStopped::CouldntCheck { why },
             Stop::WrongVersion(version) => UpdateStopped::WrongVersion { version },

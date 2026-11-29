@@ -388,6 +388,9 @@ pub enum UpdateStopped {
     Withdrawn { version: String },
     /// The release lists no Setup the app can download.
     NoSetup { version: String },
+    /// The release lists another Setup now than the one the app had
+    /// downloaded; that one wasn't run and was deleted.
+    Replaced { version: String },
     /// What arrived isn't the file the release lists; it was deleted.
     Damaged,
     /// Windows couldn't finish checking the signature; the file wasn't run.

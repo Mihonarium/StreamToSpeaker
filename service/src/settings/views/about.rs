@@ -137,6 +137,7 @@ pub(crate) fn update_words(lang: crate::model::text::Lang, u: &Updates) -> Updat
             Stop::NoThread => (w!(lang, SetUpdateNoThread), buttons),
             Stop::Withdrawn { version } => (w!(lang, SetUpdateWithdrawn, version = version), buttons),
             Stop::NoSetup { version } => (w!(lang, SetUpdateNoSetup, version = version), vec![page]),
+            Stop::Replaced { version } => (w!(lang, SetUpdateReplaced, version = version), vec![now]),
             Stop::Damaged => (w!(lang, SetUpdateDamaged), vec![now]),
             Stop::OtherPublisher { version } => (w!(lang, SetOtherPublisher, version = version), vec![page, skip]),
             Stop::CouldntCheck { why } => (w!(lang, SetUpdateCouldntCheck, why = why), retry()),
