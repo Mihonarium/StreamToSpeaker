@@ -992,6 +992,14 @@ fn cant_hear_says_when_an_airplay_speaker_hasnt_reached_this_pc() {
     h.click("Open network settings");
     assert_eq!(h.asks(), vec![Asked::Open(Open::NetworkSettings)]);
     assert_eq!(h.acts(), vec![]);
+    // A speaker on this PC's own part of that network isn't kept out by
+    // Windows Firewall: the line says what such networks often do.
+    let port = cant_tell(true, Some("HomeNet"));
+    port.set(|s| s.playback.public_network_near = true);
+    let h = H::new(port.clone(), Box::new(CantHearView::new(port)), snap("kitchen-playing"));
+    assert!(h.has("Kitchen hasn’t connected back to this PC.") && h.has("Windows treats “HomeNet” as a public network."));
+    assert!(h.shows("Public networks, such as a hotel’s, often keep their devices from reaching each other: then Kitchen can’t connect back to this PC on this network."));
+    assert!(!h.shows("Kitchen is on another part") && h.has("Open network settings") && !h.has("Open Windows Security"));
     // On any other network, of a speaker that stays silent until it has
     // connected back: a firewall on this PC is what may be why, with the
     // way to Windows' list of the apps its firewall lets through.
@@ -1303,6 +1311,7 @@ pub(in crate::settings) fn say_everything() -> Vec<String> {
     the_discovery_check_explains_why_search_is_off();
     cant_hear_says_which_device_privacy_turned_away_and_allows_nothing();
     cant_hear_says_when_an_airplay_speaker_hasnt_reached_this_pc();
+    cant_hear_says_when_windows_treats_the_speakers_network_as_public();
     cant_hear_says_why_the_sound_stayed_on_this_pc();
     tone_name_and_speaker_commands();
     the_page_uses_the_panel_delay_commands_and_the_selected_ways_limits();

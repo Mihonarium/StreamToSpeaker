@@ -69,6 +69,8 @@ pub fn scenes() -> Vec<Scene> {
         s("view-cant-hear-not-asking", 760.0, cant_hear_not_asking),
         s("view-cant-hear-public-network", 860.0, cant_hear_public),
         s("view-cant-hear-not-reached-public-network", 900.0, cant_hear_not_reached_public),
+        s("view-cant-hear-public-network-near", 880.0, |ui, _| cant_hear_public_near(ui, "cant-hear-public-network-near", false)),
+        s("view-cant-hear-not-reached-public-network-near", 900.0, |ui, _| cant_hear_public_near(ui, "cant-hear-not-reached-public-network-near", true)),
         s("view-cant-hear-not-reached", 760.0, cant_hear_not_reached),
         s("view-cant-hear-windows-didnt-switch", 520.0, cant_hear_didnt_switch),
         s("view-cant-hear-app-elsewhere", 640.0, cant_hear_app),
@@ -551,6 +553,22 @@ fn cant_hear_not_reached(ui: &mut Ui, _: &mut Stage) {
     cant_hear(ui, "cant-hear-not-reached", "kitchen-playing", |s| {
         s.playback.taking = Some(Ok(Taking::CantTell));
         s.playback.not_reached = true;
+    });
+}
+
+/// The same two on a network Windows treats as public, with the speaker on
+/// this PC's own part of it.
+fn cant_hear_public_near(ui: &mut Ui, key: &str, airplay: bool) {
+    cant_hear(ui, key, "kitchen-playing", |s| {
+        if airplay {
+            s.playback.taking = Some(Ok(Taking::CantTell));
+            s.playback.not_reached = true;
+        } else {
+            s.playback.taking = Some(Err(Taking::NotAsking { two_ways: false }));
+            s.playback.volume = None;
+        }
+        s.playback.public_network = Some("HomeNet".into());
+        s.playback.public_network_near = true;
     });
 }
 
