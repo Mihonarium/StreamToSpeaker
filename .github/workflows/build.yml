@@ -144,12 +144,19 @@ jobs:
       # wrote (tag runs can restore main's entries), so tag builds compile
       # every dependency. Nothing is saved on tags either: only later runs
       # for the same tag could restore such an entry.
+      #
+      # Only runs on main save an entry (save-if); every other run restores
+      # main's. A pull request that changes Cargo.lock has no entry of its
+      # own: each of its runs restores main's (by the key's prefix) and
+      # compiles again whatever the change touches, until a run on main
+      # saves the new set.
       - name: Cache Rust dependencies (not on release tags)
         if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: service
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install Inno Setup
         shell: pwsh
@@ -438,25 +445,6 @@ jobs:
               throw "stream-to-speaker.exe imports a Visual C++ runtime DLL ($($Matches[0].Trim())), which a clean Windows install doesn't have"
           }
 
-      # The unit tests never ran in CI before this step existed. --release
-      # shares the artifacts just built. The second command runs the one
-      # `#[ignore]`d test: a live WinHTTP round-trip to the GitHub releases
-      # API — the update check's transport, which can only be exercised on
-      # a Windows host with network. It authenticates with the job token
-      # (shared runner IPs exhaust the anonymous 60/h quota) and treats a
-      # rate-limit answer as a skip, so it can't block a release build.
-      - name: Test service (unit tests + live update-check fetch)
-        shell: pwsh
-        working-directory: service
-        env:
-          STS_RELEASE_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && steps.ver.outputs.version || '' }}
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          cargo test --release
-          if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
-          cargo test --release -- --ignored live_github_fetch live_update_download
-          if ($LASTEXITCODE -ne 0) { throw "live update fetch or download failed" }
-
       - name: Stage artifacts for installer
         shell: pwsh
         run: |
@@ -675,11 +663,107 @@ jobs:
           # A re-run of the build job replaces the earlier attempt's artifact.
           overwrite: true
 
+  # The service's tests: its unit, integration and doc tests, then two
+  # live `#[ignore]`d ones. A job of their own beside `build`, on the same
+  # image, so the installer and the installer lifecycle test don't wait
+  # for them. The release does: sign-service, sign-release and publish
+  # need this job and require it to have succeeded, so nothing is signed
+  # or published unless the tests passed.
+  #
+  # --release, the profile Setup's exe is built with, on purpose: one test
+  # checks that a release build reads none of the shell's environment
+  # switches, which only a build without debug assertions can show
+  # (service/src/shell/mod.rs), and the end-to-end tests
+  # (service/tests/list_speakers.rs, web_link.rs) run this job's own
+  # release-profile exe, in which a panic ends the program (panic =
+  # "abort"). Test binaries unwind whatever the profile says, so cargo
+  # compiles every dependency twice here: once for that exe, once for the
+  # tests.
+  #
+  # The one difference from `build`: LTO is off here (env below). Nothing
+  # this job builds is shipped or signed, so link-time optimisation would
+  # only add link time.
+  test:
+    runs-on: windows-2022
+    # As in `build`: v* tags restore no Rust cache, so they compile every
+    # dependency and get twice the time.
+    timeout-minutes: ${{ startsWith(github.ref, 'refs/tags/v') && 120 || 60 }}
+    permissions:
+      contents: read
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "off"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust (stable, x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+
+      # This job's own entry: rust-cache keys a cache on the job's id. Not
+      # on v* tags, as in `build`: there the tests that gate the release
+      # are compiled with nothing restored from an entry another run wrote.
+      # Saved by runs on main only, as in `build`.
+      - name: Cache Rust dependencies (not on release tags)
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: service
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # On a tag the tests are built as the release exe is: with the crate
+      # version stamped from the tag (as `build` stamps it) and the tag's
+      # version as STS_RELEASE_VERSION. The version must have the form
+      # Compute version requires before it is written anywhere.
+      - name: Stamp crate version from the tag (tag builds only)
+        id: ver
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        working-directory: service
+        run: |
+          $v = $env:GITHUB_REF.Substring("refs/tags/v".Length)
+          if ($v -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.+-]*\z') {
+              throw "the version must be <major>.<minor>.<patch> optionally followed by letters, digits and . + - (from the tag)"
+          }
+          $toml = Get-Content Cargo.toml -Raw
+          $re = [regex]::new('(?m)^version = "[^"]*"')
+          if (-not $re.IsMatch($toml)) { throw "no package version line in Cargo.toml" }
+          $stamped = $re.Replace($toml, "version = `"$v`"", 1)
+          Set-Content Cargo.toml $stamped -NoNewline
+          Write-Host "Cargo.toml package version stamped to $v"
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      # The second command runs the two `#[ignore]`d tests, live WinHTTP
+      # round-trips to GitHub: the update check's request for the latest
+      # release, and the download of that release's Setup with Windows'
+      # signature check. Only a Windows host with network can run them.
+      # They authenticate with the job token (shared runner IPs exhaust the
+      # anonymous 60/h quota) and treat a rate-limit answer as a skip, so a
+      # rate limit can't block a release build. Same profile and
+      # environment as the first command, so nothing is built again.
+      - name: Test service (unit tests + live update-check fetch)
+        shell: pwsh
+        working-directory: service
+        env:
+          STS_RELEASE_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && steps.ver.outputs.version || '' }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          cargo test --release
+          if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
+          cargo test --release -- --ignored live_github_fetch live_update_download
+          if ($LASTEXITCODE -ne 0) { throw "live update fetch or download failed" }
+
   # -------------------------------------------------------------------
-  # Tag-push release pipeline: build → sign-service → package →
+  # Tag-push release pipeline: build and test → sign-service → package →
   # verify-driver → sign-release → publish (and cleanup, which runs after
   # sign-release and deletes artifacts with unsigned binaries that nothing
-  # reads any more).
+  # reads any more). sign-service, sign-release and publish need `test`
+  # and require its success: a failed, cancelled or skipped test job
+  # leaves the chain before its first signature.
   #
   # The version is assembled in a DRAFT release (release_draft.py) and
   # becomes public only in the last job, `publish`, once the draft holds
@@ -755,10 +839,14 @@ jobs:
   # EV-sign the service exe first, so the released installer CONTAINS a
   # signed binary (better AV/firewall-prompt story than only signing the
   # setup wrapper). Creates the draft release. The unsigned exe travels as
-  # a workflow artifact; only the signed exe lands on the draft.
+  # a workflow artifact; only the signed exe lands on the draft. The first
+  # job of the chain: it runs only when `build` and `test` both succeeded
+  # (the default condition requires every job in `needs` to have
+  # succeeded; the explicit check keeps the tests' part of it in sight),
+  # and every later job runs only after this one succeeded.
   sign-service:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') && needs.test.result == 'success'
+    needs: [build, test]
     runs-on: windows-latest
     environment: request-signing
     timeout-minutes: 75
@@ -1076,19 +1164,20 @@ jobs:
   # this driver release and this installer (verified == 'true', and the
   # same driver tag and sha256 `package` reported), or when the gate was
   # skipped because `package` explicitly fell back to the test-signed
-  # driver. The signing request carries the sha256 too, so only those bytes
-  # can be signed.
+  # driver; in both cases only after the service's tests passed (`test`).
+  # The signing request carries the sha256 too, so only those bytes can be
+  # signed.
   sign-release:
     if: >-
       !cancelled() && startsWith(github.ref, 'refs/tags/v') &&
-      needs.package.result == 'success' &&
+      needs.test.result == 'success' && needs.package.result == 'success' &&
       ((needs.package.outputs.driver_found == 'true' &&
         needs.verify-driver.result == 'success' &&
         needs.verify-driver.outputs.verified == 'true' &&
         needs.verify-driver.outputs.driver_tag == needs.package.outputs.driver_tag &&
         needs.verify-driver.outputs.installer_sha256 == needs.package.outputs.installer_sha256) ||
        (needs.package.outputs.driver_found == 'false' && needs.verify-driver.result == 'skipped'))
-    needs: [package, verify-driver]
+    needs: [test, package, verify-driver]
     runs-on: windows-latest
     environment: request-signing
     timeout-minutes: 75
@@ -1276,9 +1365,10 @@ jobs:
   publish:
     if: >-
       !cancelled() && startsWith(github.ref, 'refs/tags/v') &&
-      needs.build.result == 'success' && needs.sign-service.result == 'success' &&
+      needs.build.result == 'success' && needs.test.result == 'success' &&
+      needs.sign-service.result == 'success' &&
       needs.package.result == 'success' && needs.sign-release.result == 'success'
-    needs: [build, sign-service, package, sign-release]
+    needs: [build, test, sign-service, package, sign-release]
     runs-on: windows-latest
     timeout-minutes: 20
     permissions:
@@ -1414,9 +1504,11 @@ jobs:
           toolchain: ${{ steps.msrv.outputs.version }}
           targets: x86_64-pc-windows-gnu
 
+      # Saved by runs on main only, as in `build`; tag runs restore it too.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: service
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: cargo check on the MSRV (Linux + Windows cross-check)
         working-directory: service

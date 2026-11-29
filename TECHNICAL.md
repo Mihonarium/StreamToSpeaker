@@ -525,10 +525,14 @@ requests, `v*` tags and manual runs. Pushes to `main` also produce an
 installer bundling the Microsoft-signed driver whenever one matches the
 current driver source.
 
-A `v*` tag runs the release chain — build → sign the service binary → package
-→ sign the installer — publishing signed binaries with checksums and, on
-public repos, build-provenance attestations. Two approval clicks, both in the
-signing repository.
+The service's tests run in a job of their own beside the build, so the
+installer and its lifecycle test don't wait for them.
+
+A `v*` tag runs the release chain — build and the service's tests → sign the
+service binary → package → sign the installer — publishing signed binaries
+with checksums and, on public repos, build-provenance attestations. Nothing
+is signed unless the tests passed. Two approval clicks, both in the signing
+repository.
 
 `driver-submission.yml`, `driver-attest.yml` and `driver-attested.yml` handle
 the driver's Microsoft attestation round-trip:
