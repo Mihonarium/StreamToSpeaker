@@ -1381,11 +1381,19 @@ switch ($Phase) {
         # and from the app. Each time the driver goes onto the same device
         # again, which keeps its sound output.
         $before = @(Get-DeviceIdentity)
+        # Start at sign-in, turned on in the app since the last Setup run
+        # (whose box was unticked): the switch names no sign-in task, so
+        # Setup must leave the entry as it is.
+        $signIn = "`"$(Join-Path (Get-AppDir) $ExeName)`" --startup"
+        Set-ItemProperty -Path $RunKey -Name $AppName -Value $signIn
         $outcome = Invoke-CurrentSetup "reinstall-setup" -Extra @("/MERGETASKS=reinstalldriver")
         if ($outcome) {
             Check ("$($outcome.log)" -match 'driver-step-result: ok .*action=Update .*reinstalled=1') "Setup installed the driver on the device again (action Update, reinstalled)"
             Check ("$($outcome.log)".Contains("Plan: Update (the device has this driver already, and it was asked to be installed again)")) "because it was asked to"
         }
+        $now = (Get-ItemProperty -Path $RunKey -Name $AppName -ErrorAction SilentlyContinue).$AppName
+        Check ($now -eq $signIn) "start at sign-in, turned on since the last Setup run, stays on (entry: '$now')"
+        Remove-ItemProperty -Path $RunKey -Name $AppName -ErrorAction SilentlyContinue
         Check (((Get-DeviceIdentity) -join ';') -eq ($before -join ';')) "the device was kept, not made anew (Setup)"
         Assert-Installed -Full -Outcome $outcome
         # A later silent update that names no tasks leaves the driver alone:

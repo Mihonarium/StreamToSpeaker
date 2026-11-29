@@ -461,6 +461,15 @@ begin
   end;
 end;
 
+// The command line speaks of start at sign-in: /TASKS, which sets every
+// task, or /MERGETASKS naming autostart. Only then does a silent run
+// change it, and only then does an update's tasks page keep the box as the
+// switch set it rather than show the entry as it is.
+function SignInNamed(): Boolean;
+begin
+  Result := HasSwitch('TASKS') or SwitchNamesTask('autostart') or SwitchNamesTask('!autostart');
+end;
+
 // Setup runs as SYSTEM (a deployment tool): there is no person whose
 // sign-in or session Setup could act for.
 function RunningAsSystem(): Boolean;
@@ -979,16 +988,16 @@ end;
 
 // On an update the "start at sign-in" box shows what is set now for the
 // account that ran Setup (the person may have changed it in the app since),
-// and Setup then does what the box says. The box that installs the driver
-// again starts unticked on every update.
+// unless the command line speaks of it (SignInNamed), and Setup then does
+// what the box says. The box that installs the driver again starts
+// unticked on every update.
 procedure CurPageChanged(CurPageID: Integer);
 begin
   if (CurPageID = wpSelectTasks) and not TasksPageSeen then begin
     TasksPageSeen := True;
     if Upgrading and not SwitchNamesTask('reinstalldriver') then
       WizardSelectTasks('!reinstalldriver');
-    if Upgrading and not WizardSilent and not RunningAsSystem() and
-       not (HasSwitch('TASKS') or HasSwitch('MERGETASKS')) then begin
+    if Upgrading and not WizardSilent and not RunningAsSystem() and not SignInNamed() then begin
       if SignInEntryExists() then
         WizardSelectTasks('autostart')
       else
@@ -1196,8 +1205,10 @@ end;
 // "Start at sign-in" belongs to the account that ran Setup, so it is
 // written as that account (an elevated Setup's own HKCU can be the
 // administrator's). An interactive Setup does what the box on the tasks
-// page says; a silent one only when the tasks are given on its command
-// line (/TASKS or /MERGETASKS), and leaves the setting as it is otherwise.
+// page says; a silent one only when its command line speaks of it
+// (SignInNamed: /TASKS, or /MERGETASKS naming autostart), and leaves the
+// setting as it is otherwise: /MERGETASKS=reinstalldriver changes nothing
+// the app may have set since the last Setup run.
 // When what Setup runs doesn't act on the person's account (started with
 // "Run as administrator" from another account, or the person couldn't be
 // told), it leaves the setting alone and says so. When the look for running
@@ -1212,7 +1223,7 @@ var
 begin
   if RunningAsSystem() then
     Exit;
-  if WizardSilent and not (HasSwitch('TASKS') or HasSwitch('MERGETASKS')) then
+  if WizardSilent and not SignInNamed() then
     Exit;
   Wanted := WizardIsTaskSelected('autostart');
   if not CanActAsPerson then begin
