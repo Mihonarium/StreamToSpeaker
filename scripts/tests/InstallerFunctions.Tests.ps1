@@ -559,6 +559,18 @@ Test 'a device Windows couldn''t restart is tried once more before a restart is 
     & $world
     $r = Invoke-DriverInstall -PackageDir 'PKG' -Tools (& $answering 0) -DeviceAttempts 3 -EndpointAttempts 3 -Reinstall
     Assert-Equal 1 (Called 'Update') 'tries when the first goes through'
+    # Another driver on the device: Windows keeps that one loaded until it
+    # restarts, so the first answer is taken as it is.
+    New-World -Devices @(Fake-Device) -BoundFolder 'OLD' -BoundHashes $OldHashes -Packages @('oem5.inf') -Endpoints @(Fake-Endpoint -Roles @(0, 1))
+    $r = Invoke-DriverInstall -PackageDir 'PKG' -Tools (& $answering 1, 0) -DeviceAttempts 3 -EndpointAttempts 3
+    Assert-Equal 'ok' $r.Result 'result with another driver on the device'
+    Assert-Equal 3010 $r.ExitCode 'exit code with another driver on the device'
+    Assert-Equal 1 (Called 'Update') 'tries with another driver on the device'
+    # A restart already due from putting the package in: one try.
+    New-World -Devices @(Fake-Device) -BoundFolder 'OLD' -BoundHashes $NewHashes -Packages @('oem5.inf') -Endpoints @(Fake-Endpoint -Roles @(0, 1)) -NewInf 'oem5.inf' -StageCode 3010
+    $r = Invoke-DriverInstall -PackageDir 'PKG' -Tools (& $answering 1, 0) -DeviceAttempts 3 -EndpointAttempts 3 -Reinstall
+    Assert-Equal 3010 $r.ExitCode 'exit code when a restart was already due'
+    Assert-Equal 1 (Called 'Update') 'tries when a restart was already due'
 }
 
 Test 'asked to install the driver again, a device that has it and works gets it again, in place' {
