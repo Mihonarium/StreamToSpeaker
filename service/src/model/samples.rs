@@ -407,11 +407,14 @@ pub fn named(name: &str) -> Scene {
             });
         }
         "repair-needed" | "repair-unavailable" | "restart-needed" | "repair-running" | "repair-not-approved"
+        | "repair-files-changed" | "repair-no-record"
         | "output-turned-off" | "output-turned-off-refused" | "pc-welcome-repair" | "pc-welcome-output-turned-off" => {
             s.repair = match name {
                 "repair-unavailable" => RepairNow::Unavailable,
                 "restart-needed" => RepairNow::DidntWork,
                 "repair-running" => RepairNow::Running,
+                "repair-files-changed" => RepairNow::FilesChanged,
+                "repair-no-record" => RepairNow::NoRecord,
                 "repair-not-approved" => RepairNow::NotApproved,
                 "output-turned-off" | "pc-welcome-output-turned-off" => RepairNow::TurnedOff,
                 "output-turned-off-refused" => RepairNow::TurnOnFailed,
@@ -618,6 +621,8 @@ macro_rules! with_sample_names {
             "repair-unavailable",
             "repair-running",
             "repair-not-approved",
+            "repair-files-changed",
+            "repair-no-record",
             "output-turned-off",
             "output-turned-off-refused",
             "restart-needed",

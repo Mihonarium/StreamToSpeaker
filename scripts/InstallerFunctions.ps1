@@ -1816,13 +1816,23 @@ function Invoke-DriverInstall {
         [switch]$Reinstall,
         [hashtable]$Tools = (New-DriverTools),
         [int]$DeviceAttempts = 15,
-        [int]$EndpointAttempts = 30
+        [int]$EndpointAttempts = 30,
+        [switch]$SkipTestCertificate,
+        [switch]$NoCatalog
     )
     $stepArgs = @{
         PackageDir = $PackageDir; PreviousCertificate = $PreviousCertificate; AllowTestBuild = [bool]$AllowTestBuild
+        SkipTestCertificate = [bool]$SkipTestCertificate
         Reinstall = [bool]$Reinstall; Tools = $Tools; DeviceAttempts = $DeviceAttempts; EndpointAttempts = $EndpointAttempts
     }
-    $result = Invoke-DriverInstallSteps @stepArgs
+    if ($NoCatalog) {
+        # Windows looks up the catalog named by the INF itself. A loose
+        # catalog beside an unsigned package is outside this Setup.
+        Write-Step 'This Setup has no catalog for the sound driver package.'
+        $result = New-DriverResult 'stage-failed' 20
+    } else {
+        $result = Invoke-DriverInstallSteps @stepArgs
+    }
     if ($NoAppAfterwards -and $result.Result -ne 'test-signing-off') {
         # No copy of the app runs after Setup, so the app's output would play
         # nowhere: Windows goes back to the output it played to before.
@@ -1840,11 +1850,12 @@ function Invoke-DriverInstallSteps {
         [bool]$Reinstall,
         [hashtable]$Tools,
         [int]$DeviceAttempts,
-        [int]$EndpointAttempts
+        [int]$EndpointAttempts,
+        [bool]$SkipTestCertificate
     )
     $inf = Join-Path $PackageDir 'StreamToSpeaker.inf'
     $cer = Join-Path $PackageDir 'StreamToSpeaker.cer'
-    $testBuild = [bool](& $Tools.FileExists $cer)
+    $testBuild = -not $SkipTestCertificate -and [bool](& $Tools.FileExists $cer)
 
     # 0. A test build's driver starts only while Windows' test-signing mode is
     #    on. Setup refuses such a PC before it changes anything; this keeps the

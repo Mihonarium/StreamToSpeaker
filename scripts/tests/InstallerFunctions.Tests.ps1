@@ -190,6 +190,20 @@ function Install([string]$Previous = '', [switch]$AllowTestBuild, [switch]$NoApp
 # The driver step
 # ---------------------------------------------------------------------------
 
+Test 'a catalog outside the installed payload cannot supply the driver package' {
+    New-World
+    $r = Invoke-DriverInstall -PackageDir 'PKG' -Tools $FakeTools -NoCatalog
+    Assert-Equal 'stage-failed' $r.Result 'package without a catalog'
+    Assert-Equal 0 (Called 'Stage') 'the package was not staged'
+}
+
+Test 'a certificate outside the installed payload is ignored' {
+    New-World -HasCer $true -EndpointsAfter @(Fake-Endpoint)
+    $r = Invoke-DriverInstall -PackageDir 'PKG' -Tools $FakeTools -SkipTestCertificate
+    Assert-Equal 'ok' $r.Result 'installed without a test certificate'
+    Assert-Equal 0 (Called 'Trust') 'no certificate trusted'
+}
+
 Test 'a driver package Windows refuses changes nothing and keeps the working driver' {
     New-World -Devices @(Fake-Device) -BoundFolder 'OLD' -BoundHashes $OldHashes -Packages @('oem5.inf') `
         -Endpoints @(Fake-Endpoint) -StageCode 5

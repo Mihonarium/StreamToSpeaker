@@ -28,7 +28,7 @@ pub use repair::{reinstall_driver_elevated, repair_output};
 /// Whether this copy can install its sound driver again: the files that
 /// takes are beside it.
 pub(super) fn can_reinstall_driver() -> bool {
-    install::app_with(install::REINSTALL_FILES).is_ok()
+    install::available_app(install::REINSTALL_FILES).is_ok()
 }
 
 pub(super) fn reinstall_driver(approved: &mut dyn FnMut()) -> super::Reinstall {
@@ -659,7 +659,7 @@ impl AudioSessions for Windows {
 struct WindowsDevice(Option<Arc<Shared>>);
 
 impl OurDevice for WindowsDevice {
-    fn can_repair(&self) -> bool { install::app_with(install::REPAIR_FILES).is_ok() }
+    fn can_repair(&self) -> bool { install::available_app(install::REPAIR_FILES).is_ok() }
     fn turned_off(&self) -> bool {
         self.0.as_ref().is_some_and(|audio| audio.seen.lock().unwrap().disabled_ours.is_some())
     }

@@ -51,7 +51,11 @@ param(
     # Install the driver on the device again although it has this one
     # already (Setup's task "Install the sound driver again", and the app's
     # button for it).
-    [switch]$Reinstall
+    [switch]$Reinstall,
+    # This Setup ships no test certificate.
+    [switch]$SkipTestCertificate,
+    # The INF names a catalog that this build did not ship.
+    [switch]$NoCatalog
 )
 
 $ErrorActionPreference = 'Continue'
@@ -87,7 +91,7 @@ try {
     Initialize-NativeHelpers
     $result = Invoke-DriverInstall -PackageDir (Join-Path (Split-Path -Parent $PSScriptRoot) 'driver') `
         -PreviousCertificate $PreviousCertificate -AllowTestBuild:$AllowTestBuild -NoAppAfterwards:$NoAppAfterwards `
-        -Reinstall:$Reinstall
+        -Reinstall:$Reinstall -SkipTestCertificate:$SkipTestCertificate -NoCatalog:$NoCatalog
     $line = Format-DriverResult $result
     $exitCode = $result.ExitCode
 } catch {

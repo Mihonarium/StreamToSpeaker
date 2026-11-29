@@ -80,6 +80,8 @@ pub fn scenes() -> Vec<Scene> {
         s("view-cant-hear-paused", 760.0, cant_hear_paused),
         s("view-cant-hear-volume-zero", 760.0, cant_hear_zero),
         s("view-cant-hear-driver-again-running", 900.0, cant_hear_driver_running),
+        s("view-cant-hear-files-changed", 960.0, |ui, _| cant_hear_driver_result(ui, "cant-hear-files-changed", crate::platform::ReinstallFailure::FilesChanged)),
+        s("view-cant-hear-no-record", 960.0, |ui, _| cant_hear_driver_result(ui, "cant-hear-no-record", crate::platform::ReinstallFailure::NoRecord)),
         s("view-cant-hear-driver-again-failed", 960.0, cant_hear_driver_failed),
         s("view-cant-hear-on-this-pc", 360.0, cant_hear_pc),
         s("view-music-assistant-off", 520.0, ma_off),
@@ -474,9 +476,13 @@ fn cant_hear_driver_running(ui: &mut Ui, _: &mut Stage) {
 
 /// Installing it again didn't work, with why, and a way to try again.
 fn cant_hear_driver_failed(ui: &mut Ui, _: &mut Stage) {
-    use crate::platform::{Reinstall, ReinstallFailure};
-    cant_hear(ui, "cant-hear-driver-again-failed", "kitchen-playing", |s| {
-        s.driver_again = DriverAgain::Ended(Reinstall::Failed(ReinstallFailure::Other(Some(r"D:\Apps\Stream To Speaker\logs\reinstall-driver-0123456789abcdef0123456789abcdef.log".into()))));
+    let log = r"D:\Apps\Stream To Speaker\logs\reinstall-driver-0123456789abcdef0123456789abcdef.log";
+    cant_hear_driver_result(ui, "cant-hear-driver-again-failed", crate::platform::ReinstallFailure::Other(Some(log.into())));
+}
+
+fn cant_hear_driver_result(ui: &mut Ui, key: &str, why: crate::platform::ReinstallFailure) {
+    cant_hear(ui, key, "kitchen-playing", |s| {
+        s.driver_again = DriverAgain::Ended(crate::platform::Reinstall::Failed(why.clone()));
     });
 }
 

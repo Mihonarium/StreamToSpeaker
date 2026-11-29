@@ -408,6 +408,15 @@ jobs:
           -Installer $env:STS_DEV_EXE -DriverRecord $env:STS_DEV_RECORD
           -ExpectVersion $env:STS_VERSION -ExpectExe $env:STS_SERVICE_EXE
 
+      - name: Check installed files before running them as administrator
+        id: file_hashes
+        continue-on-error: true
+        shell: pwsh
+        run: >
+          .github/scripts/Test-InstallerLifecycle.ps1 -Phase file-hashes
+          -Installer $env:STS_DEV_EXE -DriverRecord $env:STS_DEV_RECORD
+          -ExpectVersion $env:STS_VERSION -ExpectExe $env:STS_SERVICE_EXE
+
       - name: Uninstall (start at sign-in on)
         id: uninstall_tasks
         continue-on-error: true

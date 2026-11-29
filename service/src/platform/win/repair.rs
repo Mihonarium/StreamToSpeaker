@@ -95,7 +95,7 @@ fn launch(app: &Path, parameters: &str) -> io::Result<OwnedHandle> {
 }
 
 pub(super) fn run(approved: &mut dyn FnMut()) -> RepairExit {
-    let app = match install::app_with(install::REPAIR_FILES) {
+    let app = match install::available_app(install::REPAIR_FILES) {
         Ok(app) => app,
         Err(e) => {
             log::warn!("Output repair can't find its files: {e:#}");
@@ -119,20 +119,22 @@ pub(super) fn run(approved: &mut dyn FnMut()) -> RepairExit {
         WaitForSingleObject(process.as_raw_handle(), crate::platform::REPAIR_TIMEOUT_MS) == WAIT_OBJECT_0
             && GetExitCodeProcess(process.as_raw_handle(), &mut code) != 0
     };
-    if exited && code == 0 {
-        RepairExit::Success
-    } else {
-        log::warn!("Output repair failed (exited={exited}, code={code})");
-        RepairExit::Failed
+    match (exited, code) {
+        (true, 0) => RepairExit::Success,
+        (true, 28) => RepairExit::FilesChanged,
+        (true, 29) => RepairExit::NoRecord,
+        _ => {
+            log::warn!("Output repair failed (exited={exited}, code={code})");
+            RepairExit::Failed
+        }
     }
 }
 
 /// Installs the sound driver again: the approved helper runs
 /// scripts\Install-Driver.ps1 -Reinstall from the app's folder, whose exit
-/// code says how it went. Nothing is asked of Windows while a file it needs
-/// is missing.
+/// code says how it went.
 pub(super) fn reinstall(approved: &mut dyn FnMut()) -> Reinstall {
-    let app = match install::app_with(install::REINSTALL_FILES) {
+    let app = match install::available_app(install::REINSTALL_FILES) {
         Ok(app) => app,
         Err(e) => {
             log::warn!("Installing the driver again can't find its files: {e:#}");
@@ -168,7 +170,8 @@ pub(super) fn reinstall(approved: &mut dyn FnMut()) -> Reinstall {
 }
 
 /// The approved helper of [`reinstall`]: exits with Install-Driver.ps1's
-/// exit code, 27 when another repair is running, or 1 if the script couldn't run.
+/// exit code, 27 when another repair is running, 28 or 29 when Setup's files
+/// can't be verified, or 1 if the script couldn't run.
 pub fn reinstall_driver_elevated(run_id: &str) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 
@@ -193,11 +196,15 @@ fn run_install_driver(run_id: &str) -> Result<i32> {
     ensure!(run_id.len() == 32 && run_id.bytes().all(|b| b.is_ascii_hexdigit()), "Invalid reinstall run id");
     // SAFETY: this call checks membership of the current process token.
     ensure!(unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() } != 0, "Installing the driver again needs administrator approval");
-    let app = install::app_with(install::REINSTALL_FILES)?;
+    let app = install::app_with(&[])?;
     let folder = app.join("logs");
     std::fs::create_dir_all(&folder)?;
     let mut log = File::create_new(reinstall_log(&app, run_id))?;
     writeln!(log, "Reinstall {run_id} started")?;
+    let files = match install::checked_files(&app, install::REINSTALL_FILES, &mut log) {
+        Ok(files) => files,
+        Err(code) => return Ok(code),
+    };
     // Not beside a repair of the output, which changes the same device.
     let _lock = match repair_lock() {
         Ok(Some(lock)) => lock,
@@ -213,8 +220,14 @@ fn run_install_driver(run_id: &str) -> Result<i32> {
     let system = system_directory()?;
     let powershell = system.join(r"WindowsPowerShell\v1.0\powershell.exe");
     let script = app.join(r"scripts\Install-Driver.ps1");
-    let args: [&OsStr; 7] = ["-NoProfile".as_ref(), "-NonInteractive".as_ref(), "-ExecutionPolicy".as_ref(), "Bypass".as_ref(),
+    let mut args: Vec<&OsStr> = vec!["-NoProfile".as_ref(), "-NonInteractive".as_ref(), "-ExecutionPolicy".as_ref(), "Bypass".as_ref(),
         "-File".as_ref(), script.as_os_str(), "-Reinstall".as_ref()];
+    if !files.has(r"driver\StreamToSpeaker.cer") {
+        args.push("-SkipTestCertificate".as_ref());
+    }
+    if !files.has(r"driver\StreamToSpeaker.cat") {
+        args.push("-NoCatalog".as_ref());
+    }
     // Windows PowerShell loads modules only from its own folder, and puts
     // what it compiles in Windows' temp folder, not in the folders of the
     // profile the approved run inherits (the script sets the same itself,
@@ -236,7 +249,7 @@ fn run_install_driver(run_id: &str) -> Result<i32> {
 }
 
 /// Exit 0 means the output works. Exit 2 means the enabled device is present
-/// but not working. Other failures exit 1.
+/// but not working. File checks exit 28 or 29. Other failures exit 1.
 pub fn repair_output(run_id: &str) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 
@@ -276,13 +289,21 @@ fn tool_job() -> io::Result<OwnedHandle> {
 
 fn restore_output(run_id: &str) -> Result<i32> {
     ensure!(run_id.len() == 32 && run_id.bytes().all(|b| b.is_ascii_hexdigit()), "Invalid repair run id");
-    let app = install::app_with(install::REPAIR_FILES)?;
+    let app = install::app_with(&[])?;
     // SAFETY: this call checks membership of the current process token.
     ensure!(unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() } != 0, "Repair needs administrator approval");
     let folder = app.join("logs");
     std::fs::create_dir_all(&folder)?;
     let mut log = File::create_new(folder.join(format!("repair-output-{run_id}.log")))?;
     writeln!(log, "Repair {run_id} started")?;
+    let files = match install::checked_files(&app, install::REPAIR_FILES, &mut log) {
+        Ok(files) => files,
+        Err(code) => return Ok(code),
+    };
+    if !files.has(r"driver\StreamToSpeaker.cat") {
+        writeln!(log, "Setup has no catalog for the installed driver package.")?;
+        return Ok(20);
+    }
     match restore(&app, &mut log) {
         Ok(Restored::Active) => {
             writeln!(log, "Repair finished with a working device and active render endpoint")?;

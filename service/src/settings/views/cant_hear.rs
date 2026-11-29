@@ -441,6 +441,8 @@ fn driver_again(ui: &mut Ui, port: &dyn SettingsPort) {
                 Reinstall::Done { restart: true } => (Found::Warning, w!(lang, SetDriverAgainRestart), None),
                 Reinstall::NotApproved => (Found::Warning, w!(lang, SetDriverAgainNotApproved), None),
                 Reinstall::Failed(why) => (Found::Bad, w!(lang, SetDriverAgainFailed), Some(match why {
+                    ReinstallFailure::FilesChanged => w!(lang, SetupFilesChanged),
+                    ReinstallFailure::NoRecord => w!(lang, SetupNoRecord),
                     ReinstallFailure::Files => w!(lang, SetDriverAgainFiles),
                     ReinstallFailure::NotAccepted => w!(lang, SetDriverAgainNotAccepted),
                     ReinstallFailure::TestSigning => w!(lang, SetDriverAgainTestSigning),

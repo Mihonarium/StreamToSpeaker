@@ -31,6 +31,8 @@ pub(super) enum Recovery {
     Running { run: u64, until: u64 },
     WaitingForOutput { until: u64 },
     NotApproved,
+    FilesChanged,
+    NoRecord,
     Failed,
     Worked,
 }
@@ -70,6 +72,8 @@ impl Recovery {
             *self = match exit {
                 RepairExit::Success => Self::WaitingForOutput { until: now + 5_000 },
                 RepairExit::Cancelled => Self::NotApproved,
+                RepairExit::FilesChanged => Self::FilesChanged,
+                RepairExit::NoRecord => Self::NoRecord,
                 RepairExit::Failed => Self::Failed,
             };
         }
@@ -85,13 +89,13 @@ impl Recovery {
             Self::TurningOn { until } if now >= until => Self::TurnOnFailed,
             Self::TurnOnFailed if !w.output_turned_off => Self::Idle,
             Self::Worked if !w.our_device => Self::Idle,
-            Self::NotApproved if w.our_device || w.output_turned_off => Self::Idle,
+            Self::NotApproved | Self::FilesChanged | Self::NoRecord if w.our_device || w.output_turned_off => Self::Idle,
             _ => return,
         };
     }
 
     pub(super) fn switched(&mut self) {
-        if matches!(self, Self::Worked | Self::Failed) { *self = Self::Idle; }
+        if matches!(self, Self::Worked | Self::Failed | Self::FilesChanged | Self::NoRecord) { *self = Self::Idle; }
     }
 
     pub(super) fn note(&self, w: &World) -> RepairNow {
@@ -100,6 +104,8 @@ impl Recovery {
             Self::Worked | Self::Failed | Self::TurningOn { .. } | Self::TurnOnFailed if w.our_device => RepairNow::Worked,
             Self::TurnOnFailed if w.output_turned_off => RepairNow::TurnOnFailed,
             _ if w.output_turned_off => RepairNow::TurnedOff,
+            Self::FilesChanged => RepairNow::FilesChanged,
+            Self::NoRecord => RepairNow::NoRecord,
             _ if !w.can_repair && !w.our_device => RepairNow::Unavailable,
             Self::Failed => RepairNow::DidntWork,
             Self::NotApproved => RepairNow::NotApproved,

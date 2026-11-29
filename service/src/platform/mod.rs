@@ -17,6 +17,8 @@ pub use crate::model::PcOutputId;
 
 pub mod fake;
 #[cfg(any(windows, test))]
+mod install_hashes;
+#[cfg(any(windows, test))]
 #[path = "win/repair_policy.rs"]
 mod repair_policy;
 mod hotkeys;
@@ -229,6 +231,8 @@ pub(crate) const REPAIR_TIMEOUT_MS: u32 = 120_000;
 pub enum RepairExit {
     Success,
     Cancelled,
+    FilesChanged,
+    NoRecord,
     #[default]
     Failed,
 }
@@ -249,6 +253,8 @@ pub enum Reinstall {
 pub enum ReinstallFailure {
     /// A file it needs is missing from the app's folder, so nothing was run.
     Files,
+    FilesChanged,
+    NoRecord,
     /// Windows didn't accept the driver package; the device keeps its driver.
     NotAccepted,
     /// A test build, whose driver runs only in Windows' test-signing mode.
@@ -284,6 +290,8 @@ impl Reinstall {
             24 => Reinstall::Failed(OutputOff),
             25 => Reinstall::Failed(TestSigning),
             REINSTALL_BUSY => Reinstall::Failed(Busy),
+            28 => Reinstall::Failed(FilesChanged),
+            29 => Reinstall::Failed(NoRecord),
             _ => Reinstall::Failed(Other(log)),
         }
     }

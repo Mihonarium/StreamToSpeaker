@@ -72,6 +72,8 @@ pub enum RepairNow {
     Running,
     Worked,
     DidntWork,
+    FilesChanged,
+    NoRecord,
     NotApproved,
 }
 

@@ -92,6 +92,18 @@
 ; Whether this build ships a test certificate, which makes it a test build.
 #define TestSignedBuild  FileExists(AddBackslash(SourcePath) + "staging\StreamToSpeaker.cer")
 
+#define HasDriverCatalog FileExists(AddBackslash(SourcePath) + "staging\StreamToSpeaker.cat")
+
+#if Ver >= EncodeVer(6, 4, 0)
+  #define PayloadHash(str Folder, str Name) GetSHA256OfFile(AddBackslash(Folder) + Name)
+#else
+  ; Inno 6.3 has the runtime SHA-256 function. Windows PowerShell supplies
+  ; the matching build-time hash of the same source file.
+  #define PayloadHash(str Folder, str Name) ExecAndGetFirstLine(AddBackslash(GetEnv("SystemRoot")) + "System32\WindowsPowerShell\v1.0\powershell.exe", "-NoProfile -NonInteractive -Command ""(Get-FileHash -Algorithm SHA256 -LiteralPath '" + Name + "').Hash""", Folder)
+#endif
+#define ScriptHash(str Name) PayloadHash(AddBackslash(SourcePath) + "..\scripts", Name) + " scripts\" + Name
+#define DriverHash(str Name) PayloadHash(AddBackslash(SourcePath) + "staging", Name) + " driver\" + Name
+
 [Setup]
 ; AppId is a fixed GUID so future installer versions detect us as an upgrade
 ; instead of installing side-by-side. Generated once; do not change.
@@ -227,6 +239,8 @@ SignInNotSet=Setup didn't set Stream To Speaker to start when you sign in, becau
 SignInNotSetUnknown=Setup didn't set Stream To Speaker to start when you sign in, because it couldn't tell which Windows account started it. Turn that on in the app instead.
 RestartNow=Restart now?
 UninstallLeft=The uninstall couldn't remove everything Stream To Speaker put on this PC. Still there:%n%n%1
+UninstallSkipped=The uninstall couldn't check some of the app's files. It left this work unfinished.%n%n%1
+UninstallFinish=Run the current Setup, then uninstall Stream To Speaker again to finish.
 UninstallRetry=To remove the rest, restart the PC, install Stream To Speaker again and uninstall it.
 
 [Tasks]
@@ -252,29 +266,31 @@ Type: files; Name: "{app}\scripts\Pre-Install.ps1"
 ; Setup extracts these two to its own temporary folder to find a running
 ; copy before anything is installed (ExtractTemporaryFile); with solid
 ; compression, the files listed first are the quickest to extract.
-Source: "{#SourcePath}\..\scripts\InstallerFunctions.ps1";    DestDir: "{app}\scripts"; Flags: ignoreversion
-Source: "{#SourcePath}\..\scripts\Find-RunningCopies.ps1";    DestDir: "{app}\scripts"; Flags: ignoreversion
+Source: "{#SourcePath}\..\scripts\InstallerFunctions.ps1";    DestDir: "{app}\scripts"; Flags: ignoreversion; Check: RememberPayload('{#ScriptHash("InstallerFunctions.ps1")}')
+Source: "{#SourcePath}\..\scripts\Find-RunningCopies.ps1";    DestDir: "{app}\scripts"; Flags: ignoreversion; Check: RememberPayload('{#ScriptHash("Find-RunningCopies.ps1")}')
 
 ; --- Service binary ---
 Source: "{#SourcePath}\staging\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 
 ; --- Driver package ---
-Source: "{#SourcePath}\staging\StreamToSpeaker.sys"; DestDir: "{app}\driver"; Flags: ignoreversion
-Source: "{#SourcePath}\staging\StreamToSpeaker.inf"; DestDir: "{app}\driver"; Flags: ignoreversion
+Source: "{#SourcePath}\staging\StreamToSpeaker.sys"; DestDir: "{app}\driver"; Flags: ignoreversion; Check: RememberPayload('{#DriverHash("StreamToSpeaker.sys")}')
+Source: "{#SourcePath}\staging\StreamToSpeaker.inf"; DestDir: "{app}\driver"; Flags: ignoreversion; Check: RememberPayload('{#DriverHash("StreamToSpeaker.inf")}')
 ; The .cat file only exists when the driver has been signed; an unsigned
 ; local build still produces an installer, whose driver Windows won't take.
-Source: "{#SourcePath}\staging\StreamToSpeaker.cat"; DestDir: "{app}\driver"; Flags: ignoreversion skipifsourcedoesntexist
+#if HasDriverCatalog
+Source: "{#SourcePath}\staging\StreamToSpeaker.cat"; DestDir: "{app}\driver"; Flags: ignoreversion; Check: RememberPayload('{#DriverHash("StreamToSpeaker.cat")}')
+#endif
 
 ; --- The other scripts ---
-Source: "{#SourcePath}\..\scripts\Install-Driver.ps1";        DestDir: "{app}\scripts"; Flags: ignoreversion
-Source: "{#SourcePath}\..\scripts\Rename-Endpoint.ps1";       DestDir: "{app}\scripts"; Flags: ignoreversion
-Source: "{#SourcePath}\..\scripts\Reset-Install.ps1";         DestDir: "{app}\scripts"; Flags: ignoreversion
-Source: "{#SourcePath}\..\scripts\Diagnose.ps1";              DestDir: "{app}\scripts"; Flags: ignoreversion
-Source: "{#SourcePath}\..\scripts\Set-FirewallRule.ps1";      DestDir: "{app}\scripts"; Flags: ignoreversion
-Source: "{#SourcePath}\..\scripts\Remove-SignInEntries.ps1";  DestDir: "{app}\scripts"; Flags: ignoreversion
-Source: "{#SourcePath}\..\scripts\Remove-EarlierInstall.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
-Source: "{#SourcePath}\..\scripts\Uninstall-Driver.ps1";      DestDir: "{app}\scripts"; Flags: ignoreversion
-Source: "{#SourcePath}\..\scripts\Remove-TestCertificate.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
+Source: "{#SourcePath}\..\scripts\Install-Driver.ps1";        DestDir: "{app}\scripts"; Flags: ignoreversion; Check: RememberPayload('{#ScriptHash("Install-Driver.ps1")}')
+Source: "{#SourcePath}\..\scripts\Rename-Endpoint.ps1";       DestDir: "{app}\scripts"; Flags: ignoreversion; Check: RememberPayload('{#ScriptHash("Rename-Endpoint.ps1")}')
+Source: "{#SourcePath}\..\scripts\Reset-Install.ps1";         DestDir: "{app}\scripts"; Flags: ignoreversion; Check: RememberPayload('{#ScriptHash("Reset-Install.ps1")}')
+Source: "{#SourcePath}\..\scripts\Diagnose.ps1";              DestDir: "{app}\scripts"; Flags: ignoreversion; Check: RememberPayload('{#ScriptHash("Diagnose.ps1")}')
+Source: "{#SourcePath}\..\scripts\Set-FirewallRule.ps1";      DestDir: "{app}\scripts"; Flags: ignoreversion; Check: RememberPayload('{#ScriptHash("Set-FirewallRule.ps1")}')
+Source: "{#SourcePath}\..\scripts\Remove-SignInEntries.ps1";  DestDir: "{app}\scripts"; Flags: ignoreversion; Check: RememberPayload('{#ScriptHash("Remove-SignInEntries.ps1")}')
+Source: "{#SourcePath}\..\scripts\Remove-EarlierInstall.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion; Check: RememberPayload('{#ScriptHash("Remove-EarlierInstall.ps1")}')
+Source: "{#SourcePath}\..\scripts\Uninstall-Driver.ps1";      DestDir: "{app}\scripts"; Flags: ignoreversion; Check: RememberPayload('{#ScriptHash("Uninstall-Driver.ps1")}')
+Source: "{#SourcePath}\..\scripts\Remove-TestCertificate.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion; Check: RememberPayload('{#ScriptHash("Remove-TestCertificate.ps1")}')
 
 ; --- devcon.exe, from the Windows Driver Kit ---
 ; Creates the root-enumerated Stream To Speaker device and installs the
@@ -283,13 +299,15 @@ Source: "{#SourcePath}\..\scripts\Remove-TestCertificate.ps1"; DestDir: "{app}\s
 ; created explicitly (devcon, or the SetupDi API). devcon install adds a
 ; device every time it runs, so Install-Driver.ps1 calls it only when it
 ; means to.
-Source: "{#SourcePath}\staging\devcon.exe"; DestDir: "{app}\driver"; Flags: ignoreversion
+Source: "{#SourcePath}\staging\devcon.exe"; DestDir: "{app}\driver"; Flags: ignoreversion; Check: RememberPayload('{#DriverHash("devcon.exe")}')
 
 ; --- Test-signing certificate (test builds only) ---
 ; The certificate that signed a test build's driver. Install-Driver.ps1
 ; records it and then makes Windows trust it (LocalMachine Root and
 ; TrustedPublisher) before staging the driver; the uninstaller removes it.
-Source: "{#SourcePath}\staging\StreamToSpeaker.cer"; DestDir: "{app}\driver"; Flags: ignoreversion skipifsourcedoesntexist
+#if TestSignedBuild
+Source: "{#SourcePath}\staging\StreamToSpeaker.cer"; DestDir: "{app}\driver"; Flags: ignoreversion; Check: RememberPayload('{#DriverHash("StreamToSpeaker.cer")}')
+#endif
 
 ; --- Docs ---
 ; LICENSE (MPL-2.0) covers the source; LICENSE-BINARIES.md covers the
@@ -301,6 +319,9 @@ Source: "{#SourcePath}\..\README.md";           DestDir: "{app}"; Flags: ignorev
 Source: "{#SourcePath}\..\LICENSE";             DestDir: "{app}"; Flags: ignoreversion; Check: OwnsDoc('LICENSE')
 Source: "{#SourcePath}\..\LICENSE-BINARIES.md"; DestDir: "{app}"; Flags: ignoreversion; Check: OwnsDoc('LICENSE-BINARIES.md')
 Source: "{#SourcePath}\LICENSE-INSTALLER.txt";  DestDir: "{app}"; Flags: ignoreversion; Check: OwnsDoc('LICENSE-INSTALLER.txt')
+
+[Registry]
+Root: HKLM64; Subkey: "SOFTWARE\StreamToSpeaker\Setup"; ValueType: string; ValueName: "FileHashes"; ValueData: "{code:InstalledFileHashes}"
 
 [Icons]
 ; The Start-menu entry is always made: people find the app there, and it
@@ -317,29 +338,14 @@ Filename: "{app}\{#MyAppExeName}"; Description: "Start {#MyAppName}"; \
     Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
-; The real work happens in [Code] (CurUninstallStepChanged, usUninstall),
-; which reads back what was left. These entries keep the RunOnceIds of
-; earlier versions: an update appends to the uninstall log, and of entries
-; with the same RunOnceId only the latest runs, so older ones (such as a
-; taskkill of every copy by name) never run. Run after [Code], they find
-; nothing left to do; their output goes to the uninstall log.
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; \
-    Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""{app}\scripts\Find-RunningCopies.ps1"" -Folders {code:QuotedApp} -Close"; \
-    Flags: runhidden waituntilterminated logoutput; RunOnceId: "KillService"
-Filename: "{app}\driver\devcon.exe"; Parameters: "remove Root\StreamToSpeaker"; \
-    Flags: runhidden waituntilterminated logoutput; RunOnceId: "RemoveDevice"
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; \
-    Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""{app}\scripts\Uninstall-Driver.ps1"""; \
-    Flags: runhidden waituntilterminated logoutput; RunOnceId: "RemoveDriver"
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; \
-    Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""{app}\scripts\Remove-TestCertificate.ps1"" -CerPath ""{app}\driver\StreamToSpeaker.cer"""; \
-    Flags: runhidden waituntilterminated logoutput; RunOnceId: "RemoveTestCert"
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; \
-    Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""{app}\scripts\Set-FirewallRule.ps1"" -Remove"; \
-    Flags: runhidden waituntilterminated logoutput; RunOnceId: "RemoveFirewallRules"
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; \
-    Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""{app}\scripts\Remove-SignInEntries.ps1"""; \
-    Flags: runhidden waituntilterminated logoutput; RunOnceId: "RemoveSignInEntries"
+; Only CurUninstallStepChanged runs installed tools. Supersede each command
+; saved by an earlier Setup so Inno cannot run it after the checked step.
+Filename: "{sys}\cmd.exe"; Parameters: "/D /C exit 0"; Flags: runhidden waituntilterminated; RunOnceId: "KillService"
+Filename: "{sys}\cmd.exe"; Parameters: "/D /C exit 0"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveDevice"
+Filename: "{sys}\cmd.exe"; Parameters: "/D /C exit 0"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveDriver"
+Filename: "{sys}\cmd.exe"; Parameters: "/D /C exit 0"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveTestCert"
+Filename: "{sys}\cmd.exe"; Parameters: "/D /C exit 0"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveFirewallRules"
+Filename: "{sys}\cmd.exe"; Parameters: "/D /C exit 0"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveSignInEntries"
 
 [UninstallDelete]
 ; What the app's own tools write in the install folder, by name: the
@@ -358,11 +364,23 @@ const
   RunOnceKey = 'HKCU\Software\Microsoft\Windows\CurrentVersion\RunOnce';
   StartupApprovedKey = 'HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run';
   InstallerKey = 'SOFTWARE\StreamToSpeaker\Installer';
-  // Setup's record of the person's own files with the names of its
-  // documents (OwnsDoc). Apart from InstallerKey, which the driver step
-  // removes when it has no certificate to record.
+  // Setup's file hashes and the names of documents that belong to the
+  // person. The driver step manages its certificate records separately.
   SetupKey = 'SOFTWARE\StreamToSpeaker\Setup';
   PersonsFilesValue = 'PersonsFiles';
+  HashesValue = 'FileHashes';
+
+type
+#if Ver >= EncodeVer(7, 0, 0)
+  TPayloadHandle = THandle;
+#else
+  TPayloadHandle = LongWord;
+#endif
+  TLockHandles = array of TPayloadHandle;
+  TFileLocks = record
+    Names: TStringList;
+    Handles: TLockHandles;
+  end;
 
 var
   // Stream To Speaker was installed before this run, and where.
@@ -393,6 +411,8 @@ var
   // Manager or Settings.
   SignInTurnedOff: Boolean;
   ScriptsExtracted: Boolean;
+  Payloads, UninstallHashes: TStringList;
+  HasHashRecord, SkippedStep: Boolean;
   TasksPageSeen: Boolean;
   // What the scripts printed last.
   DriverResultLine, FirewallResultLine, CopiesLine, EarlierLine: String;
@@ -513,12 +533,6 @@ begin
   Result := '"' + S + Tail + '"';
 end;
 
-// For [UninstallRun]: the install folder as one quoted argument.
-function QuotedApp(Param: String): String;
-begin
-  Result := Quoted(AppDir());
-end;
-
 // The person chose another folder than the earlier install's.
 function IsMoving(): Boolean;
 begin
@@ -608,8 +622,9 @@ begin
 end;
 
 // The record goes with the install.
-procedure RemoveDocsRecord();
+procedure RemoveSetupRecord();
 begin
+  RegDeleteValue(HKLM64, SetupKey, HashesValue);
   RegDeleteValue(HKLM64, SetupKey, PersonsFilesValue);
   RegDeleteKeyIfEmpty(HKLM64, SetupKey);
   RegDeleteKeyIfEmpty(HKLM64, 'SOFTWARE\StreamToSpeaker');
@@ -703,6 +718,199 @@ end;
 function RunScript(const Script, Params: String; var ResultCode: Integer): Boolean;
 begin
   Result := RunPowerShell(ExpandConstant('{app}\scripts\') + Script, Params, ResultCode);
+end;
+
+// Enroll each packaged file before Inno attempts its copy. Even if a copy
+// is skipped, the installed bytes must match before Setup can use them.
+function RememberPayload(const Entry: String): Boolean;
+begin
+  if Payloads = nil then
+    Payloads := TStringList.Create;
+  if Payloads.IndexOf(Entry) < 0 then
+    Payloads.Add(Entry);
+  Result := True;
+end;
+
+function OpenName(Name: String; Access, Share: Cardinal; Security: TPayloadHandle;
+  Disposition, Flags: Cardinal; Template: TPayloadHandle): TPayloadHandle;
+  external 'CreateFileW@kernel32.dll stdcall';
+function CloseName(Handle: TPayloadHandle): Integer;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+#if Ver < EncodeVer(7, 0, 0)
+function DisableWow64Redirection(var Previous: TPayloadHandle): Integer;
+  external 'Wow64DisableWow64FsRedirection@kernel32.dll stdcall';
+function RestoreWow64Redirection(Previous: TPayloadHandle): Integer;
+  external 'Wow64RevertWow64FsRedirection@kernel32.dll stdcall';
+#endif
+
+// Use the same native filesystem view as [Files], GetSHA256OfFile and
+// 64-bit PowerShell, including when the chosen path is under System32.
+function OpenPayloadName(const Name: String): TPayloadHandle;
+var
+  Path: String;
+  Error: Integer;
+#if Ver < EncodeVer(7, 0, 0)
+  Previous: TPayloadHandle;
+#endif
+begin
+#if Ver >= EncodeVer(7, 0, 0)
+  Path := ApplyPathRedirRulesForCurrentProcess(True, Name);
+#else
+  if Copy(Name, 1, 4) = '\\?\' then Path := Name
+  else if Copy(Name, 1, 2) = '\\' then Path := '\\?\UNC\' + Copy(Name, 3, Length(Name))
+  else Path := '\\?\' + Name;
+  if DisableWow64Redirection(Previous) = 0 then RaiseException(SysErrorMessage(DLLGetLastError));
+  try
+#endif
+    // GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, BACKUP_SEMANTICS |
+    // OPEN_REPARSE_POINT.
+    Result := OpenName(Path, $80000000, 1, 0, 3, $02200000, 0);
+    Error := DLLGetLastError;
+#if Ver < EncodeVer(7, 0, 0)
+  finally
+    RestoreWow64Redirection(Previous);
+  end;
+#endif
+  if Result = TPayloadHandle(-1) then RaiseException(Name + ': ' + SysErrorMessage(Error));
+end;
+
+// What Setup runs later opens these files by their ordinary paths: keep each
+// one open, shared for reading only, so that it can't be changed meanwhile.
+procedure LockName(const Name: String; var Locks: TFileLocks);
+var
+  I, N: Integer;
+  H: TPayloadHandle;
+begin
+  if Locks.Names = nil then Locks.Names := TStringList.Create;
+  for I := 0 to Locks.Names.Count - 1 do
+    if Locks.Names[I] = Name then Exit;
+  H := OpenPayloadName(Name);
+  N := GetArrayLength(Locks.Handles);
+  SetArrayLength(Locks.Handles, N + 1);
+  Locks.Handles[N] := H;
+  Locks.Names.Add(Name);
+end;
+
+function LockedHash(const Relative: String; var Locks: TFileLocks): String;
+var
+  Path: String;
+#if Ver < EncodeVer(7, 0, 0)
+  Previous: Boolean;
+#endif
+begin
+  Path := AddBackslash(AppDir()) + Relative;
+  LockName(Path, Locks);
+#if Ver >= EncodeVer(7, 0, 0)
+  Result := GetSHA256OfFile(ApplyPathRedirRulesForCurrentProcess(True, Path));
+#else
+  Previous := EnableFsRedirection(False);
+  try
+    Result := GetSHA256OfFile(Path);
+  finally
+    EnableFsRedirection(Previous);
+  end;
+#endif
+end;
+
+procedure UnlockFiles(var Locks: TFileLocks);
+var
+  I: Integer;
+begin
+  for I := GetArrayLength(Locks.Handles) - 1 downto 0 do CloseName(Locks.Handles[I]);
+  SetArrayLength(Locks.Handles, 0);
+  if Locks.Names <> nil then Locks.Names.Free;
+  Locks.Names := nil;
+end;
+
+function PayloadHashes(var Locks: TFileLocks): String;
+var
+  I: Integer;
+  Path, Hash, RecordText: String;
+begin
+  RecordText := '';
+  for I := 0 to Payloads.Count - 1 do begin
+    Path := Copy(Payloads[I], 66, Length(Payloads[I]));
+    Hash := LockedHash(Path, Locks);
+    if CompareText(Hash, Copy(Payloads[I], 1, 64)) <> 0 then
+      RaiseException('The installed file differs from the copy in Setup: ' + Path);
+    RecordText := RecordText + Hash + ' ' + Path + #13#10;
+  end;
+  Result := RecordText;
+end;
+
+// Inno writes this value after copying the files, while an error can still
+// roll the install back. Setup reacquires the locks before it runs a script.
+function InstalledFileHashes(Param: String): String;
+var
+  Locks: TFileLocks;
+begin
+  try
+    Result := PayloadHashes(Locks);
+  finally
+    UnlockFiles(Locks);
+  end;
+end;
+
+function RecordedHash(const Relative: String): String;
+var
+  I: Integer;
+begin
+  Result := '';
+  for I := 0 to UninstallHashes.Count - 1 do
+    if (Copy(UninstallHashes[I], 65, 1) = ' ') and
+        (CompareText(Copy(UninstallHashes[I], 66, Length(UninstallHashes[I])), Relative) = 0) then begin
+      Result := Copy(UninstallHashes[I], 1, 64);
+      Exit;
+    end;
+end;
+
+procedure CheckUninstallFile(const Relative: String; var Locks: TFileLocks);
+var
+  Expected: String;
+begin
+  Expected := RecordedHash(Relative);
+  if Expected = '' then
+    RaiseException(Relative + ' is missing from Setup''s record.');
+  if CompareText(LockedHash(Relative, Locks), Expected) <> 0 then
+    RaiseException(Relative + ' differs from Setup''s record.');
+end;
+
+procedure UninstallScript(const Script, Step, Params: String);
+var
+  Locks: TFileLocks;
+  Code: Integer;
+  Args, Cer: String;
+begin
+  Args := Params;
+  Cer := 'driver\StreamToSpeaker.cer';
+  try
+    try
+      if HasHashRecord then begin
+        CheckUninstallFile('scripts\' + Script, Locks);
+        CheckUninstallFile('scripts\InstallerFunctions.ps1', Locks);
+        if Script = 'Uninstall-Driver.ps1' then
+          CheckUninstallFile('driver\devcon.exe', Locks);
+      end;
+      if Script = 'Remove-TestCertificate.ps1' then begin
+        // With no certificate file the script uses the thumbprints in HKLM.
+        if not HasHashRecord then
+          Args := ' -CerPath ' + Quoted(AddBackslash(AppDir()) + Cer)
+        else if (RecordedHash(Cer) <> '') and FileExists(AddBackslash(AppDir()) + Cer) then begin
+          CheckUninstallFile(Cer, Locks);
+          Args := ' -CerPath ' + Quoted(AddBackslash(AppDir()) + Cer);
+        end;
+      end;
+    except
+      Log('Skipped ' + Step + ': ' + GetExceptionMessage);
+      LeftLines := LeftLines + '- Skipped ' + Step + '.' + #13#10;
+      SkippedStep := True;
+      Exit;
+    end;
+    RunScript(Script, Args, Code);
+  finally
+    UnlockFiles(Locks);
+  end;
 end;
 
 // reg.exe as the account that ran Setup (the person, not the
@@ -1132,9 +1340,13 @@ begin
   WizardForm.StatusLabel.Caption := CustomMessage('StatusDriver');
   WizardForm.FilenameLabel.Caption := '';
   Params := '';
+  if not IsTestBuild() then Params := ' -SkipTestCertificate';
+#if !HasDriverCatalog
+  Params := Params + ' -NoCatalog';
+#endif
   SavedCer := ExpandConstant('{tmp}\previous-test-cert.cer');
   if FileExists(SavedCer) then
-    Params := ' -PreviousCertificate ' + Quoted(SavedCer);
+    Params := Params + ' -PreviousCertificate ' + Quoted(SavedCer);
   if HasSwitch('ALLOWTESTBUILD') then
     Params := Params + ' -AllowTestBuild';
   if ReinstallAsked() then begin
@@ -1282,16 +1494,23 @@ begin
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Locks: TFileLocks;
 begin
   if CurStep = ssInstall then
     SavePreviousCertificate()
   else if CurStep = ssPostInstall then begin
     Installed := True;
-    WriteDocsRecord();
-    InstallDriver();
-    AddFirewallRule();
-    ApplySignIn();
-    RemoveEarlierInstall();
+    try
+      PayloadHashes(Locks);
+      WriteDocsRecord();
+      InstallDriver();
+      AddFirewallRule();
+      ApplySignIn();
+      RemoveEarlierInstall();
+    finally
+      UnlockFiles(Locks);
+    end;
     ScheduleAfterRestart();
   end else if CurStep = ssDone then begin
     // The person's copy that Setup closed starts again: after a silent
@@ -1314,6 +1533,7 @@ end;
 // in the folder it was in, which the move left as it was.
 procedure DeinitializeSetup();
 begin
+  if Payloads <> nil then Payloads.Free;
   if not Installed and StartsAgain() then
     StartAppAgain(EarlierAppDir());
 end;
@@ -1336,10 +1556,27 @@ begin
     Result := 3010;
 end;
 
+function QueryHashRecord(Root: TPayloadHandle; Subkey, Value: String; Flags: Cardinal;
+  ValueType, Data: TPayloadHandle; var Bytes: Cardinal): Integer;
+  external 'RegGetValueW@advapi32.dll stdcall';
+
 function InitializeUninstall(): Boolean;
 var
-  Count: Cardinal;
+  Count, Bytes: Cardinal;
+  Status: Integer;
+  RecordText: String;
 begin
+  // Only a missing key or value identifies an install with no record.
+  // Access errors or a value of the wrong type leave all script steps closed.
+  Bytes := 0;
+  Status := QueryHashRecord(HKLM, SetupKey, HashesValue, $00010002, 0, 0, Bytes);
+  HasHashRecord := (Status <> 2) and (Status <> 3);
+  if HasHashRecord and (Status <> 0) then Log('Cannot read the file hashes: ' + SysErrorMessage(Status));
+  if HasHashRecord then begin
+    UninstallHashes := TStringList.Create;
+    if (Status = 0) and RegQueryStringValue(HKLM64, SetupKey, HashesValue, RecordText) then
+      UninstallHashes.Text := RecordText;
+  end;
   // While the driver runs for a device, Windows keeps it loaded after the
   // device is gone, until a restart.
   DriverWasLoaded := RegQueryDWordValue(HKLM64, 'SYSTEM\CurrentControlSet\Services\StreamToSpeaker\Enum',
@@ -1352,23 +1589,29 @@ end;
 // before any file is deleted, reading back what is left.
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  Code: Integer;
+  MessageText: String;
 begin
   if CurUninstallStep = usUninstall then begin
     LeftLines := '';
     RemovedAtRestart := False;
-    RunScript('Find-RunningCopies.ps1', ' -Folders ' + Quoted(AppDir()) + ' -Close', Code);
-    RunScript('Uninstall-Driver.ps1', '', Code);
-    RunScript('Remove-TestCertificate.ps1', ' -CerPath ' + Quoted(ExpandConstant('{app}\driver\StreamToSpeaker.cer')), Code);
-    RunScript('Set-FirewallRule.ps1', ' -Remove', Code);
-    RunScript('Remove-SignInEntries.ps1', '', Code);
-  end else if CurUninstallStep = usPostUninstall then
-    RemoveDocsRecord();
+    UninstallScript('Find-RunningCopies.ps1', 'closing the app', ' -Folders ' + Quoted(AppDir()) + ' -Close');
+    UninstallScript('Uninstall-Driver.ps1', 'removing the sound driver', '');
+    UninstallScript('Remove-TestCertificate.ps1', 'removing the test certificate', '');
+    UninstallScript('Set-FirewallRule.ps1', 'removing the firewall rule', ' -Remove');
+    UninstallScript('Remove-SignInEntries.ps1', 'removing start at sign-in', '');
+  end else if CurUninstallStep = usPostUninstall then begin
+    if UninstallHashes <> nil then UninstallHashes.Free;
+    RemoveSetupRecord();
+  end;
   if (CurUninstallStep = usPostUninstall) and (LeftLines <> '') then begin
     // Said before Inno Setup's own last message, which then no longer
     // reads as if everything went.
     Log('Left on this PC:' + #13#10 + LeftLines);
-    if not UninstallSilent then
+    if SkippedStep then begin
+      MessageText := FmtMessage(CustomMessage('UninstallSkipped'), [Trim(LeftLines)]) + #13#10#13#10 + CustomMessage('UninstallFinish');
+      Log(MessageText);
+      if not UninstallSilent then MsgBox(MessageText, mbError, MB_OK);
+    end else if not UninstallSilent then
       MsgBox(FmtMessage(CustomMessage('UninstallLeft'), [Trim(LeftLines)]) + #13#10#13#10 +
              CustomMessage('UninstallRetry'), mbError, MB_OK);
   end;

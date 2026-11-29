@@ -321,7 +321,7 @@ class InstallerLifecycle(unittest.TestCase):
         script = "\n".join(line for step in steps for line in step_script(step))
         pattern = re.search(r"grep -qE '([^']+)'", script).group(1)
         for name in ("main", "endpoint_name", "platform/win", "platform/win/repair",
-                     "platform/win/repair_policy", "platform/win/install", "platform/win/pnp"):
+                     "platform/install_hashes", "platform/win/repair_policy", "platform/win/install", "platform/win/pnp"):
             path = f"service/src/{name}.rs"
             with self.subTest(path=path):
                 self.assertRegex(path, pattern)
@@ -339,6 +339,14 @@ class InstallerLifecycle(unittest.TestCase):
         for path in ("service/src/app.rs", "README.md", "docs/scripts/notes.ps1"):
             with self.subTest(path=path):
                 self.assertNotRegex(path, pattern)
+
+    def test_file_hashes_run_on_an_installed_app(self):
+        steps = jobs_steps("installer-lifecycle.yml")["lifecycle"]
+        ids = [step_field(step, "id") for step in steps]
+        index = ids.index("file_hashes")
+        self.assertLess(ids.index("tasks"), index)
+        self.assertLess(index, ids.index("uninstall_tasks"))
+        self.assertIn("-Phase file-hashes", " ".join(step_script(steps[index])))
 
     def test_lifecycle_runs_output_repair(self):
         job = job_fields("installer-lifecycle.yml")["lifecycle"]

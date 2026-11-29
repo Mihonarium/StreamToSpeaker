@@ -879,6 +879,8 @@ fn lasting_notes_and_repairs() {
         (RepairNow::TurnOnFailed, Mark::Warn, "Stream To Speaker is turned off in Windows", "Windows didn’t turn it back on. Turn it on in Windows’ sound settings.", Some(("Open Windows’ sound settings", Command::Open(Open::SoundSettings)))),
         (RepairNow::Running, Mark::Busy, "Repairing the app’s sound output…", "The sound stays on this PC meanwhile.", None),
         (RepairNow::DidntWork, Mark::Warn, "Repair didn’t work: the app’s sound output is still missing", "Restarting Windows may help; if not, report the problem.", Some(("Report a problem", Command::Open(Open::ReportProblem)))),
+        (RepairNow::FilesChanged, Mark::Warn, "Repair didn’t work: the app’s sound output is still missing", "Some of the app’s files have changed since Setup installed them. The app didn’t run them with administrator rights. Run Setup again to put them back.", None),
+        (RepairNow::NoRecord, Mark::Warn, "Repair didn’t work: the app’s sound output is still missing", "This copy of the app was installed without Setup or with an older Setup. Run the current Setup to make this available.", None),
         (RepairNow::NotApproved, Mark::Warn, "Repair needs administrator approval, and it wasn’t given", "The sound stays on this PC.", Some(("Repair", Command::RepairOutput))),
         (RepairNow::Worked, Mark::Info, "The app’s sound output is back", "You can switch to a speaker again.", None),
     ] {

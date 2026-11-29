@@ -733,7 +733,7 @@ pub(in crate::settings) fn driver_again_states() -> Vec<DriverAgain> {
     let mut states = vec![DriverAgain::Ready, DriverAgain::Asking, DriverAgain::Running,
         DriverAgain::Ended(Reinstall::Done { restart: false }), DriverAgain::Ended(Reinstall::Done { restart: true }),
         DriverAgain::Ended(Reinstall::NotApproved)];
-    states.extend([Files, NotAccepted, TestSigning, Device, NotStarted, NoOutput, OutputOff, Busy, Other(None), Other(Some(DRIVER_LOG.into()))]
+    states.extend([Files, FilesChanged, NoRecord, NotAccepted, TestSigning, Device, NotStarted, NoOutput, OutputOff, Busy, Other(None), Other(Some(DRIVER_LOG.into()))]
         .map(|why| DriverAgain::Ended(Reinstall::Failed(why))));
     states
 }
@@ -758,6 +758,10 @@ fn cant_hear_offers_to_install_the_sound_driver_again_and_says_what_happened() {
         (Reinstall::Done { restart: false }, "The sound driver was installed again.", None),
         (Reinstall::Done { restart: true }, "The sound driver was installed again. Windows must restart before it runs.", None),
         (Reinstall::NotApproved, "Installing the sound driver again needs administrator approval, and it wasn’t given.", None),
+        (Reinstall::from_exit_code(28, None), "Installing the sound driver again didn’t work.",
+            Some("Some of the app’s files have changed since Setup installed them. The app didn’t run them with administrator rights. Run Setup again to put them back.")),
+        (Reinstall::from_exit_code(29, None), "Installing the sound driver again didn’t work.",
+            Some("This copy of the app was installed without Setup or with an older Setup. Run the current Setup to make this available.")),
         (Reinstall::Failed(ReinstallFailure::Files), "Installing the sound driver again didn’t work.",
             Some("Some of the app’s files are missing from its folder, so nothing was run. Install the app again.")),
         (Reinstall::Failed(ReinstallFailure::NoOutput), "Installing the sound driver again didn’t work.",

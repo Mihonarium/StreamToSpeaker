@@ -268,6 +268,8 @@ pub(crate) fn repair(scene: &Scene) -> NoteView {
             t!(lang, RestartForOutput),
             Some(Act::open(t!(lang, SetReportProblem), Open::ReportProblem)),
         ),
+        RepairNow::FilesChanged => (Mark::Warn, t!(lang, RepairDidntWork), t!(lang, SetupFilesChanged), None),
+        RepairNow::NoRecord => (Mark::Warn, t!(lang, RepairDidntWork), t!(lang, SetupNoRecord), None),
         RepairNow::NotApproved => (
             Mark::Warn,
             t!(lang, RepairNeedsApproval),

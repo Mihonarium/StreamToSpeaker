@@ -74,6 +74,8 @@
     reinstall-in-app  the app's --reinstall-driver while the app runs,
                     reads its sound from the driver and gets sound: the
                     device restarts under it, and the app goes on by itself
+    file-hashes     verify the installed hashes, both helpers and uninstall
+                    with changed files, then run -Installer to finish cleanup
     running-app     re-run -Installer while the app runs in this account
     other-account   re-run -Installer while the app runs in another account
     tasks           start-at-sign-in through /TASKS (install, then two re-runs)
@@ -97,7 +99,7 @@
 param(
     [Parameter(Mandatory)]
     [ValidateSet("units", "env", "refuse-server", "refuse-test-build", "start-audio", "install", "repair-output",
-                 "repair-healthy", "repair", "reinstall", "reinstall-in-app", "running-app", "other-account", "tasks",
+                 "repair-healthy", "repair", "file-hashes", "reinstall", "reinstall-in-app", "running-app", "other-account", "tasks",
                  "uninstall", "no-audio", "previous", "person-file", "plant", "upgrade")]
     [string]$Phase,
     # Installer to run.
@@ -766,6 +768,27 @@ function Get-ShortcutTarget([string]$link) {
     try { (New-Object -ComObject WScript.Shell).CreateShortcut($link).TargetPath } catch { "" }
 }
 
+# The record describes just the payload installed by this Setup. Compare in
+# both directions so an omitted file and a stale entry both fail the phase.
+function Assert-FileHashes([string]$app) {
+    $record = (Get-ItemProperty -LiteralPath "$InstallerKey\Setup" -Name FileHashes -ErrorAction Stop).FileHashes
+    $hashes = @{}
+    foreach ($line in ($record -split '\r?\n')) {
+        if ($line -eq '') { continue }
+        if ($line -match '^([0-9a-fA-F]{64}) ((?:scripts|driver)\\.+)$') {
+            $hashes.Add($Matches[2], $Matches[1])
+        } else {
+            Fail "invalid file hash record line: $line"
+        }
+    }
+    $files = @(Get-ChildItem -LiteralPath (Join-Path $app 'scripts'), (Join-Path $app 'driver') -Recurse -File)
+    Check ($hashes.Count -eq $files.Count -and $files.Count -gt 0) "Setup recorded a hash for each installed script and driver file"
+    foreach ($file in $files) {
+        $relative = $file.FullName.Substring($app.TrimEnd('\').Length + 1)
+        Check ($hashes[$relative] -eq (Get-Sha256 $file.FullName)) "Setup recorded the installed bytes of $relative"
+    }
+}
+
 # Everything an install must leave behind. -Full adds the current build's
 # expectations (exact payload list, driver files equal to the build record,
 # test certificate trust, the firewall rule).
@@ -785,6 +808,7 @@ function Assert-Installed {
 
     $required = @($ExeName, "unins000.exe", "unins000.dat", "driver\StreamToSpeaker.inf", "driver\StreamToSpeaker.sys")
     if ($Full) {
+        Assert-FileHashes $app
         $required += @(
             "driver\StreamToSpeaker.cat", "driver\devcon.exe",
             "scripts\InstallerFunctions.ps1", "scripts\Install-Driver.ps1", "scripts\Rename-Endpoint.ps1",
@@ -985,7 +1009,7 @@ function Assert-OutputRepair([string]$from, [uint32]$installedProblem, [string]$
     Check ($devices[0].Endpoint -eq $installedEndpoint) "render endpoint on $instance returned to its installed state ($installedEndpoint)"
 }
 
-function Assert-Removed([string]$app, [string]$uninstallLog) {
+function Assert-Removed([string]$app, [string]$uninstallLog, [switch]$FirewallSkipped) {
     Check (-not (Test-Path $UninstallKey)) "Apps & Features entry removed"
     # Files of the person's (phases plant and person-file) keep the folder,
     # with only those files in it, untouched.
@@ -1014,7 +1038,11 @@ function Assert-Removed([string]$app, [string]$uninstallLog) {
     Check ($certs.Count -eq 0) "no Stream To Speaker test certificate trusted after uninstall (left: $($certs -join ', '))"
     Check (-not (Test-Path $InstallerKey)) "the installer's record ($InstallerKey) removed"
     $rules = @(Get-FirewallRulesForApp (Join-Path $app $ExeName)) + @(Get-NetFirewallRule -Name $FirewallRuleName -ErrorAction SilentlyContinue)
-    Check ($rules.Count -eq 0) "no Windows Firewall rule for the app left (left: $(@($rules | ForEach-Object DisplayName) -join ', '))"
+    if ($FirewallSkipped) {
+        Assert-FirewallRule $app
+    } else {
+        Check ($rules.Count -eq 0) "no Windows Firewall rule for the app left (left: $(@($rules | ForEach-Object DisplayName) -join ', '))"
+    }
     $text = Read-Text $uninstallLog
     Check ($text.Contains("[uninstall-driver]")) "the uninstall log records the driver removal"
     Check ($text.Contains("Loaded the Windows helpers.")) "the uninstaller loaded the helpers that move Windows off the app's sound output"
@@ -1518,6 +1546,59 @@ switch ($Phase) {
         $devs = @(Get-OurDevices)
         Check ($devs.Count -eq 1 -and [int]$devs[0].ConfigManagerErrorCode -eq 0) "one device, and it works"
         Assert-Sentinel
+    }
+    "file-hashes" {
+        $app = Get-AppDir
+        Assert-FileHashes $app
+        $scriptFile = Join-Path $app 'scripts\Install-Driver.ps1'
+        $original = [IO.File]::ReadAllBytes($scriptFile)
+        $before = Get-TranscriptStarts
+        $key = "$InstallerKey\Setup"
+        $record = (Get-ItemProperty -LiteralPath $key -Name FileHashes).FileHashes
+        try {
+            Remove-ItemProperty -LiteralPath $key -Name FileHashes
+            $run = Invoke-AppElevated "--reinstall-driver" "reinstall-driver"
+            Check ($run.code -eq 29) "the helper identified an install without a record"
+            Check ((Get-TranscriptStarts) -eq $before) "the driver script did not start without a record"
+        } finally {
+            Set-ItemProperty -LiteralPath $key -Name FileHashes -Value $record
+        }
+        try {
+            [IO.File]::WriteAllBytes($scriptFile, [byte[]]($original + 10))
+            $run = Invoke-AppElevated "--reinstall-driver" "reinstall-driver"
+            Check ($run.code -eq 28) "the helper declined the changed script (exit $($run.code))"
+            Check ($run.log.Contains('scripts\Install-Driver.ps1: SHA-256 differs')) "the helper named the changed file"
+            Check ((Get-TranscriptStarts) -eq $before) "the driver script did not start"
+            $repair = Invoke-AppElevated "--repair-output" "repair-output"
+            Check ($repair.code -eq 28) "Repair checked the same record before changing the device"
+        } finally {
+            [IO.File]::WriteAllBytes($scriptFile, $original)
+        }
+        $extra = Join-Path $app ("scripts\{0}.ps1" -f [guid]::NewGuid())
+        try {
+            [IO.File]::WriteAllText($extra, '# A file outside the installed payload.')
+            $run = Invoke-AppElevated "--reinstall-driver" "reinstall-driver"
+            Check ($run.code -in @(0, 3010)) "the helper ran the restored driver script with an unrelated file present (exit $($run.code))"
+            Check ((Get-TranscriptStarts) -eq $before + 1) "the restored script added one run to the transcript"
+        } finally {
+            if (Test-Path -LiteralPath $extra) { Remove-Item -LiteralPath $extra }
+        }
+
+        $firewall = Join-Path $app 'scripts\Set-FirewallRule.ps1'
+        $original = [IO.File]::ReadAllBytes($firewall)
+        try {
+            [IO.File]::WriteAllBytes($firewall, [byte[]]($original + 10))
+            $log = Invoke-Uninstall "file-hashes"
+            $said = Read-Text $log
+            Check ($said.Contains('Skipped removing the firewall rule: scripts\Set-FirewallRule.ps1')) "uninstall logged the skipped step and changed file"
+            Check ($said.Contains('Run the current Setup, then uninstall Stream To Speaker again to finish.')) "uninstall explained how to finish"
+            Assert-Removed $app $log -FirewallSkipped
+        } finally {
+            if (Test-Path -LiteralPath $firewall) { [IO.File]::WriteAllBytes($firewall, $original) }
+        }
+        # Follow the recovery message. The next phase uninstalls this copy.
+        $outcome = Invoke-CurrentSetup "after-file-hashes" -Extra @("/TASKS=autostart")
+        Assert-Installed -Full -SignInOn -Outcome $outcome
     }
     "reinstall-in-app" {
         Invoke-ReinstallUnderRunningApp

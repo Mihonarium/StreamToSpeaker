@@ -530,6 +530,24 @@ fn turning_off_chosen_apps_during_a_switch_asks_before_taking_playback() {
 }
 
 #[test]
+fn repair_reports_why_the_helper_left_the_output_alone() {
+    use crate::model::scene::RepairNow;
+    use crate::platform::RepairExit;
+    for (exit, note) in [(RepairExit::FilesChanged, RepairNow::FilesChanged), (RepairExit::NoRecord, RepairNow::NoRecord)] {
+        let mut r = Rig::on_kitchen();
+        r.w.our_device = false;
+        r.tick();
+        r.take();
+        r.cmd(Command::RepairOutput).unwrap();
+        let actions = r.take();
+        let [Do::RepairOutput(run)] = actions.as_slice() else { panic!("{actions:?}") };
+        r.event(Event::RepairApproved(*run));
+        r.event(Event::RepairExited(*run, exit));
+        assert_eq!(r.core.repair_note(&r.w), note);
+    }
+}
+
+#[test]
 fn repair_preserves_windows_outputs_and_reports_the_observed_endpoint() {
     use crate::model::scene::RepairNow;
     use crate::platform::RepairExit;

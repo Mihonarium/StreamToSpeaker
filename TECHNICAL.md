@@ -165,6 +165,31 @@ Repair runs from the folder its own program is in. Setup:
    goes when it is empty (`scripts\Remove-EarlierInstall.ps1`). A new folder
    inside the earlier one keeps everything in it.
 
+Before it runs an installed script, Setup computes SHA-256 for each file it
+installs under `scripts\` and `driver\` and compares it with the packaged
+file. Setup writes the hashes and relative paths together to the 64-bit
+registry value `HKLM\SOFTWARE\StreamToSpeaker\Setup\FileHashes`, which
+requires administrator rights to change. Each update replaces the whole
+record. The paths work in any install folder. A build that omits the test
+certificate ignores any loose certificate beside the driver. If a local
+build omits the catalog named in the INF, its driver step returns 20 before
+it submits the package to Windows.
+
+After administrator approval, Repair and *Install the sound driver again*
+read the record and hash every named file through an open handle that shares
+read access only. They keep the handles until the tools finish. A missing
+file, a different hash or a file they cannot lock stops the helper with exit
+code 28. Its run log names the affected files. With no record it exits with
+29. Both results direct the person to run Setup.
+
+The uninstaller checks each cleanup script, its shared functions and the
+driver files that step uses. It skips a step it cannot verify and finishes
+the other steps. Its log and final message name the skipped work and explain
+how to finish it with the current Setup. If the certificate file is absent,
+certificate cleanup uses the thumbprints already recorded in HKLM. An older
+installation without file hashes follows its usual cleanup. Uninstall removes
+the hash record along with Setup's other records.
+
 Files of the person's in the folder they chose stay theirs. Setup writes its
 documents (README.md and the licence files) only where no file of theirs has
 the name: at the first install in a folder, a file of one of those names that
