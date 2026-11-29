@@ -7,7 +7,10 @@
 # folder starts the new one instead; a desktop shortcut that still starts
 # the earlier copy goes (Setup has made a new one if it was asked to);
 # firewall rules for the earlier copy go; then only the files releases put
-# in that folder are deleted, by name, and the folder when it is empty.
+# in that folder, and the logs of the app's own Repair and of its installing
+# the driver again, are deleted, by name, and the folder when it is empty.
+# Where the new install's folder lies inside the earlier one, what is in it
+# stays.
 # When the folder, or a folder above it, is a link or junction, no file in
 # it is deleted; and a file is deleted only where Windows says the opened
 # file really is at its path, so that a link put in the path's place while
@@ -19,7 +22,11 @@
 # Keep this file ASCII (see InstallerFunctions.ps1).
 
 param(
-    [Parameter(Mandatory = $true)][string]$Folder
+    [Parameter(Mandatory = $true)][string]$Folder,
+    # The person's own files in that folder that have the names of files
+    # releases put there (Setup recorded them when it left them alone),
+    # separated by |: they stay.
+    [string]$KeepFiles = ''
 )
 
 $ErrorActionPreference = 'Continue'
@@ -31,16 +38,19 @@ $line = 'earlier-install-result: left-alone'
 try {
     . ([ScriptBlock]::Create([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'InstallerFunctions.ps1'))))
     $StsLogPrefix = '[earlier-install] '
-    $newExe = Join-Path (Split-Path -Parent $PSScriptRoot) $StsExeName
+    $newFolder = Split-Path -Parent $PSScriptRoot
+    $newExe = Join-Path $newFolder $StsExeName
     $old = $Folder.TrimEnd('\')
-    if (Test-InFolder $newExe $old) {
-        Write-Step "$old holds this install; nothing to remove."
+    # The same folder written another way (a short 8.3 name, a junction) is
+    # this install's: nothing of it is moved or removed.
+    if ((Get-EarlierFolderPlace -Folder $old -InstallDir $newFolder) -eq 'same') {
+        Write-Step "$old is this install's folder; nothing to remove."
         $line = 'earlier-install-result: gone'
     } else {
         $null = Move-SignInEntries -FromFolder $old -ToExe $newExe
-        $null = Remove-ShortcutsInto -Links @(Get-EarlierShortcuts) -Folder $old
+        $null = Remove-ShortcutsInto -Links @(Get-EarlierShortcuts) -Folder $old -Except $newFolder
         $null = Remove-AppFirewallRules (Join-Path $old $StsExeName) -OnlyForProgram
-        $r = Remove-EarlierInstall -Folder $old -Keep (Split-Path -Parent $PSScriptRoot)
+        $r = Remove-EarlierInstall -Folder $old -Keep $newFolder -KeepFiles @($KeepFiles.Split('|') | Where-Object { $_ })
         $line = "earlier-install-result: $($r.Result)"
     }
 } catch {

@@ -1040,6 +1040,25 @@ function Move-SignInEntries {
 # ---------------------------------------------------------------------------
 
 # Whether a file is in a folder or below it (paths compared as Windows does).
+# Where an earlier install's folder lies from this install's folder:
+# 'same' (one folder, whatever its spelling: a short 8.3 name, a junction),
+# 'holds' (this install's folder is inside it) or 'apart'.
+function Get-EarlierFolderPlace([string]$Folder, [string]$InstallDir) {
+    Initialize-EarlierFilesHelper
+    $earlier = [StreamToSpeaker.EarlierFiles]::RealPath($Folder)
+    $here = [StreamToSpeaker.EarlierFiles]::RealPath($InstallDir)
+    if (-not $earlier -or -not $here) {
+        # A folder that is gone is not this install's.
+        $earlier = $Folder
+        $here = $InstallDir
+    }
+    $earlier = $earlier.TrimEnd('\')
+    $here = $here.TrimEnd('\')
+    if ([string]::Equals($earlier, $here, [StringComparison]::OrdinalIgnoreCase)) { return 'same' }
+    if ($here.StartsWith($earlier + '\', [StringComparison]::OrdinalIgnoreCase)) { return 'holds' }
+    'apart'
+}
+
 function Test-InFolder([string]$Path, [string]$Folder) {
     if (-not $Path -or -not $Folder) { return $false }
     $Path.TrimEnd('\').StartsWith($Folder.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)
@@ -1259,6 +1278,9 @@ $StsEarlierInstallFiles = @(
     'scripts\Find-RunningCopies.ps1', 'scripts\Remove-EarlierInstall.ps1',
     'logs\install.log')
 $StsEarlierInstallFolders = @('logs', 'scripts', 'driver')
+# The logs the app's Repair and its installing of the driver again write in
+# the logs folder beside it: one file per run, named after the run.
+$StsRunLogPattern = '^(repair-output|reinstall-driver)-[0-9a-f]{32}\.log$'
 
 # Deleting an earlier install's files without being led elsewhere. The
 # earlier folder may be one that programs without administrator rights can
@@ -1464,14 +1486,20 @@ function Test-PathHasLink([string]$Path) {
 # in the folder is run. Nothing at all is done when the folder or a folder
 # above it is a link, when Windows says the folder really is somewhere other
 # than its path, or when it is the folder of this install (-Keep) or holds
-# it, under whatever name. Each file and folder is deleted only where it
-# really is at its path (see the helper above); one that is a link, or is
-# somewhere else, is kept. Result: gone, removed, not-empty (something Setup
-# didn't put there is left) or left-alone.
+# it, under whatever name. When this install's folder lies inside the
+# earlier one, only what the earlier install put beside it goes. Besides the
+# files releases put there, the logs of the app's own Repair and of its
+# installing the driver again go (by their names); -KeepFiles are the
+# person's own files with the names of release files (Setup recorded them
+# when it left them alone), which stay. Each file and folder is deleted
+# only where it really is at its path (see the helper above); one that is a
+# link, or is somewhere else, is kept. Result: gone, removed, not-empty
+# (something Setup didn't put there is left) or left-alone.
 function Remove-EarlierInstall {
     param(
         [Parameter(Mandatory = $true)][string]$Folder,
         [string]$Keep = '',
+        [string[]]$KeepFiles = @(),
         [string[]]$Files = $StsEarlierInstallFiles,
         [string[]]$SubFolders = $StsEarlierInstallFolders
     )
@@ -1495,6 +1523,9 @@ function Remove-EarlierInstall {
         $result.Result = 'left-alone'
         return $result
     }
+    # This install's folder, when it lies inside the earlier one: its path
+    # from there.
+    $inside = ''
     if ($Keep) {
         $kept = [StreamToSpeaker.EarlierFiles]::RealPath($Keep)
         if (-not $kept) {
@@ -1502,14 +1533,36 @@ function Remove-EarlierInstall {
             $result.Result = 'left-alone'
             return $result
         }
-        if ([string]::Equals($kept, $real, [StringComparison]::OrdinalIgnoreCase) -or
-            $kept.StartsWith($real.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
-            Write-Step "$Folder holds this install; nothing to remove."
+        if ([string]::Equals($kept, $real, [StringComparison]::OrdinalIgnoreCase)) {
+            Write-Step "$Folder is this install's folder; nothing to remove."
             $result.Result = 'gone'
             return $result
         }
+        if ($kept.StartsWith($real.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            $inside = $kept.Substring($real.TrimEnd('\').Length + 1)
+            Write-Step "$Folder holds this install's folder ($inside): only what the earlier install put beside it goes."
+        }
     }
-    foreach ($name in $Files) {
+    # Whether a path in the earlier folder lies in this install's folder,
+    # or holds it.
+    $inNew = { param([string]$Relative)
+        $inside -and ($Relative -ieq $inside -or $Relative.StartsWith($inside + '\', [StringComparison]::OrdinalIgnoreCase)) }
+    $holdsNew = { param([string]$Relative)
+        $inside -and $inside.StartsWith($Relative + '\', [StringComparison]::OrdinalIgnoreCase) }
+    $names = @($Files | Where-Object {
+            if ($KeepFiles -contains $_) {
+                Write-Step "  kept ${_}: a file of the person's own"
+                $result.Kept += $_
+                return $false
+            }
+            -not (& $inNew $_)
+        })
+    $logs = Join-Path $path 'logs'
+    if (-not (& $inNew 'logs') -and [IO.Directory]::Exists($logs)) {
+        $names += @([IO.Directory]::EnumerateFiles($logs) | ForEach-Object { [IO.Path]::GetFileName($_) } |
+            Where-Object { $_ -match $StsRunLogPattern } | ForEach-Object { "logs\$_" })
+    }
+    foreach ($name in $names) {
         $file = Join-Path $path $name
         if (-not [IO.File]::Exists($file)) { continue }
         $outcome = [StreamToSpeaker.EarlierFiles]::DeleteIfAt($file, $false)
@@ -1521,6 +1574,7 @@ function Remove-EarlierInstall {
         }
     }
     foreach ($sub in $SubFolders + @('')) {
+        if ($sub -and ((& $inNew $sub) -or (& $holdsNew $sub))) { continue }
         $dir = if ($sub) { Join-Path $path $sub } else { $path }
         if (-not [IO.Directory]::Exists($dir)) { continue }
         if (@([IO.Directory]::EnumerateFileSystemEntries($dir)).Count) { continue }
@@ -1544,7 +1598,7 @@ function Get-EarlierShortcuts {
 # (Setup has made the ones it was asked for, pointing at the new folder,
 # before this runs); returns how many went.
 function Remove-ShortcutsInto {
-    param([string[]]$Links = @(), [Parameter(Mandatory = $true)][string]$Folder)
+    param([string[]]$Links = @(), [Parameter(Mandatory = $true)][string]$Folder, [string]$Except = '')
     $removed = 0
     $shell = $null
     foreach ($link in $Links) {
@@ -1553,6 +1607,9 @@ function Remove-ShortcutsInto {
         $target = ''
         try { $target = $shell.CreateShortcut($link).TargetPath } catch { }
         if (-not (Test-InFolder $target $Folder)) { continue }
+        # This install's own shortcut, where its folder lies inside the
+        # earlier one.
+        if ($Except -and (Test-InFolder $target $Except)) { continue }
         try {
             [IO.File]::Delete($link)
             $removed++

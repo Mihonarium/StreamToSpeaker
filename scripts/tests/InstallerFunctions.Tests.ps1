@@ -1102,11 +1102,90 @@ Test 'the folder of this install is never emptied as an earlier one' {
     $dir = New-EarlierFolder 'this install'
     Assert-Equal 'gone' (Remove-EarlierInstall -Folder $dir -Keep $dir).Result 'the same folder'
     Assert-Equal 'gone' (Remove-EarlierInstall -Folder $dir.ToUpperInvariant() -Keep $dir).Result 'the same folder, written another way'
-    Assert-Equal 'gone' (Remove-EarlierInstall -Folder $TestDir -Keep $dir).Result 'a folder that holds it'
     Assert-True ([IO.File]::Exists((Join-Path $dir 'unins000.exe'))) 'its files'
     $other = New-EarlierFolder 'another install'
     Assert-Equal 'removed' (Remove-EarlierInstall -Folder $dir -Keep $other).Result 'a folder that is not this install'
     Assert-True ([IO.File]::Exists((Join-Path $other 'unins000.exe'))) 'this install''s files'
+}
+
+Test 'an earlier folder that holds this install''s folder loses only what the earlier install put beside it' {
+    $outer = New-EarlierFolder 'outer [n]'
+    $inner = New-EarlierFolder 'outer [n]\this install [n]'
+    $r = Remove-EarlierInstall -Folder $outer -Keep $inner
+    Assert-Equal 'not-empty' $r.Result 'result: the folder holds this install'
+    foreach ($f in 'stream-to-speaker.exe', 'unins000.exe', 'README.md', 'driver\devcon.exe', 'logs\install.log') {
+        Assert-True (-not [IO.File]::Exists((Join-Path $outer $f))) "the earlier install's $f"
+        Assert-True ([IO.File]::Exists((Join-Path $inner $f))) "this install's $f"
+    }
+    # This install's folder named like one of the earlier install's.
+    $outer = New-EarlierFolder 'outer [d]'
+    $inner = New-EarlierFolder 'outer [d]\driver'
+    $r = Remove-EarlierInstall -Folder $outer -Keep $inner
+    Assert-True (-not [IO.File]::Exists((Join-Path $outer 'stream-to-speaker.exe'))) 'the earlier install''s program'
+    Assert-True ([IO.File]::Exists((Join-Path $inner 'driver\devcon.exe'))) 'this install, in the earlier one''s driver folder'
+    Assert-True ([IO.File]::Exists((Join-Path $inner 'stream-to-speaker.exe'))) 'this install''s program'
+}
+
+Test 'the logs of the app''s Repair and of installing the driver again go with an earlier folder' {
+    $dir = New-EarlierFolder 'earlier [logs]'
+    $id = '0123456789abcdef0123456789abcdef'
+    foreach ($f in "logs\repair-output-$id.log", "logs\reinstall-driver-$id.log") {
+        [IO.File]::WriteAllText((Join-Path $dir $f), 'a run')
+    }
+    Assert-Equal 'removed' (Remove-EarlierInstall -Folder $dir).Result 'nothing but the app''s own files was there'
+    $dir = New-EarlierFolder 'earlier [logs 2]'
+    foreach ($f in "logs\repair-output-$id.log", 'logs\mine.txt', 'logs\repair-output-notes.log', "logs\reinstall-driver-$id.log.txt") {
+        [IO.File]::WriteAllText((Join-Path $dir $f), $f)
+    }
+    $r = Remove-EarlierInstall -Folder $dir
+    Assert-Equal 'not-empty' $r.Result 'result'
+    Assert-True (-not [IO.File]::Exists((Join-Path $dir "logs\repair-output-$id.log"))) 'a Repair log'
+    foreach ($f in 'logs\mine.txt', 'logs\repair-output-notes.log', "logs\reinstall-driver-$id.log.txt") {
+        Assert-True ([IO.File]::Exists((Join-Path $dir $f))) "the person's $f"
+    }
+}
+
+Test 'the person''s own files with the names of release files stay when Setup recorded them' {
+    $dir = New-EarlierFolder 'earlier [mine]'
+    [IO.File]::WriteAllText((Join-Path $dir 'README.md'), 'my own notes')
+    $r = Remove-EarlierInstall -Folder $dir -KeepFiles @('readme.md')
+    Assert-Equal 'not-empty' $r.Result 'result'
+    Assert-Equal 'my own notes' ([IO.File]::ReadAllText((Join-Path $dir 'README.md'))) 'the person''s README.md'
+    Assert-True ($r.Kept -contains 'README.md') 'reported as kept'
+    Assert-True (-not [IO.File]::Exists((Join-Path $dir 'stream-to-speaker.exe'))) 'the release''s files'
+}
+
+Test 'an earlier folder is this install''s whatever its spelling' {
+    $here = New-EarlierFolder 'this install [p]'
+    $link = Join-Path $TestDir 'this install [p] junction'
+    $null = & cmd.exe /c mklink /J "$link" "$here"
+    Assert-Equal 'same' (Get-EarlierFolderPlace -Folder $link -InstallDir $here) 'through a junction'
+    Assert-Equal 'same' (Get-EarlierFolderPlace -Folder $here.ToUpperInvariant() -InstallDir $here) 'in other letters'
+    Assert-Equal 'holds' (Get-EarlierFolderPlace -Folder $TestDir -InstallDir $here) 'a folder that holds it'
+    Assert-Equal 'apart' (Get-EarlierFolderPlace -Folder (New-EarlierFolder 'elsewhere [p]') -InstallDir $here) 'another folder'
+    Assert-Equal 'apart' (Get-EarlierFolderPlace -Folder (Join-Path $TestDir 'gone [p]') -InstallDir $here) 'a folder that is gone'
+    [IO.Directory]::Delete($link)
+}
+
+Test 'a shortcut into this install stays where its folder lies inside the earlier one' {
+    $shell = New-Object -ComObject WScript.Shell
+    $outer = Join-Path $TestDir 'outer [s]'
+    $links = @()
+    foreach ($pair in @(@('outer-old.lnk', $outer), @('outer-new.lnk', (Join-Path $outer 'new')))) {
+        $exe = Join-Path $pair[1] 'stream-to-speaker.exe'
+        $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $exe))
+        [IO.File]::WriteAllText($exe, 'exe')
+        $path = Join-Path $TestDir $pair[0]
+        $l = $shell.CreateShortcut($path)
+        $l.TargetPath = $exe
+        $l.Save()
+        $links += $path
+    }
+    $old = Split-Path -Parent $shell.CreateShortcut($links[0]).TargetPath
+    $new = Split-Path -Parent $shell.CreateShortcut($links[1]).TargetPath
+    Assert-Equal 1 (Remove-ShortcutsInto -Links $links -Folder $old -Except $new) 'removed'
+    Assert-True (-not [IO.File]::Exists($links[0])) 'the earlier copy''s shortcut'
+    Assert-True ([IO.File]::Exists($links[1])) 'this install''s shortcut'
 }
 
 Test 'a shortcut that still starts the earlier copy goes; others stay' {
