@@ -1352,6 +1352,9 @@ function Invoke-ReinstallWithoutApp([string]$name) {
     $at = Get-SetupApiLength
     $run = Invoke-AppElevated "--reinstall-driver" "reinstall-driver"
     Write-SetupApiSince $at $name
+    # Windows refusing to restart the device shows above; the driver step
+    # then tries once more, and its log says so.
+    if ($run.log -match "couldn't restart the device just now") { Write-Host "  the driver step tried the device a second time" }
     $run.code
 }
 

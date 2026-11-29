@@ -522,6 +522,45 @@ Test 'a restart Windows asks for is a restart' {
     Assert-True (Install).Restart 'restart after pnputil''s 3010'
 }
 
+Test 'a device Windows couldn''t restart is tried once more before a restart is asked for' {
+    # DevCon's answers in turn: 1 is "restart needed", 0 is done, 2 is failed.
+    $answering = {
+        param([int[]]$Codes)
+        $tools = $FakeTools.Clone()
+        $script:UpdateAnswers = [System.Collections.Generic.Queue[int]]::new()
+        foreach ($c in $Codes) { $script:UpdateAnswers.Enqueue($c) }
+        $tools.UpdateDevice = { param($Inf) Note 'Update'
+            $script:W.Devices = @($script:W.Devices | ForEach-Object { Fake-Device $_.InstanceId 0 $script:W.NewInf })
+            $script:UpdateAnswers.Dequeue() }
+        $tools.Pause = { Note 'Pause' }
+        $tools
+    }
+    $world = { New-World -Devices @(Fake-Device) -BoundFolder 'OLD' -BoundHashes $NewHashes -Packages @('oem5.inf') -Endpoints @(Fake-Endpoint -Roles @(0, 1)) -NewInf 'oem5.inf' }
+    # The second try goes through: no restart.
+    & $world
+    $r = Invoke-DriverInstall -PackageDir 'PKG' -Tools (& $answering 1, 0) -DeviceAttempts 3 -EndpointAttempts 3 -Reinstall
+    Assert-Equal 'ok' $r.Result 'result when the second try goes through'
+    Assert-Equal 0 $r.ExitCode 'exit code when the second try goes through'
+    Assert-True (-not $r.Restart) 'no restart when the second try goes through'
+    Assert-Equal 2 (Called 'Update') 'tries'
+    Assert-True ((Called 'Pause') -ge 1) 'a wait before the second try'
+    # Windows says it again: a restart, after one more try and no more.
+    & $world
+    $r = Invoke-DriverInstall -PackageDir 'PKG' -Tools (& $answering 1, 1, 0) -DeviceAttempts 3 -EndpointAttempts 3 -Reinstall
+    Assert-Equal 3010 $r.ExitCode 'exit code when Windows asks twice'
+    Assert-True $r.Restart 'restart when Windows asks twice'
+    Assert-Equal 2 (Called 'Update') 'tries when Windows asks twice'
+    # The second try fails: the first answer stands, and nothing is undone.
+    & $world
+    $r = Invoke-DriverInstall -PackageDir 'PKG' -Tools (& $answering 1, 2) -DeviceAttempts 3 -EndpointAttempts 3 -Reinstall
+    Assert-Equal 'ok' $r.Result 'result when the second try fails'
+    Assert-Equal 3010 $r.ExitCode 'exit code when the second try fails'
+    # Done at once: one try, no wait.
+    & $world
+    $r = Invoke-DriverInstall -PackageDir 'PKG' -Tools (& $answering 0) -DeviceAttempts 3 -EndpointAttempts 3 -Reinstall
+    Assert-Equal 1 (Called 'Update') 'tries when the first goes through'
+}
+
 Test 'asked to install the driver again, a device that has it and works gets it again, in place' {
     New-World -Devices @(Fake-Device) -BoundFolder 'OLD' -BoundHashes $NewHashes -Packages @('oem5.inf') `
         -Endpoints @(Fake-Endpoint -Roles @(0, 1)) -NewInf 'oem5.inf'

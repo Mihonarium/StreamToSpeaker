@@ -83,6 +83,12 @@ $StsEndpointNotPresent = 4
 $StsProblemsReinstallDoesNotFix = @(14, 22, 38, 48, 52)
 # Of those, the ones a restart clears.
 $StsProblemsRestartFixes = @(14, 38)
+# How many more times the driver is put on the device when Windows answers
+# that it needs a restart. Windows gives that answer when it couldn't take
+# the device away at that moment (sound had been playing to it for a
+# while); being asked makes Windows let go of it, and the same step a
+# moment later goes through.
+$StsDeviceUpdateRetries = 1
 
 function Write-Step([string]$Message) {
     Write-Host "$StsLogPrefix$Message"
@@ -2100,6 +2106,19 @@ function Invoke-DriverInstallSteps {
     }
     if ($plan.Action -eq 'Update') {
         $code = & $Tools.UpdateDevice $inf
+        # "Restart needed": the driver is on the device, which Windows
+        # couldn't restart. Another try that goes through settles it; one
+        # that fails changes nothing, and the first answer stands.
+        for ($again = 1; $code -eq 1 -and $again -le $StsDeviceUpdateRetries; $again++) {
+            Write-Step "Windows couldn't restart the device just now. Trying again..."
+            $null = & $Tools.Pause
+            $null = & $Tools.Pause
+            $second = & $Tools.UpdateDevice $inf
+            if ($second -eq 0) {
+                Write-Step "The device restarted: Windows doesn't need a restart for it."
+                $code = 0
+            } elseif ($second -ne 1) { break }
+        }
         if ($code -eq 1) { $windowsRestart = $true }
         elseif ($code -ne 0) {
             & $undo
