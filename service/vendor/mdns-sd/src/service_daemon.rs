@@ -255,10 +255,16 @@ impl ServiceDaemon {
     /// When a new instance is found, the daemon automatically tries to resolve, i.e.
     /// finding more details, i.e. SRV records and TXT records.
     pub fn browse(&self, service_type: &str) -> Result<Receiver<ServiceEvent>> {
+        self.browse_with_txt(service_type, false)
+    }
+
+    /// Browse a service whose consumer may need its TXT record to identify it.
+    /// When required, both discovery events wait for a live TXT record.
+    pub fn browse_with_txt(&self, service_type: &str, require_txt: bool) -> Result<Receiver<ServiceEvent>> {
         check_domain_suffix(service_type)?;
 
         let (resp_s, resp_r) = bounded(10);
-        self.send_cmd(Command::Browse(service_type.to_string(), 1, resp_s))?;
+        self.send_cmd(Command::Browse(service_type.to_string(), 1, resp_s, require_txt))?;
         Ok(resp_r)
     }
 
@@ -572,6 +578,7 @@ impl ServiceDaemon {
 
         let mut refreshed_at = 0;
         let mut events = mio::Events::with_capacity(1024);
+        let mut readable = HashSet::new();
         loop {
             let now = current_time_millis();
 
@@ -584,11 +591,14 @@ impl ServiceDaemon {
 
             // Process incoming packets, command events and optional timeout.
             events.clear();
+            let timeout = if readable.is_empty() { timeout } else { Some(Duration::ZERO) };
             match zc.poller.poll(&mut events, timeout) {
-                Ok(_) => zc.handle_poller_events(&events),
+                Ok(_) => readable.extend(events.iter().map(|ev| ev.token().0)),
                 Err(e) => debug!("failed to select from sockets: {}", e),
             }
 
+            // Edge-triggered sockets may have more data without another readiness event.
+            readable = zc.read_sockets(readable);
             let now = current_time_millis();
 
             // Remove the timers if already passed.
@@ -656,27 +666,7 @@ impl ServiceDaemon {
             // check and evict expired records in our cache
             let now = current_time_millis();
 
-            // Notify service listeners about the expired records.
-            let mut changed = HashSet::new();
-            let expired_services = zc.cache.evict_expired_services(now, &mut changed);
-            if !expired_services.is_empty() {
-                zc.forget_unlisted_instances();
-                zc.notify_service_removal(expired_services);
-            }
-            if !changed.is_empty() { zc.resolve_updated_instances(&changed); }
-
-            // Notify hostname listeners about the expired records.
-            let expired_addrs = zc.cache.evict_expired_addr(now);
-            for (hostname, addrs) in expired_addrs {
-                call_hostname_resolution_listener(
-                    &zc.hostname_resolvers,
-                    &hostname,
-                    HostnameResolutionEvent::AddressesRemoved(hostname.clone(), addrs),
-                );
-                let instances = zc.cache.get_instances_on_host(&hostname);
-                let instance_set: HashSet<String> = instances.into_iter().collect();
-                zc.resolve_updated_instances(&instance_set);
-            }
+            zc.expire_cache(now);
 
             // Send out probing queries.
             zc.probing_handler();
@@ -690,6 +680,15 @@ impl ServiceDaemon {
             }
         }
     }
+}
+
+const MAX_DATAGRAMS_PER_SOCKET: usize = 64;
+
+fn read_batch(mut read_one: impl FnMut() -> bool) -> bool {
+    for _ in 0..MAX_DATAGRAMS_PER_SOCKET {
+        if !read_one() { return false; }
+    }
+    true
 }
 
 /// One consumed UDP datagram, including malformed or empty datagrams.
@@ -968,6 +967,7 @@ struct Zeroconf {
     dns_registry_map: HashMap<Interface, DnsRegistry>,
 
     /// Active "Browse" commands.
+    txt_required: HashSet<String>,
     service_queriers: HashMap<String, Sender<ServiceEvent>>, // <ty_domain, channel::sender>
 
     /// Active "ResolveHostname" commands.
@@ -1012,7 +1012,7 @@ struct Zeroconf {
     pending_resolves: HashSet<String>,
 
     /// Service instances that are already resolved.
-    resolved: HashSet<String>,
+    resolved: HashSet<(String, String)>,
 
     multicast_loop_v4: bool,
 
@@ -1073,6 +1073,7 @@ impl Zeroconf {
             dns_registry_map,
             hostname_resolvers: HashMap::new(),
             service_queriers: HashMap::new(),
+            txt_required: HashSet::new(),
             retransmissions: Vec::new(),
             counters: HashMap::new(),
             poller,
@@ -1149,7 +1150,7 @@ impl Zeroconf {
                 }
             }
             true
-        });
+        })
     }
 
     /// Remove `addr` in my services that enabled `addr_auto`.
@@ -1688,28 +1689,13 @@ impl Zeroconf {
         true
     }
 
-    /// Returns true, if sent query. Returns false if SRV already exists.
-    fn query_unresolved(&mut self, instance: &str) -> bool {
-        if !valid_instance_name(instance) {
-            trace!("instance name {} not valid", instance);
-            return false;
-        }
-
-        if let Some(records) = self.cache.get_srv(instance) {
-            for record in records {
-                if let Some(srv) = record.any().downcast_ref::<DnsSrv>() {
-                    if self.cache.get_addr(srv.host()).is_none() {
-                        self.send_query_vec(&[(srv.host(), RRType::A), (srv.host(), RRType::AAAA)]);
-                        return true;
-                    }
-                }
-            }
-        } else {
-            self.send_query(instance, RRType::ANY);
-            return true;
-        }
-
-        false
+    /// Ask for each missing part, including TXT when the service already has an address.
+    fn query_unresolved(&self, instance: &str) -> bool {
+        if !valid_instance_name(instance) { return false; }
+        let questions = self.cache.missing_questions(instance, current_time_millis());
+        if questions.is_empty() { return false; }
+        self.send_query_vec(&questions);
+        true
     }
 
     /// Checks if `ty_domain` has records in the cache. If yes, sends the
@@ -1720,51 +1706,38 @@ impl Zeroconf {
         sender: &Sender<ServiceEvent>,
         now: u64,
     ) {
-        let mut resolved: HashSet<String> = HashSet::new();
-        let mut unresolved: HashSet<String> = HashSet::new();
-
-        if let Some(records) = self.cache.get_ptr(ty_domain) {
-            for record in records.iter().filter(|r| !r.expires_soon(now)) {
-                if let Some(ptr) = record.any().downcast_ref::<DnsPointer>() {
-                    let info = match self.create_service_info_from_cache(ty_domain, ptr.alias()) {
-                        Ok(ok) => ok,
-                        Err(err) => {
-                            debug!("Error while creating service info from cache: {}", err);
-                            continue;
-                        }
-                    };
-
-                    match sender.send(ServiceEvent::ServiceFound(
-                        ty_domain.to_string(),
-                        ptr.alias().to_string(),
-                    )) {
-                        Ok(()) => debug!("send service found {}", ptr.alias()),
-                        Err(e) => {
-                            debug!("failed to send service found: {}", e);
-                            continue;
-                        }
-                    }
-
-                    if info.is_ready() {
-                        resolved.insert(ptr.alias().to_string());
-                        match sender.send(ServiceEvent::ServiceResolved(info)) {
-                            Ok(()) => debug!("sent service resolved: {}", ptr.alias()),
-                            Err(e) => debug!("failed to send service resolved: {}", e),
-                        }
-                    } else {
-                        unresolved.insert(ptr.alias().to_string());
-                    }
-                }
-            }
+        let instances: Vec<_> = self.cache.get_ptr(ty_domain).into_iter().flatten()
+            .filter(|r| !r.expires_soon(now))
+            .filter_map(|r| r.any().downcast_ref::<DnsPointer>().map(|ptr| ptr.alias().to_owned()))
+            .collect();
+        for instance in instances {
+            self.report_instance(ty_domain, &instance, sender, true, now);
         }
+    }
 
-        for instance in resolved.drain() {
-            self.pending_resolves.remove(&instance);
-            self.resolved.insert(instance);
+    /// Both the first look in the cache and subsequent record changes apply
+    /// the same readiness rule. A service with optional TXT can be reported
+    /// while its TXT query is pending.
+    fn report_instance(&mut self, ty: &str, instance: &str, sender: &Sender<ServiceEvent>, cached: bool, now: u64) {
+        let Ok(info) = self.create_service_info_from_cache(ty, instance) else { return };
+        let has_txt = self.cache.has_txt(instance, now);
+        let required = self.txt_required.contains(ty);
+        let ready = info.is_ready() && (!required || has_txt);
+        let key = (ty.to_owned(), instance.to_owned());
+        if !has_txt || !ready {
+            self.add_pending_resolve(instance.to_owned());
+        } else {
+            self.pending_resolves.remove(instance);
         }
-
-        for instance in unresolved.drain() {
-            self.add_pending_resolve(instance);
+        // Ordinary live browses already heard ServiceFound when their PTR arrived.
+        if (cached && !required) || (required && ready && (cached || !self.resolved.contains(&key))) {
+            let _ = sender.send(ServiceEvent::ServiceFound(key.0.clone(), key.1.clone()));
+        }
+        if ready {
+            self.resolved.insert(key);
+            let _ = sender.send(ServiceEvent::ServiceResolved(info));
+        } else if self.resolved.remove(&key) {
+            let _ = sender.send(ServiceEvent::ServiceRemoved(key.0, key.1));
         }
     }
 
@@ -1853,45 +1826,22 @@ impl Zeroconf {
         Ok(info)
     }
 
-    fn handle_poller_events(&mut self, events: &mio::Events) {
-        for ev in events.iter() {
-            trace!("event received with key {:?}", ev.token());
-            if ev.token().0 == SIGNAL_SOCK_EVENT_KEY {
-                // Drain signals as we will drain commands as well.
-                self.signal_sock_drain();
-
-                if let Err(e) = self.poller.registry().reregister(
-                    &mut self.signal_sock,
-                    ev.token(),
-                    mio::Interest::READABLE,
-                ) {
-                    debug!("failed to modify poller for signal socket: {}", e);
-                }
-                continue; // Next event.
-            }
-
-            // Read until no more packets available.
-            let intf = match self.poll_ids.get(&ev.token().0) {
-                Some(interface) => interface.clone(),
-                None => {
-                    debug!("Ip for event key {} not found", ev.token().0);
-                    break;
-                }
+    fn read_sockets(&mut self, ready: HashSet<usize>) -> HashSet<usize> {
+        ready.into_iter().filter(|key| {
+            let (sock, more) = if *key == SIGNAL_SOCK_EVENT_KEY {
+                let more = self.signal_sock_drain();
+                (&mut self.signal_sock, more)
+            } else {
+                let Some(intf) = self.poll_ids.get(key).cloned() else { return false };
+                let more = read_batch(|| self.handle_read(&intf));
+                let Some(sock) = self.intf_socks.get_mut(&intf) else { return false };
+                (sock, more)
             };
-            while self.handle_read(&intf) {}
-
-            // we continue to monitor this socket.
-            if let Some(sock) = self.intf_socks.get_mut(&intf) {
-                if let Err(e) =
-                    self.poller
-                        .registry()
-                        .reregister(sock, ev.token(), mio::Interest::READABLE)
-                {
-                    debug!("modify poller for interface {:?}: {}", &intf, e);
-                    break;
-                }
+            if let Err(e) = self.poller.registry().reregister(sock, mio::Token(*key), mio::Interest::READABLE) {
+                debug!("failed to update socket readiness: {e}");
             }
-        }
+            more
+        }).collect()
     }
 
     /// Deal with incoming response packets.  All answers
@@ -1905,7 +1855,9 @@ impl Zeroconf {
         );
         let now = current_time_millis();
 
-        // remove records that are expired.
+        // Remove expired answers before using their surviving dependencies.
+        let mut expired_instances = HashSet::new();
+        let mut lost_ptr = false;
         let mut record_predicate = |record: &DnsRecordBox| {
             if !record.get_record().is_expired(now) {
                 return true;
@@ -1913,7 +1865,12 @@ impl Zeroconf {
 
             debug!("record is expired, removing it from cache.");
             if self.cache.remove(record) {
-                // for PTR records, send event to listeners
+                match record.get_type() {
+                    RRType::SRV | RRType::TXT => { expired_instances.insert(record.get_name().to_owned()); }
+                    RRType::A | RRType::AAAA => expired_instances.extend(self.cache.get_instances_on_host(record.get_name())),
+                    RRType::PTR => lost_ptr = true,
+                    _ => {}
+                }
                 if let Some(dns_ptr) = record.any().downcast_ref::<DnsPointer>() {
                     call_service_listener(
                         &self.service_queriers,
@@ -1930,6 +1887,7 @@ impl Zeroconf {
         msg.answers_mut().retain(&mut record_predicate);
         msg.authorities_mut().retain(&mut record_predicate);
         msg.additionals_mut().retain(&mut record_predicate);
+        if lost_ptr { self.forget_unlisted_instances(); }
 
         // check possible conflicts and handle them.
         self.conflict_handler(&msg, intf);
@@ -1940,22 +1898,15 @@ impl Zeroconf {
         let queriers = &self.service_queriers;
         let browsed = |name: &str| queriers.contains_key(name)
             || queriers.contains_key(crate::service_info::split_sub_domain(name).0);
-        let mut instances = HashSet::new();
-        for ptr in self.cache.all_ptr().values().flatten().chain(records.iter()) {
-            if browsed(ptr.get_name()) {
-                if let Some(ptr) = ptr.any().downcast_ref::<DnsPointer>() {
-                    instances.insert(ptr.alias().to_string());
-                }
-            }
-        }
+        let alias = |r: &DnsRecordBox| r.any().downcast_ref::<DnsPointer>().map(|ptr| ptr.alias().to_string());
+        // An instance the cache has no room for brings no records in.
+        let mut instances: HashSet<String> = self.cache.all_ptr().iter()
+            .filter(|(ty, _)| browsed(ty)).flat_map(|(_, held)| held.iter().filter_map(alias)).collect();
+        instances.extend(records.iter().filter(|r| browsed(r.get_name()) && self.cache.has_room_for(r)).filter_map(alias));
+        let host = |r: &DnsRecordBox| r.any().downcast_ref::<DnsSrv>().map(|srv| srv.host().to_lowercase());
         let mut hosts: HashSet<_> = self.hostname_resolvers.keys().cloned().collect();
-        for srv in instances.iter().filter_map(|name| self.cache.get_srv(name)).flatten().chain(records.iter()) {
-            if instances.contains(srv.get_name()) {
-                if let Some(srv) = srv.any().downcast_ref::<DnsSrv>() {
-                    hosts.insert(srv.host().to_lowercase());
-                }
-            }
-        }
+        hosts.extend(instances.iter().filter_map(|name| self.cache.get_srv(name)).flatten().filter_map(host));
+        hosts.extend(records.iter().filter(|r| instances.contains(r.get_name()) && self.cache.has_room_for(r)).filter_map(host));
 
         /// Represents a DNS record change that involves one service instance.
         struct InstanceChange {
@@ -1964,8 +1915,8 @@ impl Zeroconf {
         }
 
         // Go through all answers to get the new and updated records.
-        // For new PTR records, send out ServiceFound immediately. For others,
-        // collect them into `changes`.
+        // Notify PTR-only browsers now. Collect dependencies for resolution
+        // after the whole packet has been admitted.
         //
         // Note: we don't try to identify the update instances based on
         // each record immediately as the answers are likely related to each
@@ -1973,13 +1924,15 @@ impl Zeroconf {
         let mut changes = Vec::new();
         for record in records {
             let name = record.get_name();
-            let is_for_us = match record.get_type() {
+            let wanted = match record.get_type() {
                 RRType::PTR => browsed(name),
                 RRType::SRV | RRType::TXT => instances.contains(name),
                 RRType::A | RRType::AAAA => hosts.contains(&name.to_lowercase()),
                 RRType::NSEC => instances.contains(name) || hosts.contains(&name.to_lowercase()),
                 _ => false,
             };
+            // A record the cache holds is renewed or withdrawn either way.
+            let is_for_us = wanted && self.cache.has_room_for(&record);
             match self
                 .cache
                 .add_or_update(intf, record, is_for_us)
@@ -1990,16 +1943,14 @@ impl Zeroconf {
 
                     // Only process PTR that does not expire soon (i.e. TTL > 1).
                     if ty == RRType::PTR && dns_record.get_record().get_ttl() > 1 {
-                        // send ServiceFound
+                        // PTR-only discovery for consumers that accept it.
                         if let Some(dns_ptr) = dns_record.any().downcast_ref::<DnsPointer>() {
-                            call_service_listener(
-                                &self.service_queriers,
-                                name,
-                                ServiceEvent::ServiceFound(
-                                    name.to_string(),
-                                    dns_ptr.alias().to_string(),
-                                ),
-                            );
+                            if !self.txt_required.contains(name) {
+                                call_service_listener(
+                                    &self.service_queriers, name,
+                                    ServiceEvent::ServiceFound(name.to_string(), dns_ptr.alias().to_string()),
+                                );
+                            }
                             changes.push(InstanceChange {
                                 ty,
                                 name: dns_ptr.alias().to_string(),
@@ -2032,7 +1983,7 @@ impl Zeroconf {
         }
 
         // Identify the instances that need to be "resolved".
-        let mut updated_instances = HashSet::new();
+        let mut updated_instances = expired_instances;
         for update in changes {
             match update.ty {
                 RRType::PTR | RRType::SRV | RRType::TXT => {
@@ -2047,6 +1998,30 @@ impl Zeroconf {
         }
 
         self.resolve_updated_instances(&updated_instances);
+    }
+
+    fn expire_cache(&mut self, now: u64) {
+        // Notify service listeners about the expired records.
+        let mut changed = HashSet::new();
+        let expired_services = self.cache.evict_expired_services(now, &mut changed);
+        if !expired_services.is_empty() {
+            self.forget_unlisted_instances();
+            self.notify_service_removal(expired_services);
+        }
+        if !changed.is_empty() { self.resolve_updated_instances(&changed); }
+
+        // Notify hostname listeners about the expired records.
+        let expired_addrs = self.cache.evict_expired_addr(now);
+        for (hostname, addrs) in expired_addrs {
+            call_hostname_resolution_listener(
+                &self.hostname_resolvers,
+                &hostname,
+                HostnameResolutionEvent::AddressesRemoved(hostname.clone(), addrs),
+            );
+            let instances = self.cache.get_instances_on_host(&hostname);
+            let instance_set: HashSet<String> = instances.into_iter().collect();
+            self.resolve_updated_instances(&instance_set);
+        }
     }
 
     fn conflict_handler(&mut self, msg: &DnsIncoming, intf: &Interface) {
@@ -2169,57 +2144,21 @@ impl Zeroconf {
     /// service type PTR can both point to the same service instance.
     /// This loop automatically handles the sub-type PTRs.
     fn resolve_updated_instances(&mut self, updated_instances: &HashSet<String>) {
-        let mut resolved: HashSet<String> = HashSet::new();
-        let mut unresolved: HashSet<String> = HashSet::new();
-        let mut removed_instances = HashMap::new();
-
         let now = current_time_millis();
-
-        for (ty_domain, records) in self.cache.all_ptr().iter() {
-            if !self.service_queriers.contains_key(ty_domain) {
-                // No need to resolve if not in our queries.
-                continue;
-            }
-
+        let mut updates = Vec::new();
+        for (ty, records) in self.cache.all_ptr() {
+            let Some(listener) = self.service_queriers.get(ty) else { continue };
             for record in records.iter().filter(|r| !r.expires_soon(now)) {
-                if let Some(dns_ptr) = record.any().downcast_ref::<DnsPointer>() {
-                    if updated_instances.contains(dns_ptr.alias()) {
-                        if let Ok(info) =
-                            self.create_service_info_from_cache(ty_domain, dns_ptr.alias())
-                        {
-                            if info.is_ready() {
-                                debug!("call queriers to resolve {}", dns_ptr.alias());
-                                resolved.insert(dns_ptr.alias().to_string());
-                                call_service_listener(
-                                    &self.service_queriers,
-                                    ty_domain,
-                                    ServiceEvent::ServiceResolved(info),
-                                );
-                            } else {
-                                if self.resolved.remove(dns_ptr.alias()) {
-                                    removed_instances
-                                        .entry(ty_domain.to_string())
-                                        .or_insert_with(HashSet::new)
-                                        .insert(dns_ptr.alias().to_string());
-                                }
-                                unresolved.insert(dns_ptr.alias().to_string());
-                            }
-                        }
+                if let Some(ptr) = record.any().downcast_ref::<DnsPointer>() {
+                    if updated_instances.contains(ptr.alias()) {
+                        updates.push((ty.clone(), ptr.alias().to_owned(), listener.clone()));
                     }
                 }
             }
         }
-
-        for instance in resolved.drain() {
-            self.pending_resolves.remove(&instance);
-            self.resolved.insert(instance);
+        for (ty, instance, listener) in updates {
+            self.report_instance(&ty, &instance, &listener, false, now);
         }
-
-        for instance in unresolved.drain() {
-            self.add_pending_resolve(instance);
-        }
-
-        self.notify_service_removal(removed_instances);
     }
 
     /// Handle incoming query packets, figure out whether and what to respond.
@@ -2395,16 +2334,18 @@ impl Zeroconf {
         self.counters.insert(key, count);
     }
 
-    fn signal_sock_drain(&self) {
+    fn signal_sock_drain(&self) -> bool {
         let mut signal_buf = [0; 1024];
 
         // This recv is non-blocking as the socket is non-blocking.
-        while let Ok(sz) = self.signal_sock.recv(&mut signal_buf) {
+        read_batch(|| {
+            let Ok(sz) = self.signal_sock.recv(&mut signal_buf) else { return false };
             trace!(
                 "signal socket recvd: {}",
                 String::from_utf8_lossy(&signal_buf[0..sz])
             );
-        }
+            true
+        })
     }
 
     fn add_retransmission(&mut self, next_time: u64, command: Command) {
@@ -2415,7 +2356,10 @@ impl Zeroconf {
     fn forget_unlisted_instances(&mut self) {
         let listed: HashSet<_> = self.cache.all_ptr().values().flatten()
             .filter_map(|r| r.any().downcast_ref::<DnsPointer>().map(DnsPointer::alias)).collect();
-        self.resolved.retain(|name| listed.contains(name.as_str()));
+        let ptrs = self.cache.all_ptr();
+        let by_type: HashSet<_> = ptrs.iter().flat_map(|(ty, records)| records.iter()
+            .filter_map(move |r| r.any().downcast_ref::<DnsPointer>().map(|ptr| (ty.as_str(), ptr.alias())))).collect();
+        self.resolved.retain(|(ty, name)| by_type.contains(&(ty.as_str(), name.as_str())));
         self.pending_resolves.retain(|name| listed.contains(name.as_str()));
     }
 
@@ -2442,8 +2386,8 @@ impl Zeroconf {
     /// `repeating`: whether this is a retransmission.
     fn exec_command(&mut self, command: Command, repeating: bool) {
         match command {
-            Command::Browse(ty, next_delay, listener) => {
-                self.exec_command_browse(repeating, ty, next_delay, listener);
+            Command::Browse(ty, next_delay, listener, require_txt) => {
+                self.exec_command_browse(repeating, ty, next_delay, listener, require_txt);
             }
 
             Command::ResolveHostname(hostname, next_delay, listener, timeout) => {
@@ -2566,6 +2510,7 @@ impl Zeroconf {
         ty: String,
         next_delay: u32,
         listener: Sender<ServiceEvent>,
+        require_txt: bool,
     ) {
         let pretty_addrs: Vec<String> = self
             .intf_socks
@@ -2590,6 +2535,7 @@ impl Zeroconf {
             // Binds a `listener` to querying mDNS domain type `ty`.
             //
             // If there is already a `listener`, it will be updated, i.e. overwritten.
+            if require_txt { self.txt_required.insert(ty.clone()); } else { self.txt_required.remove(&ty); }
             self.service_queriers.insert(ty.clone(), listener.clone());
 
             // if we already have the records in our cache, just send them
@@ -2602,7 +2548,7 @@ impl Zeroconf {
         let next_time = now + (next_delay * 1000) as u64;
         let max_delay = 60 * 60;
         let delay = cmp::min(next_delay * 2, max_delay);
-        self.add_retransmission(next_time, Command::Browse(ty, delay, listener));
+        self.add_retransmission(next_time, Command::Browse(ty, delay, listener, require_txt));
     }
 
     fn exec_command_resolve_hostname(
@@ -2724,6 +2670,7 @@ impl Zeroconf {
     }
 
     fn exec_command_stop_browse(&mut self, ty_domain: String) {
+        self.txt_required.remove(&ty_domain);
         match self.service_queriers.remove_entry(&ty_domain) {
             None => debug!("StopBrowse: cannot find querier for {}", &ty_domain),
             Some((ty, sender)) => {
@@ -2731,7 +2678,7 @@ impl Zeroconf {
                 trace!("StopBrowse: removed queryer for {}", &ty);
                 let mut i = 0;
                 while i < self.retransmissions.len() {
-                    if let Command::Browse(t, _, _) = &self.retransmissions[i].command {
+                    if let Command::Browse(t, _, _, _) = &self.retransmissions[i].command {
                         if t == &ty {
                             self.retransmissions.remove(i);
                             trace!("StopBrowse: removed retransmission for {}", &ty);
@@ -3037,7 +2984,7 @@ pub struct DnsNameChange {
 #[derive(Debug)]
 enum Command {
     /// Browsing for a service type (ty_domain, next_time_delay_in_seconds, channel::sender)
-    Browse(String, u32, Sender<ServiceEvent>),
+    Browse(String, u32, Sender<ServiceEvent>, bool),
 
     /// Resolve a hostname to IP addresses.
     ResolveHostname(String, u32, Sender<HostnameResolutionEvent>, Option<u64>), // (hostname, next_time_delay_in_seconds, sender, timeout_in_milliseconds)
@@ -3089,7 +3036,7 @@ enum Command {
 impl fmt::Display for Command {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Browse(_, _, _) => write!(f, "Command Browse"),
+            Self::Browse(_, _, _, _) => write!(f, "Command Browse"),
             Self::ResolveHostname(_, _, _, _) => write!(f, "Command ResolveHostname"),
             Self::Exit(_) => write!(f, "Command Exit"),
             Self::GetStatus(_) => write!(f, "Command GetStatus"),
@@ -4062,6 +4009,101 @@ mod tests {
         // Exit the server so that no more responses.
         mdns_server.shutdown().unwrap();
         mdns_client.shutdown().unwrap();
+    }
+
+    #[test]
+    fn each_readable_socket_yields_and_can_continue_without_a_new_event() {
+        let mut queued = 0..65;
+        assert!(super::read_batch(|| queued.next().is_some()));
+        assert_eq!(queued.len(), 1);
+        assert!(!super::read_batch(|| queued.next().is_some()));
+        assert_eq!(queued.len(), 0);
+    }
+
+    #[test]
+    fn split_airplay_answers_request_txt_before_reporting_the_speaker() {
+        use super::{DnsAddress, DnsSrv, DnsTxt, Zeroconf};
+        let intf = if_addrs::get_if_addrs().unwrap().into_iter().next().unwrap();
+        let sock = super::MioUdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let mut zc = Zeroconf::new(sock, super::Poll::new().unwrap());
+        let ty = "_airplay._tcp.local.";
+        let instance = "Room._airplay._tcp.local.";
+        let host = "pod.local.";
+        let (sender, events) = flume::unbounded();
+        zc.service_queriers.insert(ty.into(), sender.clone());
+        zc.txt_required.insert(ty.into());
+        let txt = || {
+            let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE);
+            out.add_answer_at_time(DnsTxt::new(instance, CLASS_IN, 60, b"\x0bdeviceid=AA".to_vec()), 0);
+            out
+        };
+        let deliver = |zc: &mut Zeroconf, out: DnsOutgoing| {
+            let packet = out.to_data_on_wire().pop().unwrap();
+            zc.handle_response(DnsIncoming::new(packet, (&intf).into()).unwrap(), &intf);
+        };
+        deliver(&mut zc, txt());
+        assert!(zc.cache.get_txt(instance).is_none());
+        let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE);
+        out.add_answer_at_time(DnsPointer::new(ty, RRType::PTR, CLASS_IN, 120, instance.into()), 0);
+        out.add_answer_at_time(DnsSrv::new(instance, CLASS_IN, 120, 0, 0, 7000, host.into()), 0);
+        out.add_answer_at_time(DnsAddress::new(host, RRType::A, CLASS_IN, 120, "192.0.2.1".parse().unwrap(), (&intf).into()), 0);
+        deliver(&mut zc, out);
+        zc.query_cache_for_service(ty, &sender, super::current_time_millis());
+        assert!(events.is_empty());
+        assert!(zc.pending_resolves.contains(instance));
+        assert_eq!(zc.cache.missing_questions(instance, super::current_time_millis()), [(instance, RRType::TXT)]);
+        deliver(&mut zc, txt());
+        assert!(matches!(events.try_recv(), Ok(ServiceEvent::ServiceFound(_, _))));
+        assert!(matches!(events.try_recv(), Ok(ServiceEvent::ServiceResolved(info)) if info.get_property_val_str("deviceid") == Some("AA")));
+        assert!(!zc.pending_resolves.contains(instance));
+        zc.expire_cache(zc.cache.get_txt(instance).unwrap()[0].get_expire());
+        assert!(zc.pending_resolves.contains(instance));
+        assert!(matches!(events.try_recv(), Ok(ServiceEvent::ServiceRemoved(_, _))));
+        // A browser using the upstream default can resolve using the name,
+        // service and address while the daemon asks for TXT independently.
+        zc.txt_required.remove(ty);
+        zc.query_cache_for_service(ty, &sender, super::current_time_millis());
+        assert!(matches!(events.try_recv(), Ok(ServiceEvent::ServiceFound(_, _))));
+        assert!(matches!(events.try_recv(), Ok(ServiceEvent::ServiceResolved(_))));
+        assert!(zc.pending_resolves.contains(instance));
+    }
+
+    #[test]
+    fn a_full_service_type_takes_in_no_new_instance_and_still_renews_those_it_holds() {
+        use super::{DnsAddress, DnsSrv, Zeroconf};
+        use crate::dns_cache::MAX_INSTANCES_PER_TYPE as FULL;
+        let intf = if_addrs::get_if_addrs().unwrap().into_iter().next().unwrap();
+        let sock = super::MioUdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let mut zc = Zeroconf::new(sock, super::Poll::new().unwrap());
+        let ty = "_raop._tcp.local.";
+        let (sender, events) = flume::unbounded();
+        zc.service_queriers.insert(ty.into(), sender);
+        let announce = |zc: &mut Zeroconf, i: usize, address: &str| {
+            let (instance, host) = (format!("room-{i}.{ty}"), format!("host-{i}.local."));
+            let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE);
+            out.add_answer_at_time(DnsPointer::new(ty, RRType::PTR, CLASS_IN, 4500, instance.clone()), 0);
+            out.add_answer_at_time(DnsSrv::new(&instance, CLASS_IN, 120, 0, 0, 7000, host.clone()), 0);
+            out.add_answer_at_time(DnsAddress::new(&host, RRType::A, CLASS_IN, 120, address.parse().unwrap(), (&intf).into()), 0);
+            let packet = out.to_data_on_wire().pop().unwrap();
+            zc.handle_response(DnsIncoming::new(packet, (&intf).into()).unwrap(), &intf);
+        };
+        for i in 0..FULL {
+            announce(&mut zc, i, "192.0.2.1");
+        }
+        assert_eq!(zc.cache.ptr_count(), FULL);
+        assert_eq!(events.drain().filter(|e| matches!(e, ServiceEvent::ServiceResolved(_))).count(), FULL);
+
+        // One instance more: none of its records come in, and nothing is
+        // said about it.
+        announce(&mut zc, FULL, "192.0.2.1");
+        assert_eq!((zc.cache.ptr_count(), zc.cache.srv_count(), zc.cache.addr_count()), (FULL, FULL, FULL));
+        assert!(zc.cache.get_srv(&format!("room-{FULL}.{ty}")).is_none());
+        assert!(zc.cache.get_addr(&format!("host-{FULL}.local.")).is_none());
+        assert!(events.is_empty());
+
+        // An instance it holds still takes a new address.
+        announce(&mut zc, 0, "192.0.2.2");
+        assert!(matches!(events.try_recv(), Ok(ServiceEvent::ServiceResolved(info)) if info.get_addresses().len() == 2));
     }
 
     #[test]

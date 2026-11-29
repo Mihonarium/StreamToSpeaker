@@ -16,6 +16,18 @@ use std::{
     time::Instant,
 };
 
+// What the cache keeps at most. A record over a limit is not taken in:
+// what the cache holds stays (the instances found first stay found), and
+// a record refused now comes in when there is room again. Dropping held
+// records instead would take the short-lived ones (the port and the
+// addresses) of every instance on a large network, again and again.
+/// Instances of one browsed service type.
+pub(crate) const MAX_INSTANCES_PER_TYPE: usize = 512;
+/// Names in the whole cache, of all record types.
+const MAX_NAMES: usize = 8192;
+/// Records of one type under one name (several addresses of a host).
+const MAX_RECORDS_PER_NAME: usize = 16;
+
 /// A cache for all types of DNS records.
 pub(crate) struct DnsCache {
     /// DnsPointer records indexed by ty_domain
@@ -63,6 +75,45 @@ impl DnsCache {
                 let refresh = r.get_record().get_refresh_time();
                 if refresh > refreshed_at { refresh.min(r.get_expire()) } else { r.get_expire() }
             }).min()
+    }
+
+    pub(crate) fn has_txt(&self, instance: &str, now: u64) -> bool {
+        self.get_txt(instance).is_some_and(|records| records.iter().any(|r| !r.expires_soon(now)))
+    }
+
+    pub(crate) fn missing_questions<'a>(&'a self, instance: &'a str, now: u64) -> Vec<(&'a str, RRType)> {
+        let mut questions = Vec::new();
+        if !self.has_txt(instance, now) {
+            questions.push((instance, RRType::TXT));
+        }
+        let srv = self.get_srv(instance).into_iter().flatten().find(|r| !r.expires_soon(now))
+            .and_then(|r| r.any().downcast_ref::<DnsSrv>());
+        match srv {
+            None => questions.push((instance, RRType::SRV)),
+            Some(srv) if !self.get_addr(srv.host()).is_some_and(|records| records.iter().any(|r| !r.expires_soon(now))) => {
+                questions.extend([(srv.host(), RRType::A), (srv.host(), RRType::AAAA)]);
+            }
+            _ => {}
+        }
+        questions
+    }
+
+    /// Whether a record the cache doesn't hold yet may come in (a record
+    /// it holds is renewed and withdrawn whatever this says).
+    pub(crate) fn has_room_for(&self, record: &DnsRecordBox) -> bool {
+        let name = record.get_name();
+        let (held, most) = match record.get_type() {
+            RRType::PTR => (self.ptr.get(name), MAX_INSTANCES_PER_TYPE),
+            RRType::SRV => (self.srv.get(name), MAX_RECORDS_PER_NAME),
+            RRType::TXT => (self.txt.get(name), MAX_RECORDS_PER_NAME),
+            RRType::A | RRType::AAAA => (self.addr.get(&name.to_lowercase()), MAX_RECORDS_PER_NAME),
+            RRType::NSEC => (self.nsec.get(&name.to_lowercase()), MAX_RECORDS_PER_NAME),
+            _ => return false,
+        };
+        match held {
+            Some(records) => records.len() < most,
+            None => self.ptr.len() + self.srv.len() + self.txt.len() + self.addr.len() + self.nsec.len() < MAX_NAMES,
+        }
     }
 
     /// Count all PTR records in the cache.
@@ -227,7 +278,7 @@ impl DnsCache {
             RRType::SRV => (&mut self.srv, entry_name),
             RRType::TXT => (&mut self.txt, entry_name),
             RRType::A | RRType::AAAA => (&mut self.addr, entry_name.to_lowercase()),
-            RRType::NSEC => (&mut self.nsec, entry_name),
+            RRType::NSEC => (&mut self.nsec, entry_name.to_lowercase()),
             _ => return None,
         };
         let record_vec = if is_for_us {
@@ -311,7 +362,8 @@ impl DnsCache {
             RRType::PTR => self.ptr.get_mut(record_name),
             RRType::SRV => self.srv.get_mut(record_name),
             RRType::TXT => self.txt.get_mut(record_name),
-            RRType::A | RRType::AAAA => self.addr.get_mut(record_name),
+            RRType::A | RRType::AAAA => self.addr.get_mut(&record_name.to_lowercase()),
+            RRType::NSEC => self.nsec.get_mut(&record_name.to_lowercase()),
             _ => return found,
         };
         if let Some(record_vec) = record_vec {
@@ -677,6 +729,47 @@ pub(crate) fn current_time_millis() -> u64 {
 mod tests {
     use super::*;
     use crate::dns_parser::{DnsRecordExt, DnsTxt, CLASS_IN};
+
+    #[test]
+    fn a_full_cache_keeps_what_it_holds_and_takes_no_new_instance_or_name() {
+        use crate::dns_parser::DnsPointer;
+        let intf = if_addrs::get_if_addrs().unwrap().into_iter().next().unwrap();
+        let mut cache = DnsCache::new();
+        let ty = "_raop._tcp.local.";
+        let ptr = |i: usize| DnsPointer::new(ty, RRType::PTR, CLASS_IN, 4500, format!("room-{i}.{ty}")).boxed();
+        let txt = |name: String| DnsTxt::new(&name, CLASS_IN, 4500, vec![0]).boxed();
+        for i in 0..MAX_INSTANCES_PER_TYPE {
+            assert!(cache.has_room_for(&ptr(i)));
+            cache.add_or_update(&intf, ptr(i), true);
+        }
+        // One more instance of the type is refused; an instance it holds
+        // is still renewed, and another type still has room.
+        let late = ptr(MAX_INSTANCES_PER_TYPE);
+        assert!(!cache.has_room_for(&late));
+        assert!(cache.add_or_update(&intf, late, false).is_none());
+        assert!(cache.add_or_update(&intf, ptr(0), false).is_some());
+        assert_eq!(cache.ptr_count(), MAX_INSTANCES_PER_TYPE);
+        assert!(cache.has_room_for(&DnsPointer::new("_airplay._tcp.local.", RRType::PTR, CLASS_IN, 4500, "a._airplay._tcp.local.".into()).boxed()));
+
+        // Names: the cache as a whole takes no new name once it is full,
+        // and a record under a name it holds still comes in.
+        let mut i = 0;
+        while cache.has_room_for(&txt(format!("name-{i}"))) {
+            cache.add_or_update(&intf, txt(format!("name-{i}")), true);
+            i += 1;
+        }
+        assert_eq!(cache.ptr.len() + cache.txt.len(), MAX_NAMES);
+        assert!(cache.has_room_for(&DnsTxt::new("name-0", CLASS_IN, 4500, vec![1, b'a']).boxed()));
+
+        // Records under one name.
+        let mut cache = DnsCache::new();
+        for n in 0..MAX_RECORDS_PER_NAME as u8 {
+            let record = DnsTxt::new("one-name", CLASS_IN, 4500, vec![1, n]).boxed();
+            assert!(cache.has_room_for(&record));
+            cache.add_or_update(&intf, record, true);
+        }
+        assert!(!cache.has_room_for(&DnsTxt::new("one-name", CLASS_IN, 4500, vec![1, 200]).boxed()));
+    }
 
     #[test]
     fn discovery_limits_cache_to_live_records_and_their_current_deadlines() {
