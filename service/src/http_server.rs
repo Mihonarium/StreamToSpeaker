@@ -544,8 +544,9 @@ const MAX_PROTECTED_CONNECTIONS_PER_PEER: usize = 64;
 /// indefinitely while paused from its own app.
 const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(120);
 /// A speaker's initial event can arrive before we have read the SID
-/// out of its SUBSCRIBE response; wait this long for it to register.
-const NOTIFY_SUBSCRIBE_WAIT: Duration = Duration::from_secs(3);
+/// out of its SUBSCRIBE response; wait this long for it to register: as
+/// long as that response may take. (The wait ends when the SUBSCRIBE does.)
+const NOTIFY_SUBSCRIBE_WAIT: Duration = Duration::from_secs(crate::gena::SUBSCRIBE_DEADLINE.as_secs() + 1);
 
 /// Content-Security-Policy for the status page: scripts only from this
 /// server, i.e. the page's `app.js` (no inline script, so markup injected

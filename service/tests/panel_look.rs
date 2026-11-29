@@ -1409,6 +1409,61 @@ fn the_answer_to_a_click_on_the_notice_shows_at_once() {
 }
 
 #[test]
+fn a_key_uses_the_answer_while_the_pointer_rests_where_it_clicked() {
+    let mut h = named("listening-refused", 1.0);
+    let asked = h.view.notice.clone().unwrap();
+    let allowed = panel(&samples::named("listening-allowed")).notice.unwrap();
+    let undo = allowed.link.as_ref().unwrap();
+    let frame = h.settle();
+    let at = get(&frame, spoken(asked.link.as_ref().unwrap())).rect.center();
+    assert_eq!(h.click(at), [asked.link.as_ref().unwrap().command.clone()]);
+    h.view.notice = Some(allowed.clone());
+    let f = h.settle();
+    let on_undo = get(&f, spoken(undo)).rect;
+    // The pointer hasn't moved. Tab to Undo and press Enter.
+    let mut reached = false;
+    for _ in 0..60 {
+        h.key(Key::Tab, Modifiers::NONE);
+        h.frame(vec![]);
+        let focus = h.ctx.memory(|m| m.focused()).and_then(|id| h.ctx.read_response(id));
+        if focus.is_some_and(|r| r.rect == on_undo) {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "Tab reaches Undo");
+    assert_eq!(h.key(Key::Enter, Modifiers::NONE).out.commands, [undo.command.clone()]);
+}
+
+#[test]
+fn closing_an_answered_notice_keeps_the_next_request_from_under_the_pointer() {
+    for scale in SCALES {
+        let mut h = named("listening-refused", scale);
+        let asked = h.view.notice.clone().unwrap();
+        let allowed = panel(&samples::named("listening-allowed")).notice.unwrap();
+        let frame = h.settle();
+        let at = get(&frame, spoken(asked.link.as_ref().unwrap())).rect.center();
+        assert_eq!(h.click(at), [asked.link.as_ref().unwrap().command.clone()]);
+        h.view.notice = Some(allowed.clone());
+        let f = h.settle();
+        // On to the line's ×, and a double-click there.
+        let close = allowed.close.as_ref().unwrap();
+        let on_close = get(&f, spoken(close)).rect.center();
+        h.frame(vec![Event::PointerMoved(on_close)]);
+        assert_eq!(h.click(on_close), [close.command.clone()]);
+        // The model now has the next device's request, of the same kind.
+        h.view.notice = Some(asked.clone());
+        let f = h.settle();
+        assert!(f.out.controls.iter().all(|c| c.name != spoken(asked.link.as_ref().unwrap())), "the next request waits");
+        assert_eq!(h.click(on_close), []);
+        // It shows once the pointer has left.
+        h.frame(vec![Event::PointerGone]);
+        let f = h.settle();
+        assert!(f.out.controls.iter().any(|c| c.name == spoken(asked.link.as_ref().unwrap())));
+    }
+}
+
+#[test]
 fn a_closed_notice_leaves_its_place_empty_until_the_pointer_leaves() {
     for scale in SCALES {
         let mut h = named("notice-update", scale);

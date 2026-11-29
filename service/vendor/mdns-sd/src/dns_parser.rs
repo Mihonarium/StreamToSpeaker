@@ -1263,6 +1263,16 @@ pub(crate) fn valid_name(name: &str) -> bool {
     labels.is_empty() || (labels.len() <= 253 && labels.split('.').all(|s| (1..=63).contains(&s.len())))
 }
 
+/// Whether every name of `record` can be written into a packet (see
+/// [`valid_name`]). A name read from the network can fail this: the labels
+/// of a name are kept joined by dots, so a label that itself ends in a dot
+/// reads back as an empty label after it.
+fn writable(record: &dyn DnsRecordExt) -> bool {
+    let mut trial = DnsOutPacket::new();
+    trial.write_record(record, 0);
+    !trial.invalid_name
+}
+
 /// A single packet for outgoing DNS message.
 pub struct DnsOutPacket {
     invalid_name: bool,
@@ -1659,17 +1669,20 @@ impl DnsOutgoing {
             packet.write_question(question);
         }
 
-        for (answer, time) in self.answers.iter() {
+        // A record with a name that can't be written is left out, and the
+        // rest of the message goes: one such known answer would otherwise
+        // cost the whole query.
+        for (answer, time) in self.answers.iter().filter(|(a, _)| writable(a.as_ref())) {
             if packet.write_record(answer.as_ref(), *time) {
                 answer_count += 1;
             }
         }
 
-        for auth in self.authorities.iter() {
+        for auth in self.authorities.iter().filter(|a| writable(a.as_ref())) {
             auth_count += u16::from(packet.write_record(auth.as_ref(), 0));
         }
 
-        for addi in self.additionals.iter() {
+        for addi in self.additionals.iter().filter(|a| writable(a.as_ref())) {
             if packet.write_record(addi.as_ref(), 0) {
                 addi_count += 1;
                 continue;
@@ -2364,6 +2377,28 @@ mod tests {
             index: 0,
         };
         DnsIncoming::new(datagram, interface_id)
+    }
+
+    #[test]
+    fn a_known_answer_that_cant_be_written_is_left_out_of_the_query() {
+        // A speaker's label ending in a dot reads back with an empty label.
+        let ty = "_airplay._tcp.local.";
+        let mut out = DnsOutgoing::new(FLAGS_QR_QUERY);
+        out.add_question(ty, RRType::PTR);
+        out.add_answer_box(DnsPointer::new(ty, RRType::PTR, CLASS_IN, 4500, "Studio.._airplay._tcp.local.".to_string()).boxed());
+        out.add_answer_box(DnsPointer::new(ty, RRType::PTR, CLASS_IN, 4500, "Kitchen._airplay._tcp.local.".to_string()).boxed());
+        let sent = out.to_data_on_wire();
+        assert_eq!(sent.len(), 1, "the query still goes");
+        let read = parse(sent[0].clone()).unwrap();
+        assert_eq!(read.questions.len(), 1);
+        assert_eq!(read.questions[0].entry.name, ty);
+        let answers: Vec<_> = read.answers.iter().filter_map(|a| a.any().downcast_ref::<DnsPointer>()).map(|p| p.alias().to_string()).collect();
+        assert_eq!(answers, ["Kitchen._airplay._tcp.local."]);
+
+        // A question that can't be written still costs its message.
+        let mut out = DnsOutgoing::new(FLAGS_QR_QUERY);
+        out.add_question("Studio.._airplay._tcp.local.", RRType::SRV);
+        assert!(out.to_data_on_wire().is_empty());
     }
 
     #[test]
