@@ -8,7 +8,14 @@ fn facts(ended: Ended, since_restart: Option<u64>) -> Facts {
     Facts { ended, session_ending: false, another_copy: false, since_restart: since_restart.map(Duration::from_secs), recent_ends: 1 }
 }
 
-const PORT: StartFailure = StartFailure::PortInUse { port: 5901 };
+/// A port the app was told to use and can't have, as the stream server
+/// says it.
+const PORT_SAID: &str =
+    "Port 5901, which --port asks for, is in use by another program. Close that program, or choose another port with --port.";
+
+fn port() -> StartFailure {
+    StartFailure::Port { port: 5901, said: PORT_SAID.into() }
+}
 const STOPPED: Step = Step::GiveUp(Say::Stopped);
 
 #[test]
@@ -53,9 +60,9 @@ fn a_kill_is_not_an_error_and_is_never_followed_by_a_start() {
 #[test]
 fn a_start_that_fails_is_never_tried_again() {
     // The person's own start: the window says why.
-    assert_eq!(decide(&facts(Ended::CouldntStart(PORT), None)), Step::CouldntStart(PORT));
+    assert_eq!(decide(&facts(Ended::CouldntStart(port()), None)), Step::CouldntStart(port()));
     // A copy the watcher started: it gives up, however long since.
-    assert_eq!(decide(&facts(Ended::CouldntStart(PORT), Some(5))), STOPPED);
+    assert_eq!(decide(&facts(Ended::CouldntStart(port()), Some(5))), STOPPED);
     assert_eq!(decide(&facts(Ended::CouldntStart(StartFailure::Other), Some(500))), STOPPED);
     // One that never said it runs: the couldn't-start window.
     assert_eq!(
@@ -66,8 +73,8 @@ fn a_start_that_fails_is_never_tried_again() {
 
 #[test]
 fn nothing_is_started_while_windows_ends_the_session_or_another_copy_runs() {
-    for ended in [Ended::Stopped, Ended::CouldntStart(PORT), Ended::Killed] {
-        let mut f = facts(ended, None);
+    for ended in [Ended::Stopped, Ended::CouldntStart(port()), Ended::Killed] {
+        let mut f = facts(ended.clone(), None);
         f.session_ending = true;
         assert_eq!(decide(&f), Step::Leave);
         let mut f = facts(ended, Some(5));
@@ -89,7 +96,7 @@ fn an_end_is_told_by_the_event_what_the_copy_wrote_and_how_windows_ended_it() {
     assert_eq!(ending(true, Some(0xC000_0409), Some(record(EndKind::Panic))).kind(), Ended::Announced);
     assert_eq!(ending(false, Some(0xC000_0409), Some(record(EndKind::Panic))).kind(), Ended::Stopped);
     assert_eq!(ending(false, Some(1), Some(record(EndKind::Error))).kind(), Ended::Stopped);
-    assert_eq!(ending(false, Some(1), Some(record(EndKind::CouldntStart(PORT)))).kind(), Ended::CouldntStart(PORT));
+    assert_eq!(ending(false, Some(1), Some(record(EndKind::CouldntStart(port())))).kind(), Ended::CouldntStart(port()));
     // A fault Windows ended it for, without a record.
     for code in [0xC000_0005, 0xC000_00FD, 0xC000_0409, 0xC000_0374] {
         assert_eq!(ending(false, Some(code), None).kind(), Ended::Stopped, "{code:#x}");
@@ -201,16 +208,17 @@ fn the_window_after_a_give_up_says_what_the_design_says() {
 #[test]
 fn the_window_after_a_failed_start_says_why_and_where_the_sound_is_only_when_it_had_to_move() {
     let en = Lang::English;
-    let w = window_text(en, &Window::CouldntStart { why: PORT, sound: on("Speakers", false) }, "d".into());
+    let w = window_text(en, &Window::CouldntStart { why: port(), sound: on("Speakers", false) }, "d".into());
     assert_eq!(w.title, "Stream To Speaker");
     assert_eq!(w.main, "Stream To Speaker couldn’t start.");
-    assert_eq!(w.content, "Another program is using network port 5901, which Stream To Speaker needs.");
+    // The stream server's own sentence for it.
+    assert_eq!(w.content, PORT_SAID);
     assert_eq!(w.buttons, vec![(Choice::CopyDetails, "Copy details".to_string()), (Choice::Close, "Close".to_string())]);
     assert_eq!(w.default, Choice::Close, "Enter closes it: Copy details may be off once used");
     assert_eq!(w.start_again_question, None);
     assert_eq!(w.copy_link, None, "the button copies");
-    let w = window_text(en, &Window::CouldntStart { why: StartFailure::PortRefused { port: 80 }, sound: on("Headphones", true) }, String::new());
-    assert_eq!(w.content, "Windows doesn’t let Stream To Speaker use network port 80, which it needs. This PC’s sound is on Headphones.");
+    let w = window_text(en, &Window::CouldntStart { why: port(), sound: on("Headphones", true) }, String::new());
+    assert_eq!(w.content, format!("{PORT_SAID} This PC’s sound is on Headphones."));
     // Its own sentence for Windows still on the app's output: the window
     // has no Start it again.
     let w = window_text(en, &Window::CouldntStart { why: StartFailure::Other, sound: SoundAfter::MayBeOnApp }, String::new());
@@ -219,8 +227,8 @@ fn the_window_after_a_failed_start_says_why_and_where_the_sound_is_only_when_it_
         "The details say what went wrong. This PC’s sound may still be going to Stream To Speaker. Choose another output in Windows’ sound settings."
     );
     assert!(!w.content.contains("Start it again"));
-    let w = window_text(en, &Window::CouldntStart { why: PORT, sound: SoundAfter::NoOutput }, String::new());
-    assert_eq!(w.content, "Another program is using network port 5901, which Stream To Speaker needs.");
+    let w = window_text(en, &Window::CouldntStart { why: port(), sound: SoundAfter::NoOutput }, String::new());
+    assert_eq!(w.content, PORT_SAID);
     let w = window_text(en, &Window::CouldntStart { why: StartFailure::NotReady, sound: on("Speakers", true) }, String::new());
     assert_eq!(w.content, "It didn’t finish starting within 20 seconds. This PC’s sound is on Speakers.");
 }
@@ -313,7 +321,7 @@ fn a_give_up_stays_on_record_until_a_start_has_acted_on_it() {
     assert_eq!(read_record_at(&path), Some(base.clone()));
     // A start after the give-up that couldn't start writes its own end,
     // and the give-up stays for the next start.
-    let failed = EndRecord { pid: 2, kind: EndKind::CouldntStart(PORT), message: "bind".into(), gave_up: false, ..base.clone() };
+    let failed = EndRecord { pid: 2, kind: EndKind::CouldntStart(port()), message: "bind".into(), gave_up: false, ..base.clone() };
     write_record_at(&path, failed);
     let read = read_record_at(&path).unwrap();
     assert_eq!((read.pid, read.gave_up), (2, true));
@@ -324,19 +332,17 @@ fn a_give_up_stays_on_record_until_a_start_has_acted_on_it() {
 }
 
 #[test]
-fn a_port_that_is_taken_or_refused_is_told_apart_from_other_failures() {
-    // As the stream server says it on Windows.
-    let bind = |code: u32| {
-        anyhow::anyhow!(
-            "HTTP server bind 0.0.0.0:5901 failed: Only one usage of each socket address is normally permitted. (os error {code})"
-        )
-        .context("starting the stream server")
-    };
-    assert_eq!(start_failure(&bind(10048)), StartFailure::PortInUse { port: 5901 });
-    assert_eq!(start_failure(&bind(10013)), StartFailure::PortRefused { port: 5901 });
-    assert_eq!(start_failure(&bind(10049)), StartFailure::Other);
-    let v6 = anyhow::anyhow!("HTTP server bind [::1]:6000 failed: in use (os error 10048)");
-    assert_eq!(start_failure(&v6), StartFailure::PortInUse { port: 6000 });
+fn only_the_stream_servers_typed_error_reads_as_a_port_the_app_cant_have() {
+    // The wording alone means nothing: an error that only reads like a port
+    // that's taken is told in the details (the server's own errors are
+    // checked in http_server's tests).
+    let like = anyhow::anyhow!(
+        "Port 5901, which --port asks for, is in use by another program. Close that program, or choose another port \
+         with --port. Details: Address already in use (os error 98)"
+    );
+    assert_eq!(start_failure(&like), StartFailure::Other);
+    let old = anyhow::anyhow!("HTTP server bind 0.0.0.0:5901 failed: in use (os error 10048)");
+    assert_eq!(start_failure(&old.context("starting the stream server")), StartFailure::Other);
     assert_eq!(start_failure(&anyhow::anyhow!("the driver is missing")), StartFailure::Other);
 }
 
@@ -391,7 +397,7 @@ fn not_ready(pid: u32) -> Ending {
 fn couldnt_start(pid: u32) -> Ending {
     let record = EndRecord {
         pid,
-        kind: EndKind::CouldntStart(PORT),
+        kind: EndKind::CouldntStart(port()),
         message: "HTTP server bind 0.0.0.0:5901 failed".into(),
         ..record(EndKind::Panic)
     };
@@ -524,7 +530,7 @@ fn a_persons_start_that_fails_says_why_and_is_not_tried_again() {
     let did = run(&mut w);
     assert_eq!(did, ["end 1", "pause 2", "hand back", SHOW_COULDNT]);
     assert!(w.kept.is_empty(), "the place stays as it was");
-    assert_eq!(w.shown[0].content, "Another program is using network port 5901, which Stream To Speaker needs.");
+    assert_eq!(w.shown[0].content, PORT_SAID);
 }
 
 #[test]
@@ -598,7 +604,7 @@ pub(crate) fn say_everything() {
     let en = Lang::English;
     for sound in [SoundAfter::On { output: "Speakers".into(), moved: true }, SoundAfter::MayBeOnApp, SoundAfter::NoOutput] {
         window_text(en, &Window::Stopped { sound: sound.clone() }, String::new());
-        for why in [PORT, StartFailure::PortRefused { port: 1 }, StartFailure::NotReady, StartFailure::Other] {
+        for why in [port(), StartFailure::NotReady, StartFailure::Other] {
             window_text(en, &Window::CouldntStart { why, sound: sound.clone() }, String::new());
         }
     }

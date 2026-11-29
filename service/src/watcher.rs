@@ -258,38 +258,26 @@ pub fn record_error(error: &str) {
 }
 
 /// What went wrong when the app couldn't start, in the person's terms.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StartFailure {
-    /// Another program holds the network port the app serves its sound on.
-    PortInUse { port: u16 },
-    /// Windows refuses the app that port (reserved, or held exclusively).
-    PortRefused { port: u16 },
+    /// The network port the app has to serve its sound on (the one `--port`
+    /// asks for) is another program's, or one Windows keeps: `said` is what
+    /// the stream server says about it, which the window says.
+    Port { port: u16, said: String },
     /// A copy started again didn't say it runs within [`READY_WITHIN`].
     NotReady,
     /// Anything else: the details say what.
     Other,
 }
 
-/// `run`'s error, as the window says it. The stream server reports a port
-/// it couldn't have as "HTTP server bind <address> failed: <Windows' text>
-/// (os error <code>)": 10048 is a port another program uses, 10013 one
-/// Windows refuses (a range it keeps, or a port held exclusively). Any
-/// other wording reads as [`StartFailure::Other`], whose window points to
-/// the details.
+/// `run`'s error, as the window says it: a port the stream server can't
+/// have is its typed error ([`crate::http_server::PortUnavailable`]) in the
+/// error's chain, said in the stream server's own sentence; anything else
+/// is [`StartFailure::Other`], whose window points to the details.
 pub fn start_failure(e: &anyhow::Error) -> StartFailure {
-    for cause in e.chain() {
-        let text = cause.to_string();
-        let Some(rest) = text.strip_prefix("HTTP server bind ") else { continue };
-        let Some((address, _)) = rest.split_once(" failed") else { continue };
-        let Some(port) = address.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()) else { continue };
-        if text.ends_with("(os error 10048)") {
-            return StartFailure::PortInUse { port };
-        }
-        if text.ends_with("(os error 10013)") {
-            return StartFailure::PortRefused { port };
-        }
-    }
-    StartFailure::Other
+    e.chain()
+        .find_map(|cause| cause.downcast_ref::<crate::http_server::PortUnavailable>())
+        .map_or(StartFailure::Other, |p| StartFailure::Port { port: p.port, said: p.sentence().to_string() })
 }
 
 // ---------------------------------------------------------------------------
@@ -297,7 +285,7 @@ pub fn start_failure(e: &anyhow::Error) -> StartFailure {
 // ---------------------------------------------------------------------------
 
 /// How a copy ended without announcing it, as it wrote it itself.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EndKind {
     Panic,
     /// An error it couldn't go on after.
@@ -538,7 +526,7 @@ pub(crate) struct Ending {
 }
 
 /// What kind of end it was.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Ended {
     Announced,
     /// It couldn't start, for this reason.
@@ -560,8 +548,8 @@ impl Ending {
         if self.not_ready {
             return Ended::CouldntStart(StartFailure::NotReady);
         }
-        match self.record.as_ref().map(|r| r.kind) {
-            Some(EndKind::CouldntStart(why)) => Ended::CouldntStart(why),
+        match self.record.as_ref().map(|r| &r.kind) {
+            Some(EndKind::CouldntStart(why)) => Ended::CouldntStart(why.clone()),
             Some(EndKind::Panic | EndKind::Error) => Ended::Stopped,
             None if self.exit_code.is_some_and(failure_status) => Ended::Stopped,
             None => Ended::Killed,
@@ -581,7 +569,7 @@ pub(crate) fn failure_status(code: u32) -> bool {
 }
 
 /// What the watcher knows once [`GRACE`] has passed after an end.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Facts {
     pub ended: Ended,
     /// Windows is signing out or shutting down.
@@ -598,7 +586,7 @@ pub(crate) struct Facts {
 }
 
 /// What the watcher does next.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
     /// Nothing: the end was announced, the session is ending, or another
     /// copy runs.
@@ -615,7 +603,7 @@ pub(crate) enum Step {
 }
 
 /// The window of a give-up.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Say {
     Stopped,
     CouldntStart(StartFailure),
@@ -625,7 +613,7 @@ pub(crate) fn decide(f: &Facts) -> Step {
     if f.ended == Ended::Announced || f.session_ending || f.another_copy {
         return Step::Leave;
     }
-    match (f.ended, f.since_restart) {
+    match (f.ended.clone(), f.since_restart) {
         (Ended::Killed, _) => Step::HandBack,
         // A copy started again that never said it runs.
         (Ended::CouldntStart(StartFailure::NotReady), _) => Step::GiveUp(Say::CouldntStart(StartFailure::NotReady)),
@@ -730,8 +718,7 @@ pub(crate) fn window_text(lang: Lang, window: &Window, details: String) -> Windo
         ),
         Window::CouldntStart { why, sound: s } => {
             let reason = match why {
-                StartFailure::PortInUse { port } => t!(lang, WatchPortInUse, port = *port),
-                StartFailure::PortRefused { port } => t!(lang, WatchPortRefused, port = *port),
+                StartFailure::Port { said, .. } => said.clone(),
                 StartFailure::NotReady => t!(lang, WatchNotReady, seconds = READY_WITHIN.as_secs()),
                 StartFailure::Other => t!(lang, WatchReasonInDetails),
             };

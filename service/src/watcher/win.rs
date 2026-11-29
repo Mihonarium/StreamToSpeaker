@@ -617,7 +617,7 @@ pub fn show_couldnt_start(why: StartFailure, error: &str) {
     let now = local_now();
     let record = EndRecord {
         pid: std::process::id(),
-        kind: super::EndKind::CouldntStart(why),
+        kind: super::EndKind::CouldntStart(why.clone()),
         message: error.to_string(),
         at: None,
         version: crate::display_version().to_string(),

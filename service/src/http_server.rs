@@ -389,6 +389,35 @@ pub enum PortRefused {
     Kept,
 }
 
+/// The stream server can't have the port it has to listen on (the one
+/// `--port` asks for, or the last one left to try): another program uses
+/// it, or Windows keeps it. It reads as the sentence the app says it with,
+/// then the system's own words; the watcher's window, which says that the
+/// app couldn't start, finds it in the error's chain and shows
+/// [`PortUnavailable::sentence`].
+#[derive(Debug)]
+pub struct PortUnavailable {
+    pub port: u16,
+    pub why: PortRefused,
+    sentence: String,
+    details: String,
+}
+
+impl PortUnavailable {
+    /// What happened and what to do, for a person.
+    pub fn sentence(&self) -> &str {
+        &self.sentence
+    }
+}
+
+impl std::fmt::Display for PortUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} Details: {}", self.sentence, self.details)
+    }
+}
+
+impl std::error::Error for PortUnavailable {}
+
 /// Where the stream server listens.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Listening {
@@ -558,9 +587,8 @@ fn bind_stream_listener(
         Ok(listener) => return Ok((listener, None)),
         Err(e) => e,
     };
-    let refused = |addr: SocketAddr, asked: bool, e: &std::io::Error| {
-        anyhow::anyhow!("{}", port_refused(addr, asked, e, holder(addr.port()).as_deref()))
-    };
+    let refused =
+        |addr: SocketAddr, asked: bool, e: &std::io::Error| port_refused(addr, asked, e, holder(addr.port()).as_deref());
     if asked || bind.port() == 0 || !unavailable(&error) {
         return Err(refused(bind, asked, &error));
     }
@@ -588,25 +616,31 @@ fn bind_stream_listener(
 }
 
 /// Why the stream server can't listen on `addr`, and what to do, for the
-/// message the app doesn't start with. `asked`: the port came from
+/// message the app doesn't start with: a [`PortUnavailable`] when the port
+/// is taken or kept, else what the system said. `asked`: the port came from
 /// `--port`; `holder`: the program that listens on it, if known.
-fn port_refused(addr: SocketAddr, asked: bool, error: &std::io::Error, holder: Option<&str>) -> String {
+fn port_refused(addr: SocketAddr, asked: bool, error: &std::io::Error, holder: Option<&str>) -> anyhow::Error {
     let port = addr.port();
     let which = if asked { format!("Port {port}, which --port asks for,") } else { format!("Port {port}") };
-    match (error.kind(), holder) {
-        (_, Some(program)) if unavailable(error) => format!(
-            "{which} is in use by {program}. Close that program, or choose another port with --port. Details: {error}"
+    let (why, sentence) = match (error.kind(), holder) {
+        (_, Some(program)) if unavailable(error) => (
+            PortRefused::InUse(Some(program.to_string())),
+            format!("{which} is in use by {program}. Close that program, or choose another port with --port."),
         ),
-        (std::io::ErrorKind::AddrInUse, None) => format!(
-            "{which} is in use by another program. Close that program, or choose another port with --port. \
-             Details: {error}"
+        (std::io::ErrorKind::AddrInUse, None) => (
+            PortRefused::InUse(None),
+            format!("{which} is in use by another program. Close that program, or choose another port with --port."),
         ),
-        (std::io::ErrorKind::PermissionDenied, None) => format!(
-            "{which} can't be used: Windows keeps it for other uses (it sets ranges of ports aside for \
-             Hyper-V, for example). Choose another port with --port. Details: {error}"
+        (std::io::ErrorKind::PermissionDenied, None) => (
+            PortRefused::Kept,
+            format!(
+                "{which} can't be used: Windows keeps it for other uses (it sets ranges of ports aside for \
+                 Hyper-V, for example). Choose another port with --port."
+            ),
         ),
-        _ => format!("HTTP server bind {addr} failed: {error}"),
-    }
+        _ => return anyhow::anyhow!("HTTP server bind {addr} failed: {error}"),
+    };
+    anyhow::Error::new(PortUnavailable { port, why, sentence, details: error.to_string() })
 }
 
 /// Serve an already bound socket. A scoped server can wake accept after
@@ -4101,6 +4135,44 @@ mod tests {
             said.starts_with("Port 5950, which --port asks for, can't be used: Windows keeps it for other uses"),
             "{said}"
         );
+    }
+
+    #[test]
+    fn a_port_the_app_cant_have_is_said_in_its_couldnt_start_window_as_here() {
+        use crate::watcher::{start_failure, StartFailure};
+        // The error as the app's start meets it.
+        let failure = |err: anyhow::Error| start_failure(&err.context("starting the stream server"));
+        let (bind, _) = refusing_bind(&[5901], std::io::ErrorKind::AddrInUse);
+        let vnc = |port: u16| (port == 5901).then(|| "vncserver.exe (process 3120)".to_string());
+        let err = bind_stream_listener(any_ip(5901), true, &bind, &vnc).unwrap_err();
+        assert!(err.to_string().ends_with(&format!("Details: {}", std::io::Error::from(std::io::ErrorKind::AddrInUse))), "{err}");
+        assert_eq!(
+            failure(err),
+            StartFailure::Port {
+                port: 5901,
+                said: "Port 5901, which --port asks for, is in use by vncserver.exe (process 3120). Close that \
+                       program, or choose another port with --port."
+                    .into()
+            }
+        );
+        let err = bind_stream_listener(any_ip(5901), true, &bind, &|_| None).unwrap_err();
+        assert_eq!(
+            failure(err),
+            StartFailure::Port {
+                port: 5901,
+                said: "Port 5901, which --port asks for, is in use by another program. Close that program, or \
+                       choose another port with --port."
+                    .into()
+            }
+        );
+        let (bind, _) = refusing_bind(&[5950], std::io::ErrorKind::PermissionDenied);
+        let err = bind_stream_listener(any_ip(5950), true, &bind, &|_| None).unwrap_err();
+        let StartFailure::Port { port: 5950, said } = failure(err) else { panic!("a kept port reads as a port") };
+        assert!(said.starts_with("Port 5950, which --port asks for, can't be used: Windows keeps it"), "{said}");
+        // Anything else is told in the details.
+        let (bind, _) = refusing_bind(&[5901], std::io::ErrorKind::AddrNotAvailable);
+        let err = bind_stream_listener(SocketAddr::from(([192, 0, 2, 7], 5901)), false, &bind, &|_| None).unwrap_err();
+        assert_eq!(failure(err), StartFailure::Other);
     }
 
     #[test]

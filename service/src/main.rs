@@ -505,7 +505,7 @@ fn main() {
                 // The watcher says why; without one, this copy does.
                 let text = format!("{e:#}");
                 let why = stream_to_speaker::watcher::start_failure(&e);
-                stream_to_speaker::watcher::record_couldnt_start(why, &text);
+                stream_to_speaker::watcher::record_couldnt_start(why.clone(), &text);
                 #[cfg(windows)]
                 if !stream_to_speaker::watcher::watcher_takes_over() {
                     stream_to_speaker::watcher::show_couldnt_start(why, &text);
