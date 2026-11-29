@@ -539,8 +539,10 @@ the driver's Microsoft attestation round-trip:
 [docs/driver-signing.md](docs/driver-signing.md).
 
 `installer-lifecycle.yml` installs, repairs, updates and uninstalls the built
-installer on a hosted Windows machine, upgrades from earlier releases, and
-checks what each step leaves behind; it also removes and disables the
+installer on hosted Windows machines (three chains of steps at once, each
+on a machine of its own from start to end), upgrades from earlier
+releases, and checks what each step leaves behind; it also removes and
+disables the
 device and has the app's own Repair restore it. `build.yml` calls it on pull
 requests that touch the installer, its scripts or Repair, and it can be
 started by hand against an earlier build's artifacts. What it cannot see (the name of the sound output, what

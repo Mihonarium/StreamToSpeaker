@@ -287,6 +287,31 @@ def gated_on(name, root):
     return gated
 
 
+def lifecycle_chains():
+    """The chains of installer-lifecycle.yml's matrix, as written
+    (`chain: [a, b, c]`)."""
+    for job, line in job_lines("installer-lifecycle.yml"):
+        m = re.fullmatch(r"\s+chain:\s*\[(.*)\]", re.sub(r"\s+#.*$", "", line.rstrip()))
+        if job == "lifecycle" and m:
+            return [c.strip() for c in m.group(1).split(",") if c.strip()]
+    return []
+
+
+def step_chain(step):
+    """The chain a step of the lifecycle runs in: None when its `if:` names
+    no chain (it runs in every chain), the chain when it names exactly one
+    as a term that has to hold on its own (`matrix.chain == '<chain>'`,
+    joined by `&&` at the top level) and the matrix nowhere else, and "?"
+    otherwise (two chains, a chain left out, ...)."""
+    cond = expression(step_field(step, "if"))
+    if "matrix." not in cond:
+        return None
+    named = [t for t in (conjuncts(cond) or []) if re.fullmatch(r"matrix\.chain=='[^']+'", t)]
+    if len(named) == 1 and cond.count("matrix.") == 1:
+        return named[0][len("matrix.chain=='"):-1]
+    return "?"
+
+
 @unittest.skipUnless(HAVE_WORKFLOWS, "the workflow files are not checked out next to this script")
 class ActionPins(unittest.TestCase):
     def test_every_outside_action_is_pinned_to_a_commit_with_its_version(self):
@@ -642,16 +667,113 @@ class InstallerLifecycle(unittest.TestCase):
         steps = jobs_steps("installer-lifecycle.yml")["lifecycle"]
         repair = [step for step in steps if step_field(step, "id") == "repair_output"]
         self.assertEqual(len(repair), 1)
-        condition = step_field(repair[0], "if")
-        if condition is not None:
-            self.assertIn(expression(condition), ("always()", "true"))
+        # It runs whenever its chain runs.
+        chain = step_chain(repair[0])
+        self.assertIn(chain, lifecycle_chains())
+        rest = [t for t in conjuncts(expression(step_field(repair[0], "if"))) if t != f"matrix.chain=='{chain}'"]
+        self.assertLessEqual(set(rest), {"always()", "true"})
         self.assertEqual(step_script(repair[0]), [".github/scripts/Test-InstallerLifecycle.ps1 -Phase repair-output"])
         check = [step for step in steps[steps.index(repair[0]) + 1:]
-                 if expression(step_field(step, "if")) == "always()&&steps.repair_output.outcome=='failure'"]
+                 if expression(step_field(step, "if")) == f"always()&&matrix.chain=='{chain}'&&steps.repair_output.outcome=='failure'"]
         self.assertEqual(len(check), 1)
         self.assertEqual(step_field(check[0], "shell"), "pwsh")
         self.assertIn(step_field(check[0], "continue-on-error"), (None, "false"))
         self.assertRegex("\n".join(step_script(check[0])), r"^throw\s+[^\n]+$")
+
+
+@unittest.skipUnless(HAVE_WORKFLOWS, "the workflow files are not checked out next to this script")
+class InstallerLifecycleChains(unittest.TestCase):
+    # The lifecycle's phases run in chains at once, one runner per chain
+    # from a fresh machine to its last uninstall. What prepares a machine
+    # runs in every chain; every other step in exactly one.
+    NAME = "installer-lifecycle.yml"
+    PREPARATION_IDS = {"src", "pick", "env", "start_audio"}
+    PREPARATION_NAMES = {"Collect logs", "Verdict", "Upload logs"}
+
+    def preparation(self, step):
+        uses = step_field(step, "uses") or ""
+        return (step_field(step, "id") in self.PREPARATION_IDS or step_field(step, "name") in self.PREPARATION_NAMES
+                or uses.startswith(("actions/checkout@", "actions/download-artifact@")))
+
+    @staticmethod
+    def phase(step):
+        m = re.search(r"-Phase ([a-z-]+)", " ".join(step_script(step)))
+        return m.group(1) if m else None
+
+    def chains(self):
+        """Each chain's steps in the order they run."""
+        out = {c: [] for c in lifecycle_chains()}
+        for step in jobs_steps(self.NAME)["lifecycle"]:
+            chain = step_chain(step)
+            for c in ([chain] if chain else list(out)):
+                out.setdefault(c, []).append(step)
+        return out
+
+    def test_every_step_runs_in_exactly_one_chain_or_prepares_every_chains_machine(self):
+        chains = lifecycle_chains()
+        self.assertIn(len(chains), (2, 3))
+        self.assertEqual(len(set(chains)), len(chains))
+        strategy = [line.strip() for job, line in job_lines(self.NAME) if job == "lifecycle"]
+        self.assertIn("fail-fast: false", strategy)
+        self.assertFalse([line for line in strategy if line.startswith("max-parallel")])
+        placed = {}
+        for step in jobs_steps(self.NAME)["lifecycle"]:
+            label = step_field(step, "id") or step_field(step, "name") or step_field(step, "uses")
+            if self.preparation(step):
+                self.assertIsNone(step_chain(step), f"{label} prepares every chain's machine")
+            else:
+                self.assertIn(step_chain(step), chains, f"{label} runs in no chain or in more than one")
+                placed[label] = step_chain(step)
+        self.assertEqual(set(placed.values()), set(chains))
+        # The script's phases are all run, by steps that each run once.
+        with open(os.path.join(GITHUB_DIR, "scripts", "Test-InstallerLifecycle.ps1"), encoding="utf-8") as fh:
+            phases = set(re.findall(r'"([a-z-]+)"', re.search(r"(?s)\[ValidateSet\((.*?)\)\]", fh.read()).group(1)))
+        self.assertEqual({self.phase(s) for s in jobs_steps(self.NAME)["lifecycle"]} - {None}, phases)
+
+    def test_each_chain_keeps_what_its_phases_rely_on(self):
+        # In each chain: the machine is prepared before anything is
+        # installed; a phase that installs starts on a clean machine (the
+        # chain's start or after an uninstall), one that needs the app finds
+        # it installed, and the chain ends with the app uninstalled.
+        installs = {"install", "no-audio", "tasks", "previous"}
+        on_clean = {"refuse-server", "refuse-test-build"}
+        anywhere = {"units", "env", "start-audio", "person-file"}
+        chains = self.chains()
+        for chain, steps in chains.items():
+            with self.subTest(chain=chain):
+                phases = [self.phase(s) for s in steps if self.phase(s)]
+                first = min(i for i, p in enumerate(phases) if p not in anywhere | on_clean)
+                self.assertLess(phases.index("env"), first)
+                self.assertLess(phases.index("start-audio"), first)
+                installed = False
+                for p in phases:
+                    if p in installs or p in on_clean:
+                        self.assertFalse(installed, f"{p} runs on a machine with the app installed")
+                        installed = p in installs
+                    elif p == "uninstall":
+                        self.assertTrue(installed, "uninstall without an install")
+                        installed = False
+                    elif p not in anywhere:
+                        self.assertTrue(installed, f"{p} runs without the app installed")
+                self.assertFalse(installed, "the chain ends with the app installed")
+        where = {step_field(s, "id"): chain for chain, steps in chains.items() for s in steps if step_chain(s)}
+        steps = jobs_steps(self.NAME)["lifecycle"]
+        for s in steps:
+            script = " ".join(step_script(s))
+            # The watched app draws with Mesa, installed before it in its chain.
+            if self.phase(s) in ("running-app", "app-update") or "-Watched" in script:
+                self.assertEqual(where[step_field(s, "id")], where["mesa"])
+                self.assertLess(steps.index(next(x for x in steps if step_field(x, "id") == "mesa")), steps.index(s))
+            # The earlier releases are downloaded in the chain that installs them.
+            if "steps.prev." in (step_field(s, "if") or ""):
+                self.assertEqual(where[step_field(s, "id")], where["prev"], step_field(s, "id"))
+        # A folder of the person's: written, installed in and checked in one chain.
+        folders = {}
+        for s in steps:
+            for folder in re.findall(r"-(?:InstallDir|EarlierDir) '([^']+)'", " ".join(step_script(s))):
+                folders.setdefault(folder, set()).add(step_chain(s))
+        self.assertTrue(folders)
+        self.assertEqual({f: c for f, c in folders.items() if len(c) != 1}, {})
 
 
 @unittest.skipUnless(HAVE_WORKFLOWS, "the workflow files are not checked out next to this script")
