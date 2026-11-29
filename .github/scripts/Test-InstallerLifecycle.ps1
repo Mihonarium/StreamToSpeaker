@@ -1211,18 +1211,45 @@ function Write-SetupApiSince([long]$offset, [string]$name) {
 # on and read its sound again by itself.
 # First the same with sound playing and no app, which shows whether a
 # restart Windows asks for comes from the app or from the sound.
+# One run of the app's --reinstall-driver with no app running: Windows' log
+# of it saved as $name, the exit code returned.
+function Invoke-ReinstallWithoutApp([string]$name) {
+    $at = Get-SetupApiLength
+    $run = Invoke-AppElevated "--reinstall-driver" "reinstall-driver"
+    Write-SetupApiSince $at $name
+    $run.code
+}
+
 function Invoke-ReinstallUnderRunningApp {
     $app = Get-AppDir
-    $player = Start-TonePlayer
+    # Without the app first, in an order that tells what makes Windows ask
+    # for a restart: sound that has played for a while on a device that has
+    # been up for a while; at once again; a tone just started; no sound.
+    $codes = [ordered]@{}
+    $player = $null
     try {
+        Start-Sleep -Seconds 20
+        $player = Start-TonePlayer
         if ($player) {
-            $at = Get-SetupApiLength
-            $run = Invoke-AppElevated "--reinstall-driver" "reinstall-driver"
-            Write-SetupApiSince $at "reinstall-with-sound.setupapi.log"
-            Check ($run.code -eq 0) "with sound playing and no app running, the app's --reinstall-driver exited with $($run.code) (expected 0: working, no restart)"
+            Start-Sleep -Seconds 5
+            $codes["sound for 8 s, device up for 30 s"] = Invoke-ReinstallWithoutApp "reinstall-sound-settled.setupapi.log"
+            Write-Host "  the tone's player $(if ($player.HasExited) { 'ended' } else { 'still runs' }) after that reinstall"
+            $codes["at once again"] = Invoke-ReinstallWithoutApp "reinstall-sound-again.setupapi.log"
+            if (-not $player.HasExited) { Stop-ProcessTree $player.Id }
+            $player = Start-TonePlayer
+            if ($player) {
+                $codes["a tone started 3 s before"] = Invoke-ReinstallWithoutApp "reinstall-sound-fresh.setupapi.log"
+            }
         }
     } finally {
         if ($player -and -not $player.HasExited) { Stop-ProcessTree $player.Id }
+    }
+    Start-Sleep -Seconds 3
+    $codes["no sound"] = Invoke-ReinstallWithoutApp "reinstall-silent.setupapi.log"
+    Write-Host "  the app's --reinstall-driver with no app running:"
+    foreach ($name in $codes.Keys) { Write-Host "    $name`: exit code $($codes[$name])" }
+    foreach ($name in $codes.Keys) {
+        Check ($codes[$name] -eq 0) "with no app running ($name), the app's --reinstall-driver exited with $($codes[$name]) (expected 0: working, no restart)"
     }
     $before = @(Get-DeviceIdentity)
     $appLog = Join-Path $LogDir "reinstall-in-app.app.log"
