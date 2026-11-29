@@ -1177,14 +1177,53 @@ function Start-TonePlayer {
     $player
 }
 
+# Windows' own log of driver installs (setupapi.dev.log): its length now.
+function Get-SetupApiLength {
+    $path = Join-Path $env:windir "INF\setupapi.dev.log"
+    if (Test-Path -LiteralPath $path) { (Get-Item -LiteralPath $path).Length } else { 0 }
+}
+
+# What Windows wrote to its log of driver installs since it had $offset
+# bytes: saved whole as $name in the logs, and the lines that say why a
+# restart was or wasn't asked for are printed.
+function Write-SetupApiSince([long]$offset, [string]$name) {
+    $path = Join-Path $env:windir "INF\setupapi.dev.log"
+    if (-not (Test-Path -LiteralPath $path)) { Write-Host "  (Windows keeps no setupapi.dev.log here)"; return }
+    $stream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'ReadWrite, Delete')
+    try {
+        if ($offset -gt $stream.Length) { $offset = 0 }
+        $null = $stream.Seek($offset, [IO.SeekOrigin]::Begin)
+        $reader = New-Object IO.StreamReader($stream, [Text.Encoding]::Default, $true)
+        $text = $reader.ReadToEnd()
+    } finally { $stream.Dispose() }
+    [IO.File]::WriteAllText((Join-Path $LogDir $name), $text)
+    $said = @($text -split "`r?`n" | Where-Object { $_ -match '^\s*!|Query-remove|veto|reboot|unload|Restarting Devices|Restart required' })
+    Write-Host "  Windows' log of this driver install ($name, $($text.Length) characters):"
+    $said | ForEach-Object { Write-Host "    $($_.Trim())" }
+    if (-not $said.Count) { Write-Host "    (no line about a restart, a veto or an unload)" }
+}
+
 # The app's own button, as the app runs it: the app runs, reads its sound
 # from the driver and gets sound, and the helper it starts after Windows'
 # approval installs the driver on the device again under it. The device
 # restarts in place, which ends the app's reads for a moment: the helper
 # must finish without a restart, the device stay and work, and the app run
 # on and read its sound again by itself.
+# First the same with sound playing and no app, which shows whether a
+# restart Windows asks for comes from the app or from the sound.
 function Invoke-ReinstallUnderRunningApp {
     $app = Get-AppDir
+    $player = Start-TonePlayer
+    try {
+        if ($player) {
+            $at = Get-SetupApiLength
+            $run = Invoke-AppElevated "--reinstall-driver" "reinstall-driver"
+            Write-SetupApiSince $at "reinstall-with-sound.setupapi.log"
+            Check ($run.code -eq 0) "with sound playing and no app running, the app's --reinstall-driver exited with $($run.code) (expected 0: working, no restart)"
+        }
+    } finally {
+        if ($player -and -not $player.HasExited) { Stop-ProcessTree $player.Id }
+    }
     $before = @(Get-DeviceIdentity)
     $appLog = Join-Path $LogDir "reinstall-in-app.app.log"
     $p = Start-Process -FilePath (Join-Path $app $ExeName) -PassThru -NoNewWindow -WorkingDirectory $app `
@@ -1201,7 +1240,9 @@ function Invoke-ReinstallUnderRunningApp {
         Write-Host "  app running as process $($p.Id), reading its sound from the driver"
         $player = Start-TonePlayer
         if ($player) { Write-Host "  a tone plays to Windows' default output (process $($player.Id))" }
+        $at = Get-SetupApiLength
         $run = Invoke-AppElevated "--reinstall-driver" "reinstall-driver"
+        Write-SetupApiSince $at "reinstall-in-app.setupapi.log"
         Check ($run.code -eq 0) "with the app running, the app's --reinstall-driver exited with $($run.code) (expected 0: working, no restart)"
         Check ($run.log -match 'driver-step-result: ok .*action=Update .*reinstalled=1') "it installed the driver on the device again under the running app"
         Check (-not ($run.log -match 'Windows no longer plays to Stream To Speaker for role')) "Windows plays to the app's output for every role it did before"
@@ -1219,6 +1260,11 @@ function Invoke-ReinstallUnderRunningApp {
     }
     $text = Read-Text $appLog
     $text -split "`r?`n" | Where-Object { $_ -match "sound|source|driver:" } | ForEach-Object { Write-Host "  app: $_" }
+    if ($text.Contains("Windows asks the app to let go of the sound device")) {
+        Ok "the app heard Windows ask for the sound device and let go of it (its log says so)"
+    } else {
+        Warn "the app's log has no line about Windows asking for the sound device"
+    }
     if ($text.Contains("driver: stream start")) {
         Ok "sound played to the app's output (the app's log: driver: stream start)"
     } else {

@@ -54,6 +54,11 @@ impl<H> DeviceFiles<H> {
         self.files.remove(&id);
     }
 
+    /// How many files of this connection are open.
+    pub(crate) fn open_files(&self) -> usize {
+        self.files.len()
+    }
+
     pub(crate) fn notice(&mut self, notice: Notice) {
         match (notice, self.phase) {
             (Notice::QueryRemove, Phase::Open) => {

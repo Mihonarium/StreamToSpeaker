@@ -108,7 +108,21 @@ unsafe extern "system" fn notify(
     // The file mutex covers only issuing or collecting an IOCTL, never waiting
     // for a packet. Closing the overlapped handles cancels outstanding reads.
     let files = unsafe { &*context.cast::<Files>() };
-    files.lock().unwrap().notice(notice);
+    let (before, after) = {
+        let mut files = files.lock().unwrap();
+        let before = files.open_files();
+        files.notice(notice);
+        (before, files.open_files())
+    };
+    // Rare, and the first thing to look for when a driver install asks for
+    // a restart: what Windows said, and what the app still held.
+    let what = match notice {
+        Notice::QueryRemove => "Windows asks the app to let go of the sound device",
+        Notice::QueryFailed => "Windows keeps the sound device after all",
+        Notice::Removed => "Windows removed the sound device",
+        Notice::Arrived => "the sound device is there again",
+    };
+    log::info!("{what} (the app had {before} of its files open, now {after})");
     0
 }
 
