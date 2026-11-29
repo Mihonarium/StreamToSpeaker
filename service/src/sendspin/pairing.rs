@@ -17,7 +17,7 @@
 //! re-handshakes onto the new long-term PSK.
 
 use anyhow::{anyhow, bail, Result};
-use crossbeam_channel::{Receiver, RecvTimeoutError};
+use crossbeam_channel::RecvTimeoutError;
 use rand::RngCore;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -28,7 +28,7 @@ use super::cpace::{self, CPace};
 use super::keys::{b64url, b64url_decode};
 use super::noise::Suite;
 use super::proto::Dialect;
-use super::pump::Event;
+use super::pump::{Event, Events};
 
 const PAKE_SID_LABEL: &[u8] = b"sendspin-pair-pake-v1";
 const COMMIT_LABEL: &[u8] = b"sendspin-pair-commit-v1";
@@ -48,7 +48,7 @@ pub const SERVER_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(180);
 pub struct PairingCtx<'a> {
     pub dialect: Dialect,
     pub writer: &'a ChannelWriter,
-    pub events: &'a Receiver<Event>,
+    pub events: &'a Events,
     pub handshake_hash: [u8; 32],
     /// Number of pairing `server/activate`s since the last handshake
     /// (this attempt's index, ≥ 1).

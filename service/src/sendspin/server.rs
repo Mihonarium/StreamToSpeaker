@@ -43,7 +43,7 @@ use super::mdns;
 use super::noise::x25519_public;
 use super::pairing::{self, PairOutcome, PairingCtx};
 use super::proto::{self, AudioFormat, Dialect, PairMethod, PlayerHello, PlayerState};
-use super::pump::{spawn_pump, Event};
+use super::pump::{spawn_pump, Event, Events};
 use super::resample::Resampler;
 use super::store::{PlayerPairing, SendspinConfig};
 use super::{instant_to_us, now_us, SendspinStore};
@@ -94,13 +94,20 @@ impl SendspinDiscoveryState {
 
     pub fn renderers(&self) -> Vec<SendspinRenderer> {
         let mut v: Vec<_> = self.players.lock().unwrap().values().cloned().collect();
+        let mut counts = HashMap::new();
+        for player in &v { *counts.entry(player.friendly_name.clone()).or_insert(0usize) += 1; }
+        for player in &mut v {
+            if counts[&player.friendly_name] > 1 {
+                player.friendly_name = format!("{} ({})", player.friendly_name, player.addr());
+            }
+        }
         v.sort_by(|a, b| a.friendly_name.cmp(&b.friendly_name));
         v
     }
 
     pub fn find_by_id(&self, id: &str) -> Option<SendspinRenderer> {
-        let key = id.strip_prefix(ID_PREFIX)?;
-        self.players.lock().unwrap().get(key).cloned()
+        id.strip_prefix(ID_PREFIX)?;
+        self.renderers().into_iter().find(|r| r.stable_id() == id)
     }
 
     /// Add a player by hand (manual address / tests).
@@ -117,6 +124,22 @@ impl SendspinDiscoveryState {
     fn remove_fullname(&self, fullname: &str) {
         let instance = instance_from_fullname(fullname).to_ascii_lowercase();
         self.players.lock().unwrap().remove(&instance);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn equal_sendspin_names_show_both_addresses_and_keep_their_ids() {
+    let state = SendspinDiscoveryState::default();
+    for (instance, ip) in [("Desk", "192.0.2.1"), ("Desk (2)", "192.0.2.2")] {
+        state.insert(SendspinRenderer { instance: instance.into(), friendly_name: "Desk".into(),
+            ip: ip.parse().unwrap(), port: 8928, path: "/sendspin".into() });
+    }
+    let players = state.renderers();
+    assert_eq!(players.len(), 2);
+    for player in players {
+        assert_eq!(player.friendly_name, format!("Desk ({})", player.addr()));
+        assert_eq!(state.find_by_id(&player.stable_id()), Some(player));
     }
 }
 
@@ -556,7 +579,7 @@ impl Drop for PlayerSession {
 
 struct BringUp {
     writer: Arc<ChannelWriter>,
-    events: Option<Receiver<Event>>,
+    events: Option<Events>,
     dialect: Dialect,
     hello: PlayerHello,
     state: PlayerState,
@@ -564,7 +587,7 @@ struct BringUp {
 }
 
 /// Answer `client/time` inline and wait for a message matching `pred`.
-fn wait_for(writer: &ChannelWriter, events: &Receiver<Event>, timeout: Duration, what: &str, pred: &dyn Fn(&Value) -> bool) -> Result<Value> {
+fn wait_for(writer: &ChannelWriter, events: &Events, timeout: Duration, what: &str, pred: &dyn Fn(&Value) -> bool) -> Result<Value> {
     let deadline = Instant::now() + timeout;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -991,7 +1014,7 @@ pub fn compute_lead_us(state: &PlayerState, extra_ms: u32, buffer_capacity: u64,
     lead_ms * 1000
 }
 
-fn control_loop(sh: Arc<Shared>, events: Receiver<Event>, hello: PlayerHello) {
+fn control_loop(sh: Arc<Shared>, events: Events, hello: PlayerHello) {
     loop {
         if sh.stop.load(Ordering::SeqCst) {
             return;

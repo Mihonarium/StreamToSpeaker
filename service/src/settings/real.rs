@@ -809,8 +809,10 @@ impl SettingsPort for AppSettings {
             }),
             api: Some({
                 let moved = app.link_move().filter(|m| m.scripts);
+                let address = format!("http://{}/api", std::net::SocketAddr::new(app.this_pc_address(), app.stream_port()));
                 let cfg = app.user_config.lock().unwrap();
                 Api {
+                    address,
                     on: cfg.scripts_enabled,
                     key: cfg.scripts_key.clone(),
                     moved: moved.map(|m| if m.saved { w!(self.lang(), SetKeyMoved, old = m.old, new = m.new) } else { w!(self.lang(), SetKeyMoveUnsaved) }),

@@ -272,6 +272,11 @@ opt-level = 1
 # vendor/eframe/src/native/glow_integration.rs (see its module comment).
 [patch.crates-io]
 eframe = { path = "vendor/eframe" }
+# GL initialization can fail while the display changes. Return those errors to eframe.
+glow = { path = "vendor/glow" }
+egui_glow = { path = "vendor/egui_glow" }
+# A display change can invalidate the rectangles used by Windows resize and DPI messages.
+winit = { path = "vendor/winit" }
 
 # mdns-sd 0.13.11 with two fixes to how it reads a message, which any device
 # on the network can send it: a name whose compression pointers go round

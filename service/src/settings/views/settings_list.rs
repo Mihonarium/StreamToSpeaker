@@ -193,6 +193,8 @@ impl ViewContent for SettingsView {
             if let Some(on) = switch_line(ui, &w!(lang, SetApi), api.on) { self.port.act(Act::Api(on)); }
             if let (true, Some(key)) = (api.on, &api.key) {
                 if let Some(why) = &api.moved { marked(ui, Mark::Warning, Tone::Amber, why, &[]); }
+                // The port isn't always 5901: scripts are given the one in use.
+                plain(ui, &w!(lang, ApiAddress, address = &api.address));
                 super::parts::buttons(ui, |ui| {
                     crate::settings::widgets::copy_button(ui, &mut self.st, "api-key", &w!(lang, SetCopyKey), &w!(lang, SetCopied), key);
                     if page_button(&w!(lang, SetNewKey)).show(ui).clicked() { self.port.act(Act::NewKey); }

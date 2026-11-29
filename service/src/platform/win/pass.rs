@@ -540,7 +540,9 @@ mod native {
             {
                 return Err(inactive.into());
             }
-            if is_ours(&endpoint_info(output, &device).ok_or("Windows could not identify that output.")?) {
+            let unidentified = "Windows could not identify that output.";
+            let info = endpoint_info(output, &device).ok_or(unidentified)?;
+            if is_ours(&info).ok_or(unidentified)? {
                 return Err("This app cannot play back on its own device.".into());
             }
             let client: IAudioClient = device.Activate(CLSCTX_ALL, None).map_err(|_| failed)?;
@@ -647,7 +649,7 @@ mod native {
             if let Some(ours) = p.outputs.our_output() {
                 assert!(p.pass.open(&ours).is_err());
             }
-            let Some(out) = p.outputs.list().into_iter().find(|o| !is_ours(o)) else {
+            let Some(out) = p.outputs.list().into_iter().find(|o| is_ours(o) == Some(false)) else {
                 eprintln!("No active PC render endpoint is available.");
                 return;
             };

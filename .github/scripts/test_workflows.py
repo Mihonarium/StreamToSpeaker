@@ -791,6 +791,9 @@ class DisplayRecoveryWorkflow(unittest.TestCase):
         self.assertIn('Add-Result "refusals reaching frames" $reached', script)
         self.assertIn("if ($startupInjection -or -not $AllowMissingRefusals)", script)
         self.assertIn('Add-Result "refusals at start" ($startupInjection -and $refusedAtStart -ge $FailFirst)', script)
+        for marker in ("EFRAME_FAIL_FIRST_GL_SETUP", "EFRAME_FAIL_FIRST_GL_SURFACE", "EFRAME_FAIL_FIRST_GL_TEXTURE"):
+            self.assertIn(f'$env3["{marker}"] = "1"', script)
+            self.assertIn(f'if (-not $AllowMissingRefusals -or $log3.Contains("{marker}:"))', script)
 
     def test_it_judges_the_app_by_its_own_window_answering_and_drawing(self):
         script = self.script()

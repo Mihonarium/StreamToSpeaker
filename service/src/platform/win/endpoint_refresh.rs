@@ -29,9 +29,25 @@ pub(crate) fn reopen_due(opened: Instant, now: Instant, failed: bool, missing: b
     age >= REOPEN_EVERY || ((failed || missing) && age >= RETRY_AFTER)
 }
 
+/// Publish an inventory only when Windows identified every endpoint in it.
+pub(crate) fn complete_inventory<T>(count: u32, read: impl FnMut(u32) -> Option<T>) -> Option<Vec<T>> {
+    (0..count).map(read).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_keeps_outputs_until_a_complete_inventory_confirms_removal() {
+        let mut published = vec![7, 8];
+        for observation in [complete_inventory(2, |i| (i == 0).then_some(7)), None] {
+            if let Some(devices) = observation { published = devices; }
+            assert_eq!(published, [7, 8]);
+        }
+        assert_eq!(complete_inventory(2, |i| Some(7 + i)), Some(published));
+        assert_eq!(complete_inventory(0, |_| None::<u32>), Some(vec![]));
+    }
 
     #[test]
     fn objects_are_opened_again_when_they_failed_are_missing_or_are_old() {

@@ -12,7 +12,8 @@ use if_addrs::Interface;
 use std::{
     collections::{HashMap, HashSet},
     net::IpAddr,
-    time::SystemTime,
+    sync::OnceLock,
+    time::Instant,
 };
 
 /// A cache for all types of DNS records.
@@ -51,6 +52,17 @@ impl DnsCache {
 
     pub(crate) fn all_ptr(&self) -> &HashMap<String, Vec<DnsRecordBox>> {
         &self.ptr
+    }
+
+    /// Only current records contribute a wake-up. A refreshed record replaces
+    /// its old deadlines, including when its new lifetime is shorter.
+    pub(crate) fn next_deadline(&self, refreshed_at: u64) -> Option<u64> {
+        IntoIterator::into_iter([&self.ptr, &self.srv, &self.txt, &self.addr, &self.nsec])
+            .flat_map(|table| table.values().flatten())
+            .map(|r| {
+                let refresh = r.get_record().get_refresh_time();
+                if refresh > refreshed_at { refresh.min(r.get_expire()) } else { r.get_expire() }
+            }).min()
     }
 
     /// Count all PTR records in the cache.
@@ -187,12 +199,10 @@ impl DnsCache {
     /// Returns `None` if `incoming` is invalid / unrecognized, otherwise returns
     /// (a new record, true) or (existing record with TTL updated, false).
     ///
-    /// If you need to add new timers for related records, push into `timers`.
     pub(crate) fn add_or_update(
         &mut self,
         intf: &Interface,
         incoming: DnsRecordBox,
-        timers: &mut Vec<u64>,
         is_for_us: bool,
     ) -> Option<(&DnsRecordBox, bool)> {
         let entry_name = incoming.get_name().to_string();
@@ -212,21 +222,21 @@ impl DnsCache {
         }
 
         // get the existing records for the type.
-        let entry_name_lower = entry_name.to_lowercase();
-        let record_vec = match incoming.get_type() {
-            RRType::PTR => self.ptr.entry(entry_name).or_default(),
-            RRType::SRV => self.srv.entry(entry_name).or_default(),
-            RRType::TXT => self.txt.entry(entry_name).or_default(),
-            RRType::A | RRType::AAAA => self.addr.entry(entry_name_lower).or_default(),
-            RRType::NSEC => self.nsec.entry(entry_name).or_default(),
+        let (table, key) = match incoming.get_type() {
+            RRType::PTR => (&mut self.ptr, entry_name),
+            RRType::SRV => (&mut self.srv, entry_name),
+            RRType::TXT => (&mut self.txt, entry_name),
+            RRType::A | RRType::AAAA => (&mut self.addr, entry_name.to_lowercase()),
+            RRType::NSEC => (&mut self.nsec, entry_name),
             _ => return None,
         };
-
-        // No existing records for this name and type, and not for us.
-        if record_vec.is_empty() && !is_for_us {
-            trace!("add_or_update: not for us: {}", incoming.get_name());
-            return None;
-        }
+        let record_vec = if is_for_us {
+            table.entry(key).or_default()
+        } else {
+            let known = table.get_mut(&key)?;
+            if !known.iter().any(|r| r.matches(incoming.as_ref())) { return None; }
+            known
+        };
 
         if incoming.get_cache_flush() {
             let now = current_time_millis();
@@ -268,9 +278,6 @@ impl DnsCache {
                     trace!("FLUSH one record: {:?}", &r);
                     let new_expire = now + 1000;
                     r.set_expire(new_expire);
-
-                    // Add a timer so the run loop will handle this expire.
-                    timers.push(new_expire);
                 }
             });
         }
@@ -345,58 +352,40 @@ impl DnsCache {
         removed
     }
 
-    /// Evicts expired PTR and SRV, TXT records for each ty_domain in the cache, and
-    /// returns the set of expired instance names for each ty_domain.
-    ///
-    /// An instance in the returned set indicates its PTR and/or SRV record has expired.
-    pub(crate) fn evict_expired_services(&mut self, now: u64) -> HashMap<String, HashSet<String>> {
+    /// Remove expired records independently. Report lost PTRs to browsers and
+    /// re-resolve services whose SRV or TXT records changed.
+    pub(crate) fn evict_expired_services(&mut self, now: u64, changed: &mut HashSet<String>) -> HashMap<String, HashSet<String>> {
         let mut expired_instances = HashMap::new();
 
-        // Check all ty_domain in the cache by following all PTR records, regardless
-        // if the ty_domain is actively queried or not.
-        for (ty_domain, ptr_records) in self.ptr.iter_mut() {
-            for ptr in ptr_records.iter() {
-                if let Some(dns_ptr) = ptr.any().downcast_ref::<DnsPointer>() {
-                    let instance_name = dns_ptr.alias();
-
-                    // evict expired SRV records of this instance
-                    if let Some(srv_records) = self.srv.get_mut(instance_name) {
-                        srv_records.retain(|srv| {
-                            let expired = srv.get_record().is_expired(now);
-                            !expired
-                        });
-
-                        if srv_records.is_empty() {
-                            trace!("expired SRV for {}: {:?}", ty_domain, instance_name);
-                            expired_instances
-                                .entry(ty_domain.to_string())
-                                .or_insert_with(HashSet::new)
-                                .insert(instance_name.to_string());
-                        }
-                    }
-
-                    // evict expired TXT records of this instance
-                    if let Some(txt_records) = self.txt.get_mut(instance_name) {
-                        txt_records.retain(|txt| !txt.get_record().is_expired(now))
-                    }
-                }
-            }
-
-            // evict expired PTR records
-            ptr_records.retain(|x| {
-                let expired = x.get_record().is_expired(now);
-                if expired {
-                    if let Some(dns_ptr) = x.any().downcast_ref::<DnsPointer>() {
-                        trace!("expired PTR: domain:{ty_domain} record: {:?}", dns_ptr);
-                        expired_instances
-                            .entry(ty_domain.to_string())
-                            .or_insert_with(HashSet::new)
-                            .insert(dns_ptr.alias().to_string());
+        for table in [&mut self.srv, &mut self.txt] {
+            table.retain(|name, records| {
+                let previous = records.len();
+                records.retain(|r| !r.get_record().is_expired(now));
+                if records.len() != previous { changed.insert(name.clone()); }
+                !records.is_empty()
+            });
+        }
+        self.nsec.retain(|_, records| {
+            records.retain(|r| !r.get_record().is_expired(now));
+            !records.is_empty()
+        });
+        self.ptr.retain(|domain, records| {
+            records.retain(|r| {
+                let expired = r.get_record().is_expired(now);
+                if let Some(ptr) = r.any().downcast_ref::<DnsPointer>() {
+                    if expired {
+                        expired_instances.entry(domain.clone()).or_insert_with(HashSet::new)
+                            .insert(ptr.alias().to_string());
                     }
                 }
                 !expired
             });
-        }
+            !records.is_empty()
+        });
+        let ptrs = &self.ptr;
+        self.subtype.retain(|instance, domain| ptrs.get(domain).is_some_and(|records|
+            records.iter().any(|r| r.any().downcast_ref::<DnsPointer>().is_some_and(|ptr| ptr.alias() == instance))
+        ));
 
         expired_instances
     }
@@ -677,10 +666,34 @@ impl DnsCache {
     }
 }
 
-/// Returns UNIX time in millis
+/// Monotonic milliseconds for all record creation, refresh and expiry. Zero
+/// is reserved for records written with their full TTL.
 pub(crate) fn current_time_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .expect("failed to get current UNIX time")
-        .as_millis() as u64
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dns_parser::{DnsRecordExt, DnsTxt, CLASS_IN};
+
+    #[test]
+    fn discovery_limits_cache_to_live_records_and_their_current_deadlines() {
+        let intf = if_addrs::get_if_addrs().unwrap().into_iter().next().unwrap();
+        let mut cache = DnsCache::new();
+        let txt = |ttl| DnsTxt::new("room.local.", CLASS_IN, ttl, vec![0]).boxed();
+        assert!(cache.add_or_update(&intf, txt(5), false).is_none());
+        assert!(cache.txt.is_empty());
+        for _ in 0..30 { cache.add_or_update(&intf, txt(1000), true); }
+        cache.add_or_update(&intf, txt(1), true);
+        assert_eq!(cache.txt_count(), 1);
+        let expires = cache.txt["room.local."][0].get_expire();
+        assert_eq!(cache.next_deadline(expires - 1), Some(expires));
+        let mut changed = HashSet::new();
+        cache.evict_expired_services(expires, &mut changed);
+        assert!(changed.contains("room.local."));
+        assert!(cache.txt.is_empty());
+        assert_eq!(cache.next_deadline(expires), None);
+    }
 }

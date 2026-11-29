@@ -379,10 +379,11 @@ speaker's: a positive `N` removes that much, a negative one adds it, within
 the speaker's range.
 
 ```bash
+API=...   # the API address in Settings, such as http://192.168.1.23:5901/api
 KEY=...   # Copy key in Settings, or the 32 hex digits after /r/ in the phone link
-curl -X POST -H "Authorization: Bearer $KEY" "http://localhost:5901/api/latency/adjust?ms=100"   # remove 100 ms
-curl -X POST -H "Authorization: Bearer $KEY" "http://localhost:5901/api/latency/adjust?ms=-25"   # add 25 ms
-curl -X POST -H "Authorization: Bearer $KEY" "http://localhost:5901/api/resync"                  # reconnect
+curl -X POST -H "Authorization: Bearer $KEY" "$API/latency/adjust?ms=100"   # remove 100 ms
+curl -X POST -H "Authorization: Bearer $KEY" "$API/latency/adjust?ms=-25"   # add 25 ms
+curl -X POST -H "Authorization: Bearer $KEY" "$API/resync"                  # reconnect
 ```
 
 ### Settings from earlier versions
@@ -441,12 +442,14 @@ off.
 
 ## HTTP API
 
-In Settings, turn on **Let scripts and home automation control this app**
-and choose **Copy key**. Send the key in the HTTP authorization header.
+In Settings, turn on **Let scripts and home automation control this app**.
+Settings then shows the **API address** (this PC's address and the port the
+app listens on: 5901 unless another program had that port) and has
+**Copy key**. Send the key in the HTTP authorization header.
 **Make a new key** immediately retires the previous scripts key.
 
 **Control from your phone** in Settings, or `--web` at launch, enables the
-phone page and JSON API using a phone link, `http://<host>:5901/r/<key>/`.
+phone page and JSON API using a phone link, `http://<host>:<port>/r/<key>/`.
 Scan the QR code or choose **Copy link**. A `--headless --web` run prints
 the link to standard output once at startup. For a service, run
 `stream-to-speaker.exe --web-link` under its Windows account with the same
@@ -483,18 +486,19 @@ JSON body answer `415` without `Content-Type: application/json`, and `400`
 for a body that isn't what they take.
 
 ```bash
+API=...   # the API address in Settings, such as http://192.168.1.23:5901/api
 KEY=...   # Copy key in Settings, or the 32 hex digits after /r/ in the phone link
-curl -H "Authorization: Bearer $KEY" http://localhost:5901/api/status
+curl -H "Authorization: Bearer $KEY" "$API/status"
 curl -X POST -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
-     -d '{"id":"uuid:RINCON_..."}' http://localhost:5901/api/select
+     -d '{"id":"uuid:RINCON_..."}' "$API/select"
 curl -X POST -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
-     -d '{"id":"this-pc"}' http://localhost:5901/api/select
+     -d '{"id":"this-pc"}' "$API/select"
 curl -X POST -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
-     -d '{"level":30}' http://localhost:5901/api/volume
+     -d '{"level":30}' "$API/volume"
 curl -X POST -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
-     -d '{"remove_ms":25}' http://localhost:5901/api/delay
+     -d '{"remove_ms":25}' "$API/delay"
 curl -X POST -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
-     -d '{"delay_ms":180}' http://localhost:5901/api/delay
+     -d '{"delay_ms":180}' "$API/delay"
 ```
 
 With phone control off the page returns `404`. With it on,

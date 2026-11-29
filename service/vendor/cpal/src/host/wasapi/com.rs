@@ -1,6 +1,5 @@
 //! Handles COM initialization and cleanup.
 
-use super::IoError;
 use std::marker::PhantomData;
 
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
@@ -15,18 +14,7 @@ thread_local!(static COM_INITIALIZED: ComInitialized = {
         // That's OK though since COM ensures thread-safety/compatibility through marshalling when
         // necessary.
         let result = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        if result.is_ok() || result == RPC_E_CHANGED_MODE {
-            ComInitialized {
-                result,
-                _ptr: PhantomData,
-            }
-        } else {
-            // COM initialization failed in another way, something is really wrong.
-            panic!(
-                "Failed to initialize COM: {}",
-                IoError::from_raw_os_error(result.0)
-            );
-        }
+        ComInitialized { result, _ptr: PhantomData }
     }
 });
 
@@ -52,6 +40,8 @@ impl Drop for ComInitialized {
 
 /// Ensures that COM is initialized in this thread.
 #[inline]
-pub fn com_initialized() {
-    COM_INITIALIZED.with(|_| {});
+pub fn com_initialized() -> windows::core::Result<()> {
+    COM_INITIALIZED.with(|com| {
+        if com.result == RPC_E_CHANGED_MODE { Ok(()) } else { com.result.ok() }
+    })
 }

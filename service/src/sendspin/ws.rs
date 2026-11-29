@@ -26,9 +26,12 @@ use std::time::{Duration, Instant};
 /// GUID appended to the client key when computing `Sec-WebSocket-Accept`.
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
-/// Largest message we accept (artwork/codec headers are far below this;
-/// it only bounds memory against a misbehaving peer).
-pub const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
+/// Largest binary message accepted. Audio chunks, codec headers and
+/// artwork are far below it; it bounds memory against a misbehaving peer.
+pub const MAX_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
+/// Largest control or handshake JSON accepted, checked before its value
+/// tree is built: a tree can take many times its text.
+pub const MAX_CONTROL_BYTES: usize = 256 * 1024;
 
 /// Largest HTTP upgrade header block we read.
 const MAX_HANDSHAKE_BYTES: usize = 16 * 1024;
@@ -121,7 +124,9 @@ impl WsReader {
         let mut assembling: Option<(u8, Vec<u8>)> = None;
         loop {
             // Continuation frames may only fill what is left of the limit.
-            let budget = MAX_MESSAGE_BYTES - assembling.as_ref().map(|(_, b)| b.len()).unwrap_or(0);
+            let budget = assembling.as_ref().map_or(MAX_MESSAGE_BYTES, |(op, b)| {
+                (if *op == OP_TEXT { MAX_CONTROL_BYTES } else { MAX_MESSAGE_BYTES }) - b.len()
+            });
             let frame = match self.read_frame(budget)? {
                 Some(f) => f,
                 None => return Ok(WsMessage::Close),
@@ -226,8 +231,8 @@ impl WsReader {
             if !fin || len > 125 {
                 bail!("websocket: malformed control frame");
             }
-        } else if len > budget {
-            bail!("websocket: message exceeds {} bytes", MAX_MESSAGE_BYTES);
+        } else if len > budget || (opcode == OP_TEXT && len > MAX_CONTROL_BYTES) {
+            bail!("websocket: message exceeds its size limit");
         }
         let mask_len = if masked { 4 } else { 0 };
         match (self.role, masked) {
@@ -258,6 +263,7 @@ struct Frame {
 
 fn finish_message(opcode: u8, payload: Vec<u8>) -> Result<WsMessage> {
     if opcode == OP_TEXT {
+        if payload.len() > MAX_CONTROL_BYTES { bail!("Sendspin control message too large"); }
         let s = String::from_utf8(payload).map_err(|_| anyhow!("websocket: text frame is not UTF-8"))?;
         Ok(WsMessage::Text(s))
     } else {

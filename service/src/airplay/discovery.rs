@@ -282,7 +282,7 @@ pub struct StereoPair {
 impl StereoPair {
     /// Every known member is present.
     pub fn is_complete(&self) -> bool {
-        self.members.len() >= self.expected && self.expected >= 2
+        self.members.len() == 2 && self.expected == 2
     }
 }
 
@@ -682,7 +682,7 @@ impl AirPlayDiscoveryState {
             .lock()
             .unwrap()
             .iter()
-            .find(|(_, macs)| macs.len() >= 2 && macs.contains(&mac))
+            .find(|(_, macs)| macs.len() == 2 && macs.contains(&mac))
             .map(|(tsid, _)| tsid.clone());
         if let Some(tsid) = tsid {
             let pair_id = format!("{}{}", PAIR_ID_PREFIX, tsid);
@@ -725,10 +725,10 @@ impl AirPlayDiscoveryState {
     }
 
     /// The stereo pairs seen: each pair's group id and the identities of
-    /// its HomePods (only pairs of two or more).
+    /// its HomePods (only pairs of two).
     pub fn pair_memory(&self) -> std::collections::BTreeMap<String, BTreeSet<String>> {
         let memory = self.pair_members.lock().unwrap();
-        memory.iter().filter(|(_, macs)| macs.len() >= 2).map(|(tsid, macs)| (tsid.clone(), macs.clone())).collect()
+        memory.iter().filter(|(_, macs)| macs.len() == 2).map(|(tsid, macs)| (tsid.clone(), macs.clone())).collect()
     }
 
     /// Pairs seen in an earlier run (see [`Self::pair_memory`]): a pair
@@ -736,7 +736,9 @@ impl AirPlayDiscoveryState {
     pub fn remember_pairs(&self, pairs: &std::collections::BTreeMap<String, BTreeSet<String>>) {
         let mut memory = self.pair_members.lock().unwrap();
         for (tsid, macs) in pairs {
-            memory.entry(tsid.clone()).or_default().extend(macs.iter().cloned());
+            if macs.len() == 2 {
+                memory.insert(tsid.clone(), macs.clone());
+            }
         }
     }
 
@@ -814,7 +816,10 @@ impl AirPlayDiscoveryState {
             // their own entries whatever group keys they advertise.
             let homepod = info.model.as_deref().is_some_and(|m| m.starts_with("AudioAccessory"));
             if let Some(g) = info.group.as_ref().filter(|_| homepod) {
-                memory.entry(g.tsid.clone()).or_default().insert(mac.clone());
+                let members = memory.entry(g.tsid.clone()).or_default();
+                if members.len() < 2 {
+                    members.insert(mac.clone());
+                }
             }
         }
         {
@@ -832,6 +837,8 @@ impl AirPlayDiscoveryState {
     /// different set of interfaces).
     pub fn clear(&self) {
         self.raop.lock().unwrap().clear();
+        self.airplay_names.lock().unwrap().clear();
+        self.pair_members.lock().unwrap().retain(|_, members| members.len() == 2);
         self.airplay.lock().unwrap().clear();
         self.reported.clear();
     }
@@ -846,7 +853,9 @@ impl AirPlayDiscoveryState {
 
     /// Evict the `_airplay._tcp` record named `fullname` — HomePods only,
     /// where it tells which stereo-pair member is offline. Other receivers
-    /// keep their record (and so their routing) until re-resolved.
+    /// keep their record (and so their routing) until re-resolved. A pair's
+    /// two HomePods stay its members; one that only claimed the pair is
+    /// forgotten with its record.
     fn remove_airplay_instance(&self, fullname: &str) {
         let mut names = self.airplay_names.lock().unwrap();
         let Some(mac) = names.get(fullname).cloned() else { return };
@@ -858,6 +867,7 @@ impl AirPlayDiscoveryState {
         if homepod {
             names.remove(fullname);
             airplay.remove(&mac);
+            self.pair_members.lock().unwrap().retain(|_, members| members.len() == 2 || !members.contains(&mac));
         }
     }
 }
@@ -892,7 +902,7 @@ fn pair_launch_step(id: &str, found: Option<&AirPlayRenderer>) -> PairLaunch {
 /// name. Pairs with no member present are omitted.
 fn fold_pairs(singles: Vec<AirPlayRenderer>, memory: &HashMap<String, BTreeSet<String>>) -> Vec<AirPlayRenderer> {
     let pairs: HashMap<&String, &BTreeSet<String>> =
-        memory.iter().filter(|(_, macs)| macs.len() >= 2).collect();
+        memory.iter().filter(|(_, macs)| macs.len() == 2).collect();
     // A newcomer claiming a member's MAC is never folded in: it stays an
     // entry of its own.
     let pair_of = |r: &AirPlayRenderer| -> Option<String> {
@@ -1449,6 +1459,13 @@ mod tests {
         state.upsert_airplay("BB".into(), "b._airplay._tcp.local.", info("t1", false));
         assert_eq!(state.renderers().len(), 1);
         assert_eq!(state.find_by_id("airplay:BB").unwrap().stable_id(), "airplay:pair:t1");
+        // A third HomePod claiming the group stays outside its playback list.
+        state.upsert_airplay("XX".into(), "third.local.", info("t1", true));
+        let pair = state.find_by_id("airplay:pair:t1").unwrap().pair.unwrap();
+        assert!(pair.is_complete());
+        assert_eq!(pair.members.iter().map(|m| m.mac_id.as_str()).collect::<Vec<_>>(), ["AA", "BB"]);
+        state.remove_airplay_instance("third.local.");
+        assert!(state.find_by_id("airplay:pair:t1").unwrap().pair.unwrap().is_complete());
         // Member goes offline: still one entry, 1 of 2.
         state.remove_airplay_instance("b._airplay._tcp.local.");
         let v = state.renderers();

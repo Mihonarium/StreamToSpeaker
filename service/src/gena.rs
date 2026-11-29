@@ -65,7 +65,7 @@ pub enum NotifyAdmission {
 #[derive(Default)]
 struct RegistryInner {
     /// (SID, publisher addresses) of every live subscription.
-    live: Vec<(String, Vec<IpAddr>)>,
+    live: Vec<(String, Vec<IpAddr>, Instant)>,
     /// (token, publisher addresses) of SUBSCRIBEs still in flight.
     pending: Vec<(u64, Vec<IpAddr>)>,
     next_token: u64,
@@ -99,13 +99,13 @@ impl SubscriptionRegistry {
 
     /// Resolve an in-flight SUBSCRIBE: registers `sid` (if it succeeded)
     /// for the addresses given to [`Self::begin_subscribe`].
-    pub(crate) fn finish_subscribe(&self, token: u64, sid: Option<&str>) {
+    pub(crate) fn finish_subscribe(&self, token: u64, lease: Option<(&str, Instant)>) {
         let mut g = self.inner.lock().unwrap();
         if let Some(pos) = g.pending.iter().position(|(t, _)| *t == token) {
             let (_, ips) = g.pending.remove(pos);
-            if let Some(sid) = sid {
-                g.live.retain(|(s, _)| s != sid);
-                g.live.push((sid.to_string(), ips));
+            if let Some((sid, until)) = lease {
+                g.live.retain(|(s, _, _)| s != sid);
+                g.live.push((sid.to_string(), ips, until));
             }
         }
         drop(g);
@@ -113,17 +113,23 @@ impl SubscriptionRegistry {
     }
 
     pub(crate) fn remove(&self, sid: &str) {
-        self.inner.lock().unwrap().live.retain(|(s, _)| s != sid);
+        self.inner.lock().unwrap().live.retain(|(s, _, _)| s != sid);
         self.changed.notify_all();
+    }
+
+    fn renew(&self, sid: &str, until: Instant) {
+        if let Some(entry) = self.inner.lock().unwrap().live.iter_mut().find(|(s, _, _)| s == sid) {
+            entry.2 = until;
+        }
     }
 
     pub fn check(&self, sid: &str, peer: IpAddr) -> NotifyAdmission {
         let g = self.inner.lock().unwrap();
-        Self::check_locked(&g, sid, canonical_ip(peer))
+        Self::check_locked(&g, sid, canonical_ip(peer), Instant::now())
     }
 
-    fn check_locked(g: &RegistryInner, sid: &str, peer: IpAddr) -> NotifyAdmission {
-        if g.live.iter().any(|(s, ips)| s == sid && ips.contains(&peer)) {
+    fn check_locked(g: &RegistryInner, sid: &str, peer: IpAddr, now: Instant) -> NotifyAdmission {
+        if g.live.iter().any(|(s, ips, until)| s == sid && ips.contains(&peer) && now < *until) {
             NotifyAdmission::Live
         } else if g.pending.iter().any(|(_, ips)| ips.contains(&peer)) {
             NotifyAdmission::Pending
@@ -140,7 +146,7 @@ impl SubscriptionRegistry {
         let deadline = Instant::now() + timeout;
         let mut g = self.inner.lock().unwrap();
         loop {
-            match Self::check_locked(&g, sid, peer) {
+            match Self::check_locked(&g, sid, peer, Instant::now()) {
                 NotifyAdmission::Live => return true,
                 NotifyAdmission::Unknown => return false,
                 NotifyAdmission::Pending => {}
@@ -236,26 +242,30 @@ impl GenaManager {
         }
         let reg = registry();
         let token = reg.begin_subscribe(publisher_addresses(event_url));
+        let requested = Instant::now();
         let result = http_subscribe(event_url, &self.callback_url, 1800);
-        reg.finish_subscribe(token, result.as_ref().ok().map(|(sid, _)| sid.as_str()));
-        let (sid, timeout) = result?;
-        let st = SubscriptionState {
-            sid: sid.clone(),
-            timeout_secs: timeout,
-            event_url: event_url.to_string(),
-            last_renew: Instant::now(),
-        };
-        let old = self.state.lock().unwrap().replace(st);
-        if let Some(old) = old.filter(|o| o.sid != sid) {
-            reg.remove(&old.sid);
-        }
-        // Lost a race with unsubscribe(): withdraw what we just added.
-        if self.closed.load(Ordering::Acquire) {
-            if let Some(s) = self.state.lock().unwrap().take() {
-                reg.remove(&s.sid);
-                let _ = http_unsubscribe(&s.event_url, &s.sid);
+        let (sid, timeout) = match result {
+            Ok(lease) => lease,
+            Err(err) => {
+                reg.finish_subscribe(token, None);
+                return Err(err);
             }
-            return Err(anyhow!("subscription closed"));
+        };
+        {
+            let mut state = self.state.lock().unwrap();
+            if self.closed.load(Ordering::Acquire) {
+                reg.finish_subscribe(token, None);
+                drop(state);
+                let _ = http_unsubscribe(event_url, &sid);
+                return Err(anyhow!("subscription closed"));
+            }
+            if let Some(old) = state.as_ref().filter(|old| old.sid != sid) {
+                reg.remove(&old.sid);
+            }
+            *state = Some(SubscriptionState {
+                sid: sid.clone(), timeout_secs: timeout, event_url: event_url.to_owned(), last_renew: requested,
+            });
+            reg.finish_subscribe(token, Some((&sid, requested + Duration::from_secs(timeout))));
         }
         info!("GENA subscribed: sid={} timeout={}s", sid, timeout);
         Ok(sid)
@@ -286,9 +296,10 @@ impl GenaManager {
             .spawn(move || loop {
                 {
                     let mut st = self.state.lock().unwrap();
-                    // Renew at 75% of timeout, min 60s.
-                    let renew_in = st.as_ref().map_or(60, |s| (s.timeout_secs * 3 / 4).max(60));
-                    let until = Instant::now() + Duration::from_secs(renew_in);
+                    // Renew at three quarters of what the speaker granted.
+                    let until = st.as_ref().map_or_else(|| Instant::now() + Duration::from_secs(60), |s| {
+                        s.last_renew + Duration::from_secs(s.timeout_secs * 3 / 4)
+                    });
                     while !self.closed.load(Ordering::Acquire) {
                         let left = until.saturating_duration_since(Instant::now());
                         if left.is_zero() {
@@ -305,12 +316,14 @@ impl GenaManager {
 
                 let snapshot = self.state.lock().unwrap().clone();
                 if let Some(s) = snapshot {
+                    let requested = Instant::now();
                     match http_renew(&s.event_url, &s.sid, 1800) {
                         Ok(timeout) => {
                             let mut st = self.state.lock().unwrap();
-                            if let Some(s) = st.as_mut() {
+                            if let Some(s) = st.as_mut().filter(|current| current.sid == s.sid && current.last_renew == s.last_renew) {
+                                registry().renew(&s.sid, requested + Duration::from_secs(timeout));
                                 s.timeout_secs = timeout;
-                                s.last_renew = Instant::now();
+                                s.last_renew = requested;
                             }
                             debug!("GENA renewed sid={} timeout={}s", s.sid, timeout);
                         }
@@ -319,7 +332,11 @@ impl GenaManager {
                                 return;
                             }
                             warn!("GENA renew failed: {}; re-subscribing", e);
-                            let _ = self.subscribe(&s.event_url);
+                            if self.subscribe(&s.event_url).is_err() {
+                                let guard = self.state.lock().unwrap();
+                                let _ = self.wake.wait_timeout_while(guard, Duration::from_secs(5),
+                                    |_| !self.closed.load(Ordering::Acquire)).unwrap();
+                            }
                         }
                     }
                 }
@@ -332,14 +349,14 @@ impl GenaManager {
     /// UNSUBSCRIBE on shutdown / speaker switch.  Best-effort. NOTIFYs
     /// carrying the old SID are refused from here on.
     pub fn unsubscribe(&self) {
-        self.closed.store(true, Ordering::Release);
         let st = {
             let mut guard = self.state.lock().unwrap();
+            self.closed.store(true, Ordering::Release);
+            if let Some(s) = guard.as_ref() { registry().remove(&s.sid); }
             self.wake.notify_all();
             guard.take()
         };
         if let Some(s) = st {
-            registry().remove(&s.sid);
             let _ = http_unsubscribe(&s.event_url, &s.sid);
         }
     }
@@ -356,11 +373,12 @@ const ONE_EVENT_SECS: u64 = 60;
 pub(crate) fn subscribe_once(event_url: &str, callback_url: &str, named: impl FnOnce(&str)) -> Result<String> {
     let reg = registry();
     let token = reg.begin_subscribe(publisher_addresses(event_url));
+    let requested = Instant::now();
     let result = http_subscribe(event_url, callback_url, ONE_EVENT_SECS);
     if let Ok((sid, _)) = &result {
         named(sid);
     }
-    reg.finish_subscribe(token, result.as_ref().ok().map(|(sid, _)| sid.as_str()));
+    reg.finish_subscribe(token, result.as_ref().ok().map(|(sid, secs)| (sid.as_str(), requested + Duration::from_secs(*secs))));
     result.map(|(sid, _)| sid)
 }
 
@@ -495,6 +513,11 @@ const SUBSCRIBE_LIMITS: Limits = Limits {
 /// UNSUBSCRIBE, sent when moving on from a speaker: best-effort.
 const UNSUBSCRIBE_LIMITS: Limits = Limits { deadline: Duration::from_secs(5), ..SUBSCRIBE_LIMITS };
 
+/// The shortest time a subscription is taken to last when the speaker
+/// names less (never more than was asked for): the app then renews it
+/// after 45 s at the soonest.
+const LEAST_LEASE_SECS: u64 = 60;
+
 fn http_subscribe(event_url: &str, callback_url: &str, timeout_secs: u64) -> Result<(String, u64)> {
     let resp = do_request(
         event_url,
@@ -514,7 +537,7 @@ fn http_subscribe(event_url: &str, callback_url: &str, timeout_secs: u64) -> Res
             t.strip_prefix("Second-")
                 .and_then(|s| s.parse::<u64>().ok())
         })
-        .unwrap_or(timeout_secs);
+        .unwrap_or(timeout_secs).max(LEAST_LEASE_SECS).min(timeout_secs);
     Ok((sid, to))
 }
 
@@ -528,10 +551,15 @@ fn http_renew(event_url: &str, sid: &str, timeout_secs: u64) -> Result<u64> {
         ],
         &SUBSCRIBE_LIMITS,
     )?;
+    // Some speakers leave the SID out of this answer; one that names
+    // another subscription didn't renew this one.
+    if resp.header("SID").map(str::trim).is_some_and(|named| named != sid) {
+        return Err(anyhow!("the speaker answered the renewal with another subscription's ID"));
+    }
     let to = resp
         .header("TIMEOUT")
         .and_then(|t| t.strip_prefix("Second-").and_then(|s| s.parse::<u64>().ok()))
-        .unwrap_or(timeout_secs);
+        .unwrap_or(timeout_secs).max(LEAST_LEASE_SECS).min(timeout_secs);
     Ok(to)
 }
 
@@ -622,7 +650,7 @@ mod tests {
         let t = reg.begin_subscribe(vec![speaker]);
         assert_eq!(reg.check("uuid:a", speaker), NotifyAdmission::Pending);
         assert_eq!(reg.check("uuid:a", other), NotifyAdmission::Unknown);
-        reg.finish_subscribe(t, Some("uuid:a"));
+        reg.finish_subscribe(t, Some(("uuid:a", std::time::Instant::now() + std::time::Duration::from_secs(60))));
         assert_eq!(reg.check("uuid:a", speaker), NotifyAdmission::Live);
         // IPv4-mapped form of the same address.
         assert_eq!(reg.check("uuid:a", "::ffff:192.168.1.50".parse().unwrap()), NotifyAdmission::Live);
@@ -639,6 +667,24 @@ mod tests {
     }
 
     #[test]
+    fn events_stop_at_the_negotiated_deadline() {
+        let reg = SubscriptionRegistry::new();
+        let peer = "192.0.2.1".parse().unwrap();
+        let start = Instant::now();
+        let until = start + Duration::from_secs(2);
+        let token = reg.begin_subscribe(vec![peer]);
+        reg.finish_subscribe(token, Some(("lease", until)));
+        let at = |now| SubscriptionRegistry::check_locked(&reg.inner.lock().unwrap(), "lease", peer, now);
+        assert_eq!(at(start), NotifyAdmission::Live);
+        assert_eq!(at(until), NotifyAdmission::Unknown);
+        reg.renew("lease", until + Duration::from_secs(1));
+        assert_eq!(at(until), NotifyAdmission::Live);
+        reg.remove("lease");
+        reg.renew("lease", until);
+        assert_eq!(at(start), NotifyAdmission::Unknown);
+    }
+
+    #[test]
     fn wait_live_sees_a_subscribe_that_completes_meanwhile() {
         let reg = Arc::new(SubscriptionRegistry::new());
         let speaker: IpAddr = "192.168.1.50".parse().unwrap();
@@ -646,7 +692,7 @@ mod tests {
         let r2 = reg.clone();
         let h = thread::spawn(move || r2.wait_live("uuid:late", speaker, Duration::from_secs(5)));
         thread::sleep(Duration::from_millis(50));
-        reg.finish_subscribe(t, Some("uuid:late"));
+        reg.finish_subscribe(t, Some(("uuid:late", std::time::Instant::now() + std::time::Duration::from_secs(60))));
         assert!(h.join().unwrap());
         // Unknown publisher: no wait at all.
         let start = Instant::now();
@@ -668,6 +714,21 @@ mod tests {
         let m = GenaManager::new("http://127.0.0.1:1/gena".into());
         m.unsubscribe();
         assert!(m.subscribe("http://127.0.0.1:1/Event").is_err());
+    }
+
+    #[test]
+    fn renewal_must_confirm_the_same_subscription() {
+        use crate::fake_renderer::{FakeRenderer, Reply};
+        let fake = FakeRenderer::start(|_| Reply::raw(
+            "HTTP/1.1 200 OK\r\nSID: uuid:other\r\nTIMEOUT: Second-90\r\nContent-Length: 0\r\n\r\n"
+        ));
+        let event_url = fake.url("/RenderingControl/Event");
+        assert!(http_renew(&event_url, "uuid:first", 90).is_err());
+        assert_eq!(http_renew(&event_url, "uuid:other", 90).unwrap(), 90);
+        // An answer without the ID renews, and a lease is never shorter
+        // than a minute or longer than what was asked for.
+        let bare = FakeRenderer::start(|_| Reply::raw("HTTP/1.1 200 OK\r\nTIMEOUT: Second-1\r\nContent-Length: 0\r\n\r\n"));
+        assert_eq!(http_renew(&bare.url("/RenderingControl/Event"), "uuid:first", 1800).unwrap(), LEAST_LEASE_SECS);
     }
 
     #[test]

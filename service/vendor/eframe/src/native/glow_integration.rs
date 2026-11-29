@@ -30,17 +30,12 @@
 //! - A run of failures is told in the log when it starts and again every
 //!   minute it lasts; [`drawing_stalled`] tells the app when a window that
 //!   should be shown has gone undrawn for 10 s.
-//! - After glutin creates the display and context, the event loop retries the
-//!   root surface until the context answers and the painter can start. Glutin's
-//!   internal switch on its temporary WGL window precedes these retries.
+//! - The event loop retries display setup, the root surface and the painter
+//!   until the first window can draw.
 //! - A resize makes no context switch on Windows, where WGL surfaces follow
 //!   their window's size by themselves.
-//! - A window's size, place and monitor are read for egui only once Windows
-//!   has told them (`GetClientRect`, `ClientToScreen`, `GetWindowRect`,
-//!   `GetMonitorInfoW`), and eframe reads a window's size itself with
-//!   `GetClientRect`: winit panics when such a read fails. One case stays
-//!   open: winit looks the monitor up again as it reads it, so a monitor that
-//!   goes in between still makes winit panic.
+//! - Windows' fallible window and monitor reads supply egui's viewport
+//!   rectangles. A display change leaves the last readable geometry in place.
 //! - A window that showed only its clear colour, at this size, is drawn
 //!   again only when that changes, or after a minute (a display reset may
 //!   have lost its picture); a minimized (zero-size) one is not drawn.
@@ -96,6 +91,10 @@ pub struct GlowWinitApp<'app> {
     app_name: String,
     native_options: NativeOptions,
     starting: Option<Starting>,
+    setup_health: DrawHealth,
+    #[cfg(debug_assertions)]
+    refuse_first_setup: bool,
+    root_builder: Option<ViewportBuilder>,
     running: Option<GlowWinitRunning<'app>>,
 
     // Note that since this `AppCreator` is FnOnce we are currently unable to support
@@ -206,6 +205,8 @@ struct GlState {
 
     /// Refusals made up for trying all this (see [`InjectedFailures`]).
     injected_failures: InjectedFailures,
+    #[cfg(debug_assertions)]
+    refuse_first_surface: bool,
 
     /// The swap interval every surface gets, once the context is first
     /// current on it.
@@ -330,6 +331,7 @@ fn note_stall(viewports: &ViewportIdMap<Viewport>, now: Instant) {
 const SWITCH_FAILED: &str = "the OpenGL context couldn't be made current on its window";
 const FRAME_NOT_SHOWN: &str = "its frame couldn't be shown";
 const SURFACE_FAILED: &str = "a surface for its window couldn't be made";
+const TEXTURE_FAILED: &str = "a texture for its window couldn't be made";
 
 impl Viewport {
     fn take_input(&mut self, ctx: &egui::Context) -> egui::RawInput {
@@ -340,8 +342,7 @@ impl Viewport {
             update_viewport_info(&mut self.info, ctx, window, false);
             #[cfg(target_os = "windows")]
             {
-                // take_egui_input queries inner_size through winit, which panics
-                // on a failed GetClientRect. Read it once, fallibly, instead.
+                // Read the client rectangle once so missing geometry stays unknown.
                 let size = client_size(window);
                 input = state.egui_input_mut().take();
                 input.viewport_id = viewport_id;
@@ -387,6 +388,11 @@ impl Viewport {
             self.swap_interval_set = false;
             if let Some(window) = &self.window {
                 log::debug!("Making a new surface for viewport {viewport_id:?}");
+                #[cfg(debug_assertions)]
+                if std::mem::take(&mut gl.refuse_first_surface) {
+                    log::warn!("EFRAME_FAIL_FIRST_GL_SURFACE: refused the first window surface");
+                    return Err(self.failed(viewport_id, now, SURFACE_FAILED, &glutin::error::ErrorKind::BadSurface));
+                }
                 match create_surface(gl_config, window) {
                     Ok(gl_surface) => self.gl_surface = Some(gl_surface),
                     Err(err) => return Err(self.failed(viewport_id, now, SURFACE_FAILED, &err)),
@@ -481,7 +487,7 @@ fn create_surface(
         glutin::surface::SurfaceAttributesBuilder::<glutin::surface::WindowSurface>::new().build(
             window
                 .window_handle()
-                .expect("Failed to get display handle")
+                .map_err(|_| glutin::error::Error::from(glutin::error::ErrorKind::BadNativeWindow))?
                 .as_raw(),
             width_px,
             height_px,
@@ -508,8 +514,7 @@ fn is_drawable(size_in_pixels: [u32; 2]) -> bool {
 }
 
 /// `window`'s client area in pixels. On Windows it is read with
-/// `GetClientRect`, which says when it can't (zero here), where winit's
-/// `inner_size` panics.
+/// `GetClientRect` so a missing rectangle can defer drawing.
 fn inner_size(window: &Window) -> [u32; 2] {
     #[cfg(target_os = "windows")]
     {
@@ -591,13 +596,7 @@ fn update_viewport_info(
     egui_winit::update_viewport_info(info, egui_ctx, window, is_init);
 }
 
-/// Whether Windows can tell `window`'s rectangles and monitor now, as winit
-/// reads them for [`egui_winit::update_viewport_info`] and egui's input
-/// (`GetClientRect`, `ClientToScreen`, `GetWindowRect`, `GetMonitorInfoW`):
-/// winit panics when such a read fails. It isn't proof against everything:
-/// winit looks the monitor up again as it reads it, so a monitor that goes
-/// between this check and that read (displays changing) still makes winit
-/// panic.
+/// Keep the last viewport description while its window or monitor is unavailable.
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 fn windows_can_describe(window: &Window) -> bool {
@@ -645,6 +644,10 @@ impl<'app> GlowWinitApp<'app> {
             app_name: app_name.to_owned(),
             native_options,
             starting: None,
+            setup_health: DrawHealth::default(),
+            #[cfg(debug_assertions)]
+            refuse_first_setup: std::env::var("EFRAME_FAIL_FIRST_GL_SETUP").as_deref() == Ok("1"),
+            root_builder: None,
             running: None,
             app_creator: Some(app_creator),
         }
@@ -678,13 +681,19 @@ impl<'app> GlowWinitApp<'app> {
             None
         };
 
-        let winit_window_builder = epi_integration::viewport_builder(
+        let winit_window_builder = self.root_builder.get_or_insert_with(|| epi_integration::viewport_builder(
             egui_ctx.zoom_factor(),
             event_loop,
             &mut self.native_options,
             window_settings,
         )
-        .with_visible(false); // Start hidden until we render the first frame to fix white flash on startup (https://github.com/emilk/egui/pull/3631)
+        .with_visible(false)).clone(); // Start hidden until we render the first frame to fix white flash on startup (https://github.com/emilk/egui/pull/3631)
+
+        #[cfg(debug_assertions)]
+        if std::mem::take(&mut self.refuse_first_setup) {
+            log::warn!("EFRAME_FAIL_FIRST_GL_SETUP: refused the first display configuration");
+            return Err(glutin::error::Error::from(glutin::error::ErrorKind::BadConfig).into());
+        }
 
         let glutin = unsafe {
             GlutinWindowContext::new(&egui_ctx, winit_window_builder, &self.native_options, event_loop)?
@@ -694,6 +703,14 @@ impl<'app> GlowWinitApp<'app> {
         Ok(Starting { glutin, storage })
     }
 
+    fn retry_setup(&mut self, err: &dyn std::fmt::Display) -> EventResult {
+        let (until, report) = self.setup_health.failed(Instant::now());
+        if !matches!(report, Report::Again) {
+            log::warn!("The display is unavailable during OpenGL setup. Retrying: {err}");
+        }
+        EventResult::RetryStartAt(until)
+    }
+
     #[allow(unsafe_code)]
     fn init_run_state(&mut self, event_loop: &ActiveEventLoop) -> Result<EventResult> {
         if self.native_options.startup_cancelled.as_ref().is_some_and(|cancelled| cancelled()) {
@@ -701,34 +718,16 @@ impl<'app> GlowWinitApp<'app> {
         }
         let mut starting = match self.starting.take() {
             Some(starting) => starting,
-            None => self.start(event_loop)?,
+            None => match self.start(event_loop) {
+                Ok(starting) => starting,
+                Err(err) => return Ok(self.retry_setup(&err)),
+            },
         };
         let glutin = &mut starting.glutin;
         let id = ViewportId::ROOT;
         let now = Instant::now();
         let root = glutin.viewports.get_mut(&id).expect("root viewport");
-        let ready = root.begin_frame(id, &mut glutin.gl, &glutin.gl_config, now);
-        let retry = match ready {
-            Err(until) => Some(until),
-            Ok(()) => {
-                let name = std::ffi::CStr::from_bytes_with_nul(b"glGetString\0").unwrap();
-                let address = glutin.get_proc_address(name);
-                // SAFETY: glGetString is a core GL entry point with this ABI.
-                // The loader and current context belong to this thread.
-                let answers = !address.is_null() && unsafe {
-                    let get_string: unsafe extern "system" fn(u32) -> *const u8 = std::mem::transmute(address);
-                    !get_string(glow::VERSION).is_null()
-                };
-                if answers {
-                    None
-                } else {
-                    glutin.gl.release(id);
-                    Some(glutin.viewports.get_mut(&id).unwrap().failed(id, now,
-                        "the OpenGL context didn't answer", &"glGetString(GL_VERSION) returned no version"))
-                }
-            }
-        };
-        if let Some(until) = retry {
+        if let Err(until) = root.begin_frame(id, &mut glutin.gl, &glutin.gl_config, now) {
             self.starting = Some(starting);
             return Ok(EventResult::RetryStartAt(until));
         }
@@ -736,10 +735,16 @@ impl<'app> GlowWinitApp<'app> {
         let Starting { mut glutin, storage } = starting;
         glutin.viewports.get_mut(&id).unwrap().draw.worked(now);
         let egui_ctx = glutin.egui_ctx.clone();
-        let gl = unsafe { glow::Context::from_loader_function_cstr(|name| glutin.get_proc_address(name)) };
-        let painter = egui_glow::Painter::new(
+        let gl = match unsafe { glow::Context::try_from_loader_function_cstr(|name| glutin.get_proc_address(name)) } {
+            Ok(gl) => gl,
+            Err(err) => return Ok(self.retry_setup(&err)),
+        };
+        let painter = match egui_glow::Painter::new(
             Arc::new(gl), "", self.native_options.shader_version, self.native_options.dithering,
-        )?;
+        ) {
+            Ok(painter) => painter,
+            Err(err) => return Ok(self.retry_setup(&err)),
+        };
         let gl = painter.gl().clone();
 
         let max_texture_side = painter.max_texture_side();
@@ -1197,7 +1202,10 @@ impl<'app> GlowWinitRunning<'app> {
         {
             // We may need to switch contexts again, because of immediate viewports:
             frame_timer.pause();
-            let ready = viewport.begin_frame(viewport_id, gl, gl_config, now);
+            let ready = viewport.begin_frame(viewport_id, gl, gl_config, now).and_then(|()| {
+                painter.prepare_textures(pending_textures)
+                    .map_err(|err| viewport.failed(viewport_id, now, TEXTURE_FAILED, &err))
+            });
             frame_timer.resume();
 
             match ready {
@@ -1469,6 +1477,7 @@ impl GlutinWindowContext {
         log::debug!("trying to create glutin Display with config: {config_template_builder:?}");
 
         // Create GL display. This may probably create a window too on most platforms. Definitely on `MS windows`. Never on Android.
+        #[cfg(not(windows))]
         let display_builder = glutin_winit::DisplayBuilder::new()
             // we might want to expose this option to users in the future. maybe using an env var or using native_options.
             .with_preference(glutin_winit::ApiPreference::FallbackEgl) // https://github.com/emilk/egui/issues/2520#issuecomment-1367841150
@@ -1478,6 +1487,27 @@ impl GlutinWindowContext {
                 viewport_builder.clone(),
             )));
 
+        // WGL needs the native window before it chooses a pixel format.
+        // DisplayBuilder's picker requires a Config even if none are available.
+        #[cfg(windows)]
+        let (window, gl_config) = {
+            use raw_window_handle::HasDisplayHandle as _;
+            let attributes = egui_winit::create_winit_window_attributes(egui_ctx, event_loop, viewport_builder.clone());
+            let window = event_loop.create_window(attributes)?;
+            let handle = window.window_handle().map_err(|_| glutin::error::Error::from(glutin::error::ErrorKind::BadNativeWindow))?.as_raw();
+            if !matches!(handle, raw_window_handle::RawWindowHandle::Win32(h) if h.hinstance.is_some()) {
+                return Err(glutin::error::Error::from(glutin::error::ErrorKind::BadNativeWindow).into());
+            }
+            let display_handle = event_loop.display_handle().map_err(|_| glutin::error::Error::from(glutin::error::ErrorKind::BadDisplay))?.as_raw();
+            // The event loop and the window own both handles throughout GL setup.
+            let display = unsafe { glutin::display::Display::new(display_handle,
+                glutin::display::DisplayApiPreference::WglThenEgl(Some(handle))) }?;
+            let template = config_template_builder.compatible_with_native_window(handle).build();
+            let config = unsafe { display.find_configs(template) }?.next()
+                .ok_or_else(|| glutin::error::Error::from(glutin::error::ErrorKind::BadConfig))?;
+            (Some(window), config)
+        };
+        #[cfg(not(windows))]
         let (window, gl_config) = {
             crate::profile_scope!("DisplayBuilder::build");
 
@@ -1511,11 +1541,8 @@ impl GlutinWindowContext {
             gl_display.version_string(),
             gl_display.supported_features()
         );
-        let glutin_raw_window_handle = window.as_ref().map(|w| {
-            w.window_handle()
-                .expect("Failed to get window handle")
-                .as_raw()
-        });
+        let glutin_raw_window_handle = window.as_ref().map(|w| w.window_handle().map(|h| h.as_raw()))
+            .transpose().map_err(|_| glutin::error::Error::from(glutin::error::ErrorKind::BadNativeWindow))?;
         log::debug!("creating gl context using raw window handle: {glutin_raw_window_handle:?}");
 
         // create gl context. if core context cannot be created, try gl es context as fallback.
@@ -1592,6 +1619,8 @@ impl GlutinWindowContext {
                 context: gl_context,
                 current_viewport: None,
                 injected_failures: InjectedFailures::from_env(),
+                #[cfg(debug_assertions)]
+                refuse_first_surface: std::env::var("EFRAME_FAIL_FIRST_GL_SURFACE").as_deref() == Ok("1"),
                 swap_interval,
             },
             pending_textures: Default::default(),
@@ -2000,7 +2029,11 @@ fn render_immediate_viewport(
             let screen_size_in_pixels = inner_size(&window);
 
             if is_drawable(screen_size_in_pixels) {
-                match viewport.begin_frame(viewport_id, gl, gl_config, now) {
+                let ready = viewport.begin_frame(viewport_id, gl, gl_config, now).and_then(|()| {
+                    painter.borrow_mut().prepare_textures(pending_textures)
+                        .map_err(|err| viewport.failed(viewport_id, now, TEXTURE_FAILED, &err))
+                });
+                match ready {
                     Err(until) => retry_at = Some(until),
                     Ok(()) => {
                         let mut painter = painter.borrow_mut();
