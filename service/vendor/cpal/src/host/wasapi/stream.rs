@@ -4,9 +4,8 @@ use crate::{
     BackendSpecificError, BuildStreamError, Data, InputCallbackInfo, OutputCallbackInfo,
     PauseStreamError, PlayStreamError, SampleFormat, StreamError,
 };
-use std::mem;
 use std::ptr;
-use std::sync::mpsc::{channel, Receiver, SendError, Sender};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use windows::Win32::Foundation;
 use windows::Win32::Foundation::HANDLE;
@@ -159,12 +158,9 @@ impl Stream {
     }
 
     #[inline]
-    fn push_command(&self, command: Command) -> Result<(), SendError<Command>> {
-        self.commands.send(command)?;
-        unsafe {
-            Threading::SetEvent(self.pending_scheduled_event).unwrap();
-        }
-        Ok(())
+    fn push_command(&self, command: Command) -> Result<(), ()> {
+        self.commands.send(command).map_err(|_| ())?;
+        unsafe { Threading::SetEvent(self.pending_scheduled_event).map_err(|_| ()) }
     }
 }
 
@@ -172,7 +168,7 @@ impl Drop for Stream {
     #[inline]
     fn drop(&mut self) {
         if self.push_command(Command::Terminate).is_ok() {
-            self.thread.take().unwrap().join().unwrap();
+            if let Some(thread) = self.thread.take() { let _ = thread.join(); }
         }
         unsafe {
             let _ = Foundation::CloseHandle(self.pending_scheduled_event);
@@ -282,6 +278,7 @@ fn run_input(
     error_callback: &mut dyn FnMut(StreamError),
 ) {
     boost_current_thread_priority();
+    let mut silence = Vec::new();
 
     loop {
         match process_commands_and_await_signal(&mut run_ctxt, error_callback) {
@@ -296,6 +293,7 @@ fn run_input(
         match process_input(
             &run_ctxt.stream,
             capture_client,
+            &mut silence,
             data_callback,
             error_callback,
         ) {
@@ -386,14 +384,15 @@ fn process_commands_and_await_signal(
 fn process_input(
     stream: &StreamInner,
     capture_client: Audio::IAudioCaptureClient,
+    silence: &mut Vec<u64>,
     data_callback: &mut dyn FnMut(&Data, &InputCallbackInfo),
     error_callback: &mut dyn FnMut(StreamError),
 ) -> ControlFlow {
     unsafe {
         // Get the available data in the shared buffer.
         let mut buffer: *mut u8 = ptr::null_mut();
-        let mut flags = mem::MaybeUninit::uninit();
         loop {
+            let mut flags = 0;
             let mut frames_available = match capture_client.GetNextPacketSize() {
                 Ok(0) => return ControlFlow::Continue,
                 Ok(f) => f,
@@ -406,14 +405,12 @@ fn process_input(
             let result = capture_client.GetBuffer(
                 &mut buffer,
                 &mut frames_available,
-                flags.as_mut_ptr(),
+                &mut flags,
                 None,
                 Some(&mut qpc_position),
             );
 
             match result {
-                // TODO: Can this happen?
-                Err(e) if e.code() == Audio::AUDCLNT_S_BUFFER_EMPTY => continue,
                 Err(e) => {
                     error_callback(windows_err_to_cpal_err(e));
                     return ControlFlow::Break;
@@ -421,17 +418,24 @@ fn process_input(
                 Ok(_) => (),
             }
 
-            debug_assert!(!buffer.is_null());
-
-            let data = buffer as *mut ();
-            let len = frames_available as usize * stream.bytes_per_frame as usize
-                / stream.sample_format.sample_size();
-            let data = Data::from_parts(data, len, stream.sample_format);
+            // AUDCLNT_S_BUFFER_EMPTY is a success code with no acquired packet.
+            if frames_available == 0 {
+                return ControlFlow::Continue;
+            }
+            let data = match capture_packet(buffer, flags, frames_available, stream, silence) {
+                Ok(data) => data,
+                Err(err) => {
+                    let _ = capture_client.ReleaseBuffer(frames_available);
+                    error_callback(err);
+                    return ControlFlow::Break;
+                }
+            };
 
             // The `qpc_position` is in 100 nanosecond units. Convert it to nanoseconds.
             let timestamp = match input_timestamp(stream, qpc_position) {
                 Ok(ts) => ts,
                 Err(err) => {
+                    let _ = capture_client.ReleaseBuffer(frames_available);
                     error_callback(err);
                     return ControlFlow::Break;
                 }
@@ -449,6 +453,34 @@ fn process_input(
             }
         }
     }
+}
+
+// Caller holds the captured packet and keeps the silence buffer alive through the callback.
+unsafe fn capture_packet(
+    buffer: *mut u8, flags: u32, frames: u32, stream: &StreamInner, silence: &mut Vec<u64>,
+) -> Result<Data, StreamError> {
+    let invalid = || BackendSpecificError { description: "Invalid WASAPI capture packet".into() };
+    if frames > stream.max_frames_in_buffer { return Err(invalid().into()); }
+    let bytes = (frames as usize).checked_mul(stream.bytes_per_frame.into()).ok_or_else(invalid)?;
+    let buffer = if flags & Audio::AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
+        // WASAPI can leave the packet's samples undefined when it signals silence.
+        silent_samples(silence, bytes, stream.sample_format)?.cast()
+    } else if buffer.is_null() {
+        return Err(invalid().into());
+    } else {
+        buffer
+    };
+    Ok(Data::from_parts(buffer.cast(), bytes / stream.sample_format.sample_size(), stream.sample_format))
+}
+
+fn silent_samples(storage: &mut Vec<u64>, bytes: usize, format: SampleFormat) -> Result<*mut u64, StreamError> {
+    let words = bytes / 8 + usize::from(bytes % 8 != 0);
+    if storage.len() < words {
+        storage.try_reserve(words - storage.len()).map_err(|e| BackendSpecificError { description: e.to_string() })?;
+        let quiet = if format == SampleFormat::U8 { u64::from_ne_bytes([128; 8]) } else { 0 };
+        storage.resize(words, quiet);
+    }
+    Ok(storage.as_mut_ptr())
 }
 
 // The loop for writing output data.
@@ -583,6 +615,15 @@ mod tests {
     fn closed(handle: HANDLE) -> bool {
         let mut flags = 0;
         unsafe { Foundation::GetHandleInformation(handle, &mut flags).is_err() }
+    }
+
+    #[test]
+    fn silent_input_has_aligned_samples_even_without_a_driver_buffer() {
+        for (format, word) in [(SampleFormat::F32, 0), (SampleFormat::U8, u64::from_ne_bytes([128; 8]))] {
+            let mut storage = Vec::new();
+            silent_samples(&mut storage, 17, format).unwrap();
+            assert_eq!(storage, [word; 3]);
+        }
     }
 
     #[test]

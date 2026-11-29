@@ -11,7 +11,6 @@ use std::mem;
 use std::os::windows::ffi::OsStringExt;
 use std::ptr;
 use std::slice;
-use std::sync::OnceLock;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -115,10 +114,6 @@ impl DeviceTrait for Device {
     }
 }
 
-struct Endpoint {
-    endpoint: Audio::IMMEndpoint,
-}
-
 // Use RAII to make sure CoTaskMemFree is called when we are responsible for freeing.
 struct WaveFormatExPtr(*mut Audio::WAVEFORMATEX);
 
@@ -128,18 +123,6 @@ impl Drop for WaveFormatExPtr {
             Com::CoTaskMemFree(Some(self.0 as *mut _));
         }
     }
-}
-
-unsafe fn immendpoint_from_immdevice(device: Audio::IMMDevice) -> Audio::IMMEndpoint {
-    device
-        .cast::<Audio::IMMEndpoint>()
-        .expect("could not query IMMDevice interface for IMMEndpoint")
-}
-
-unsafe fn data_flow_from_immendpoint(endpoint: &Audio::IMMEndpoint) -> Audio::EDataFlow {
-    endpoint
-        .GetDataFlow()
-        .expect("could not get endpoint data_flow")
 }
 
 // Given the audio client and format, returns whether or not the format is supported.
@@ -376,7 +359,7 @@ impl Device {
     // number supported.
     fn supported_formats(&self) -> Result<SupportedInputConfigs, SupportedStreamConfigsError> {
         // initializing COM because we call `CoTaskMemFree` to release the format.
-        com::com_initialized();
+        com::com_initialized().map_err(BackendSpecificError::from)?;
 
         // Retrieve the `IAudioClient`.
         let lock = match self.ensure_future_audio_client() {
@@ -464,23 +447,13 @@ impl Device {
     pub fn supported_input_configs(
         &self,
     ) -> Result<SupportedInputConfigs, SupportedStreamConfigsError> {
-        if self.data_flow() == Audio::eCapture {
-            self.supported_formats()
-        // If it's an output device, assume no input formats.
-        } else {
-            Ok(vec![].into_iter())
-        }
+        formats_for_flow(self.data_flow(), Audio::eCapture, || self.supported_formats())
     }
 
     pub fn supported_output_configs(
         &self,
     ) -> Result<SupportedOutputConfigs, SupportedStreamConfigsError> {
-        if self.data_flow() == Audio::eRender {
-            self.supported_formats()
-        // If it's an input device, assume no output formats.
-        } else {
-            Ok(vec![].into_iter())
-        }
+        formats_for_flow(self.data_flow(), Audio::eRender, || self.supported_formats())
     }
 
     // We always create voices in shared mode, therefore all samples go through an audio
@@ -489,7 +462,7 @@ impl Device {
     // One format is guaranteed to be supported, the one returned by `GetMixFormat`.
     fn default_format(&self) -> Result<SupportedStreamConfig, DefaultStreamConfigError> {
         // initializing COM because we call `CoTaskMemFree`
-        com::com_initialized();
+        com::com_initialized().map_err(BackendSpecificError::from)?;
 
         let lock = match self.ensure_future_audio_client() {
             Ok(lock) => lock,
@@ -515,13 +488,13 @@ impl Device {
         }
     }
 
-    pub(crate) fn data_flow(&self) -> Audio::EDataFlow {
-        let endpoint = Endpoint::from(self.device.clone());
-        endpoint.data_flow()
+    fn data_flow(&self) -> Result<Audio::EDataFlow, BackendSpecificError> {
+        let endpoint = self.device.cast::<Audio::IMMEndpoint>().map_err(BackendSpecificError::from)?;
+        unsafe { endpoint.GetDataFlow().map_err(BackendSpecificError::from) }
     }
 
     pub fn default_input_config(&self) -> Result<SupportedStreamConfig, DefaultStreamConfigError> {
-        if self.data_flow() == Audio::eCapture {
+        if self.data_flow()? == Audio::eCapture {
             self.default_format()
         } else {
             Err(DefaultStreamConfigError::StreamTypeNotSupported)
@@ -529,7 +502,7 @@ impl Device {
     }
 
     pub fn default_output_config(&self) -> Result<SupportedStreamConfig, DefaultStreamConfigError> {
-        let data_flow = self.data_flow();
+        let data_flow = self.data_flow()?;
         if data_flow == Audio::eRender {
             self.default_format()
         } else {
@@ -545,7 +518,7 @@ impl Device {
         unsafe {
             // Making sure that COM is initialized.
             // It's not actually sure that this is required, but when in doubt do it.
-            com::com_initialized();
+            com::com_initialized().map_err(BackendSpecificError::from)?;
 
             // Obtaining a `IAudioClient`.
             let audio_client = match self.build_audioclient() {
@@ -565,7 +538,7 @@ impl Device {
 
             let mut stream_flags = Audio::AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
 
-            if self.data_flow() == Audio::eRender {
+            if self.data_flow()? == Audio::eRender {
                 stream_flags |= Audio::AUDCLNT_STREAMFLAGS_LOOPBACK;
             }
 
@@ -668,7 +641,7 @@ impl Device {
         unsafe {
             // Making sure that COM is initialized.
             // It's not actually sure that this is required, but when in doubt do it.
-            com::com_initialized();
+            com::com_initialized().map_err(BackendSpecificError::from)?;
 
             // Obtaining a `IAudioClient`.
             let audio_client = self
@@ -782,12 +755,9 @@ impl PartialEq for Device {
                     unsafe { Com::CoTaskMemFree(Some(self.0 .0 as *mut _)) }
                 }
             }
-            // GetId only fails with E_OUTOFMEMORY and if it does, we're probably dead already.
-            // Plus it won't do to change the device comparison logic unexpectedly.
-            let id1 = self.device.GetId().expect("cpal: GetId failure");
-            let id1 = IdRAII(id1);
-            let id2 = other.device.GetId().expect("cpal: GetId failure");
-            let id2 = IdRAII(id2);
+            if self.device == other.device { return true; }
+            let Ok(id1) = self.device.GetId().map(IdRAII) else { return false };
+            let Ok(id2) = other.device.GetId().map(IdRAII) else { return false };
             // 16-bit null-terminated comparison.
             let mut offset = 0;
             loop {
@@ -816,62 +786,25 @@ impl fmt::Debug for Device {
     }
 }
 
-impl From<Audio::IMMDevice> for Endpoint {
-    fn from(device: Audio::IMMDevice) -> Self {
-        unsafe {
-            let endpoint = immendpoint_from_immdevice(device);
-            Endpoint { endpoint }
-        }
+fn get_enumerator() -> Result<Audio::IMMDeviceEnumerator, BackendSpecificError> {
+    com::com_initialized().map_err(BackendSpecificError::from)?;
+    unsafe {
+        Com::CoCreateInstance(&Audio::MMDeviceEnumerator, None, Com::CLSCTX_ALL)
+            .map_err(BackendSpecificError::from)
     }
 }
-
-impl Endpoint {
-    fn data_flow(&self) -> Audio::EDataFlow {
-        unsafe { data_flow_from_immendpoint(&self.endpoint) }
-    }
-}
-
-static ENUMERATOR: OnceLock<Enumerator> = OnceLock::new();
-
-fn get_enumerator() -> &'static Enumerator {
-    ENUMERATOR.get_or_init(|| {
-        // COM initialization is thread local, but we only need to have COM initialized in the
-        // thread we create the objects in
-        com::com_initialized();
-
-        // building the devices enumerator object
-        unsafe {
-            let enumerator = Com::CoCreateInstance::<_, Audio::IMMDeviceEnumerator>(
-                &Audio::MMDeviceEnumerator,
-                None,
-                Com::CLSCTX_ALL,
-            )
-            .unwrap();
-
-            Enumerator(enumerator)
-        }
-    })
-}
-
-/// Send/Sync wrapper around `IMMDeviceEnumerator`.
-struct Enumerator(Audio::IMMDeviceEnumerator);
-
-unsafe impl Send for Enumerator {}
-unsafe impl Sync for Enumerator {}
 
 /// WASAPI implementation for `Devices`.
 pub struct Devices {
     collection: Audio::IMMDeviceCollection,
-    total_count: u32,
-    next_item: u32,
+    remaining: std::ops::Range<u32>,
 }
 
 impl Devices {
     pub fn new() -> Result<Self, DevicesError> {
         unsafe {
             // can fail because of wrong parameters (should never happen) or out of memory
-            let collection = get_enumerator()
-                .0
+            let collection = get_enumerator()?
                 .EnumAudioEndpoints(Audio::eAll, Audio::DEVICE_STATE_ACTIVE)
                 .map_err(BackendSpecificError::from)?;
 
@@ -879,8 +812,7 @@ impl Devices {
 
             Ok(Devices {
                 collection,
-                total_count: count,
-                next_item: 0,
+                remaining: 0..count,
             })
         }
     }
@@ -893,32 +825,49 @@ impl Iterator for Devices {
     type Item = Device;
 
     fn next(&mut self) -> Option<Device> {
-        if self.next_item >= self.total_count {
-            return None;
-        }
-
-        unsafe {
-            let device = self.collection.Item(self.next_item).unwrap();
-            self.next_item += 1;
-            Some(Device::from_immdevice(device))
-        }
+        let collection = &self.collection;
+        next_readable(&mut self.remaining, |index| unsafe { collection.Item(index) })
+            .map(Device::from_immdevice)
     }
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let num = self.total_count - self.next_item;
-        let num = num as usize;
-        (num, Some(num))
+        (0, self.remaining.size_hint().1)
     }
+}
+
+fn next_readable<T, E>(indices: &mut std::ops::Range<u32>, mut get: impl FnMut(u32) -> Result<T, E>) -> Option<T> {
+    indices.find_map(|index| get(index).ok())
+}
+
+fn formats_for_flow(
+    observed: Result<Audio::EDataFlow, BackendSpecificError>,
+    requested: Audio::EDataFlow,
+    formats: impl FnOnce() -> Result<SupportedOutputConfigs, SupportedStreamConfigsError>,
+) -> Result<SupportedOutputConfigs, SupportedStreamConfigsError> {
+    if observed? == requested { formats() } else { Ok(Vec::new().into_iter()) }
+}
+
+#[cfg(test)]
+#[test]
+fn failed_data_flow_does_not_query_the_devices_formats() {
+    let failed = BackendSpecificError { description: "Device unavailable".into() };
+    assert!(formats_for_flow(Err(failed), Audio::eRender, || panic!("unknown flow")).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn missing_endpoint_does_not_hide_the_next_device() {
+    let mut indices = 0..3;
+    assert_eq!(next_readable(&mut indices, |i| if i == 1 { Ok(i) } else { Err(()) }), Some(1));
+    assert_eq!(next_readable(&mut indices, |_| Err::<u32, _>(())), None);
 }
 
 fn default_device(data_flow: Audio::EDataFlow) -> Option<Device> {
     unsafe {
-        let device = get_enumerator()
-            .0
+        let device = get_enumerator().ok()?
             .GetDefaultAudioEndpoint(data_flow, Audio::eConsole)
             .ok()?;
-        // TODO: check specifically for `E_NOTFOUND`, and panic otherwise
         Some(Device::from_immdevice(device))
     }
 }

@@ -436,7 +436,10 @@ impl Worker {
                 Some(active) => active,
                 None => {
                     self.renew_enumerator();
-                    self.render_ids(DEVICE_STATE_ACTIVE)
+                    match self.try_render_ids(DEVICE_STATE_ACTIVE) {
+                        Some(active) => active,
+                        None => return, // Keep the last complete observation.
+                    }
                 }
             };
             seen.default = self
@@ -458,14 +461,15 @@ impl Worker {
                     // The PnP parent can appear after Core Audio first lists the endpoint.
                     if looking_for_ours {
                         if let Some(info) = endpoint_info(&id, &device) { endpoint.info = info; }
-                        endpoint.ours = is_ours(&endpoint.info);
+                        endpoint.ours = is_ours(&endpoint.info).unwrap_or(endpoint.ours);
                     }
                     if endpoint.ours && endpoint.volume.is_none() {
                         endpoint.volume = device.Activate(CLSCTX_ALL, None).ok();
                     }
                     continue;
                 }
-                match open_endpoint(&id, &device) {
+                let known_ours = self.endpoints.get(&id).is_some_and(|e| e.ours);
+                match open_endpoint(&id, &device, known_ours) {
                     Some(endpoint) => {
                         self.endpoints.insert(id, endpoint);
                     }
@@ -561,12 +565,10 @@ impl Worker {
     unsafe fn try_render_ids(&self, state: DEVICE_STATE) -> Option<Vec<(PcOutputId, IMMDevice)>> {
         let all = self.enumerator.EnumAudioEndpoints(eRender, state).ok()?;
         let count = all.GetCount().ok()?;
-        Some(
-            (0..count)
-                .filter_map(|i| all.Item(i).ok())
-                .filter_map(|d| device_id(&d).map(|id| (id, d)))
-                .collect(),
-        )
+        endpoint_refresh::complete_inventory(count, |i| {
+            let device = all.Item(i).ok()?;
+            Some((device_id(&device)?, device))
+        })
     }
 
     /// A new enumerator in place of one that can't list the outputs; the
@@ -585,11 +587,12 @@ impl Worker {
     /// Open `id`'s Core Audio objects again now; whether that worked.
     fn reopen(&mut self, id: &PcOutputId) -> bool {
         // SAFETY: the enumerator and the device belong to this worker's thread.
+        let known_ours = self.endpoints.get(id).is_some_and(|e| e.ours);
         let fresh = unsafe {
             self.enumerator
                 .GetDevice(&windows::core::HSTRING::from(id.as_str()))
                 .ok()
-                .and_then(|device| open_endpoint(id, &device))
+                .and_then(|device| open_endpoint(id, &device, known_ours))
         };
         match fresh {
             Some(endpoint) => {
@@ -699,10 +702,10 @@ unsafe fn endpoint_info(id: &PcOutputId, device: &IMMDevice) -> Option<OutputInf
 ///
 /// # Safety
 /// `device` must be a live IMMDevice on this thread.
-unsafe fn open_endpoint(id: &PcOutputId, device: &IMMDevice) -> Option<Endpoint> {
+unsafe fn open_endpoint(id: &PcOutputId, device: &IMMDevice, known_ours: bool) -> Option<Endpoint> {
     let info = endpoint_info(id, device)?;
     Some(Endpoint {
-        ours: is_ours(&info),
+        ours: is_ours(&info).unwrap_or(known_ours),
         volume: device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok(),
         meter: device.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None).ok(),
         sessions: device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None).ok(),
@@ -712,8 +715,8 @@ unsafe fn open_endpoint(id: &PcOutputId, device: &IMMDevice) -> Option<Endpoint>
     })
 }
 
-fn is_ours(info: &OutputInfo) -> bool {
-    pnp::endpoint_parent(info.id.as_str()).is_ok_and(|p| p.is_some())
+fn is_ours(info: &OutputInfo) -> Option<bool> {
+    pnp::endpoint_parent(info.id.as_str()).ok().map(|p| p.is_some())
 }
 
 pub(crate) fn active_endpoint(accept: impl Fn(u32) -> bool) -> anyhow::Result<Option<String>> {
