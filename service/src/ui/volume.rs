@@ -78,7 +78,15 @@ impl<'a> Slider<'a> {
         let (x0, x1) = (track.left() + 10.0, track.right() - 10.0);
         let frac = |v: f32| if hi > lo { (v - lo) / (hi - lo) } else { 0.0 };
         let x_of = |v: f32| x0 + (x1 - x0) * frac(v).clamp(0.0, 1.0);
-        let mut out = None;
+        ui.ctx().accesskit_node_builder(resp.id, |node| {
+            node.set_min_numeric_value(lo.into());
+            node.set_max_numeric_value(top.into());
+            node.set_numeric_value_step(self.step.into());
+            if ui.is_enabled() { node.add_action(egui::accesskit::Action::SetValue); }
+        });
+        let mut out = ui.input(|i| i.accesskit_action_requests(resp.id, egui::accesskit::Action::SetValue)
+            .filter_map(|r| match r.data { Some(egui::accesskit::ActionData::NumericValue(v)) if v.is_finite() => Some(snap(v as f32)), _ => None })
+            .last()).filter(|v| ui.is_enabled() && *v != self.value);
         let pointer_x = if self.flyout {
             let center = egui::pos2(ui.painter().round_to_pixel(x_of(self.value)), track.center().y);
             flyout_pointer_x(ui, &resp, center)

@@ -26,10 +26,10 @@ impl Remote for AppRemote {
 
     fn volume(&self, place: Option<&str>, level: Option<u8>, muted: Option<bool>) -> Result<(), Declined> {
         let view = self.0.engine_view().ok_or_else(not_running)?;
-        volume_commands(&view, place, level, muted)?.into_iter().try_for_each(|cmd| self.0.command_and_wait(Surface::Api, cmd))
+        volume_commands(&view, place, level, muted)?.into_iter().try_for_each(|cmd| self.0.command_and_wait(Surface::Api, phone::guarded(&view.scene, cmd)))
     }
 
-    fn delay(&self, speaker: Option<&str>, ask: DelayAsk) -> Result<(), Declined> {
+    fn delay(&self, speaker: Option<&str>, connection: Option<&str>, ask: DelayAsk) -> Result<(), Declined> {
         let view = self.0.engine_view().ok_or_else(not_running)?;
         let speaker = match speaker {
             // An id from the status, or one that names a way of reaching a
@@ -43,7 +43,13 @@ impl Remote for AppRemote {
                 }
             },
         };
-        self.0.command_and_wait(Surface::Api, delay_command(speaker, ask))
+        let cmd = delay_command(speaker.clone(), ask);
+        if let Some(target) = connection {
+            if view.scene.situation.place_speaker() != Some(&speaker) || target != phone::delay_connection(&view.scene) {
+                return Err(Declined::Refused(phone::act_gone(view.lang)));
+            }
+            self.0.command_and_wait(Surface::Phone, phone::guarded(&view.scene, cmd))
+        } else { self.0.command_and_wait(Surface::Api, cmd) }
     }
 
     fn act(&self, act: &str) -> Result<(), Declined> {
@@ -69,16 +75,15 @@ fn delay_command(speaker: crate::model::SpeakerId, ask: DelayAsk) -> Command {
 }
 
 /// The commands that set the place's volume as asked, for `place` (the
-/// place the asker saw): none when it isn't the place any more, so a
-/// slider still moving when the place changed changes nothing.
+/// place the asker saw). A stale gesture receives a conflict.
 fn volume_commands(
     view: &crate::model::Snapshot,
     place: Option<&str>,
     level: Option<u8>,
     muted: Option<bool>,
 ) -> Result<Vec<Command>, Declined> {
-    if place.is_some_and(|p| p != phone::place_id(view)) {
-        return Ok(Vec::new());
+    if place.is_some_and(|p| p != phone::volume_owner(&view.scene) && p != phone::place_id(view)) {
+        return Err(Declined::Refused(phone::act_gone(view.lang)));
     }
     let Some(volume) = view.panel.place.volume.as_ref().filter(|v| !v.dimmed) else {
         return Err(Declined::Refused(view.status.clone()));
@@ -114,13 +119,20 @@ mod tests {
             volume_commands(&v, Some(samples::kitchen().as_str()), Some(40), None).unwrap(),
             [Command::SetVolume { owner: kitchen.clone(), level: 40 }]
         );
+        let headphones = snapshot("pc-headphones-connected");
+        let output = phone::volume_owner(&headphones.scene);
+        assert!(output.starts_with("pc-output:"));
+        let mut moved = headphones.scene.clone();
+        moved.situation.spot = crate::model::situation::Spot::ThisPc(Some(moved.outputs[0].id.clone()));
+        let moved = view(moved, None, false, 2);
+        assert!(matches!(volume_commands(&moved, Some(&output), None, Some(true)), Err(Declined::Refused(_))));
         // Without a place: the place now.
         assert_eq!(
             volume_commands(&v, None, None, Some(true)).unwrap(),
             [Command::SetMuted { owner: kitchen, muted: true }]
         );
         // The place changed since the page drew: nothing changes.
-        assert!(volume_commands(&v, Some(phone::THIS_PC_ID), Some(40), None).unwrap().is_empty());
+        assert!(volume_commands(&v, Some(phone::THIS_PC_ID), Some(40), None).is_err());
     }
 
     #[test]

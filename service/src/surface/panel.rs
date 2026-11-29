@@ -2,7 +2,7 @@
 pub use super::grid::WIDTH;
 use super::{about, grid::*, links, list, notice, place};
 use crate::model::{
-    panel::{Act, ListPart, NoticeLine, Panel, Row},
+    panel::{Act, ListPart, NoticeLine, Panel},
     state::Place,
     Command, VolumeOwner,
 };
@@ -26,6 +26,7 @@ pub struct PanelUi {
     rows: HeldRows,
     /// Where the panel was in the last frame; `None` before it is drawn.
     area: Option<Rect>,
+    donation_reported: bool,
 }
 
 impl PanelUi {
@@ -35,8 +36,20 @@ impl PanelUi {
     pub fn focus_place(&mut self) {
         self.keyboard.focus_place();
         self.area = None;
+        self.donation_reported = false;
         self.zone = Zone::default();
         self.rows = HeldRows::default();
+        self.notice = Held::default();
+    }
+
+    pub(crate) fn reveal_place(&mut self) { self.keyboard.reveal = true; }
+
+    pub(crate) fn report_donation(&mut self, ui: &Ui, out: &mut Drawn) {
+        let showing = !self.notice.blank && self.notice.line.as_ref().is_some_and(|n| n.kind == crate::model::command::NoticeKind::Donation)
+            && out.parts[3].is_positive() && ui.clip_rect().contains(out.parts[3].center());
+        if ui.ctx().will_discard() { return; }
+        if showing && !self.donation_reported { out.commands.push(Command::DonationShown); }
+        self.donation_reported = showing;
     }
 
     /// The person switched to the speaker at `to` from this panel, with the
@@ -59,11 +72,23 @@ impl PanelUi {
 /// until the pointer leaves, and one that goes (its × was clicked) leaves
 /// its place empty until then. When the panel opens, it takes the line as
 /// it is.
+///
+/// What a click on one of the line's links brings is the answer to that
+/// click, and shows at once in the line's place ("Allow Kitchen Sub", then
+/// that it is allowed, with Undo): the same kind of line follows the model
+/// from then on. What comes under the pointer there doesn't take a click
+/// until the pointer moves, as with the part about the place: the second
+/// click of a double-click would land on Undo.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Held {
     line: Option<NoticeLine>,
     /// Its place is kept, empty.
     blank: bool,
+    /// The person clicked a link of the line, since the pointer came onto
+    /// the panel.
+    answering: bool,
+    /// Where the pointer was at that click, until it moves.
+    clicked_at: Option<Pos2>,
 }
 
 impl Held {
@@ -72,8 +97,8 @@ impl Held {
     fn next(&self, now: Option<&NoticeLine>, aimed_at: bool) -> (Option<NoticeLine>, bool) {
         match (&self.line, now) {
             _ if !aimed_at => (now.cloned(), false),
-            // The same line: its words may change, its place stays.
-            (Some(held), Some(now)) if held.kind == now.kind => (Some(now.clone()), false),
+            (Some(held), Some(now)) if held == now && !self.blank => (Some(held.clone()), false),
+            (Some(held), Some(now)) if self.answering && !self.blank && held.kind == now.kind => (Some(now.clone()), false),
             (Some(held), _) => (Some(held.clone()), true),
             (None, _) => (None, false),
         }
@@ -81,6 +106,22 @@ impl Held {
 
     fn follow(&mut self, now: Option<&NoticeLine>, aimed_at: bool) {
         (self.line, self.blank) = self.next(now, aimed_at);
+    }
+
+    /// Where the pointer is in this frame, on the panel or not.
+    fn pointer(&mut self, at: Option<Pos2>, aimed_at: bool) {
+        if !aimed_at {
+            (self.answering, self.clicked_at) = (false, None);
+        }
+        // Once the pointer moves, what is under it takes clicks again.
+        if self.clicked_at.zip(at).is_some_and(|(clicked, p)| clicked.distance(p) > 3.0) {
+            self.clicked_at = None;
+        }
+    }
+
+    /// A link of the line was clicked with the pointer at `at`.
+    fn clicked(&mut self, at: Option<Pos2>) {
+        (self.answering, self.clicked_at) = (true, at);
     }
 }
 
@@ -121,34 +162,44 @@ pub(super) struct Clicked {
 /// keeps its place until then, without its click: rows never move under the
 /// pointer by themselves.
 #[derive(Clone, Debug, Default)]
-struct HeldRows(Option<Vec<Row>>);
+struct HeldRows(Option<ListPart>);
 
 impl HeldRows {
-    fn follow(&mut self, now: &[Row], aimed_at: bool) {
-        let rows = match &self.0 {
-            Some(held) if aimed_at => held
-                .iter()
-                .map(|old| {
-                    now.iter().find(|r| r.place == old.place).cloned().unwrap_or_else(|| Row {
-                        command: None,
-                        marked: false,
-                        ..old.clone()
-                    })
-                })
-                .collect(),
-            _ => now.to_vec(),
+    fn follow(&mut self, now: &ListPart, aimed_at: bool, pressing: bool) {
+        let Some(held) = self.0.as_mut().filter(|_| aimed_at) else {
+            self.0 = Some(now.clone());
+            return;
         };
-        self.0 = Some(rows);
-    }
-
-    /// The list with the rows as shown.
-    fn list(&self, now: &ListPart) -> ListPart {
-        ListPart {
-            this_pc: now.this_pc.clone(),
-            rows: self.0.clone().unwrap_or_else(|| now.rows.clone()),
-            search: now.search.clone(),
+        for old in &mut held.rows {
+            match now.rows.iter().find(|row| row.place == old.place) {
+                Some(row) if !pressing => *old = row.clone(),
+                Some(row) if !row.grey => {}
+                _ => {
+                    old.command = None;
+                    old.grey = true;
+                    old.marked = false;
+                }
+            }
+        }
+        for old in &mut held.this_pc.outputs {
+            if let Some(row) = now.this_pc.outputs.iter().find(|row| row.command == old.command) {
+                if !pressing { *old = row.clone(); }
+            } else {
+                old.available = false;
+                old.marked = false;
+            }
+        }
+        if !pressing {
+            let outputs = std::mem::take(&mut held.this_pc.outputs);
+            held.this_pc = crate::model::panel::PcRow { outputs, ..now.this_pc.clone() };
+            held.search.clone_from(&now.search);
         }
     }
+}
+
+fn pointer_holds(ui: &Ui, state: &PanelUi) -> bool {
+    ui.input(|i| state.aimed_at(i.pointer.hover_pos()) ||
+        (i.pointer.primary_down() || i.pointer.primary_released()) && state.aimed_at(i.pointer.press_origin()))
 }
 
 fn pointer(ui: &Ui) -> Option<Pos2> {
@@ -267,15 +318,24 @@ pub(super) fn hit(ui: &mut Ui, r: Rect, enabled: bool) -> Response {
 
 /// The panel at full height and with its list scrolled down to its minimum.
 pub fn heights(ui: &Ui, panel: &Panel, state: &PanelUi) -> (f32, f32) {
+    let (full, minimum, _) = limits(ui, panel, state);
+    (full, minimum)
+}
+
+/// Also measure the least content height that includes the current notice.
+pub(crate) fn limits(ui: &Ui, panel: &Panel, state: &PanelUi) -> (f32, f32, f32) {
     let t = Theme::of(ui.ctx());
-    let aimed_at = state.aimed_at(pointer(ui));
+    let aimed_at = pointer_holds(ui, state);
     let (line, _) = state.notice.next(panel.notice.as_ref(), aimed_at);
     let mut rows = state.rows.clone();
-    rows.follow(&panel.list.rows, aimed_at);
-    let list = rows.list(&panel.list);
+    rows.follow(&panel.list, aimed_at, ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released()));
+    let list = rows.0.as_ref().unwrap_or(&panel.list);
     let notice = line.as_ref().map(|n| notice::Layout::new(ui, n, &t));
-    let plan = plan(&list, &about::Layout::new(ui, &panel.about, &t), notice.as_ref(), state, aimed_at, f32::INFINITY);
-    (plan.natural, plan.minimum)
+    let plan = plan(list, &about::Layout::new(ui, &panel.about, &t), notice.as_ref(), state, aimed_at, f32::INFINITY);
+    let extra = notice.as_ref().map_or(0.0, |n| {
+        n.height() + RULE + list::least_beside_a_notice().min(list::height(list)) - list::least().min(list::height(list))
+    });
+    (plan.natural, plan.minimum, plan.minimum + extra)
 }
 
 /// How the panel shares its height in a frame.
@@ -341,7 +401,7 @@ pub fn show(ui: &mut Ui, panel: &Panel, state: &mut PanelUi, max_height: f32) ->
     crate::ui::look::follow_input(ui.ctx());
     let t = Theme::of(ui.ctx());
     let pointer = pointer(ui);
-    let aimed_at = state.aimed_at(pointer);
+    let aimed_at = pointer_holds(ui, state);
     if !aimed_at {
         state.zone.clicked = None;
     }
@@ -352,9 +412,15 @@ pub fn show(ui: &mut Ui, panel: &Panel, state: &mut PanelUi, max_height: f32) ->
         }
     }
     let still = state.zone.clicked.as_ref().is_some_and(|c| c.at.is_some());
-    state.notice.follow(panel.notice.as_ref(), aimed_at);
-    state.rows.follow(&panel.list.rows, aimed_at);
-    let list = state.rows.list(&panel.list);
+    let pressing = ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released());
+    let keep_press = aimed_at && pressing && state.notice.line.as_ref().is_some_and(|n|
+        n.kind != crate::model::command::NoticeKind::Donation || Some(n) == panel.notice.as_ref());
+    state.notice.pointer(pointer, aimed_at);
+    if !keep_press {
+        state.notice.follow(panel.notice.as_ref(), aimed_at);
+    }
+    state.rows.follow(&panel.list, aimed_at, pressing);
+    let list = state.rows.0.clone().unwrap_or_else(|| panel.list.clone());
     let detail = about::Layout::new(ui, &panel.about, &t);
     let line = state.notice.line.clone();
     let notice = line.as_ref().map(|n| notice::Layout::new(ui, n, &t));
@@ -425,7 +491,22 @@ pub fn show(ui: &mut Ui, panel: &Panel, state: &mut PanelUi, max_height: f32) ->
             }
             3 => {
                 if let Some(n) = notice.as_ref().filter(|_| !state.notice.blank) {
+                    let before = out.commands.len();
                     n.draw(&mut part, r, &t, &mut out);
+                    if state.notice.clicked_at.is_some() {
+                        out.commands.truncate(before);
+                    }
+                    if line.as_ref() != panel.notice.as_ref() {
+                        // The line shown is no longer the model's (a press
+                        // held it): only what names its own target is sent.
+                        let mut stale = out.commands.split_off(before);
+                        stale.retain(|c| matches!(c, Command::HideUpdate(_) | Command::Listening { .. }));
+                        out.commands.extend(stale);
+                    }
+                    let close = line.as_ref().and_then(|l| l.close.as_ref()).map(|a| &a.command);
+                    if out.commands[before..].iter().any(|c| Some(c) != close) {
+                        state.notice.clicked(pointer);
+                    }
                 }
             }
             _ => links::footer(&mut part, r, &panel.links, &t, &mut out),
@@ -452,4 +533,38 @@ pub fn show(ui: &mut Ui, panel: &Panel, state: &mut PanelUi, max_height: f32) ->
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{model::samples, ui::{preview, theme::Mode}};
+
+    #[test]
+    fn a_donation_waiting_under_the_pointer_does_not_use_its_month() {
+        let ctx = preview::context(crate::fonts::definitions(&[], &mut |_| None).0, Mode::Light);
+        let due = crate::model::panel::panel(&samples::named("notice-donation"));
+        let mut before = due.clone();
+        before.notice = None;
+        let mut state = PanelUi::default();
+        for (i, (panel, event, displayed)) in [
+            (&before, None, false),
+            (&before, Some(egui::Event::PointerMoved(egui::pos2(20.0, 20.0))), false),
+            (&due, None, false),
+            (&due, Some(egui::Event::PointerGone), true),
+            (&due, None, false),
+        ].into_iter().enumerate() {
+            let mut input = preview::input(vec2(WIDTH, 1500.0), 1.0, i as f64 * 0.1);
+            input.events.extend(event);
+            let mut commands = Vec::new();
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
+                    let mut out = show(ui, panel, &mut state, 1500.0);
+                    state.report_donation(ui, &mut out);
+                    commands.extend(out.commands);
+                });
+            });
+            assert_eq!(commands.contains(&Command::DonationShown), displayed, "frame {i}");
+        }
+    }
 }

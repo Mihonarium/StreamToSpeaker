@@ -749,7 +749,7 @@ fn the_check_finds_a_muted_speaker_before_it_reads_the_level() {
 #[test]
 fn every_link_the_app_opens_is_one_it_can_open() {
     let (_, port, desk) = real();
-    for act in [Act::OpenApiHelp, Act::WhatsNew, Act::UpdateNow, Act::ReleaseNotes, Act::Donate, Act::LicenceAndSource, Act::OpenIssue(String::new())] {
+    for act in [Act::OpenApiHelp, Act::WhatsNew, Act::UpdateNow(None), Act::ReleaseNotes, Act::Donate, Act::LicenceAndSource, Act::OpenIssue(String::new())] {
         let before = desk.opened.lock().unwrap().len();
         port.act(act.clone());
         // The test desktop fails on an address the real one would refuse to open.
@@ -781,7 +781,7 @@ fn about_shows_a_download_or_setup_under_way_before_what_the_check_found() {
     // now opens the download page.
     let (_, port, desk) = real();
     assert!(!port.about().updates.installs_here);
-    port.act(Act::UpdateNow);
+    port.act(Act::UpdateNow(None));
     assert_eq!(desk.opened.lock().unwrap().len(), 1);
 }
 
@@ -901,7 +901,15 @@ fn the_real_app_lists_refused_devices_and_allows_one() {
     assert_eq!(port.privacy().refused.unwrap().len(), 1);
     port.act(Act::Allow { address: "192.0.2.77".into(), speaker: String::new() });
     assert!(port.privacy().refused.unwrap().is_empty());
-    assert!(app.check_stream_client(peer).is_ok(), "allowed for this run");
+    assert!(app.check_stream_client(peer).is_err(), "nothing fetches while the place is This PC");
+    assert_eq!(port.privacy().permissions[0].scope, ListeningScope::UntilClose);
+    for id in ["Kitchen", "Den"] {
+        let _session = app.stream_gate.grant_beside(id, [], []);
+        assert!(app.check_stream_client(peer).is_ok());
+    }
+    port.act(Act::StopAllowing { address: peer.to_string(), speaker: String::new() });
+    let _session = app.stream_gate.grant_beside("Den", [], []);
+    assert!(app.check_stream_client(peer).is_err());
 }
 
 #[test]
@@ -911,8 +919,8 @@ fn a_speakers_page_lists_the_devices_allowed_for_it_and_takes_one_back() {
     let garage = with_speaker(&app);
     // Allowed for Den, as kept from an earlier run: listed on Den's page,
     // in the order they were allowed, and on no other.
-    app.allow_for(&den, "192.0.2.51".parse().unwrap(), Some("Den Sub".into()));
-    app.allow_for(&den, "192.0.2.52".parse().unwrap(), None);
+    app.allow_for(&den, "192.0.2.51".parse::<std::net::IpAddr>().unwrap(), Some("Den Sub".into()));
+    app.allow_for(&den, "192.0.2.52".parse::<std::net::IpAddr>().unwrap(), None);
     let listed = |id: &str| port.speaker(id).unwrap().allowed;
     let sub = Allowed { name: Some("Den Sub".into()), address: "192.0.2.51".into() };
     let other = Allowed { name: None, address: "192.0.2.52".into() };
@@ -1304,4 +1312,26 @@ fn release_about_reads_the_daily_switch_without_waiting_on_itself() {
     let (send, recv) = std::sync::mpsc::channel();
     std::thread::spawn(move || send.send(port.about_as(false).updates.daily).unwrap());
     assert_eq!(recv.recv_timeout(std::time::Duration::from_secs(2)).unwrap(), Some(true));
+}
+
+#[test]
+fn skip_takes_effect_on_the_last_check_and_survives_restart() {
+    use crate::app::UpdateOutcome;
+    use crate::update_check::ReleaseInfo;
+    let (app, port, _) = real();
+    let release = ReleaseInfo { tag: "V99.9.9".into(), version: semver::Version::new(99,9,9), url: "release-page".into(), installer: None };
+    app.finish_update_check(UpdateOutcome::Available(release.clone()), false);
+    app.user_config.lock().unwrap().update_latest_tag = Some(release.tag.clone());
+    port.act(Act::SkipVersion("99.9.9".into()));
+    let skipped = UpdateState::Skipped { version: "99.9.9".into() };
+    assert_eq!(port.about_as(false).updates.state, skipped);
+    assert!(app.offered_update().is_none());
+    app.update.lock().unwrap().last = None;
+    assert_eq!(port.about_as(false).updates.state, skipped);
+    app.finish_update_check(UpdateOutcome::Available(release.clone()), false);
+    assert_eq!(port.about_as(false).updates.state, skipped);
+    app.finish_update_check(UpdateOutcome::Available(release), true);
+    assert_eq!(app.offered_update().as_deref(), Some("99.9.9"));
+    assert!(matches!(port.about_as(false).updates.state, UpdateState::Available { .. }));
+    assert!(app.skipped_version("v99.9.9"), "the panel still respects the skip");
 }

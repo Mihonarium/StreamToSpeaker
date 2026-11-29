@@ -27,6 +27,8 @@ pub enum Surface {
 /// One request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
+    /// Apply a phone gesture only while its displayed control still belongs to the same target.
+    PhoneControl { target: String, command: Box<Command> },
     TurnOnOutput,
     RepairOutput,
     /// Play on a speaker that is playing something else, taking it over:
@@ -49,13 +51,16 @@ pub enum Command {
     Reconnect(SpeakerId),
     PlayTestSound(SpeakerId),
     HideFromList(SpeakerId),
-    /// Let a refused device fetch the sound (the notice line's *Allow*).
-    AllowDevice { key: String },
+    /// A click on the note about a particular device and connection.
+    Listening { session: u64, address: crate::stream_gate::Peer, action: ListeningAction },
     /// Every Lab setting back to its default (the notice line's link).
     TurnOffLab,
-    /// The × of the notice line: that line goes (for a while, for the
-    /// newer version's line and the donation line).
+    /// Dismiss the displayed notice. Closing the donation line is permanent.
     DismissNotice(NoticeKind),
+    /// The version shown beside the close button when the person pressed it.
+    HideUpdate(String),
+    /// A visible panel displayed the donation line.
+    DonationShown,
     /// Open a window, page or dialog, ours or Windows'.
     Open(Open),
     /// The panel was opened or closed (notifications wait while it is open;
@@ -170,6 +175,9 @@ pub enum VolumeOwner {
     MusicAssistant,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ListeningAction { Allow, AllowAny, UndoAllow, UndoAny, Hide }
+
 /// The notice line's entries, in precedence order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum NoticeKind {
@@ -180,6 +188,8 @@ pub enum NoticeKind {
     UpdateReady,
     Updated,
     Donation,
+    SettingsSave,
+    SettingsLoad,
 }
 
 /// Something to open.
@@ -207,7 +217,7 @@ pub enum Open {
     DownloadPage,
     /// The newer version, downloaded and installed here, as About's
     /// *Update now* does it.
-    Update,
+    Update(String),
     InstallUpdate,
     CancelUpdate,
     CheckForUpdates,
@@ -248,6 +258,7 @@ pub enum Refusal {
     /// removing or resetting a speaker) and came from elsewhere: nothing
     /// changed.
     WindowOnly,
+    ControlChanged,
 }
 
 /// What a delay change did, for its confirmation and the command line.
@@ -304,6 +315,16 @@ impl Ticket {
 
     /// Waits up to `timeout` for the outcome. Not for UI threads.
     pub fn wait(&self, timeout: Duration) -> Option<Outcome> {
-        self.0.recv_timeout(timeout).ok()
+        let end = std::time::Instant::now() + timeout;
+        loop {
+            let left = end.saturating_duration_since(std::time::Instant::now());
+            if crate::http_server::worker_cancelled() { return None; }
+            if left.is_zero() { return self.0.try_recv().ok(); }
+            match self.0.recv_timeout(left.min(Duration::from_millis(100))) {
+                Ok(outcome) => return Some(outcome),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
     }
 }

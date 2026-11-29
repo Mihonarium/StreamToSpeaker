@@ -41,6 +41,7 @@ pub struct NoticeLine {
     pub text: String,
     /// What to do about it.
     pub link: Option<Act>,
+    pub other_links: Vec<Act>,
     /// The ×, named by what it does.
     pub close: Option<Act>,
 }
@@ -120,11 +121,11 @@ pub struct PcRow {
     pub marked: bool,
     pub command: Option<Command>,
     pub tooltip: Option<String>,
-    pub arrow: Option<Act>,
     pub outputs: Vec<OutputRow>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutputRow {
+    pub available: bool,
     pub name: String,
     pub tooltip: String,
     pub marked: bool,
@@ -414,17 +415,12 @@ fn pc_row(scene: &Scene) -> PcRow {
     let lang = scene.lang;
     let output_id = scene.situation.pc_output.as_ref();
     let marked = scene.situation.place_speaker().is_none();
-    let arrow = (scene.outputs.len() > 1).then(|| {
-        Act::new(
-            t!(lang, PcOutputs),
-            Command::ShowPcOutputs(!scene.outputs_open),
-        )
-    });
-    let outputs = if scene.outputs_open && arrow.is_some() {
+    let outputs = if scene.outputs.len() > 1 {
         scene
             .outputs
             .iter()
             .map(|o| OutputRow {
+                available: true,
                 name: scene.output_label(o),
                 tooltip: o.friendly.clone(),
                 marked: Some(&o.id) == output_id,
@@ -447,7 +443,6 @@ fn pc_row(scene: &Scene) -> PcRow {
             Some(switch(Place::ThisPc))
         },
         tooltip: (!marked).then(|| t!(lang, SwitchToPc)),
-        arrow,
         outputs,
     }
 }
@@ -593,7 +588,7 @@ fn list(scene: &Scene) -> ListPart {
     let not_looking = scene.notices.adapter_off.is_some();
     ListPart {
         this_pc: pc_row(scene),
-        rows: scene.speakers.iter().map(|s| speaker_row(scene, s)).collect(),
+        rows: scene.ordered_speakers().into_iter().map(|s| speaker_row(scene, s)).collect(),
         search: if scene.speakers.is_empty() && !not_looking { search_line(scene) } else { None },
     }
 }
@@ -608,9 +603,45 @@ fn notice(scene: &Scene, place: &PlacePart, list: &ListPart, about: &About) -> O
         mark,
         text,
         link: Some(link),
+        other_links: vec![],
         close,
     };
+    if let Some(r) = &facts.listening {
+        use super::command::ListeningAction::*;
+        let address = r.address.to_string();
+        let who = match &r.name {
+            Some(name) => t!(lang, ListeningNamed, name = name, address = &address),
+            None => t!(lang, ListeningUnknown, address = &address),
+        };
+        let speaker = scene.speaker_name(&r.speaker);
+        let action = |label, action| Act::new(label, Command::Listening { session: r.session, address: r.address, action });
+        let mut other_links = vec![];
+        let (text, link) = if r.any {
+            (t!(lang, SetAnyDeviceLine), action(t!(lang, ListeningUndo), UndoAny))
+        } else if r.allowed {
+            (if r.temporary { t!(lang, ListeningTempAllowed, device = &who, speaker = &speaker) }
+             else { t!(lang, ListeningAllowed, device = &who, speaker = &speaker) }, action(t!(lang, ListeningUndo), UndoAllow))
+        } else {
+            let scope = if r.temporary { t!(lang, ListeningTempScope, speaker = &speaker) } else { t!(lang, ListeningScope, speaker = &speaker) };
+            let asked = t!(lang, ListeningAsked, device = &who);
+            let label = r.name.as_ref().filter(|n| !r.ambiguous && !scene.speakers.iter().any(|s| s.name == **n)).unwrap_or(&address);
+            other_links.push(action(t!(lang, ListeningAny), AllowAny));
+            (format!("{asked} {scope}"), action(t!(lang, SetAllowNamed, who = label), Allow))
+        };
+        if r.more > 0 {
+            other_links.push(Act::open(t!(lang, ListeningMore, count = r.more as u32), Open::SpeakerSettings(r.speaker.clone())));
+        }
+        return Some(NoticeLine { kind: NoticeKind::RefusedInGroup, mark: Some(Mark::Info), text, link: Some(link),
+            other_links, close: Some(action(t!(lang, Close), Hide)) });
+    }
     let close = |label: String, kind| Some(Act::new(label, Command::DismissNotice(kind)));
+    if let Some(text) = &facts.settings_save {
+        return Some(NoticeLine { kind: NoticeKind::SettingsSave, mark: Some(Mark::Warn), text: text.clone(), link: None, other_links: vec![], close: None });
+    }
+    if let Some(text) = &facts.settings_load {
+        let kind = NoticeKind::SettingsLoad;
+        return Some(NoticeLine { kind, mark: Some(Mark::Info), text: text.clone(), link: None, other_links: vec![], close: close(t!(lang, Close), kind) });
+    }
     // Said under an empty list already (see `about`), it isn't said twice.
     let said_under_the_list = matches!(about, About::Line { link: Some(a), .. } if *a == not_looking_link(lang));
     if let Some(adapter) = facts.adapter_off.as_ref().filter(|_| !said_under_the_list) {
@@ -619,15 +650,6 @@ fn notice(scene: &Scene, place: &PlacePart, list: &ListPart, about: &About) -> O
             Some(Mark::Warn),
             t!(lang, NoticeNotLooking, adapter = adapter),
             not_looking_link(lang),
-            None,
-        ));
-    }
-    if facts.lab_on {
-        return Some(line(
-            NoticeKind::LabOn,
-            Some(Mark::Info),
-            t!(lang, NoticeLab),
-            Act::new(t!(lang, SetLabReset), Command::TurnOffLab),
             None,
         ));
     }
@@ -640,7 +662,7 @@ fn notice(scene: &Scene, place: &PlacePart, list: &ListPart, about: &About) -> O
         let words = crate::settings::views::update_words(lang, &u);
         let link = words.buttons.first().and_then(|(label, act)| {
             let open = match act {
-                Setting::UpdateNow => Open::Update,
+                Setting::UpdateNow(_) => Open::Update(offer.version.clone()),
                 Setting::Install => Open::InstallUpdate,
                 Setting::CancelInstall => Open::CancelUpdate,
                 Setting::CheckNow => Open::CheckForUpdates,
@@ -651,8 +673,17 @@ fn notice(scene: &Scene, place: &PlacePart, list: &ListPart, about: &About) -> O
         });
         let text = std::iter::once(words.title).chain(words.lines).collect::<Vec<_>>().join(" ");
         let hide = matches!(offer.progress, crate::update_install::Progress::Idle)
-            .then(|| Act::new(t!(lang, HideForAWeek), Command::DismissNotice(NoticeKind::UpdateReady)));
-        return Some(NoticeLine { kind: NoticeKind::UpdateReady, mark: Some(Mark::Info), text, link, close: hide });
+            .then(|| Act::new(t!(lang, HideForAWeek), Command::HideUpdate(offer.version.clone())));
+        return Some(NoticeLine { kind: NoticeKind::UpdateReady, mark: Some(Mark::Info), text, link, other_links: vec![], close: hide });
+    }
+    if facts.lab_on {
+        return Some(line(
+            NoticeKind::LabOn,
+            Some(Mark::Info),
+            t!(lang, NoticeLab),
+            Act::new(t!(lang, SetLabReset), Command::TurnOffLab),
+            None,
+        ));
     }
     if let Some(version) = &facts.updated_to {
         return Some(line(
@@ -669,7 +700,7 @@ fn notice(scene: &Scene, place: &PlacePart, list: &ListPart, about: &About) -> O
             None,
             t!(lang, NoticeDonate),
             Act::open(t!(lang, Donate), Open::Donate),
-            close(t!(lang, HideForAMonth), NoticeKind::Donation),
+            close(t!(lang, DismissDonation), NoticeKind::Donation),
         ));
     }
     None
@@ -683,8 +714,11 @@ fn problem_shows(scene: &Scene, place: &PlacePart, list: &ListPart, about: &Abou
         || scene.situation.standing.contains(&Standing::OutputMissing)
         || scene.notices.adapter_off.is_some()
         || matches!(place.state.sign, Sign::Warn | Sign::SpinnerWarn)
-        || matches!(about, About::Note(n) if n.mark == Mark::Warn)
-        || list.rows.iter().any(|r| r.mark == Some(Mark::Warn))
+        || matches!(about, About::Note(n) if matches!(n.mark, Mark::Warn | Mark::Busy))
+        || scene.situation.confirm_in_panel.is_some()
+        || scene.situation.popups.confirmation.is_some()
+        || matches!(about, About::Question(_))
+        || list.rows.iter().any(|r| matches!(r.state, RowState::NotFound | RowState::NotResponding | RowState::RepairFirst | RowState::PairWaiting { .. }))
         || list.search.as_ref().is_some_and(|s| s.link.is_some())
 }
 

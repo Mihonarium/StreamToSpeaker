@@ -5,7 +5,7 @@ use super::facts::*;
 use super::scene::*;
 use super::situation::*;
 use super::state::{PcOutputId, Place, SpeakerId};
-use super::text::{Lang, LocalTime};
+use super::text::{t, Lang, LocalTime};
 
 pub fn id(name: &str) -> SpeakerId {
     SpeakerId::new(name)
@@ -54,6 +54,7 @@ pub fn output(name: &str, kind: OutputKind) -> PcOutput {
 pub fn scene() -> Scene {
     let output = output("Speakers", OutputKind::Speakers);
     Scene {
+        connection: 1, attempt: None,
         lang: Lang::English,
         start_at_sign_in: true,
         situation: Situation {
@@ -472,6 +473,9 @@ pub fn named(name: &str) -> Scene {
                 _ => (14, 14),
             };
             on_pc(&mut s);
+            // These speaker-list layouts have one local output. The far
+            // opening also exercises a scroll past shorter output rows.
+            if name != "many-speakers-far" { s.outputs.truncate(1); }
             for index in s.speakers.len()..count {
                 let room = format!("Room {}", index + 1);
                 add_speaker(&mut s, seen(id(&room), &room));
@@ -505,10 +509,31 @@ pub fn named(name: &str) -> Scene {
                 _ => {}
             }
         }
+        "listening-refused" | "listening-allowed" | "listening-any" | "listening-unknown" => {
+            let address = if name == "listening-unknown" { "fe80::1234:abcd:5678:90ab%12" } else { "192.168.1.51" };
+            s.notices.listening = Some(super::facts::ListeningNotice {
+                speaker: k, session: 3, address: address.parse().unwrap(),
+                name: (name != "listening-unknown").then(|| "Kitchen Sub".into()),
+                temporary: name == "listening-unknown", any: name == "listening-any", allowed: name == "listening-allowed",
+                more: usize::from(name == "listening-refused") * 2, ambiguous: false,
+            });
+        }
         "notice-update" => s.notices.update = Some(offer(false)),
         "notice-update-here" => s.notices.update = Some(offer(true)),
         "notice-updated" => s.notices.updated_to = Some("0.2.1".into()),
-        "notice-donation" => s.notices.donation_due = true,
+        "notice-donation" => {
+            row_state(&mut s, &id("garage"), RowState::Plain);
+            s.notices.donation_due = true;
+        }
+        "notice-settings-save" => s.notices.settings_save = Some(t!(s.lang, NoticeSaveRetry)),
+        "notice-settings-load" => {
+            let n = crate::user_config::LoadNotice {
+                reset: vec![vec!["speaker_settings".into(), "kitchen".into(), "delay_change_ms".into()],
+                            vec!["speaker_settings".into(), "office".into(), "show_as".into()]],
+                ..Default::default()
+            };
+            s.notices.settings_load = n.panel_text(s.lang, &|id| Some(s.speaker_name(&SpeakerId::new(id))));
+        }
         "notice-lab" => s.notices.lab_on = true,
         "notice-not-looking" => {
             on_pc(&mut s);
@@ -722,10 +747,13 @@ macro_rules! with_sample_names {
             "thirty-speakers-on-kitchen",
             "thirty-speakers-connecting-room-7",
             "thirty-speakers-on-room-7",
+            "listening-refused", "listening-allowed", "listening-any", "listening-unknown",
             "notice-update",
             "notice-update-here",
             "notice-updated",
             "notice-donation",
+            "notice-settings-save",
+            "notice-settings-load",
             "notice-lab",
             "notice-not-looking",
             "notice-not-looking-listed",

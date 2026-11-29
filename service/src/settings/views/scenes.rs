@@ -44,6 +44,12 @@ pub fn scenes() -> Vec<Scene> {
         s("view-speaker-chinese-name", 1440.0, speaker_chinese),
         s("view-settings-all-off", 1040.0, settings_start),
         s("view-settings-all-on", 1590.0, settings_open),
+        s("view-settings-listening", 0.0, |ui, _| settings_view(ui, "settings-listening", |s| {
+            s.general.shortcuts.as_mut().unwrap().on = false;
+            s.privacy.phone.as_mut().unwrap().on = false;
+            s.privacy.permissions.push(ListeningPermission { speaker: String::new(), speaker_name: String::new(),
+                device: Allowed { name: Some("Desk radio".into()), address: "192.168.1.80".into() }, scope: ListeningScope::UntilClose, unsaved: false });
+        })),
         s("view-speaker-refused", 1380.0, speaker_kitchen),
         s("view-speaker-allowed", 1600.0, speaker_allowed),
         s("view-settings-update-offered", 1080.0, settings_update),
@@ -60,6 +66,7 @@ pub fn scenes() -> Vec<Scene> {
         s("apps-speaker-delay-key", 0.0, apps_speaker_delay_key),
         s("apps-settings-screen-reader", 0.0, apps_screen_reader),
         s("view-missing", 860.0, missing_start),
+        s("view-missing-disconnected", 0.0, missing_disconnected),
         s("view-missing-searching", 760.0, missing_searching),
         s("view-missing-found", 800.0, missing_found),
         s("view-missing-two-ways", 900.0, missing_two_ways),
@@ -117,6 +124,8 @@ pub fn scenes() -> Vec<Scene> {
         s("view-about-update-starting", 820.0, |ui, _| about_update(ui, "about-update-starting", |s| {
             s.about.updates.state = UpdateState::Starting { version: "0.2.1".into() };
         })),
+        s("view-about-update-skipped", 0.0, |ui, _| about_update(ui, "about-skipped", |s| s.about.updates.state = UpdateState::Skipped { version: "0.2.1".into() })),
+        s("view-settings-update-skipped", 0.0, |ui, _| settings_view(ui, "settings-skipped", |s| s.about.updates.state = UpdateState::Skipped { version: "0.2.1".into() })),
         s("view-about-update-ready", 900.0, about_update_ready),
         s("view-about-update-ready-on-this-pc", 880.0, about_update_ready_pc),
         s("view-about-update-setup-open", 860.0, about_update_setup_open),
@@ -445,6 +454,14 @@ fn missing_found(ui: &mut Ui, _: &mut Stage) {
     );
 }
 
+fn missing_disconnected(ui: &mut Ui, _: &mut Stage) {
+    missing_view(ui, "missing-disconnected", |s| {
+        let n = s.speakers.networks.as_mut().unwrap();
+        n.chosen = Some("missing".into());
+        n.looking = Looking::AdapterOff { adapter: "USB Ethernet".into() };
+    }, |v| v);
+}
+
 fn missing_two_ways(ui: &mut Ui, _: &mut Stage) {
     missing_view(
         ui,
@@ -736,6 +753,7 @@ fn speaker_allowed(ui: &mut Ui, _: &mut Stage) {
     speaker_view(ui, "allowed", "kitchen-playing", Names::Usual, "kitchen", |s| {
         s.pages[0].allowed.push(Allowed { name: Some("Kitchen Sub".into()), address: "192.168.1.51".into() });
         s.privacy.refused.as_mut().unwrap().push(Refused {
+            temporary: false,
             name: None,
             address: "192.168.1.53".into(),
             at: Seen::Yesterday(LocalTime::new(22, 10)),

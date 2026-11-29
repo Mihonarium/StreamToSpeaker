@@ -148,7 +148,14 @@ impl SettingsPort for ScriptedSettings {
         // speaker it asked beside is listed with that speaker's allowed
         // ones, not as refused.
         if let Some(refused) = &mut privacy.refused {
-            refused.retain(|r| !allowed_beside(&s, r));
+            refused.retain(|r| !allowed_beside(&s, r) && !(r.group_of.is_none() && privacy.permissions.iter().any(|p| p.speaker.is_empty() && p.device.address == r.address)));
+        }
+        for page in &s.pages {
+            for device in &page.allowed {
+                let temporary = s.privacy.refused.iter().flatten().any(|r| r.temporary && r.address == device.address
+                    && r.group_of.as_ref().is_some_and(|(id, _)| id == &page.row.id));
+                privacy.permissions.push(ListeningPermission { speaker: page.row.id.clone(), speaker_name: page.row.name.clone(), device: device.clone(), scope: if temporary { ListeningScope::UntilClose } else { ListeningScope::Remembered }, unsaved: false });
+            }
         }
         privacy
     }
@@ -323,11 +330,12 @@ fn apply(s: &mut State, act: &Act) {
         Act::AllowPairingAgain => s.ma.paused = false,
         Act::AppearsAs(n) => s.ma.appears_as = n.clone(),
         Act::OnlyPlaying(on) => s.privacy.only_playing = *on,
-        // From Lab's list of devices refused beside no speaker: for this
-        // run, and off the list.
+        // A device that asked beside no speaker can listen for this run.
         Act::Allow { address, speaker } if speaker.is_empty() => {
             if let Some(r) = &mut s.privacy.refused {
-                r.retain(|x| &x.address != address);
+                if let Some(row) = r.iter().find(|x| &x.address == address && x.group_of.is_none()) {
+                    s.privacy.permissions.push(ListeningPermission { speaker: String::new(), speaker_name: String::new(), device: Allowed { address: address.clone(), name: row.name.clone() }, scope: ListeningScope::UntilClose, unsaved: false });
+                }
             }
         }
         // For a speaker: on its page's list, and said allowed where it was
@@ -348,6 +356,7 @@ fn apply(s: &mut State, act: &Act) {
             }
         }
         Act::StopAllowing { address, speaker } => {
+            s.privacy.permissions.retain(|p| p.speaker != *speaker || p.device.address != *address);
             if let Some(p) = s.pages.iter_mut().find(|p| &p.row.id == speaker) {
                 p.allowed.retain(|a| &a.address != address);
             }
@@ -513,15 +522,17 @@ pub fn example() -> State {
         },
         ma_elsewhere: Some(Elsewhere { addresses: vec!["192.168.1.23".into()], port: 8928, wanted: 8928, refused: None }),
         privacy: PrivacyView {
+            permissions: vec![],
             only_playing: true,
             refused: Some(vec![
                 Refused {
+                    temporary: false,
                     name: Some("Kitchen Sub".into()),
                     address: "192.168.1.51".into(),
                     at: Seen::Today(LocalTime::new(20, 40)),
                     group_of: Some(("kitchen".into(), "Kitchen".into())),
                 },
-                Refused { name: None, address: "192.168.1.77".into(), at: Seen::Today(LocalTime::new(21, 12)), group_of: None },
+                Refused { temporary: false, name: None, address: "192.168.1.77".into(), at: Seen::Today(LocalTime::new(21, 12)), group_of: None },
             ]),
             phone: Some(Phone { on: true, link: Some("http://192.168.1.23:5901/r/2f7a9c41d0b85e63a1c4f09b7d2e8a56/".into()), problem: None, moved: None }),
             api: Some(Api { on: false, key: Some("2f7a9c41d0b85e63a1c4f09b7d2e8a56".into()), moved: None }),

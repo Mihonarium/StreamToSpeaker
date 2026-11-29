@@ -335,16 +335,14 @@ The sound:
 
 ## Privacy and your network
 
-- Sonos and other UPnP speakers fetch the sound from this PC over plain HTTP,
-  at a fixed address (`http://<this PC>:5901/stream.raw`). While the app
-  runs, any device on your network can listen there to what the PC plays on
-  a speaker, AirPlay speakers included. (While the sound is on This PC, only
-  apps you set to Stream To Speaker's output play through it.) To let only
-  the speaker that plays, and the rest of its Sonos group, fetch it: in
-  Settings → About turn on **Show Lab**, then in **Lab** turn off **Let any
-  device on this network listen**. A device that is then refused, such as a
-  speaker grouped with it later, is listed with an **Allow** button on the
-  page of the speaker that was playing (or in Lab).
+- Sonos and other UPnP speakers fetch sound from this PC over HTTP. By
+  default the picked speaker, confirmed members of its group and this PC can
+  fetch it while the speaker plays. When the sound is on **This PC**, nobody
+  can fetch it. **Settings** lists devices that asked and lets you allow them.
+  While a speaker plays, the panel also offers **Allow** and **Undo**.
+  Turning on **Let any device on this network listen** lets anyone on the
+  network who knows the stream address hear what this PC plays while streaming
+  is enabled, including sound captured from your Windows output.
 - The phone link and the scripts key each let whoever has them control the
   app on your network. They are kept with the speakers' passwords and
   pairings in `%APPDATA%\StreamToSpeaker\config.json`, encrypted for your

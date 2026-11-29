@@ -14,6 +14,8 @@ use super::text::{t, Lang};
 #[derive(Clone, Debug, PartialEq)]
 pub struct Scene {
     pub lang: Lang,
+    pub connection: u64,
+    pub attempt: Option<u64>,
     pub situation: Situation,
     /// The Windows sign-in entry, read while the final welcome page is visible.
     pub start_at_sign_in: bool,
@@ -51,7 +53,7 @@ pub struct SpeakerSeen {
     pub airplay: Option<WayChoice>,
     /// The identity the speaker uses for its AirPlay password.
     pub airplay_id: Option<SpeakerId>,
-    /// Played on from this PC before (the tray menu lists these first).
+    /// Played on from this PC before.
     pub used_here: bool,
     pub last_used: Option<u64>,
     /// Shown only to distinguish two rows with the same name.
@@ -134,7 +136,37 @@ impl RowState {
     }
 }
 
+/// Compare decimal runs by magnitude, including numbers too long for an integer.
+fn by_name(mut a: &str, mut b: &str) -> std::cmp::Ordering {
+    while let (Some(x), Some(y)) = (a.chars().next(), b.chars().next()) {
+        let order = if x.is_ascii_digit() && y.is_ascii_digit() {
+            let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
+            let (left, rest) = a.split_at(digits(a));
+            let (right, tail) = b.split_at(digits(b));
+            a = rest;
+            b = tail;
+            let left = left.trim_start_matches('0');
+            let right = right.trim_start_matches('0');
+            left.len().cmp(&right.len()).then_with(|| left.cmp(right))
+        } else {
+            a = &a[x.len_utf8()..];
+            b = &b[y.len_utf8()..];
+            x.cmp(&y)
+        };
+        if !order.is_eq() { return order; }
+    }
+    a.len().cmp(&b.len())
+}
+
 impl Scene {
+    pub(crate) fn ordered_speakers(&self) -> Vec<&SpeakerSeen> {
+        let mut rows: Vec<_> = self.speakers.iter()
+            .map(|s| (s, s.row_name(self).to_lowercase())).collect();
+        rows.sort_by(|(a, x), (b, y)| a.id.is_music_assistant().cmp(&b.id.is_music_assistant())
+            .then_with(|| by_name(x, y)).then_with(|| a.id.cmp(&b.id)));
+        rows.into_iter().map(|(speaker, _)| speaker).collect()
+    }
+
     pub(crate) fn speaker(&self, id: &SpeakerId) -> Option<&SpeakerSeen> {
         self.speakers.iter().find(|s| &s.id == id)
     }

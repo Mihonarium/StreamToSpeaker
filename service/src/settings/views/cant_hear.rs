@@ -15,7 +15,7 @@ use crate::ui::button::Button;
 use crate::ui::text::{Para, Tone};
 use crate::ui::theme::size;
 
-use super::devices::{self, AllowedClick, Device};
+use super::devices::{self, AllowedClick};
 use super::parts::{buttons, gap, sentence};
 use crate::settings::port::*;
 use crate::settings::widgets::{check_line, Found};
@@ -238,7 +238,7 @@ impl ViewContent for CantHearView {
                     if i > 0 {
                         ui.add_space(6.0);
                     }
-                    let device = Device { name: t.device.as_deref(), address: &t.address };
+                    let device = devices::device(t.device.as_deref(), &t.address, id.as_str(), t.allowed, &self.port.privacy(), snap);
                     let target = || id.as_str().to_owned();
                     if !t.allowed {
                         if devices::refused(ui, lang, device, t.at, owner, standard) {

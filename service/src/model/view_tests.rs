@@ -82,6 +82,7 @@ fn every_surface_word_is_used() {
     use std::sync::Arc;
     USED.with(|used| used.borrow_mut().clear());
     super::scene_tests::check_all_scenes();
+    settings_file_notices_describe_what_the_app_can_recover();
     crate::settings::views::tests::draw_welcome_words();
     for sample in samples::all() { super::phone::status(&view(sample.scene, Some(&samples::kitchen()), false, 1)); }
     super::phone::page_words(Lang::English, "Laptop");
@@ -89,6 +90,7 @@ fn every_surface_word_is_used() {
     device_name_not_running(Lang::English);
     window_cant_draw_lines(Lang::English, true);
     crate::watcher::tests::say_everything();
+    crate::watcher::window_text(Lang::English, &crate::watcher::Window::InstanceBusy { closing: false }, String::new());
     for pc in [None, Some("Laptop")] { busy_reply(Lang::English, "Kitchen", pc); }
     let mut scene = samples::named("kitchen-playing");
     let k = samples::kitchen();
@@ -114,7 +116,26 @@ fn every_surface_word_is_used() {
         super::facts::SpeakerKind::Sendspin] {
         crate::settings::words::kind_short(Lang::English, &kind);
     }
+    // The native menu is built on Windows. Count the words its production
+    // menu builder requests, alongside the surfaces drawn by this test.
+    let native_menu = include_str!("../shell/tray.rs").split("#[cfg(test)]").next().unwrap();
     let unused: Vec<_> = USED.with(|used| Key::ALL.iter()
-        .filter(|k| !crate::settings::words::is_settings_key(**k) && !used.borrow().contains(k)).collect());
+        .filter(|k| !crate::settings::words::is_settings_key(**k) && !used.borrow().contains(k)
+            && !native_menu.contains(&format!("t!(lang, {k:?})"))).collect());
     assert!(unused.is_empty(), "sentences no surface uses: {unused:?}");
+}
+
+#[test]
+fn settings_file_notices_describe_what_the_app_can_recover() {
+    use crate::{model::text::Lang, user_config::{LoadNotice, SaveProblem}};
+    let lang = Lang::English;
+    let read = |n: LoadNotice| n.panel_text(lang, &|_| None).unwrap();
+    assert!(read(LoadNotice { all_reset: true, ..Default::default() }).contains("default settings"));
+    assert!(read(LoadNotice { restored_from_backup: true, ..Default::default() }).contains("backup copy"));
+    let notice = LoadNotice { reset: ["show_as", "delay_change_ms", "tone", "volume_limit", "song_titles"].iter()
+        .map(|field| vec!["speaker_settings".into(), "id".into(), (*field).into()]).collect(), reset_kept_as: Some("copy".into()), ..Default::default() };
+    let line = read(notice);
+    assert!(line.contains("A speaker’s name, A speaker’s delay, A speaker’s tone, and 2 more."));
+    assert!(line.contains("copy of the original settings"));
+    assert!(SaveProblem::CopyNotKept { why: String::new() }.panel_text(lang).contains("next time"));
 }

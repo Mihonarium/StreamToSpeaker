@@ -24,6 +24,7 @@ struct Text {
 }
 struct Frame {
     out: Drawn,
+    tree: Option<egui::accesskit::TreeUpdate>,
     texts: Vec<Text>,
     focused: Vec<String>,
     circles: Vec<Pos2>,
@@ -103,6 +104,7 @@ impl Window {
         let shapes: Vec<_> = output.shapes.into_iter().map(|s| s.shape).collect();
         Frame {
             out: drawn.unwrap(),
+            tree: output.platform_output.accesskit_update,
             texts,
             focused,
             circles,
@@ -191,7 +193,10 @@ fn part_heights_and_dividers() {
                 let link = get(&f, spoken(a));
                 link.rect.center().y > words.row_rects.last().unwrap().bottom()
             });
-            assert_eq!(notice.height(), 26.0 + 18.0 * (rows + f32::from(extra)), "{name}");
+            let y = |a: &Act| get(&f, spoken(a)).rect.center().y;
+            let links: Vec<_> = n.link.iter().chain(&n.other_links).map(y).collect();
+            let wraps = links.windows(2).filter(|ys| ys[1] > ys[0] + 1.0).count();
+            assert_eq!(notice.height(), 26.0 + 18.0 * (rows + f32::from(extra)) + wraps as f32 * 24.0, "{name}");
         }
         let parts = parts(&f);
         for pair in parts.windows(2) {
@@ -257,9 +262,6 @@ fn expected(p: &Panel, tab: bool) -> Vec<(String, bool, Option<Command>)> {
             tab || pc.command.is_some(),
             pc.command.clone(),
         ));
-        if let Some(a) = &pc.arrow {
-            v.push(action(a, true));
-        }
     }
     if !tab {
         for r in &pc.outputs {
@@ -318,7 +320,7 @@ fn expected(p: &Panel, tab: bool) -> Vec<(String, bool, Option<Command>)> {
         _ => {}
     }
     if let Some(n) = &p.notice {
-        if let Some(a) = &n.link { v.push(action(a, true)); }
+        for a in n.link.iter().chain(&n.other_links) { v.push(action(a, true)); }
         if let Some(a) = &n.close {
             v.push(action(a, true));
         }
@@ -411,10 +413,7 @@ fn control_columns_and_amount_rows() {
         }
         let pc = &p.list.this_pc;
         plate(get(&f, &pc.name).rect);
-        if let Some(a) = &pc.arrow {
-            side(get(&f, spoken(a)).rect);
-        }
-        for r in &pc.outputs {
+        for r in pc.outputs.iter().filter(|r| f.out.controls.iter().any(|c| c.name == r.name)) {
             plate(get(&f, &r.name).rect);
         }
         for r in p.list.rows.iter().filter(|r| f.out.controls.iter().any(|c| c.name == r.spoken)) {
@@ -502,7 +501,7 @@ fn text_runs_share_the_grid() {
                     // The notice line's link follows its words, on their
                     // last line where it fits.
                     && !(f.out.parts[3].contains(t.rect.center())
-                        && h.view.notice.as_ref().and_then(|n| n.link.as_ref()).is_some_and(|a| t.words == a.label))
+                        && h.view.notice.as_ref().is_some_and(|n| n.link.iter().chain(&n.other_links).any(|a| t.words == a.label)))
             })
             .collect();
         fragments.sort_by(|a, b| a.rect.left().total_cmp(&b.rect.left()));
@@ -694,9 +693,6 @@ fn lengthen(p: &mut Panel) {
     if let Some(s) = &mut pc.tooltip {
         longer(s);
     }
-    if let Some(a) = &mut pc.arrow {
-        longer_act(a);
-    }
     for o in &mut pc.outputs {
         longer(&mut o.name);
         longer(&mut o.tooltip);
@@ -706,7 +702,7 @@ fn lengthen(p: &mut Panel) {
     }
     if let Some(n) = &mut p.notice {
         longer(&mut n.text);
-        if let Some(a) = &mut n.link { longer_act(a); }
+        for a in n.link.iter_mut().chain(&mut n.other_links) { longer_act(a); }
         if let Some(a) = &mut n.close {
             longer_act(a);
         }
@@ -1106,17 +1102,17 @@ fn row_navigation_type_ahead_and_activation() {
         h.at(&f, "Office");
     }
     let f = h.key(Key::Enter, Modifiers::NONE);
-    assert_eq!(f.out.commands, [rows[4].command.clone().unwrap()]);
+    assert_eq!(f.out.commands, [rows.iter().find(|r| r.name == "Office").unwrap().command.clone().unwrap()]);
     h.at(&f, "Office");
     h.frame += 20; // start a new prefix after a second
     let f = h.key(Key::Home, Modifiers::NONE);
     h.at(&f, &h.view.list.this_pc.name);
-    for r in [&rows[2], rows.last().unwrap()] {
+    for r in &rows[2..4] {
         let f = h.frame(vec![Event::Text("k".into())]);
         h.at(&f, &r.spoken);
     }
     h.tab_to(&v.spoken, Modifiers::SHIFT);
-    h.tab_to(&rows.last().unwrap().spoken, Modifiers::NONE);
+    h.tab_to(&rows[3].spoken, Modifiers::NONE);
 
     // In a long list, End reaches the last speaker itself, and Enter plays
     // there: no row stands for others.
@@ -1366,13 +1362,60 @@ fn a_notice_that_comes_while_the_pointer_is_on_the_panel_waits_until_it_leaves()
 }
 
 #[test]
+fn a_press_on_the_listening_note_keeps_its_target_when_another_device_asks() {
+    for scale in SCALES {
+        let mut h = named("listening-refused", scale);
+        let waiting = h.view.notice.as_mut().unwrap().other_links.pop().unwrap();
+        let first = h.view.notice.clone().unwrap();
+        for act in [first.link.as_ref().unwrap(), first.close.as_ref().unwrap()] {
+            h.view.notice = Some(first.clone());
+            let frame = h.settle();
+            let point = get(&frame, spoken(act)).rect.center();
+            h.frame(vec![Event::PointerMoved(point), press(point, true)]);
+            h.view.notice.as_mut().unwrap().other_links.push(waiting.clone());
+            assert_eq!(h.frame(vec![press(point, false)]).out.commands, [act.command.clone()]);
+        }
+    }
+}
+
+#[test]
+fn the_answer_to_a_click_on_the_notice_shows_at_once() {
+    for scale in SCALES {
+        let mut h = named("listening-refused", scale);
+        let asked = h.view.notice.clone().unwrap();
+        let allowed = panel(&samples::named("listening-allowed")).notice.unwrap();
+        let undo = allowed.link.as_ref().unwrap();
+        let frame = h.settle();
+        let at = get(&frame, spoken(asked.link.as_ref().unwrap())).rect.center();
+        assert_eq!(h.click(at), [asked.link.as_ref().unwrap().command.clone()]);
+        // The model answers; the pointer is still where Allow was.
+        h.view.notice = Some(allowed.clone());
+        let f = h.settle();
+        assert!(f.out.controls.iter().any(|c| c.name == spoken(undo)), "the line says it is allowed, with Undo");
+        assert!(f.out.controls.iter().all(|c| c.name != spoken(asked.link.as_ref().unwrap())));
+        // Nothing on the line takes the second click of a double-click.
+        let on_undo = get(&f, spoken(undo)).rect.center();
+        h.view.notice = Some(allowed.clone());
+        assert_eq!(h.click(at), []);
+        // Once the pointer has moved, Undo takes its click.
+        h.frame(vec![Event::PointerMoved(at + vec2(8.0, 0.0))]);
+        h.frame(vec![Event::PointerMoved(on_undo)]);
+        assert_eq!(h.click(on_undo), [undo.command.clone()]);
+        // Another kind of line still waits until the pointer leaves.
+        h.view.notice = panel(&samples::named("notice-update")).notice;
+        let waiting = h.settle();
+        assert!(waiting.out.controls.iter().all(|c| c.name != "Hide for a week"));
+    }
+}
+
+#[test]
 fn a_closed_notice_leaves_its_place_empty_until_the_pointer_leaves() {
     for scale in SCALES {
         let mut h = named("notice-update", scale);
         let before = h.settle();
         let n = h.view.notice.clone().unwrap();
         let close = get(&before, spoken(n.close.as_ref().unwrap())).rect.center();
-        assert_eq!(h.click(close), [Command::DismissNotice(n.kind)]);
+        assert_eq!(h.click(close), [n.close.as_ref().unwrap().command.clone()]);
         // The model has no line now; the pointer is still on its ×.
         h.view.notice = None;
         let f = h.settle();
@@ -1381,6 +1424,13 @@ fn a_closed_notice_leaves_its_place_empty_until_the_pointer_leaves() {
         for c in before.out.controls.iter().filter(|c| f.out.parts[3].intersect(c.rect).area() <= 0.0) {
             assert_eq!(get(&f, &c.name).rect, c.rect, "{} moved", c.name);
         }
+        let mut next = n.clone();
+        next.text = "Another update is ready. ".repeat(8);
+        h.view.notice = Some(next);
+        let still_empty = h.settle();
+        assert_eq!(still_empty.out.parts, f.out.parts);
+        assert!(!still_empty.out.controls.iter().any(|c| c.name == "Hide for a week"));
+        h.view.notice = None;
         // Once the pointer is elsewhere, the panel is shorter by the line.
         h.frame(vec![Event::PointerGone]);
         let f = h.settle();
@@ -1652,4 +1702,68 @@ fn the_notice_line_waits_where_it_would_leave_the_list_fewer_than_three_rows() {
             assert_eq!(f.out.parts[4].bottom() - f.out.parts[0].top(), 480.0, "{name}");
         }
     }
+}
+
+#[test]
+fn narrator_gets_places_state_volume_and_notice_actions_in_the_egui_tree() {
+    use egui::accesskit::{Action, ActionData, ActionRequest, Role, Toggled};
+    let mut h = named("notice-update", 1.25);
+    h.ctx.enable_accesskit();
+    let tree = h.settle().tree.unwrap();
+    let node = |label: &str| tree.nodes.iter().find(|(_, n)| n.name() == Some(label)).unwrap_or_else(|| panic!("missing {label}"));
+    for row in &h.view.list.rows {
+        let (_, n) = node(&row.spoken);
+        assert_eq!(n.toggled(), Some(if row.marked { Toggled::True } else { Toggled::False }));
+        assert_eq!(n.is_disabled(), row.grey);
+    }
+    for row in &h.view.list.this_pc.outputs { node(&row.name); }
+    let n = h.view.notice.as_ref().unwrap();
+    assert_eq!(node(&n.text).1.role(), Role::Label);
+    assert_eq!(node(spoken(n.link.as_ref().unwrap())).1.role(), Role::Link);
+    let (close, _) = node(spoken(n.close.as_ref().unwrap()));
+    let volume = h.view.place.volume.clone().unwrap();
+    let (slider, widget) = node(&volume.spoken);
+    assert_eq!(widget.role(), Role::Slider);
+    assert_eq!(widget.numeric_value(), Some(f64::from(volume.level)));
+    let request = |target, action, data| Event::AccessKitActionRequest(ActionRequest { target, action, data });
+    let (missing, _) = node(&h.view.list.rows.iter().find(|r| r.grey).unwrap().spoken);
+    h.frame(vec![request(*missing, Action::Focus, None)]);
+    assert_eq!(h.settle().tree.unwrap().focus, *missing);
+    assert_eq!(h.frame(vec![request(*slider, Action::SetValue, Some(ActionData::NumericValue(37.0)))]).out.commands,
+        [Command::SetVolume { owner: volume.owner.clone().unwrap(), level: 37 }]);
+    assert_eq!(h.frame(vec![request(*close, Action::Default, None)]).out.commands, [Command::HideUpdate("0.2.1".into())]);
+}
+
+#[test]
+fn a_release_replaced_during_a_press_only_snoozes_the_version_clicked() {
+    let mut h = named("notice-update", 1.0);
+    let f = h.settle();
+    let at = get(&f,"Hide for a week").rect.center();
+    h.frame(vec![Event::PointerMoved(at), press(at,true)]);
+    let notice = h.view.notice.as_mut().unwrap();
+    notice.text = "A newer release with a longer notice. ".repeat(5);
+    notice.close.as_mut().unwrap().command = Command::HideUpdate("3.0.0".into());
+    assert_eq!(h.frame(vec![]).out.parts, f.out.parts);
+    assert_eq!(h.frame(vec![press(at,false)]).out.commands, [Command::HideUpdate("0.2.1".into())]);
+    assert!(!h.settle().out.controls.iter().any(|c| c.name == "Hide for a week"));
+    h.frame(vec![Event::PointerGone]);
+    assert!(get(&h.settle(), "Hide for a week").rect.is_positive());
+}
+
+#[test]
+fn a_press_on_a_scrolled_speaker_keeps_its_destination_through_discovery() {
+    let mut h = named("many-speakers-far", 1.25);
+    h.state.focus_place();
+    let f = h.settle();
+    let row = h.view.list.rows.iter().find(|r| r.name == "Room 13").unwrap().clone();
+    let at = get(&f, &row.spoken).rect.center();
+    h.frame(vec![Event::PointerMoved(at), press(at, true)]);
+    // A room above the pointer goes and another takes its alphabetical place.
+    let mut added = h.view.list.rows.remove(0);
+    added.name = "New room".into();
+    added.place = stream_to_speaker::model::state::Place::of_speaker(&samples::id("new"));
+    h.view.list.rows.insert(5, added);
+    h.view.list.rows.reverse();
+    assert_eq!(get(&h.frame(vec![]), &row.spoken).rect.center(), at);
+    assert_eq!(h.frame(vec![press(at, false)]).out.commands, [row.command.unwrap()]);
 }

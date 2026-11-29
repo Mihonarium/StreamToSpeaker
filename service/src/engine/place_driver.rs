@@ -74,6 +74,7 @@ pub(crate) struct PlaceDriver {
     #[cfg(test)]
     offset: u64,
     panel_open: bool,
+    donation_showing: bool,
     list: Vec<SpeakerFacts>,
     /// Each Sonos room that plays as part of another room's group, with
     /// that room's name; read with `list`.
@@ -197,6 +198,7 @@ impl PlaceDriver {
             recent_bindings: VecDeque::new(),
             seen: None,
             panel_open: false,
+            donation_showing: false,
             session: Default::default(),
             buttons: None,
             shortcuts,

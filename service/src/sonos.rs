@@ -398,7 +398,7 @@ fn self_report(own: &[ZoneGroup], uuid: &str) -> SelfReport {
 /// Name `r` (UUID `uuid`) after the group it coordinates in `groups`, if
 /// it coordinates one there: its zone name, and the names of the group's
 /// other visible members.
-fn label(r: &mut Renderer, uuid: &str, groups: &[ZoneGroup], hidden: &HashMap<std::net::IpAddr, String>) {
+fn label(r: &mut Renderer, uuid: &str, groups: &[ZoneGroup], hidden: &HashMap<std::net::IpAddr, (String, String, Option<String>)>) {
     for g in groups.iter().filter(|g| g.coordinator_uuid == uuid) {
         if let Some(m) = g.members.iter().find(|m| m.uuid == uuid) {
             r.zone_name = Some(m.zone_name.clone());
@@ -409,8 +409,15 @@ fn label(r: &mut Renderer, uuid: &str, groups: &[ZoneGroup], hidden: &HashMap<st
         // disappears, for its AirPlay entry and any request for the sound.
         r.hidden_devices = g.members.iter().filter(|m| m.uuid != uuid).filter_map(|m| {
             let ip = location_ip(&m.location)?;
-            Some((ip, hidden.get(&ip)?.clone()))
+            let (id, name, _) = hidden.get(&ip)?;
+            (id == &m.uuid).then(|| (ip, name.clone()))
         }).collect();
+        r.confirmed_members = g.members.iter().filter_map(|m| {
+            let ip = location_ip(&m.location)?;
+            let (id, _, leader) = hidden.get(&ip)?;
+            (id == &m.uuid && leader.as_deref() == Some(uuid)).then(|| (ip, format!("uuid:{id}")))
+        }).collect();
+        r.group_member_addrs = r.confirmed_members.iter().map(|(ip, _)| *ip).collect();
     }
 }
 
@@ -522,7 +529,14 @@ pub fn apply_topology<'g>(
         let name = own.topology.unwrap_or_default().iter().flat_map(|g| &g.members)
             .find(|m| m.uuid == uuid && !m.zone_name.trim().is_empty())
             .map_or_else(|| r.room_name(), |m| m.zone_name.as_str());
-        hidden.extend(std::iter::once(r.ip).chain(r.host_addrs.iter().copied()).map(|ip| (ip, name.to_string())));
+        let leader = own.topology.and_then(|groups| groups.iter().find(|g| g.members.iter().any(|m| m.uuid == uuid)))
+            .map(|g| g.coordinator_uuid.clone());
+        for ip in std::iter::once(r.ip).chain(r.host_addrs.iter().copied()) {
+            // Only the address that answered for this unit corroborates a
+            // coordinator's Location. Aliases can still label a hidden row.
+            let confirmed = (ip == r.ip && !r.udn_conflict).then(|| leader.clone()).flatten();
+            hidden.insert(ip, (uuid.to_owned(), name.to_string(), confirmed));
+        }
         false
     });
 
@@ -530,6 +544,8 @@ pub fn apply_topology<'g>(
         let Some(udn) = r.udn.as_deref() else { continue };
         let uuid = bare_uuid(udn).to_string();
         r.hidden_devices.clear();
+        r.confirmed_members.clear();
+        r.group_member_addrs.clear();
         match own_word(r).and_then(|w| w.topology) {
             // It was asked this scan: its names are its own.
             Some(own) => label(r, &uuid, own, &hidden),
@@ -882,16 +898,15 @@ fn resolve_with(
         target.stereo_pair = m.stereo_pair;
     }
     name_members(&mut target, group);
-    // Every other member's address (invisible ones too — a stereo-pair
-    // slave or Sub is still a device on the LAN that may fetch), so a
-    // privacy-mode grant for this session covers the whole group.
-    target.group_member_addrs = group
-        .members
-        .iter()
-        .filter(|m| m.uuid != group.coordinator_uuid)
-        .filter_map(|m| location_host_addr(&m.location))
-        .collect();
+    target.group_member_addrs = confirmed_addresses(&target, group);
     target
+}
+
+fn confirmed_addresses(r: &Renderer, group: &ZoneGroup) -> Vec<std::net::IpAddr> {
+    group.members.iter().filter(|m| m.uuid != group.coordinator_uuid).filter_map(|m| {
+        let ip = location_ip(&m.location)?;
+        r.confirmed_members.iter().any(|(addr, id)| *addr == ip && bare_uuid(id) == m.uuid).then_some(ip)
+    }).collect()
 }
 
 /// The room `leader` that leads a group in `groups` (the topology of the
@@ -913,12 +928,7 @@ pub fn group_leader(
         r.stereo_pair = m.stereo_pair;
     }
     name_members(&mut r, group);
-    r.group_member_addrs = group
-        .members
-        .iter()
-        .filter(|m| m.uuid != leader)
-        .filter_map(|m| location_host_addr(&m.location))
-        .collect();
+    r.group_member_addrs = confirmed_addresses(&r, group);
     Some(r)
 }
 
@@ -1062,6 +1072,7 @@ mod tests {
             host_addrs: Vec::new(),
             group_member_addrs: Vec::new(),
             group_member_ids: Vec::new(),
+            confirmed_members: Vec::new(),
             hidden_devices: Vec::new(),
             model_name: None,
             udn_conflict: false,
@@ -1079,6 +1090,19 @@ mod tests {
   <ZoneGroupMember UUID="RINCON_CCC" Location="http://192.168.1.12:1400/xml/device_description.xml" ZoneName="Bedroom"/>
 </ZoneGroup>
 </ZoneGroups></ZoneGroupState>"#;
+
+    #[test]
+    fn only_a_member_confirmed_at_its_own_address_can_fetch() {
+        let mut r = renderer("uuid:leader", "Kitchen");
+        let member = |id: &str, n| ZoneMember {
+            uuid: id.into(), zone_name: id.into(), location: format!("http://192.0.2.{n}:1400/desc.xml"),
+            invisible: true, stereo_pair: false,
+        };
+        let group = ZoneGroup { coordinator_uuid: "leader".into(), members: vec![member("sub", 10), member("invented", 11), member("sub", 12)] };
+        let genuine = "192.0.2.10".parse().unwrap();
+        r.confirmed_members = vec![(genuine, "uuid:sub".into()), ("192.0.2.11".parse().unwrap(), "uuid:other".into())];
+        assert_eq!(confirmed_addresses(&r, &group), vec![genuine]);
+    }
 
     #[test]
     fn parses_groups_members_satellites() {
@@ -1459,6 +1483,9 @@ mod tests {
         assert!(renderers[0].hidden_devices.contains(&(kitchen, "Kitchen".into())));
         let mut hosts: Vec<_> = renderers[0].hidden_devices.iter().map(|(ip, _)| *ip).collect();
         hosts.sort();
+        let mut admitted = renderers[0].group_member_addrs.clone();
+        admitted.sort();
+        assert_eq!(admitted, hosts);
         assert_eq!(hosts, ["192.168.1.11".parse::<IpAddr>().unwrap(), "192.168.1.13".parse().unwrap()]);
     }
 

@@ -77,7 +77,7 @@ impl ViewContent for SettingsView {
         let ma = self.port.music_assistant();
         let about = self.port.about();
         let u = &about.updates;
-        if u.stopped.is_some() || matches!(u.state, UpdateState::Available { .. } | UpdateState::Downloading { .. } |
+        if u.stopped.is_some() || matches!(u.state, UpdateState::Skipped { .. } | UpdateState::Available { .. } | UpdateState::Downloading { .. } |
             UpdateState::CheckingSignature { .. } | UpdateState::ReadyToInstall { .. } | UpdateState::Starting { .. } |
             UpdateState::SetupOpen { .. } | UpdateState::NotSigned { .. } | UpdateState::Checking) {
             let words = super::about::update_words(lang, u);
@@ -86,7 +86,7 @@ impl ViewContent for SettingsView {
             let under = (!under.is_empty()).then_some(under.as_str());
             if let Some((label, act)) = words.buttons.into_iter().next() {
                 if control_line(ui, &words.title, under, |ui| page_button(&label).show(ui).clicked()) {
-                    let open = matches!(act, Act::UpdateNow | Act::Install);
+                    let open = matches!(act, Act::UpdateNow(_) | Act::Install);
                     self.port.act(act);
                     if open { ask(Ask::View(Box::new(AboutView::new(self.port.clone())))); }
                 }
@@ -107,6 +107,25 @@ impl ViewContent for SettingsView {
             if k.on { self.shortcuts(ui, lang, k); }
             gap(ui);
         }
+        super::devices::listening_switch(ui, self.port.as_ref(), p.only_playing, false);
+        for r in super::devices::refused_now(&p) {
+            // One that asked while no speaker played is listed beside none.
+            let (id, name) = r.group_of.as_ref().map_or(("", ""), |(id, name)| (id.as_str(), name.as_str()));
+            let device = super::devices::device(r.name.as_deref(), &r.address, id, false, &p, snap);
+            if super::devices::refused(ui, lang, device, r.at, name, page_button) {
+                self.port.act(Act::Allow { address: r.address.clone(), speaker: id.into() });
+            }
+        }
+        for a in &p.permissions {
+            let d = super::devices::device(a.device.name.as_deref(), &a.device.address, &a.speaker, true, &p, snap);
+            let stop = if a.unsaved {
+                retry_revocation(ui, lang, a)
+            } else {
+                super::devices::allowed(ui, lang, d, &a.speaker_name, None, page_button, None) == super::devices::AllowedClick::StopAllowing
+            };
+            if stop { self.port.act(Act::StopAllowing { address: a.device.address.clone(), speaker: a.speaker.clone() }); }
+        }
+        gap(ui);
         if let Some(phone) = &p.phone {
             if let Some(on) = setting(ui, &w!(lang, SetPhone), Some(w!(lang, SetPhoneHelp)), phone.on) { self.port.act(Act::Phone(on)); }
             if let Some(why) = &phone.problem { marked(ui, Mark::Error, Tone::Red, why, &[]); }
@@ -206,24 +225,9 @@ impl ViewContent for SettingsView {
     }
 }
 
-pub(super) fn refused(ui: &mut Ui, port: &dyn SettingsPort, r: &Refused) {
-    let lang = port.lang();
-    // Today's by its time alone; an earlier one says which day.
-    let at = match r.at {
-        Seen::Today(t) => words::time(lang, t),
-        earlier => words::seen(lang, earlier),
-    };
-    let who = match &r.name {
-        Some(n) => w!(lang, SetRefusedNamed, name = n, address = &r.address, time = &at),
-        None => w!(lang, SetRefusedUnknown, address = &r.address, time = &at),
-    };
-    let line = w!(lang, SetRefusedLine, who = &who);
-    let allow = w!(lang, SetAllow);
-    let clicked = control_line(ui, &line, None, |ui| page_button(&allow).accessible_name(w!(lang, SetAllowNamed, who = &who)).show(ui).clicked());
-    if clicked {
-        let speaker = r.group_of.as_ref().map(|(id, _)| id.clone()).unwrap_or_default();
-        port.act(Act::Allow { address: r.address.clone(), speaker });
-    }
+pub(super) fn retry_revocation(ui: &mut Ui, lang: crate::model::text::Lang, a: &ListeningPermission) -> bool {
+    let who = a.device.name.as_deref().map_or_else(|| a.device.address.clone(), |n| w!(lang, ListeningNamed, name = n, address = &a.device.address));
+    control_line(ui, &w!(lang, ListeningUnsaved, device = &who), None, |ui| page_button(&w!(lang, ListeningRetry)).show(ui).clicked())
 }
 
 impl SettingsView {

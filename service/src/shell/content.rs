@@ -56,7 +56,7 @@ pub fn pair_from_outside(open: &Open, snap: &Snapshot, from_window: bool) -> Opt
 pub(super) fn open_view(views: &dyn super::Views, contents: &dyn Contents, open: &Open, snap: &Snapshot,
     from_window: bool) -> Option<Box<dyn super::ViewContent>> {
     let view = views.view(open, snap)?;
-    if matches!(open, Open::Update | Open::InstallUpdate) { contents.open(open, snap, from_window); }
+    if matches!(open, Open::Update(_) | Open::InstallUpdate) { contents.open(open, snap, from_window); }
     Some(view)
 }
 
@@ -119,8 +119,8 @@ impl Contents for SettingsContents {
                 self.port.act(Act::WhatsNew);
                 None
             }
-            Open::Update => {
-                self.port.act(Act::UpdateNow);
+            Open::Update(version) => {
+                self.port.act(Act::UpdateNow(Some(version.clone())));
                 None
             }
             Open::InstallUpdate => { self.port.act(Act::Install); None }
@@ -293,9 +293,12 @@ mod tests {
         let snap = snap("notice-update-here");
         let line = crate::model::panel::panel(&snap.scene).notice.unwrap();
         let crate::model::Command::Open(open) = line.link.unwrap().command else { panic!("update link") };
-        let view = open_view(&views, &c, &open, &snap, true).expect("a view");
+        // A background check can replace the offer between pointer down and up.
+        let mut refreshed = (*snap).clone();
+        refreshed.scene.notices.update.as_mut().unwrap().version = "0.3.0".into();
+        let view = open_view(&views, &c, &open, &refreshed, true).expect("a view");
         assert_eq!(view.bar(&snap).title, "About");
-        assert_eq!(s.take_acts(), vec![Act::UpdateNow]);
+        assert_eq!(s.take_acts(), vec![Act::UpdateNow(Some("0.2.1".into()))]);
         let mut snap = (*snap).clone();
         snap.scene.notices.update.as_mut().unwrap().progress = crate::update_install::Progress::Ready { version: "0.2.1".into() };
         let link = crate::model::panel::panel(&snap.scene).notice.unwrap().link.unwrap();
@@ -360,7 +363,7 @@ mod tests {
         assert_eq!(s.take_acts(), vec![Act::Donate]);
         // The notice line's links: the version's notes, and what About's
         // buttons do for a newer version.
-        for (open, act) in [(Open::WhatsNew, Act::ReleaseNotes), (Open::DownloadPage, Act::WhatsNew), (Open::Update, Act::UpdateNow)] {
+        for (open, act) in [(Open::WhatsNew, Act::ReleaseNotes), (Open::DownloadPage, Act::WhatsNew), (Open::Update("0.2.1".into()), Act::UpdateNow(Some("0.2.1".into())))] {
             assert!(c.open(&open, &snap("notice-update"), true).is_none());
             assert_eq!(s.take_acts(), vec![act]);
         }

@@ -234,6 +234,10 @@ impl PlaceDriver {
         let playing = self.core.connected_speaker().filter(|id| self.session_of(id).is_some()
             && self.parked.as_ref().is_none_or(|p| p.speaker != **id)).cloned();
         let seconds = now.wall.0.max(0) as u64 / 1000;
+        if playing.is_some() && self.core.sounding_at_speaker(now) {
+            let mut cfg = self.app.user_config.lock().unwrap();
+            if crate::app::App::start_donation_wait(&mut cfg, seconds) { cfg.save(); }
+        }
         if self.played != playing {
             if let Some(id) = &playing {
                 if !crate::airplay::discovery::is_instance_id(id.as_str()) {
@@ -326,7 +330,6 @@ impl PlaceDriver {
                 ActiveSession::Upnp(r) => Some((
                     r.stream_given_at,
                     r.played_at,
-                    r.renderer.stream_peers(),
                     r.renderer.udn.clone(),
                     driver::upnp_info(s),
                     // The rooms it played to when it connected: a change
@@ -356,7 +359,7 @@ impl PlaceDriver {
             self.session.busy = true;
             say(SpeakerSignal::PlayingElse { who: None });
         }
-        let Some((given_at, played_at, peers, uuid, ours, connected_group, members)) = upnp else { return events };
+        let Some((given_at, played_at, uuid, ours, connected_group, members)) = upnp else { return events };
         if self.session.fetch.as_ref().is_none_or(|u| u.given_at != given_at) {
             self.session.fetch = Some(UpnpFetch {
                 given_at,
@@ -448,7 +451,7 @@ impl PlaceDriver {
                 u.members = g.members.iter().filter(|m| m.uuid != unit && !m.invisible).map(|m| m.uuid.clone()).collect();
             }
         }
-        if app.hub.has_listener_from(&peers) {
+        if app.speaker_is_fetching(&id) {
             u.seen_ms = Some(now.mono_ms);
             u.reported = false;
         } else if !u.reported
