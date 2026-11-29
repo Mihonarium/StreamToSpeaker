@@ -188,7 +188,14 @@ $null = [WatcherRig.Native]::BecomeDpiAware()
 # The app's processes
 
 function Get-Copies {
-    @(Get-CimInstance Win32_Process -Filter "Name='$ExeName'" -ErrorAction SilentlyContinue | ForEach-Object {
+    # A process just created can be listed before Windows gives its command
+    # line, and a watcher without one would be taken for the app: look again.
+    for ($try = 0; $try -lt 20; $try++) {
+        $all = @(Get-CimInstance Win32_Process -Filter "Name='$ExeName'" -ErrorAction SilentlyContinue)
+        if (-not ($all | Where-Object { -not $_.CommandLine })) { break }
+        Start-Sleep -Milliseconds 100
+    }
+    @($all | ForEach-Object {
         [pscustomobject]@{
             Id      = [int]$_.ProcessId
             Parent  = [int]$_.ParentProcessId
