@@ -252,7 +252,15 @@ impl PanelWindow {
 
     pub fn everyday(&mut self, ui: &mut egui::Ui, snap: &crate::model::Snapshot) -> Drawn {
         let cap = self.cap.unwrap_or(f32::INFINITY) - 2.0;
-        let mut out = crate::surface::panel::show(ui, &snap.panel, &mut self.state, cap);
+        let (_, minimum, with_notice) = crate::surface::panel::limits(ui, &snap.panel, &self.state);
+        let mut out = if minimum > cap + 0.5 {
+            egui::ScrollArea::vertical().id_salt("whole-flyout").max_height(cap)
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| crate::surface::panel::show(ui, &snap.panel, &mut self.state, with_notice)).inner
+        } else {
+            crate::surface::panel::show(ui, &snap.panel, &mut self.state, cap)
+        };
+        if self.shown() { self.state.report_donation(ui, &mut out); }
         if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
             if let Some(settings) = snap.panel.links.iter().find(|act| act.command == Command::Open(crate::model::Open::Settings)) {
                 out.commands.push(settings.command.clone());
@@ -600,6 +608,53 @@ mod tests {
             frame.send_panel(&port, |_| {});
         }
         assert_eq!(port.received(), [(Surface::Panel, samples::to_pc())]);
+    }
+
+    #[test]
+    fn a_300_point_flyout_scrolls_its_notice_and_settings_into_reach() {
+        use crate::model::{fake::ScriptedEngine, Port};
+        use egui::{Event, Modifiers, MouseWheelUnit, PointerButton, pos2, vec2};
+        let snap = ScriptedEngine::new("thirty-speakers-on-room-15-notice").snapshot();
+        let link = snap.panel.notice.as_ref().unwrap().link.as_ref().unwrap();
+        let settings = snap.panel.links.iter().find(|a| a.command == Command::Open(crate::model::Open::Settings)).unwrap();
+        for action in [link, settings] {
+            let ctx = crate::ui::preview::context(crate::fonts::definitions(&[], &mut |_| None).0, crate::ui::theme::Mode::Light);
+            let mut panel = PanelWindow::open(None);
+            panel.cap = Some(300.0);
+            let mut at = None;
+            let mut commands = Vec::new();
+            for frame in 0..12 {
+                let mut input = crate::ui::preview::input(vec2(WIDTH, 300.0), 1.0, frame as f64 * 0.1);
+                if frame == 2 {
+                    input.events = vec![Event::PointerMoved(pos2(8.0, 8.0)), Event::MouseWheel {
+                        unit: MouseWheelUnit::Point, delta: vec2(0.0, -1200.0), modifiers: Modifiers::NONE,
+                    }];
+                }
+                if frame >= 9 {
+                    let pos = at.expect("the action scrolled fully into the viewport");
+                    input.events.push(Event::PointerMoved(pos));
+                    if frame > 9 {
+                        input.events.push(Event::PointerButton { pos, button: PointerButton::Primary,
+                            pressed: frame == 10, modifiers: Modifiers::NONE });
+                    }
+                }
+                let output = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
+                        commands.extend(panel.everyday(ui, &snap).commands);
+                    });
+                });
+                if frame < 9 {
+                    at = output.shapes.iter().find_map(|s| {
+                        let egui::Shape::Text(t) = &s.shape else { return None };
+                        let rect = egui::Rect::from_min_size(t.pos, t.galley.size());
+                        (t.galley.text() == action.label && s.clip_rect.contains_rect(rect) && rect.bottom() <= 300.0)
+                            .then_some(rect.center())
+                    });
+                }
+                if frame == 1 { assert!(at.is_none()); }
+            }
+            assert!(commands.contains(&action.command), "{commands:?}");
+        }
     }
 
     #[test]

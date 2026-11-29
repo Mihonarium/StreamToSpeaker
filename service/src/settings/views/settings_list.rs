@@ -77,7 +77,7 @@ impl ViewContent for SettingsView {
         let ma = self.port.music_assistant();
         let about = self.port.about();
         let u = &about.updates;
-        if u.stopped.is_some() || matches!(u.state, UpdateState::Available { .. } | UpdateState::Downloading { .. } |
+        if u.stopped.is_some() || matches!(u.state, UpdateState::Skipped { .. } | UpdateState::Available { .. } | UpdateState::Downloading { .. } |
             UpdateState::CheckingSignature { .. } | UpdateState::ReadyToInstall { .. } | UpdateState::Starting { .. } |
             UpdateState::SetupOpen { .. } | UpdateState::NotSigned { .. } | UpdateState::Checking) {
             let words = super::about::update_words(lang, u);
@@ -86,7 +86,7 @@ impl ViewContent for SettingsView {
             let under = (!under.is_empty()).then_some(under.as_str());
             if let Some((label, act)) = words.buttons.into_iter().next() {
                 if control_line(ui, &words.title, under, |ui| page_button(&label).show(ui).clicked()) {
-                    let open = matches!(act, Act::UpdateNow | Act::Install);
+                    let open = matches!(act, Act::UpdateNow(_) | Act::Install);
                     self.port.act(act);
                     if open { ask(Ask::View(Box::new(AboutView::new(self.port.clone())))); }
                 }

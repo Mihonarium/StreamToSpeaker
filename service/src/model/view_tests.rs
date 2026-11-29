@@ -82,6 +82,7 @@ fn every_surface_word_is_used() {
     use std::sync::Arc;
     USED.with(|used| used.borrow_mut().clear());
     super::scene_tests::check_all_scenes();
+    settings_file_notices_describe_what_the_app_can_recover();
     crate::settings::views::tests::draw_welcome_words();
     for sample in samples::all() { super::phone::status(&view(sample.scene, Some(&samples::kitchen()), false, 1)); }
     super::phone::page_words(Lang::English, "Laptop");
@@ -117,4 +118,19 @@ fn every_surface_word_is_used() {
     let unused: Vec<_> = USED.with(|used| Key::ALL.iter()
         .filter(|k| !crate::settings::words::is_settings_key(**k) && !used.borrow().contains(k)).collect());
     assert!(unused.is_empty(), "sentences no surface uses: {unused:?}");
+}
+
+#[test]
+fn settings_file_notices_describe_what_the_app_can_recover() {
+    use crate::{model::text::Lang, user_config::{LoadNotice, SaveProblem}};
+    let lang = Lang::English;
+    let read = |n: LoadNotice| n.panel_text(lang, &|_| None).unwrap();
+    assert!(read(LoadNotice { all_reset: true, ..Default::default() }).contains("default settings"));
+    assert!(read(LoadNotice { restored_from_backup: true, ..Default::default() }).contains("backup copy"));
+    let notice = LoadNotice { reset: ["show_as", "delay_change_ms", "tone", "volume_limit", "song_titles"].iter()
+        .map(|field| vec!["speaker_settings".into(), "id".into(), (*field).into()]).collect(), reset_kept_as: Some("copy".into()), ..Default::default() };
+    let line = read(notice);
+    assert!(line.contains("A speaker’s name, A speaker’s delay, A speaker’s tone, and 2 more."));
+    assert!(line.contains("copy of the original settings"));
+    assert!(SaveProblem::CopyNotKept { why: String::new() }.panel_text(lang).contains("next time"));
 }

@@ -411,7 +411,6 @@ keys! {
     Cancel,
     TrySpeakerAgain,
     ChooseApps,
-    MoreSpeakersEllipsis,
     OpenShort,
     Reset,
 
@@ -549,7 +548,6 @@ keys! {
     NothingPlaying,
     NoOutputConnected,
     SwitchToPc,
-    PcOutputs,
     SwitchToSpeaker,
     PlayPcSoundOnSpeaker,
     SwitchByWay,
@@ -690,7 +688,19 @@ keys! {
     NoticeDonate,
     Donate,
     HideForAWeek,
-    HideForAMonth,
+    DismissDonation,
+    NoticeSaveRetry,
+    NoticeSaveRestart,
+    NoticeLoadReset,
+    NoticeLoadAll,
+    NoticeLoadBackup,
+    NoticeLoadCopy,
+    NoticeMoreSettings,
+    NoticeSpeakerSetting,
+    NoticeSpeakerDelay,
+    NoticeSpeakerName,
+    NoticeUnnamedSpeaker,
+    PcOutputEntry,
 
     // Settings: the panel's views and the dialogs.
     SetNavAbout,
@@ -1137,6 +1147,7 @@ keys! {
     SetLicences,
     SetShowCounters,
     SetHideCounters,
+    SetSkippedVersion,
 
 }
 
@@ -1200,7 +1211,6 @@ pub fn english(key: Key) -> Template {
         Cancel => text("Cancel"),
         TrySpeakerAgain => text("Try {speaker} again"),
         ChooseApps => text("Choose apps…"),
-        MoreSpeakersEllipsis => text("More speakers…"),
         OpenShort => text("Open"),
         Reset => text("Reset"),
         KindSonos => text("Sonos"),
@@ -1334,7 +1344,6 @@ pub fn english(key: Key) -> Template {
         NothingPlaying => text("Nothing playing"),
         NoOutputConnected => text("No output connected"),
         SwitchToPc => text("Switch to this PC"),
-        PcOutputs => text("This PC’s outputs"),
         SwitchToSpeaker => text("Switch to {speaker}"),
         PlayPcSoundOnSpeaker => text("Play this PC’s sound on {speaker}"),
         SwitchByWay => text("Switch to {speaker} by {way}"),
@@ -1475,7 +1484,19 @@ pub fn english(key: Key) -> Template {
         NoticeDonate => text("Stream To Speaker is free. Donations pay for signing its sound driver."),
         Donate => text("Donate"),
         HideForAWeek => text("Hide for a week"),
-        HideForAMonth => text("Hide for a month"),
+        DismissDonation => text("Don’t ask me to donate again"),
+        NoticeSaveRetry => text("Changes to settings can’t be saved right now. They last until the app closes. The app keeps trying."),
+        NoticeSaveRestart => text("Changes to settings can’t be saved right now. They last until the app closes. The app will try again next time it starts."),
+        NoticeLoadReset => text("Some settings couldn’t be read and were set back to their defaults: {settings}."),
+        NoticeLoadAll => text("Your settings file couldn’t be read. The app started with default settings."),
+        NoticeLoadBackup => text("Your settings file couldn’t be read. The app used its backup copy."),
+        NoticeLoadCopy => text("A copy of the original settings is in the settings folder."),
+        NoticeMoreSettings => text("and {count} more"),
+        NoticeSpeakerSetting => text("{speaker}’s {setting}"),
+        NoticeSpeakerDelay => text("delay"),
+        NoticeSpeakerName => text("name"),
+        NoticeUnnamedSpeaker => text("A speaker"),
+        PcOutputEntry => text("This PC: {output}"),
 
         // Settings: the panel's views and the dialogs.
         SetNavAbout => text("About"),
@@ -1557,7 +1578,7 @@ pub fn english(key: Key) -> Template {
         SetLookOn => text("Look for speakers on"),
         SetAllNetworks => text("All networks"),
         SetLookingPinned => text("Looking only from {address}, as the command line says."),
-        SetNotLookingOff => text("Not looking: {adapter} is turned off. Speakers you added by address still work."),
+        SetNotLookingOff => text("Not looking: {adapter} isn’t connected. Speakers you added by address still work."),
         SetLookingNowhere => text("Not looking: this PC isn’t connected to a network."),
         SetNetworkNamed => text("{adapter} “{network}” ({address})"),
         SetNetworkPlain => text("{adapter} ({address})"),
@@ -1922,6 +1943,7 @@ pub fn english(key: Key) -> Template {
         SetLicences => text("Licences and source"),
         SetShowCounters => text("Show live counters"),
         SetHideCounters => text("Hide live counters"),
+        SetSkippedVersion => text("You skipped version {version}."),
 
     }
 }

@@ -214,7 +214,16 @@
     }
   }
 
+  let displayedPlaces = [];
+  let overPlaces = false;
+  let pressingPlace = false;
+
   function renderPlaces(places) {
+    if ((overPlaces || pressingPlace) && displayedPlaces.length) {
+      const current = new Map(places.map((p) => [p.id, p]));
+      places = displayedPlaces.map((p) => current.get(p.id) || { ...p, can_switch: false, current: false });
+    }
+    displayedPlaces = places;
     const list = $('places');
     const ids = places.map((e) => e.id).join('\n');
     if (list.dataset.ids !== ids) {
@@ -452,6 +461,21 @@
     act('/api/volume', { place: status.place.id, muted: !status.place.volume.muted }, 5000);
   });
 
+  const placesList = $('places');
+  placesList.addEventListener('pointerenter', () => { overPlaces = true; });
+  placesList.addEventListener('pointerleave', () => {
+    overPlaces = false;
+    if (!pressingPlace && status) renderPlaces(status.places);
+  });
+  placesList.addEventListener('pointerdown', () => { pressingPlace = true; });
+  for (const event of ['pointerup', 'pointercancel']) {
+    window.addEventListener(event, () => {
+      if (!pressingPlace) return;
+      pressingPlace = false;
+      // Allow the resulting click to reach the button that received the press.
+      setTimeout(() => { if (!overPlaces && status) renderPlaces(status.places); }, 0);
+    });
+  }
   $('places').addEventListener('click', (ev) => {
     const b = ev.target.closest('button.row');
     if (!b || b.disabled || b.getAttribute('aria-current') === 'true') return;

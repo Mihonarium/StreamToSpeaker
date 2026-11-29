@@ -234,6 +234,10 @@ impl PlaceDriver {
         let playing = self.core.connected_speaker().filter(|id| self.session_of(id).is_some()
             && self.parked.as_ref().is_none_or(|p| p.speaker != **id)).cloned();
         let seconds = now.wall.0.max(0) as u64 / 1000;
+        if playing.is_some() && self.core.sounding_at_speaker(now) {
+            let mut cfg = self.app.user_config.lock().unwrap();
+            if crate::app::App::start_donation_wait(&mut cfg, seconds) { cfg.save(); }
+        }
         if self.played != playing {
             if let Some(id) = &playing {
                 if !crate::airplay::discovery::is_instance_id(id.as_str()) {

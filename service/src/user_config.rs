@@ -87,14 +87,14 @@ pub struct UserConfig {
     pub last_version_seen: Option<String>,
     #[serde(default)]
     pub onboarding_dismissed: bool,
-    /// Unix seconds until which the donation prompt stays hidden.
-    /// `None` = never shown yet (show it). Set 7 days out by "Remind me
-    /// later", and far out once the user has followed the donate link —
-    /// we can't know whether they actually donated, so the honest
-    /// assumption is that anyone who clicked through shouldn't be asked
-    /// again for a long while.
+    /// Wall-clock deadline for the first reminder or its next permitted display.
     #[serde(default)]
     pub donation_prompt_hidden_until: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub donation_dismissed: bool,
+    /// Length and uptime at the start of the current reminder interval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub donation_wait: Option<ReminderWait>,
     /// Whether to auto-reconnect to `last_speaker_id` on launch.
     /// `true` (default) preserves the prior behaviour. `false` lets
     /// a user keep their saved speaker remembered (so the GUI knows
@@ -286,10 +286,11 @@ pub struct UserConfig {
     /// hidden until this unix time...
     #[serde(default)]
     pub update_banner_hidden_until: Option<u64>,
-    /// ...for this release only (a newer one shows at once). `None`: for
-    /// any release (a value from before the panel had the line).
+    /// The release shown when the panel line was dismissed. A deadline without a tag hides no release.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_banner_hidden_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_banner_wait: Option<ReminderWait>,
     /// Sendspin (Music Assistant) identities, pairing records and
     /// settings — see `sendspin::store`. The identities and pairing
     /// records are stored sealed in the file's `protected` section.
@@ -992,6 +993,50 @@ impl UserConfig {
     }
 }
 
+/// Elapsed uptime and the wall deadline both count towards a wait. A clock
+/// correction before the click invalidates an old wall deadline after reboot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ReminderWait {
+    pub seconds: u64,
+    pub uptime: u64,
+}
+
+impl ReminderWait {
+    /// Keep the shorter clock as the new starting point after a correction.
+    /// This also prevents a later correction from reopening an elapsed wait.
+    pub fn advance(wait: &mut Option<Self>, until: &mut u64, wall: u64, uptime: u64, legacy_limit: u64) -> bool {
+        if *until == 0 { return false; }
+        let by_wall = until.saturating_sub(wall);
+        let remaining = wait.map_or_else(|| if by_wall <= legacy_limit { by_wall } else { 0 },
+            |w| w.remaining(*until, wall, uptime));
+        if remaining == 0 {
+            *until = 0;
+            *wait = None;
+            return true;
+        }
+        // The two clocks have whole-second resolution and need not tick together.
+        let changed = wait.is_none_or(|w| {
+            uptime < w.uptime || w.seconds.saturating_sub(uptime - w.uptime).abs_diff(by_wall) > 1
+        });
+        if changed {
+            *until = wall.saturating_add(remaining);
+            *wait = Some(Self { seconds: remaining, uptime });
+        }
+        changed
+    }
+
+    pub fn remaining(self, deadline: u64, wall: u64, uptime: u64) -> u64 {
+        let by_wall = deadline.saturating_sub(wall);
+        if by_wall > self.seconds {
+            // Uptime can measure the rest on this boot. If it too has gone
+            // backwards there is no reliable remaining interval.
+            return uptime.checked_sub(self.uptime).map_or(0, |elapsed| self.seconds.saturating_sub(elapsed));
+        }
+        let by_uptime = uptime.checked_sub(self.uptime).map_or(self.seconds, |elapsed| self.seconds.saturating_sub(elapsed));
+        by_wall.min(by_uptime)
+    }
+}
+
 /// What loading the settings found that the person should be told once.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LoadNotice {
@@ -1019,6 +1064,43 @@ impl LoadNotice {
             && self.unusable_kept_as.is_none()
             && !self.all_reset
             && self.reset.iter().all(|p| relearned(p))
+    }
+
+    pub(crate) fn panel_text(&self, lang: crate::model::text::Lang, name_of: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+        use crate::model::text::t;
+        let mut parts = Vec::new();
+        if self.restored_from_backup {
+            parts.push(t!(lang, NoticeLoadBackup));
+        } else if self.all_reset {
+            parts.push(t!(lang, NoticeLoadAll));
+        }
+        let mut labels = Vec::new();
+        for path in self.reset.iter().filter(|p| !relearned(p)) {
+            let label = match path.as_slice() {
+                [table, id, field, ..] if table == "speaker_settings" => {
+                    let speaker = name_of(id).unwrap_or_else(|| t!(lang, NoticeUnnamedSpeaker));
+                    let setting = match field.as_str() {
+                        "delay_change_ms" | "steady_delay_change_ms" => t!(lang, NoticeSpeakerDelay),
+                        "show_as" => t!(lang, NoticeSpeakerName),
+                        _ => SPEAKER_LABELS.iter().find(|(k, _, _)| k == field)
+                            .map_or(WHOLE_SPEAKER_LABEL.1, |(_, label, _)| *label).to_lowercase(),
+                    };
+                    t!(lang, NoticeSpeakerSetting, speaker = &speaker, setting = &setting)
+                }
+                _ => reset_label(path, name_of),
+            };
+            if !labels.contains(&label) { labels.push(label); }
+        }
+        if !labels.is_empty() {
+            let more = labels.len().saturating_sub(3);
+            labels.truncate(3);
+            if more > 0 { labels.push(t!(lang, NoticeMoreSettings, count = more)); }
+            parts.push(t!(lang, NoticeLoadReset, settings = &labels.join(", ")));
+        }
+        if !parts.is_empty() && (self.reset_kept_as.is_some() || self.unusable_kept_as.is_some()) {
+            parts.push(t!(lang, NoticeLoadCopy));
+        }
+        (!parts.is_empty()).then(|| parts.join(" "))
     }
 
     /// What to tell the person, in a few sentences; `None` when there is
@@ -1103,6 +1185,9 @@ const SETTING_LABELS: &[(&str, &str, bool)] = &[
     ("last_version_seen", "What's new after an update", false),
     // Whether first run is done: nothing shows it as a setting.
     ("onboarding_dismissed", "Getting started", false),
+    ("donation_dismissed", "The donation reminder", false),
+    ("donation_wait", "The donation reminder", false),
+    ("update_banner_wait", "Check for updates", true),
     ("donation_prompt_hidden_until", "The donation reminder", false),
     ("auto_reconnect_on_launch", "…and go back to the speaker I was using", false),
     ("prefer_realtime_airplay", "AirPlay 2 stream", true),
@@ -1255,6 +1340,14 @@ pub enum FailKind {
 }
 
 impl SaveProblem {
+    pub(crate) fn panel_text(&self, lang: crate::model::text::Lang) -> String {
+        use crate::model::text::t;
+        match self {
+            Self::Failed { .. } => t!(lang, NoticeSaveRetry),
+            _ => t!(lang, NoticeSaveRestart),
+        }
+    }
+
     /// The problem a save that failed with `e` leaves.
     pub fn failed(e: &std::io::Error) -> Self {
         use std::io::ErrorKind;

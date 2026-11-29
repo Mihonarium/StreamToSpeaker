@@ -109,8 +109,15 @@ impl ViewContent for MissingView {
                 let label = w!(lang, SetLookOn);
                 let mut options = vec![w!(lang, SetAllNetworks)];
                 options.extend(n.adapters.iter().map(|a| a.name.clone()));
+                let chosen = match &n.chosen {
+                    None => 0,
+                    Some(key) => n.adapters.iter().position(|a| &a.key == key).map(|i| i + 1).unwrap_or_else(|| {
+                        let name = match &n.looking { Looking::AdapterOff { adapter } => adapter, _ => key };
+                        options.push(name.clone());
+                        options.len() - 1
+                    }),
+                };
                 let refs: Vec<&str> = options.iter().map(String::as_str).collect();
-                let chosen = n.chosen.as_ref().and_then(|k| n.adapters.iter().position(|a| &a.key == k)).map_or(0, |i| i + 1);
                 if let Some(i) = super::parts::drop_line(ui, "look-on", &label, None, &refs, chosen) {
                     self.port.act(Act::LookOn(if i == 0 { None } else { n.adapters.get(i - 1).map(|a| a.key.clone()) }));
                 }

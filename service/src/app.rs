@@ -845,6 +845,8 @@ enum TypedPassword {
 pub struct UpdateState {
     /// A check is in flight (Help menu shows "Checking…").
     pub checking: bool,
+    /// A manual check explicitly reopened this skipped release in Settings.
+    pub manual_offer: Option<String>,
     /// Outcome + unix time of the most recent check this run.
     pub last: Option<(UpdateOutcome, u64)>,
 }
@@ -1682,6 +1684,13 @@ impl App {
         (problem, notice.and_then(|n| n.describe(&|id| self.speaker_name(id))))
     }
 
+    pub(crate) fn panel_settings_attention(&self, lang: crate::model::text::Lang) -> (Option<String>, Option<String>) {
+        let save = self.settings_health.problem().map(|problem| problem.panel_text(lang));
+        let load = self.settings_notice.lock().unwrap().clone()
+            .and_then(|n| n.panel_text(lang, &|id| self.speaker_name(id)));
+        (save, load)
+    }
+
     /// While the last save failed (not while the file is left alone on
     /// purpose), save again if the last try was [`SETTINGS_RETRY`] ago or
     /// more, so a passing fault (a virus scanner holding the file, a share
@@ -1748,32 +1757,42 @@ impl App {
         }
     }
 
-    /// Whether the donation line is due: two weeks after the app first
-    /// played on a speaker (see [`Self::start_donation_wait`]), then a
-    /// month after the line was closed.
+    /// Two weeks from first playback, then one month between appearances.
     pub fn should_show_donation_prompt(&self) -> bool {
-        let uc = self.user_config.lock().unwrap();
-        // Never ask someone who hasn't got it working yet: no saved
-        // speaker means they are still setting up (or it failed for
-        // them), and asking for money before delivering anything puts
-        // people off.
-        uc.last_speaker_id.is_some() && uc.donation_prompt_hidden_until.is_some_and(|t| now_unix() >= t)
+        let mut uc = self.user_config.lock().unwrap();
+        if uc.donation_dismissed { return false; }
+        let uc = &mut *uc;
+        let Some(until) = uc.donation_prompt_hidden_until.as_mut() else { return false };
+        let changed = crate::user_config::ReminderWait::advance(
+            &mut uc.donation_wait, until, now_unix(), uptime_secs(), 365 * 86400);
+        let due = *until == 0;
+        if changed { uc.save(); }
+        due
     }
 
-    /// The app plays on a speaker: if it never did before, the donation
-    /// line waits two weeks from now. Saved with the caller's save.
-    fn start_donation_wait(uc: &mut crate::user_config::UserConfig) -> bool {
-        if uc.donation_prompt_hidden_until.is_some() {
+    pub(crate) fn start_donation_wait(uc: &mut crate::user_config::UserConfig, wall: u64) -> bool {
+        if uc.donation_dismissed || uc.donation_prompt_hidden_until.is_some() {
             return false;
         }
-        uc.donation_prompt_hidden_until = Some(now_unix() + DONATION_FIRST_WAIT_DAYS * 24 * 60 * 60);
+        Self::set_donation_wait(uc, DONATION_FIRST_WAIT_DAYS, wall);
         true
     }
 
-    /// Hide the donation prompt for `days`, persisted immediately.
+    fn set_donation_wait(uc: &mut crate::user_config::UserConfig, days: u64, wall: u64) {
+        let seconds = days * 86400;
+        uc.donation_prompt_hidden_until = Some(wall.saturating_add(seconds));
+        uc.donation_wait = Some(crate::user_config::ReminderWait { seconds, uptime: uptime_secs() });
+    }
+
     pub fn snooze_donation_prompt(&self, days: u64) {
         let mut uc = self.user_config.lock().unwrap();
-        uc.donation_prompt_hidden_until = Some(now_unix() + days * 24 * 60 * 60);
+        Self::set_donation_wait(&mut uc, days, now_unix());
+        uc.save();
+    }
+
+    pub fn dismiss_donation_prompt(&self) {
+        let mut uc = self.user_config.lock().unwrap();
+        uc.donation_dismissed = true;
         uc.save();
     }
 
@@ -1820,23 +1839,36 @@ impl App {
         })
     }
 
-    /// "Skip this version": never offer `tag` again (a later one still shows).
+    /// Keep this release off the panel. A manual check can offer it in Settings.
     pub fn skip_update(&self, tag: &str) {
         {
             let mut uc = self.user_config.lock().unwrap();
             uc.update_skipped_tag = Some(tag.to_string());
             uc.save();
         }
+        self.update.lock().unwrap().manual_offer = None;
         self.update_install.clear_stop();
+    }
+
+    pub(crate) fn skipped_version(&self, tag: &str) -> bool {
+        self.user_config.lock().unwrap().update_skipped_tag.as_deref()
+            .is_some_and(|skip| update_check::same_version(skip, tag))
     }
 
     /// The version *Update now* offers now, as people read it.
     pub fn offered_update(&self) -> Option<String> {
-        let checked = match &self.update.lock().unwrap().last {
-            Some((UpdateOutcome::Available(r), _)) => Some(r.tag.clone()),
-            _ => None,
-        };
-        checked.or_else(|| self.update_banner().map(|r| r.tag)).map(|t| update_check::shown_version(&t))
+        self.settings_update_release().map(|r| update_check::shown_version(&r.tag))
+    }
+
+    pub(crate) fn settings_update_release(&self) -> Option<ReleaseInfo> {
+        let state = self.update_state();
+        if let Some((UpdateOutcome::Available(release), _)) = state.last {
+            if !self.skipped_version(&release.tag) || state.manual_offer.as_deref()
+                .is_some_and(|tag| update_check::same_version(tag, &release.tag)) {
+                return Some(release);
+            }
+        }
+        self.update_banner()
     }
 
     /// Whether *Update now* installs here (see `update_install`).
@@ -1846,8 +1878,17 @@ impl App {
 
     /// *Update now*: download Setup and have it checked. `false` when this
     /// app doesn't update in place, or a try is under way.
-    pub fn update_now(self: &Arc<Self>) -> bool {
-        let wanted = self.offered_update();
+    pub fn update_now(self: &Arc<Self>, displayed: Option<String>) -> bool {
+        let current = self.offered_update();
+        if displayed.as_deref().is_some_and(|v| self.skipped_version(v)
+            && !current.as_deref().is_some_and(|tag| update_check::same_version(v, tag))) {
+            return false;
+        }
+        let wanted = displayed.or(current);
+        if wanted.is_none() {
+            let cached = self.user_config.lock().unwrap().update_latest_tag.clone();
+            if cached.is_some_and(|tag| self.skipped_version(&tag)) { return false; }
+        }
         self.update_install.update_now(Arc::new(UpdateHost(self.clone())), wanted)
     }
 
@@ -1894,13 +1935,25 @@ impl App {
         }
     }
 
-    /// The × of the panel's line about the newer version: that line stays
-    /// hidden for `days`, for this version only (a newer one shows at once).
-    pub fn snooze_update_banner(&self, days: u64) {
+    pub fn snooze_update_banner(&self, version: &str) {
         let mut uc = self.user_config.lock().unwrap();
-        uc.update_banner_hidden_until = Some(now_unix() + days * 24 * 60 * 60);
-        uc.update_banner_hidden_tag = uc.update_latest_tag.clone();
+        let seconds = 7 * 86400;
+        uc.update_banner_hidden_until = Some(now_unix().saturating_add(seconds));
+        uc.update_banner_hidden_tag = Some(version.to_owned());
+        uc.update_banner_wait = Some(crate::user_config::ReminderWait { seconds, uptime: uptime_secs() });
         uc.save();
+    }
+
+    fn update_line_hidden(uc: &mut UserConfig, version: &str, wall: u64, uptime: u64) -> bool {
+        if !uc.update_banner_hidden_tag.as_deref().is_some_and(|tag| update_check::same_version(tag, version)) {
+            return false;
+        }
+        let Some(until) = uc.update_banner_hidden_until.as_mut() else { return false };
+        let changed = crate::user_config::ReminderWait::advance(
+            &mut uc.update_banner_wait, until, wall, uptime, 7 * 86400);
+        let hidden = *until != 0;
+        if changed { uc.save(); }
+        hidden
     }
 
     /// The newer version for the panel's line: on offer, while the update
@@ -1911,8 +1964,8 @@ impl App {
         }
         let release = self.update_banner()?;
         let hidden = {
-            let uc = self.user_config.lock().unwrap();
-            update_line_hidden(uc.update_banner_hidden_until, uc.update_banner_hidden_tag.as_deref(), &release.tag, now_unix())
+            let mut uc = self.user_config.lock().unwrap();
+            Self::update_line_hidden(&mut uc, &release.tag, now_unix(), uptime_secs())
         };
         let (progress, stopped) = self.update_install.view();
         (!hidden).then(|| crate::model::facts::UpdateOffer {
@@ -1955,16 +2008,23 @@ impl App {
         }
     }
 
+    pub(crate) fn finish_update_check(&self, outcome: UpdateOutcome, manual: bool) {
+        let mut state = self.update.lock().unwrap();
+        if manual {
+            state.manual_offer = match &outcome {
+                UpdateOutcome::Available(r) => Some(r.tag.clone()),
+                _ => None,
+            };
+        }
+        state.checking = false;
+        state.last = Some((outcome, now_unix()));
+    }
+
     /// One blocking check (call off the UI thread). `manual` bypasses the
     /// enable switch and the daily cadence; a dev build never checks.
     pub fn run_update_check(&self, manual: bool) {
-        let finish = |outcome: UpdateOutcome| {
-            let mut st = self.update.lock().unwrap();
-            st.checking = false;
-            st.last = Some((outcome, now_unix()));
-        };
         let Some(current) = update_check::current_version() else {
-            finish(UpdateOutcome::DevBuild);
+            self.finish_update_check(UpdateOutcome::DevBuild, manual);
             return;
         };
         if !manual && !self.is_check_for_updates() {
@@ -1988,7 +2048,7 @@ impl App {
                 UpdateOutcome::Failed(format!("{e:#}"))
             }
         };
-        finish(outcome);
+        self.finish_update_check(outcome, manual);
     }
 
     /// Sleep `d` in slices, returning false early if shutdown began.
@@ -3398,8 +3458,7 @@ impl App {
         // launch must not connect to it by itself.)
         if crate::engine::cancel::binding().is_none() && !is_newcomer && !crate::airplay::discovery::is_instance_id(&actual_id) {
             let mut uc = self.user_config.lock().unwrap();
-            let waits = Self::start_donation_wait(&mut uc);
-            if uc.last_speaker_id.as_deref() != Some(actual_id.as_str()) || waits {
+            if uc.last_speaker_id.as_deref() != Some(actual_id.as_str()) {
                 uc.last_speaker_id = Some(actual_id.clone());
                 uc.save();
             }
@@ -7460,11 +7519,16 @@ pub fn pick_ssdp_iface(advertise_ip: Option<IpAddr>, bind: &str) -> Option<std::
 #[allow(dead_code)]
 const _: u32 = DEFAULT_QUIESCENT_AFTER_PACKETS;
 
-/// Whether the panel's line about release `tag` is hidden at `now`: its ×
-/// hides it until `until`, for the release it was clicked for (`for_tag`;
-/// `None`: for any).
-fn update_line_hidden(until: Option<u64>, for_tag: Option<&str>, tag: &str, now: u64) -> bool {
-    until.is_some_and(|t| now < t) && for_tag.is_none_or(|hidden| hidden == tag)
+/// The boot clock also spans app restarts on Windows.
+#[cfg(windows)]
+fn uptime_secs() -> u64 {
+    unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() / 1000 }
+}
+
+#[cfg(not(windows))]
+fn uptime_secs() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_secs()
 }
 
 /// Seconds since the Unix epoch, saturating to 0 if the system clock is
@@ -7483,16 +7547,34 @@ mod tests {
 
     #[test]
     fn the_line_about_a_newer_version_hides_for_a_week_and_for_that_version() {
-        let hidden = update_line_hidden;
-        let week = 7 * 24 * 60 * 60;
-        // Its ×: hidden for a week, then it shows again.
-        assert!(hidden(Some(1000 + week), Some("v0.2.1"), "v0.2.1", 1000));
-        assert!(!hidden(Some(1000 + week), Some("v0.2.1"), "v0.2.1", 1000 + week));
-        // A newer version shows at once.
-        assert!(!hidden(Some(1000 + week), Some("v0.2.1"), "v0.2.2", 1000));
-        // Hidden before the line named its version: whatever the version.
-        assert!(hidden(Some(1000 + week), None, "v0.2.2", 1000));
-        assert!(!hidden(None, None, "v0.2.1", 1000));
+        let app = App::for_tests();
+        app.user_config.lock().unwrap().update_latest_tag = Some("v2.2.0".into());
+        app.snooze_update_banner("2.1.0");
+        let mut uc = app.user_config.lock().unwrap();
+        let tag = uc.update_banner_hidden_tag.as_deref().unwrap();
+        assert!(update_check::same_version(tag, "V2.1.0"));
+        assert!(!update_check::same_version(tag, "2.2.0"));
+        let week = 7 * 86400;
+        let wait = crate::user_config::ReminderWait { seconds: week, uptime: 40 };
+        assert_eq!(wait.remaining(1000 + week, 100, 40 + week), 0);
+        assert_eq!(wait.remaining(1000 + week, 2000, 45), week - 1000);
+        assert_eq!(wait.remaining(1000 + week, 100, 10), 0);
+        uc.update_banner_hidden_until = Some(1000 + week);
+        uc.update_banner_wait = Some(wait);
+        assert!(!App::update_line_hidden(&mut uc, "2.2.0", 1000, 40));
+        assert!(App::update_line_hidden(&mut uc, "V2.1.0", 1000 + week - 30, 41));
+        // Restart with the shorter wait, then correct the wall clock backwards.
+        let persisted: UserConfig = serde_json::from_slice(&serde_json::to_vec(&*uc).unwrap()).unwrap();
+        let mut saved = UserConfig::in_memory();
+        saved.update_banner_hidden_until = persisted.update_banner_hidden_until;
+        saved.update_banner_hidden_tag = persisted.update_banner_hidden_tag;
+        saved.update_banner_wait = persisted.update_banner_wait;
+        assert!(App::update_line_hidden(&mut saved, "2.1.0", 500, 50));
+        assert!(!App::update_line_hidden(&mut saved, "2.1.0", 500, 71));
+        assert!(!App::update_line_hidden(&mut saved, "2.1.0", 1, 1));
+        saved.update_banner_hidden_until = Some(1000 + week);
+        saved.update_banner_hidden_tag = None;
+        assert!(!App::update_line_hidden(&mut saved, "2.2.0", 1000, 50));
     }
 
     #[test]
@@ -7500,19 +7582,28 @@ mod tests {
         let app = App::for_tests();
         {
             let mut uc = app.user_config.lock().unwrap();
-            assert!(App::start_donation_wait(&mut uc));
+            assert!(App::start_donation_wait(&mut uc, now_unix()));
             let until = uc.donation_prompt_hidden_until.unwrap();
             assert!(until.abs_diff(now_unix() + 14 * 24 * 60 * 60) < 60);
             // Only the first time: a later play doesn't move it.
-            assert!(!App::start_donation_wait(&mut uc));
+            assert!(!App::start_donation_wait(&mut uc, now_unix()));
             uc.last_speaker_id = Some("uuid:RINCON_TEST".into());
         }
         assert!(!app.should_show_donation_prompt());
         app.user_config.lock().unwrap().donation_prompt_hidden_until = Some(now_unix() - 1);
         assert!(app.should_show_donation_prompt());
-        // Never before the app has played on a speaker.
-        app.user_config.lock().unwrap().last_speaker_id = None;
+        app.dismiss_donation_prompt();
         assert!(!app.should_show_donation_prompt());
+        for days in [14, 30, 365] {
+            let length = days * 86400;
+            let mut wait = Some(crate::user_config::ReminderWait { seconds: length, uptime: 200 });
+            let mut until = 1000 + length;
+            assert!(crate::user_config::ReminderWait::advance(&mut wait, &mut until, 500, 201, length));
+            let mut reloaded = serde_json::from_str(&serde_json::to_string(&wait).unwrap()).unwrap();
+            assert!(!crate::user_config::ReminderWait::advance(&mut reloaded, &mut until, 500 + length - 2, 200 + length - 1, length));
+            assert!(crate::user_config::ReminderWait::advance(&mut reloaded, &mut until, 500 + length - 1, 200 + length, length));
+            assert_eq!(until, 0);
+        }
     }
 
     #[test]
@@ -10923,7 +11014,9 @@ mod tests {
         let notice = notice.unwrap();
         assert!(notice.starts_with("Some settings couldn't be read and were reset or left out: \
              AirPlay 2 stream."), "{notice}");
+        assert!(app.panel_settings_attention(crate::model::text::Lang::English).1.unwrap().contains("AirPlay 2 stream"));
         app.dismiss_settings_notice();
+        assert_eq!(app.panel_settings_attention(crate::model::text::Lang::English), (None, None));
         assert_eq!(app.settings_attention(), (None, None));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -10939,6 +11032,7 @@ mod tests {
         let app = App::with_settings(App::test_config(), UserConfig::at_path(folder.join("config.json")), None, None);
         app.set_airplay_password("airplay:aa", "hunter2");
         assert!(app.settings_attention().0.is_some(), "the failure shows");
+        assert!(app.panel_settings_attention(crate::model::text::Lang::English).0.unwrap().contains("keeps trying"));
         let t0 = Instant::now();
         // Tried at once, on a thread of its own (the window doesn't wait).
         let retry = app.retry_settings_save_if_due(t0).expect("tried at once");
@@ -10950,6 +11044,7 @@ mod tests {
         std::fs::remove_file(&folder).unwrap();
         app.retry_settings_save_if_due(t0 + Duration::from_secs(6)).expect("tried again").join().unwrap();
         assert_eq!(app.settings_attention().0, None);
+        assert_eq!(app.panel_settings_attention(crate::model::text::Lang::English).0, None);
         assert_eq!(UserConfig::load_from(&folder.join("config.json")).airplay_passwords["airplay:aa"], "hunter2");
         // Nothing to try while saves work.
         assert!(app.retry_settings_save_if_due(t0 + Duration::from_secs(60)).is_none());

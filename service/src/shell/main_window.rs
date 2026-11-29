@@ -172,7 +172,9 @@ impl MainWindow {
                     0.0,
                     Theme::of(ui.ctx()).c.chrome,
                 );
-                let out = panel::show(ui, &snap.panel, &mut self.panel, height - strip_h);
+                if !self.geometry.shown { self.panel.reveal_place(); }
+                let mut out = panel::show(ui, &snap.panel, &mut self.panel, height - strip_h);
+                if self.geometry.shown && !self.minimized { self.panel.report_donation(ui, &mut out); }
                 body.commands = out.commands;
                 if let Some(strip) = strip {
                     strip.show(ui);
@@ -373,6 +375,39 @@ mod tests {
     use super::*;
     use crate::model::{fake::ScriptedEngine, Port, SpeakerId, Surface};
     use crate::shell::{Desktop, FakeDesktop, ShellOptions, Views};
+
+    #[test]
+    fn the_first_shown_frame_keeps_room_25_and_its_successor_after_resizing() {
+        use crate::model::panel::About;
+        let mut snap = (*ScriptedEngine::new("thirty-speakers-on-room-15").snapshot()).clone();
+        for r in &mut snap.panel.list.rows { r.marked = r.name == "Room 25"; }
+        let mut win = MainWindow::new(Some(640.0), None);
+        let ctx = crate::ui::preview::context(crate::fonts::definitions(&[], &mut |_| None).0, crate::ui::theme::Mode::Light);
+        // A long detail requires whole-window scrolling at 500 and fits at 640.
+        let mut line = String::new();
+        let _ = ctx.run(crate::ui::preview::input(vec2(WIDTH, 500.0), 1.0, 0.0), |ctx| {
+            egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
+                loop {
+                    line.push_str("The sound is playing on a speaker. ");
+                    snap.panel.about = About::Line { text: line.clone(), link: None };
+                    let minimum = panel::heights(ui, &snap.panel, &win.panel).1 + Strip::new(ui, &snap).height();
+                    if minimum > 500.0 { assert!(minimum < 640.0); break; }
+                }
+            });
+        });
+        for (frame, (h, shown)) in [(500.0, false), (640.0, false), (640.0, true)].into_iter().enumerate() {
+            win.geometry.shown = shown;
+            let out = ctx.run(crate::ui::preview::input(vec2(WIDTH, h), 1.0, 0.1 * (frame + 1) as f64), |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| win.draw(ui, &snap, true, h));
+            });
+            if shown {
+                for name in ["Room 25", "Room 26"] {
+                    assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if
+                        t.galley.text() == name && s.clip_rect.contains_rect(Rect::from_min_size(t.pos, t.galley.size())))), "{name}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn welcome_is_the_window_root_with_help_above_it() {

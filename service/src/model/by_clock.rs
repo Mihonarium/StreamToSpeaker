@@ -1,7 +1,5 @@
 //! The views that share the panel's place and words outside the panel.
 
-use std::cmp::Reverse;
-
 use super::command::{Command, Open};
 use super::notes;
 use super::panel::{place_part, switch, Act, QuestionView};
@@ -151,28 +149,28 @@ pub fn tray(scene: &Scene) -> Tray {
     let mut menu = vec![
         MenuEntry::new(t!(lang, AppName), None),
         MenuEntry::new(t!(lang, OpenShort), Some(Command::Open(Open::Panel))),
-        MenuEntry::place(t!(lang, ThisPc), Place::ThisPc, !accent),
     ];
-    let mut speakers: Vec<_> = scene
-        .speakers
-        .iter()
-        .filter(|s| !s.row_state(scene).grey())
-        .collect();
-    speakers.sort_by_key(|s| Reverse((s.used_here, s.last_used)));
-    let more = speakers.len() > 8;
-    menu.extend(speakers.into_iter().take(8).map(|s| {
+    // This PC: one entry, or one for each of its outputs when it has several
+    // (each says it is this PC's, so none reads as a speaker on the network).
+    if scene.outputs.len() > 1 {
+        menu.extend(scene.outputs.iter().map(|output| {
+            let checked = !accent && scene.situation.pc_output.as_ref() == Some(&output.id);
+            MenuEntry {
+                label: t!(lang, PcOutputEntry, output = &scene.output_label(output)),
+                checked,
+                command: (!checked).then(|| Command::SwitchOutput(output.id.clone())),
+            }
+        }));
+    } else {
+        menu.push(MenuEntry::place(t!(lang, ThisPc), Place::ThisPc, !accent));
+    }
+    menu.extend(scene.ordered_speakers().into_iter().filter(|s| !s.row_state(scene).grey()).map(|s| {
         MenuEntry::place(
             s.row_name(scene),
             Place::of_speaker(&s.id),
             scene.situation.place_speaker() == Some(&s.id),
         )
     }));
-    if more {
-        menu.push(MenuEntry::new(
-            t!(lang, MoreSpeakersEllipsis),
-            Some(Command::Open(Open::Panel)),
-        ));
-    }
     menu.push(MenuEntry::new(
         t!(lang, Settings),
         Some(Command::Open(Open::Settings)),

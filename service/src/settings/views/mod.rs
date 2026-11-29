@@ -62,7 +62,7 @@ impl Views for SettingsViews {
             Open::CantHear(target) => Box::new(CantHearView::for_speaker(port, target.clone())),
             Open::MusicAssistantSettings | Open::MusicAssistantHowTo => Box::new(MusicAssistantView::new(port)),
             // About follows the download, checks and Setup.
-            Open::Update | Open::InstallUpdate => Box::new(AboutView::new(port)),
+            Open::Update(_) | Open::InstallUpdate => Box::new(AboutView::new(port)),
             _ => return None,
         })
     }

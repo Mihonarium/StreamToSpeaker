@@ -183,6 +183,9 @@ impl AppSettings {
     pub(super) fn about_as(&self, dev: bool) -> AboutView {
         let app = &self.app;
         let st = app.update_state();
+        let skipped = |tag: &str| app.skipped_version(tag) && !st.manual_offer.as_deref()
+            .is_some_and(|manual| crate::update_check::same_version(manual, tag));
+        let cached = app.user_config.lock().unwrap().update_latest_tag.clone();
         let checked = if dev {
             UpdateState::DevBuild
         } else if st.checking {
@@ -190,11 +193,16 @@ impl AppSettings {
         } else {
             match st.last {
                 Some((UpdateOutcome::UpToDate, at)) => UpdateState::UpToDate { at: self.seen(at) },
+                Some((UpdateOutcome::Available(r), _)) if skipped(&r.tag) =>
+                    UpdateState::Skipped { version: crate::update_check::shown_version(&r.tag) },
                 Some((UpdateOutcome::Available(r), at)) => {
                     UpdateState::Available { version: crate::update_check::shown_version(&r.tag), at: Some(self.seen(at)) }
                 }
                 Some((UpdateOutcome::Failed(why), _)) => UpdateState::Failed { why },
                 Some((UpdateOutcome::DevBuild, _)) => UpdateState::DevBuild,
+                None if cached.as_deref().is_some_and(|tag| skipped(tag) && crate::update_check::parse_tag_version(tag).ok()
+                    .zip(semver::Version::parse(crate::display_version()).ok()).is_some_and(|(release, current)| release > current)) =>
+                    UpdateState::Skipped { version: crate::update_check::shown_version(cached.as_deref().unwrap_or_default()) },
                 None => match app.update_banner() {
                     Some(r) => UpdateState::Available { version: crate::update_check::shown_version(&r.tag), at: None },
                     None => UpdateState::NeverChecked,
@@ -1226,20 +1234,16 @@ impl SettingsPort for AppSettings {
             Act::CheckNow => app.check_for_updates_now(),
             // An app that doesn't update in place opens the page that has
             // the update, as its button says.
-            Act::UpdateNow if app.installs_here() => {
-                app.update_now();
+            Act::UpdateNow(version) if app.installs_here() => {
+                app.update_now(version);
             }
-            Act::WhatsNew | Act::UpdateNow => {
-                let url = app.update_banner().map(|r| r.url).unwrap_or_else(|| crate::update_check::RELEASES_PAGE.to_string());
+            Act::WhatsNew | Act::UpdateNow(_) => {
+                let url = app.settings_update_release().map(|r| r.url).unwrap_or_else(|| crate::update_check::RELEASES_PAGE.to_string());
                 self.desktop.open_url(&url);
             }
             Act::Install => app.install_update(),
             Act::CancelInstall => app.cancel_update(),
-            Act::SkipVersion => {
-                if let Some(r) = app.update_banner() {
-                    app.skip_update(&r.tag);
-                }
-            }
+            Act::SkipVersion(version) => app.skip_update(&version),
             Act::ReleaseNotes => {
                 // A release's page; a build that isn't a release has none.
                 let url = crate::release_version()

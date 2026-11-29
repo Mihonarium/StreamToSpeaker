@@ -55,6 +55,19 @@ fn menu_text(s: &str) -> String {
     s.replace('&', "&&")
 }
 
+/// Windows tracks an open popup menu on the tray's UI thread. Keep its
+/// items and command IDs until the person has chosen or left the menu.
+fn tracking_menu() -> bool {
+    use windows_sys::Win32::{System::Threading::GetCurrentThreadId,
+        UI::WindowsAndMessaging::{GetGUIThreadInfo, GUITHREADINFO, GUI_INMENUMODE, GUI_POPUPMENUMODE}};
+    // SAFETY: The size identifies GUITHREADINFO and Windows fills this stack value.
+    unsafe {
+        let mut info: GUITHREADINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+        GetGUIThreadInfo(GetCurrentThreadId(), &mut info) != 0 && info.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE) != 0
+    }
+}
+
 /// The native menu, the command of each entry that has one, and the ticked
 /// entries. The place's entry is ticked and drawn as the others are, not
 /// greyed: a click on it changes nothing.
@@ -158,7 +171,7 @@ impl Tray {
         if tooltip != self.tooltip && self.icon.set_tooltip(Some(&tooltip)).is_ok() {
             self.tooltip = tooltip;
         }
-        if words.menu != self.menu || self.stalled != stalled {
+        if (words.menu != self.menu || self.stalled != stalled) && !tracking_menu() {
             match build_menu(&words.menu, stalled) {
                 Ok((menu, commands, ticked)) => {
                     self.icon.set_menu(Some(Box::new(menu)));

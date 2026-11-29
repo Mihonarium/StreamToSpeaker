@@ -4,11 +4,6 @@ use super::*;
 use crate::engine::driver::refusal;
 use crate::model::command::{DelayOutcome, DelayStep, NoticeKind, Open, VolumeOwner};
 
-/// The × of the line about a newer version hides it this many days.
-const UPDATE_LINE_AGAIN_DAYS: u64 = 7;
-/// The × of the donation line hides it this many days: it asks at most
-/// once a month.
-const DONATION_AGAIN_DAYS: u64 = 30;
 /// After *Donate*, the line doesn't ask again for this many days.
 const DONATION_AFTER_DONATE_DAYS: u64 = 365;
 
@@ -119,15 +114,30 @@ impl PlaceDriver {
                 }
                 Ok(Effect::Done)
             }
+            Command::DonationShown => {
+                if !self.donation_showing && app.should_show_donation_prompt() {
+                    self.donation_showing = true;
+                    app.snooze_donation_prompt(30);
+                }
+                Ok(Effect::Done)
+            }
+            Command::DismissNotice(NoticeKind::SettingsLoad) => {
+                app.dismiss_settings_notice();
+                Ok(Effect::Done)
+            }
             Command::DismissNotice(NoticeKind::Donation) => {
-                app.snooze_donation_prompt(DONATION_AGAIN_DAYS);
+                self.donation_showing = false;
+                app.dismiss_donation_prompt();
                 Ok(Effect::Done)
             }
             Command::Open(o) => {
                 match o {
                     // Whoever followed the link isn't asked again for a
                     // long while: the app can't know whether they gave.
-                    Open::Donate => app.snooze_donation_prompt(DONATION_AFTER_DONATE_DAYS),
+                    Open::Donate => {
+                        self.donation_showing = false;
+                        app.snooze_donation_prompt(DONATION_AFTER_DONATE_DAYS);
+                    }
                     // The line about the update has done its job.
                     Open::WhatsNew => app.version_seen(),
                     _ => {}
@@ -155,8 +165,8 @@ impl PlaceDriver {
                 app.dismiss_refusals();
                 Ok(Effect::Done)
             }
-            Command::DismissNotice(NoticeKind::UpdateReady) => {
-                app.snooze_update_banner(UPDATE_LINE_AGAIN_DAYS);
+            Command::HideUpdate(version) => {
+                app.snooze_update_banner(version);
                 Ok(Effect::Done)
             }
             Command::DismissNotice(_) => Ok(Effect::Done),
@@ -186,7 +196,10 @@ impl PlaceDriver {
                         app.note_user_pick();
                     }
                     match cmd {
-                        Command::PanelShown(open) => self.panel_open = *open,
+                        Command::PanelShown(open) => {
+                            self.panel_open = *open;
+                            if !open { self.donation_showing = false; }
+                        }
                         Command::Quit => {
                             self.stop_shortcuts();
                             self.quitting = true;

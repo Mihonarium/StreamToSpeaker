@@ -5,7 +5,7 @@ use super::facts::*;
 use super::scene::*;
 use super::situation::*;
 use super::state::{PcOutputId, Place, SpeakerId};
-use super::text::{Lang, LocalTime};
+use super::text::{t, Lang, LocalTime};
 
 pub fn id(name: &str) -> SpeakerId {
     SpeakerId::new(name)
@@ -469,6 +469,9 @@ pub fn named(name: &str) -> Scene {
                 _ => (14, 14),
             };
             on_pc(&mut s);
+            // These speaker-list layouts have one local output. The far
+            // opening also exercises a scroll past shorter output rows.
+            if name != "many-speakers-far" { s.outputs.truncate(1); }
             for index in s.speakers.len()..count {
                 let room = format!("Room {}", index + 1);
                 add_speaker(&mut s, seen(id(&room), &room));
@@ -505,7 +508,19 @@ pub fn named(name: &str) -> Scene {
         "notice-update" => s.notices.update = Some(offer(false)),
         "notice-update-here" => s.notices.update = Some(offer(true)),
         "notice-updated" => s.notices.updated_to = Some("0.2.1".into()),
-        "notice-donation" => s.notices.donation_due = true,
+        "notice-donation" => {
+            row_state(&mut s, &id("garage"), RowState::Plain);
+            s.notices.donation_due = true;
+        }
+        "notice-settings-save" => s.notices.settings_save = Some(t!(s.lang, NoticeSaveRetry)),
+        "notice-settings-load" => {
+            let n = crate::user_config::LoadNotice {
+                reset: vec![vec!["speaker_settings".into(), "kitchen".into(), "delay_change_ms".into()],
+                            vec!["speaker_settings".into(), "office".into(), "show_as".into()]],
+                ..Default::default()
+            };
+            s.notices.settings_load = n.panel_text(s.lang, &|id| Some(s.speaker_name(&SpeakerId::new(id))));
+        }
         "notice-lab" => s.notices.lab_on = true,
         "notice-not-looking" => {
             on_pc(&mut s);
@@ -721,6 +736,8 @@ macro_rules! with_sample_names {
             "notice-update-here",
             "notice-updated",
             "notice-donation",
+            "notice-settings-save",
+            "notice-settings-load",
             "notice-lab",
             "notice-not-looking",
             "notice-not-looking-listed",

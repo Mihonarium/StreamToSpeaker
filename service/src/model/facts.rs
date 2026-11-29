@@ -66,7 +66,7 @@ pub struct SpeakerFacts {
     /// Its network address, shown only when two entries share a name.
     pub address: String,
     pub presence: Presence,
-    /// Played on from this PC before (the tray menu lists these first).
+    /// Played on from this PC before.
     pub used_here: bool,
     pub hidden: bool,
     /// The same speaker reached another way (a Sonos speaker by its own
@@ -160,6 +160,8 @@ pub struct NoticeFacts {
     /// The line about donations is due: two weeks after the app first
     /// played on a speaker, then at most once a month.
     pub donation_due: bool,
+    pub settings_save: Option<String>,
+    pub settings_load: Option<String>,
 }
 
 /// A newer version than the one that runs.

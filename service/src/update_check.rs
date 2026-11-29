@@ -57,6 +57,10 @@ pub fn setup_asset_name(tag: &str) -> String {
 pub fn shown_version(tag: &str) -> String {
     tag.trim().trim_start_matches(['v', 'V']).to_string()
 }
+pub fn same_version(a: &str, b: &str) -> bool {
+    parse_tag_version(a).ok().is_some_and(|version| parse_tag_version(b).ok() == Some(version))
+}
+
 /// Minimum spacing between automatic checks.
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 /// Wait after launch before the first automatic check.
@@ -123,7 +127,7 @@ pub fn banner_candidate(
     if !is_newer(&latest, current) {
         return None;
     }
-    if skipped_tag == Some(latest_tag) {
+    if skipped_tag.is_some_and(|tag| same_version(tag, latest_tag)) {
         return None;
     }
     if matches!(hidden_until, Some(t) if now_unix < t) {
