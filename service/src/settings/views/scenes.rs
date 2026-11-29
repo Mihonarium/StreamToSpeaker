@@ -60,6 +60,7 @@ pub fn scenes() -> Vec<Scene> {
         s("apps-speaker-delay-key", 0.0, apps_speaker_delay_key),
         s("apps-settings-screen-reader", 0.0, apps_screen_reader),
         s("view-missing", 860.0, missing_start),
+        s("view-missing-disconnected", 0.0, missing_disconnected),
         s("view-missing-searching", 760.0, missing_searching),
         s("view-missing-found", 800.0, missing_found),
         s("view-missing-two-ways", 900.0, missing_two_ways),
@@ -111,6 +112,8 @@ pub fn scenes() -> Vec<Scene> {
         s("view-about-update-starting", 820.0, |ui, _| about_update(ui, "about-update-starting", |s| {
             s.about.updates.state = UpdateState::Starting { version: "0.2.1".into() };
         })),
+        s("view-about-update-skipped", 0.0, |ui, _| about_update(ui, "about-skipped", |s| s.about.updates.state = UpdateState::Skipped { version: "0.2.1".into() })),
+        s("view-settings-update-skipped", 0.0, |ui, _| settings_view(ui, "settings-skipped", |s| s.about.updates.state = UpdateState::Skipped { version: "0.2.1".into() })),
         s("view-about-update-ready", 900.0, about_update_ready),
         s("view-about-update-ready-on-this-pc", 880.0, about_update_ready_pc),
         s("view-about-update-setup-open", 860.0, about_update_setup_open),
@@ -437,6 +440,14 @@ fn missing_found(ui: &mut Ui, _: &mut Stage) {
         },
         |v| v.with_address("192.168.20.40"),
     );
+}
+
+fn missing_disconnected(ui: &mut Ui, _: &mut Stage) {
+    missing_view(ui, "missing-disconnected", |s| {
+        let n = s.speakers.networks.as_mut().unwrap();
+        n.chosen = Some("missing".into());
+        n.looking = Looking::AdapterOff { adapter: "USB Ethernet".into() };
+    }, |v| v);
 }
 
 fn missing_two_ways(ui: &mut Ui, _: &mut Stage) {

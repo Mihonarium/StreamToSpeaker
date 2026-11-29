@@ -9,7 +9,9 @@ use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use super::icons;
-use crate::model::text::{t, Lang};
+use crate::model::text::Lang;
+#[cfg(test)]
+use crate::model::text::t;
 
 use super::placement::PxRect;
 use crate::model::command::Command;
@@ -55,6 +57,19 @@ fn menu_text(s: &str) -> String {
     s.replace('&', "&&")
 }
 
+/// Windows tracks an open popup menu on the tray's UI thread. Keep its
+/// items and command IDs until the person has chosen or left the menu.
+fn tracking_menu() -> bool {
+    use windows_sys::Win32::{System::Threading::GetCurrentThreadId,
+        UI::WindowsAndMessaging::{GetGUIThreadInfo, GUITHREADINFO, GUI_INMENUMODE, GUI_POPUPMENUMODE}};
+    // SAFETY: The size identifies GUITHREADINFO and Windows fills this stack value.
+    unsafe {
+        let mut info: GUITHREADINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+        GetGUIThreadInfo(GetCurrentThreadId(), &mut info) != 0 && info.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE) != 0
+    }
+}
+
 /// The native menu, the command of each entry that has one, and the ticked
 /// entries. The place's entry is ticked and drawn as the others are, not
 /// greyed: a click on it changes nothing.
@@ -65,9 +80,10 @@ fn build_menu(entries: &[MenuEntry], stalled: Option<(Lang, bool)>) -> Result<(M
     for e in entries {
         if e.command == Some(Command::Quit) {
             if let Some((lang, can_restart)) = stalled {
-                menu.append(&MenuItem::new(t!(lang, WindowCantDraw), false, None))?;
-                if can_restart {
-                    menu.append(&MenuItem::with_id(RESTART_ITEM, t!(lang, RestartApp), true, None))?;
+                let (status, restart) = crate::model::by_clock::stalled_words(lang, can_restart);
+                menu.append(&MenuItem::new(status, false, None))?;
+                if let Some(label) = restart {
+                    menu.append(&MenuItem::with_id(RESTART_ITEM, label, true, None))?;
                 }
             }
         }
@@ -157,7 +173,7 @@ impl Tray {
         if tooltip != self.tooltip && self.icon.set_tooltip(Some(&tooltip)).is_ok() {
             self.tooltip = tooltip;
         }
-        if words.menu != self.menu || self.stalled != stalled {
+        if (words.menu != self.menu || self.stalled != stalled) && !tracking_menu() {
             match build_menu(&words.menu, stalled) {
                 Ok((menu, commands, ticked)) => {
                     self.icon.set_menu(Some(Box::new(menu)));

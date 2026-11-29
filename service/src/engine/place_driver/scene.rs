@@ -132,7 +132,9 @@ impl PlaceDriver {
     /// What the notice line can say now.
     fn notices(&self) -> NoticeFacts {
         let app = &self.app;
+        let (settings_save, settings_load) = app.panel_settings_attention(self.lang);
         NoticeFacts {
+            settings_save, settings_load,
             adapter_off: match app.current_discovery_scope() {
                 crate::discovery_net::Resolved::Paused { name } => Some(name),
                 _ => None,
@@ -140,7 +142,7 @@ impl PlaceDriver {
             lab_on: app.lab_on(),
             update: app.update_offer(),
             updated_to: app.updated_to(),
-            donation_due: app.should_show_donation_prompt(),
+            donation_due: self.donation_showing || app.should_show_donation_prompt(),
         }
     }
 

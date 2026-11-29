@@ -401,23 +401,18 @@ fn the_notice_line_follows_the_app_and_its_links_and_x_reach_it() {
     // An older version than the one seen isn't an update.
     r.app.user_config.lock().unwrap().last_version_seen = Some("999.0.0".into());
     assert_eq!(r.driver.scene().notices.updated_to, None);
-    // Donations: due only once the app has played on a speaker; the ×
-    // puts the line away for a month, Donate for a year.
+    assert!(!r.driver.scene().notices.donation_due);
+    r.app.user_config.lock().unwrap().donation_prompt_hidden_until = Some(0);
+    r.send(Command::DonationShown);
+    assert!(r.driver.scene().notices.donation_due);
+    r.send(Command::PanelShown(false));
+    assert!(!r.driver.scene().notices.donation_due);
+    let until = r.app.user_config.lock().unwrap().donation_prompt_hidden_until.unwrap();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    assert!(until.abs_diff(now + 30 * 86400) < 60);
+    r.send(Command::DismissNotice(NoticeKind::Donation));
     r.app.user_config.lock().unwrap().donation_prompt_hidden_until = Some(0);
     assert!(!r.driver.scene().notices.donation_due);
-    for (cmd, days) in [(Command::DismissNotice(NoticeKind::Donation), 30), (Command::Open(Open::Donate), 365)] {
-        {
-            let mut uc = r.app.user_config.lock().unwrap();
-            uc.last_speaker_id = Some(DEN.into());
-            uc.donation_prompt_hidden_until = Some(0);
-        }
-        assert!(r.driver.scene().notices.donation_due);
-        let _ = r.driver.command(Surface::Panel, &cmd);
-        assert!(!r.driver.scene().notices.donation_due, "{cmd:?}");
-        let until = r.app.user_config.lock().unwrap().donation_prompt_hidden_until.unwrap();
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-        assert!(until.abs_diff(now + days * 24 * 60 * 60) < 60, "{cmd:?}");
-    }
     // A dev build offers no newer version.
     assert_eq!(r.driver.scene().notices.update, None);
 }
@@ -434,7 +429,11 @@ fn level_and_delay_progress_belong_to_the_place() {
         },
     );
     let mut r = Rig::new(&fake, cfg);
+    assert!(r.app.user_config.lock().unwrap().donation_prompt_hidden_until.is_none());
     r.playing();
+    let due = r.app.user_config.lock().unwrap().donation_prompt_hidden_until.unwrap();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    assert!(due.abs_diff(now + 14 * 86400) < 60);
     r.app.vsync.window_changed(38);
     r.app.vsync.note_muted(true);
     r.app

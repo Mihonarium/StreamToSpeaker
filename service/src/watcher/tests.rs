@@ -640,6 +640,7 @@ fn windows_couldnt_be_put_on_the_pcs_own_output_the_window_says_so() {
 /// unused.
 pub(crate) fn say_everything() {
     let en = Lang::English;
+    window_text(en, &Window::InstanceBusy { closing: false }, String::new());
     for sound in [SoundAfter::On { output: "Speakers".into(), moved: true }, SoundAfter::MayBeOnApp, SoundAfter::NoOutput] {
         window_text(en, &Window::Stopped { sound: sound.clone() }, String::new());
         for why in [port(), StartFailure::NotReady, StartFailure::Other] {

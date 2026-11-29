@@ -1282,7 +1282,7 @@ fn about_takes_an_update_from_the_download_to_setup() {
     h.click("Update now");
     h.click("What’s new");
     h.click("Skip this version");
-    assert_eq!(h.acts(), vec![Act::UpdateNow, Act::WhatsNew, Act::SkipVersion]);
+    assert_eq!(h.acts(), vec![Act::UpdateNow(Some("0.2.1".into())), Act::WhatsNew, Act::SkipVersion("0.2.1".into())]);
 
     // Downloading: it can be cancelled, nothing else.
     let mut h = about(|s| s.about.updates.state = UpdateState::Downloading { version: None, received: 0, size: None });
@@ -1326,7 +1326,7 @@ fn about_takes_an_update_from_the_download_to_setup() {
     assert!(h.has("Version 0.2.1 is available.") && h.has("The download stopped before it was complete. Click Update now to download it again."));
     assert!(!h.shows("Update now downloads Setup"));
     h.click("Update now");
-    assert_eq!(h.acts(), vec![Act::UpdateNow]);
+    assert_eq!(h.acts(), vec![Act::UpdateNow(Some("0.2.1".into()))]);
 
     // Refused: the file isn't run; a new check is offered.
     let mut h = about(|s| s.about.updates.state = UpdateState::NotSigned { version: "0.2.1".into() });
@@ -1369,7 +1369,7 @@ fn settings_update_now_opens_about_where_the_download_shows() {
     let mut h = H::new(port.clone(), Box::new(SettingsView::new(port)), snap("kitchen-playing"));
     assert!(h.has("Version 0.2.1 is available."));
     h.click("Update now");
-    assert_eq!(h.acts(), vec![Act::UpdateNow]);
+    assert_eq!(h.acts(), vec![Act::UpdateNow(Some("0.2.1".into()))]);
     assert_eq!(h.asks(), vec![Asked::View("About".into())]);
     let port = scripted(|s| {
         s.about.updates.installs_here = true;
@@ -1577,6 +1577,7 @@ pub(in crate::settings) fn say_everything() -> Vec<String> {
     // Every view in the states the example and these variants give.
     let variants: Vec<fn(&mut State)> = vec![
         |_| (),
+        |s| s.about.updates.state = UpdateState::Skipped { version: "0.2.1".into() },
         |s| {
             s.privacy.only_playing = false;
             s.general.what_plays = Some(WhatPlays::OnlySentApps);
@@ -2251,4 +2252,31 @@ fn a_groups_page_says_which_rooms_play_and_what_the_volume_moves() {
     let pair = speaker("bedroom");
     assert!(pair.shows("This PC’s sound plays on one speaker, or one Sonos group, at a time."));
     assert!(!pair.shows("These are"));
+}
+
+#[test]
+fn skipped_release_has_only_check_now_in_both_views() {
+    let port = scripted(|s| s.about.updates.state = UpdateState::Skipped { version: "2.1.0".into() });
+    let views: Vec<Box<dyn ViewContent>> = vec![Box::new(super::AboutView::new(port.clone())), Box::new(SettingsView::new(port.clone()))];
+    for view in views {
+        let mut h = H::new(port.clone(), view, snap("pc-plain"));
+        assert!(h.has("You skipped version 2.1.0."));
+        assert!(!h.has("Update now") && !h.has("Open the download page"));
+        h.click("Check now");
+        assert_eq!(h.acts(), [Act::CheckNow]);
+    }
+}
+
+#[test]
+fn a_disconnected_adapter_can_be_changed_to_all_networks() {
+    let port = scripted(|s| {
+        let n = s.speakers.networks.as_mut().unwrap();
+        n.chosen = Some("missing".into());
+        n.looking = Looking::AdapterOff { adapter: "USB Ethernet".into() };
+    });
+    let mut h = H::new(port.clone(), Box::new(MissingView::new(port)), snap("pc-plain"));
+    assert_eq!(h.acts(), [Act::ResetProbe]);
+    h.click("USB Ethernet");
+    h.click("All networks");
+    assert_eq!(h.acts(), [Act::LookOn(None)]);
 }

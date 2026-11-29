@@ -408,6 +408,7 @@ pub enum UpdateStopped {
 pub enum UpdateState {
     DevBuild,
     NeverChecked,
+    Skipped { version: String },
     Checking,
     UpToDate {
         at: Seen,
@@ -815,11 +816,11 @@ pub enum Act {
     // About
     DailyUpdateCheck(bool),
     CheckNow,
-    UpdateNow,
+    UpdateNow(Option<String>),
     Install,
     CancelInstall,
     WhatsNew,
-    SkipVersion,
+    SkipVersion(String),
     /// The release notes of the version that runs.
     ReleaseNotes,
     Donate,

@@ -53,9 +53,12 @@ pub enum Command {
     AllowDevice { key: String },
     /// Every Lab setting back to its default (the notice line's link).
     TurnOffLab,
-    /// The × of the notice line: that line goes (for a while, for the
-    /// newer version's line and the donation line).
+    /// Dismiss the displayed notice. Closing the donation line is permanent.
     DismissNotice(NoticeKind),
+    /// The version shown beside the close button when the person pressed it.
+    HideUpdate(String),
+    /// A visible panel displayed the donation line.
+    DonationShown,
     /// Open a window, page or dialog, ours or Windows'.
     Open(Open),
     /// The panel was opened or closed (notifications wait while it is open;
@@ -180,6 +183,8 @@ pub enum NoticeKind {
     UpdateReady,
     Updated,
     Donation,
+    SettingsSave,
+    SettingsLoad,
 }
 
 /// Something to open.
@@ -207,7 +212,7 @@ pub enum Open {
     DownloadPage,
     /// The newer version, downloaded and installed here, as About's
     /// *Update now* does it.
-    Update,
+    Update(String),
     InstallUpdate,
     CancelUpdate,
     CheckForUpdates,

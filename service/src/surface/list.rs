@@ -47,11 +47,13 @@ pub(super) fn fit(list: &ListPart, room: f32) -> f32 {
     if full <= room {
         return full;
     }
-    let mut used = 2.0 * TIGHT + ROW;
-    for h in under_pc(list) {
-        if used + h > room {
-            break;
-        }
+    let pinned = 2.0 * TIGHT + ROW;
+    let heights: Vec<_> = under_pc(list).collect();
+    let selected = list.rows.iter().position(|r| r.marked).map(|i| i + list.this_pc.outputs.len());
+    let start = opening_row(&heights, selected, room - pinned);
+    let mut used = pinned;
+    for h in &heights[start..] {
+        if used + h > room { break; }
         used += h;
     }
     used
@@ -68,14 +70,6 @@ fn icon(kind: RowIcon) -> Icon {
         RowIcon::MusicAssistant => Icon::Hub,
     }
 }
-fn arrow(open: bool) -> Icon {
-    if open {
-        Icon::ChevronUp
-    } else {
-        Icon::ChevronDown
-    }
-}
-
 /// The list always has a This PC row. Checked PC outputs aren't places.
 #[derive(Clone, Copy)]
 enum Entry<'a> {
@@ -117,7 +111,7 @@ impl Entry<'_> {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(super) struct Keyboard {
     last: Option<Id>,
     focus_place: bool,
@@ -128,6 +122,12 @@ pub(super) struct Keyboard {
     /// How far the rows under This PC were scrolled in the last frame.
     offset: f32,
 }
+impl Default for Keyboard {
+    fn default() -> Self {
+        Self { last: None, focus_place: false, reveal: true, prefix: String::new(), typed_at: 0.0, offset: 0.0 }
+    }
+}
+
 impl Keyboard {
     pub(super) fn focus_place(&mut self) {
         self.focus_place = true;
@@ -142,6 +142,15 @@ impl Keyboard {
             .find(|r| r.marked())
             .unwrap_or(&entries[0])
             .id(list);
+        // Roving Tab focus normally makes only one row focusable. A direct
+        // assistive focus request makes its destination that row for this pass.
+        if let Some(id) = ui.input(|i| entries.iter().map(|e| e.id(list))
+            .find(|&id| i.accesskit_action_requests(id, egui::accesskit::Action::Focus).next().is_some())) {
+            self.focus_place = false;
+            self.last = Some(id);
+            ui.memory_mut(|m| m.request_focus(id));
+            return id;
+        }
         if std::mem::take(&mut self.focus_place) {
             self.last = Some(marked);
             ui.memory_mut(|m| m.request_focus(marked));
@@ -216,6 +225,8 @@ impl RowFocus {
                 focusable: self.tab,
             },
         );
+        // Narrator can move focus directly to any row in this roving-tab list.
+        ui.ctx().accesskit_node_builder(resp.id, |node| node.add_action(egui::accesskit::Action::Focus));
         if resp.has_focus() {
             ui.memory_mut(|m| {
                 m.set_focus_lock_filter(
@@ -261,7 +272,7 @@ impl Item<'_> {
         resp.widget_info(|| {
             WidgetInfo::selected(
                 WidgetType::SelectableLabel,
-                active,
+                active || self.marked,
                 self.marked,
                 self.spoken,
             )
@@ -346,7 +357,7 @@ impl<'a> From<&'a PcRow> for PlaceRow<'a> {
             text: Some(&r.output),
             mark: None,
             link: None,
-            action: r.arrow.as_ref().map(|a| (a, arrow(!r.outputs.is_empty()))),
+            action: None,
         }
     }
 }
@@ -483,9 +494,9 @@ fn rows(
             }),
             Entry::Output(row) => next(SHORT_ROW, &mut |ui, o| {
                 let r = plate(o, SHORT_ROW);
-                let resp = focus.hit(ui, r, true);
+                let resp = focus.hit(ui, r, row.available);
                 resp.widget_info(|| {
-                    WidgetInfo::selected(WidgetType::SelectableLabel, true, row.marked, &row.name)
+                    WidgetInfo::selected(WidgetType::SelectableLabel, row.available, row.marked, &row.name)
                 });
                 let l = look_as(ui, &resp, &row.name);
                 let r = ui.painter().round_rect_to_pixels(r);
@@ -513,7 +524,7 @@ fn rows(
                     t.font(SMALL),
                     t.c.text,
                 );
-                out.record(ui, &resp, &row.name, true, Some(&row.command));
+                out.record(ui, &resp, &row.name, row.available, Some(&row.command));
                 resp.on_hover_text(&row.tooltip);
             }),
         }
@@ -559,6 +570,8 @@ fn search_line(u: &mut Ui, o: Pos2, s: &crate::model::panel::SearchLine, t: &The
 #[derive(Default)]
 pub(crate) struct ChimePicker {
     keyboard: Keyboard,
+    held: Vec<Row>,
+    area: Option<Rect>,
 }
 
 impl ChimePicker {
@@ -571,7 +584,8 @@ impl ChimePicker {
         use crate::model::{command::FirstRunAction, panel::speaker_row, text::t};
         let scene = &snap.scene;
         let theme = Theme::of(ui.ctx());
-        let rows: Vec<_> = scene.speakers.iter().map(|s| {
+        let speakers = scene.ordered_speakers();
+        let mut rows: Vec<_> = speakers.iter().map(|s| {
             let mut row = speaker_row(scene, s);
             // A click on a speaker without a chime asks whether to switch.
             row.spoken = if scene.situation.speaker(&s.id).is_some_and(|r| r.can_chime) {
@@ -584,6 +598,13 @@ impl ChimePicker {
             row.command = (!row.grey).then(|| Command::FirstRunAction(FirstRunAction::Chime(s.id.clone())));
             row
         }).collect();
+        let aimed = self.area.zip(ui.input(|i| i.pointer.hover_pos())).is_some_and(|(r,p)| r.contains(p));
+        if aimed {
+            rows = self.held.iter().map(|old| rows.iter().find(|r| r.place == old.place).cloned()
+                .unwrap_or_else(|| Row { command: None, grey: true, ..old.clone() })).collect();
+        }
+        self.held.clone_from(&rows);
+        let top = ui.cursor().min;
         let entries: Vec<_> = rows.iter().map(Entry::Speaker).collect();
         if let Some(failure) = scene.situation.pick_failed.as_ref().filter(|p|
             p.by == crate::model::situation::SwitchBy::FirstRun && scene.speaker(&p.speaker).is_none()) {
@@ -591,21 +612,23 @@ impl ChimePicker {
         }
         let tab = (!rows.is_empty()).then(|| self.keyboard.tab_row(ui, &entries));
         let mut out = Drawn { commands: Vec::new(), controls: Vec::new(), parts: [Rect::NOTHING; 5], natural_height: 0.0 };
-        for ((row, entry), speaker) in rows.iter().zip(entries).zip(&scene.speakers) {
+        for (row, entry) in rows.iter().zip(entries) {
+            let Some(speaker_id) = row.place.speaker() else { continue };
             let id = entry.id(ui.id());
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
             let mut place = PlaceRow::from(row);
             place.action = None;
             place.draw(ui, r.min - vec2(LEFT, 0.0), RowFocus { id, tab: Some(id) == tab }, &theme, &mut out);
-            if matches!(&scene.situation.confirm_in_panel, Some(crate::model::situation::Confirm::ChimeBusy { speaker: target, .. }) if target == &speaker.id)
-                || scene.situation.pick_failed.as_ref().is_some_and(|p| p.by == crate::model::situation::SwitchBy::FirstRun && p.speaker == speaker.id) {
-                question(ui, &speaker.id);
+            if matches!(&scene.situation.confirm_in_panel, Some(crate::model::situation::Confirm::ChimeBusy { speaker: target, .. }) if target == &speaker_id)
+                || scene.situation.pick_failed.as_ref().is_some_and(|p| p.by == crate::model::situation::SwitchBy::FirstRun && p.speaker == speaker_id) {
+                question(ui, &speaker_id);
             }
         }
         if let Some(search) = crate::model::panel::first_run_search(scene) {
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), SHORT_ROW), Sense::hover());
             search_line(ui, r.min - vec2(LEFT, 0.0), &search, &theme, &mut out);
         }
+        self.area = Some(Rect::from_min_max(top, egui::pos2(ui.max_rect().right(), ui.cursor().top())));
         out.commands
     }
 }
@@ -632,20 +655,20 @@ fn keep_offset(entries: &[Entry<'_>], place: &crate::model::state::Place, offset
 /// half at either edge of `viewport` points. `None` while it is in view
 /// unscrolled.
 fn reveal_offset(entries: &[Entry<'_>], viewport: f32) -> Option<f32> {
-    let tops: Vec<f32> = entries
-        .iter()
-        .scan(0.0, |y, e| {
-            let top = *y;
-            *y += e.height();
-            Some(top)
-        })
-        .collect();
-    let i = entries.iter().position(Entry::marked)?;
-    let end = tops[i] + entries[i..].iter().take(2).map(Entry::height).sum::<f32>();
-    if end <= viewport + 0.5 {
-        return None;
+    let heights: Vec<_> = entries.iter().map(Entry::height).collect();
+    let start = opening_row(&heights, entries.iter().position(Entry::marked), viewport);
+    Some(heights[..start].iter().sum())
+}
+
+fn opening_row(heights: &[f32], selected: Option<usize>, viewport: f32) -> usize {
+    let Some(i) = selected else { return 0 };
+    let mut start = i;
+    let mut used: f32 = heights[i..].iter().take(2).sum();
+    while start > 0 && used + heights[start - 1] <= viewport + 0.5 {
+        start -= 1;
+        used += heights[start];
     }
-    tops.iter().copied().find(|top| end - top <= viewport + 0.5).or(Some(tops[i]))
+    start
 }
 
 /// The list part in `r`. `keep`: a row to keep in view, the list's lower
@@ -805,4 +828,26 @@ fn scroll_bar(ui: &mut Ui, viewport: Rect, content: f32, offset: f32, t: &Theme)
         vec2(0.0, -delta / ratio),
         egui::style::ScrollAnimation::none(),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_outputs_and_104_points_open_on_two_whole_speakers() {
+        use crate::model::{panel, samples};
+        let list = panel::panel(&samples::named("many-speakers-far")).list;
+        let pinned = 2.0 * TIGHT + ROW;
+        let view = fit(&list, pinned + 104.0) - pinned;
+        assert_eq!(list.this_pc.outputs.len(), 2);
+        assert_eq!(view, 2.0 * ROW);
+        let rows: Vec<_> = list.this_pc.outputs.iter().map(Entry::Output)
+            .chain(list.rows.iter().map(Entry::Speaker)).collect();
+        let selected = rows.iter().position(Entry::marked).unwrap();
+        let offset = reveal_offset(&rows, view).unwrap();
+        let top: f32 = rows[..selected].iter().map(Entry::height).sum();
+        let bottom: f32 = rows[..selected + 2].iter().map(Entry::height).sum();
+        assert_eq!((offset, offset + view), (top, bottom));
+    }
 }

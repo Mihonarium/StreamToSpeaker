@@ -80,7 +80,6 @@ fn view(s: &Scene) -> Panel {
     check(&pc.name);
     check(&pc.output);
     optional(&pc.tooltip);
-    action(&pc.arrow);
     for o in &pc.outputs {
         check(&o.name);
         check(&o.tooltip);
@@ -1301,7 +1300,9 @@ fn every_speaker_has_its_row_in_one_order_and_search() {
     let rows = view(&s).list.rows;
     assert_eq!(rows[0].name, "Kitchen (192.168.1.7)");
     assert_eq!(rows[1].name, "Kitchen (192.168.1.8)");
-    assert_eq!(by_clock::tray(&s).menu[4].label, rows[1].name);
+    let menu = by_clock::tray(&s).menu;
+    let at = menu.iter().position(|e| e.label == rows[0].name).unwrap();
+    assert_eq!(menu[at + 1].label, rows[1].name);
     s.speakers.pop();
     assert_eq!(view(&s).list.rows[0].name, "Kitchen");
     // Fourteen speakers, half of them never used from this PC: every one
@@ -1314,6 +1315,7 @@ fn every_speaker_has_its_row_in_one_order_and_search() {
     }
     let names = |s: &Scene| view(s).list.rows.iter().map(|r| r.name.clone()).collect::<Vec<_>>();
     let all: Vec<String> = s.speakers.iter().map(|sp| sp.name.clone()).collect();
+    s.speakers.reverse();
     assert_eq!(names(&s), all);
     // A speaker used for the first time keeps its row where it was.
     s.speakers[5].used_here = true;
@@ -1357,20 +1359,21 @@ fn the_notice_line_says_one_thing_in_order() {
         update: Some(offer(false)),
         updated_to: Some("0.2.0".into()),
         donation_due: true,
+        ..NoticeFacts::default()
     };
     use super::command::NoticeKind as K;
     for (kind, text, link, close) in [
         (K::AdapterOff, "Not looking for speakers: Wi-Fi isn’t connected.", ("Choose where to look", Command::Open(Open::SpeakerMissing)), None),
-        (K::LabOn, "Lab settings are on.", ("Reset everything in Lab", Command::TurnOffLab), None),
         (K::UpdateReady, "Version 0.2.1 is available.", ("Open the download page", Command::Open(Open::DownloadPage)), Some("Hide for a week")),
+        (K::LabOn, "Lab settings are on.", ("Reset everything in Lab", Command::TurnOffLab), None),
         (K::Updated, "Updated to 0.2.0.", ("What’s new", Command::Open(Open::WhatsNew)), Some("Close")),
-        (K::Donation, "Stream To Speaker is free. Donations pay for signing its sound driver.", ("Donate", Command::Open(Open::Donate)), Some("Hide for a month")),
+        (K::Donation, "Stream To Speaker is free. Donations pay for signing its sound driver.", ("Donate", Command::Open(Open::Donate)), Some("Don’t ask me to donate again")),
     ] {
         // One line at a time: the first that applies.
         let n = view(&s).notice.unwrap();
         assert_eq!((n.kind, n.text.as_str()), (kind, text));
         assert_button(n.link.as_ref(), Some(link));
-        assert_button(n.close.as_ref(), close.map(|label| (label, Command::DismissNotice(kind))));
+        assert_button(n.close.as_ref(), close.map(|label| (label, if kind == K::UpdateReady { Command::HideUpdate("0.2.1".into()) } else { Command::DismissNotice(kind) })));
         match kind {
             K::AdapterOff => s.notices.adapter_off = None,
             K::LabOn => s.notices.lab_on = false,
@@ -1383,7 +1386,7 @@ fn the_notice_line_says_one_thing_in_order() {
     // Where the app installs the update itself, the link does that, as
     // About's button does.
     s.notices.update = Some(offer(true));
-    assert_button(view(&s).notice.unwrap().link.as_ref(), Some(("Update now", Command::Open(Open::Update))));
+    assert_button(view(&s).notice.unwrap().link.as_ref(), Some(("Update now", Command::Open(Open::Update("0.2.1".into())))));
     let notice = view(&s).notice.unwrap();
     assert!(notice.text.starts_with("Version 0.2.1 is available. Update now downloads Setup"));
     s.notices.update.as_mut().unwrap().progress = crate::update_install::Progress::Starting { version: "0.2.1".into() };
@@ -1418,7 +1421,12 @@ fn the_donation_line_waits_while_a_problem_shows_and_during_first_run() {
     }
     let mut s = named("kitchen-nothing-playing");
     s.notices.donation_due = true;
+    assert_eq!(view(&s).notice, None, "Garage is missing");
+    s.situation.speakers.iter_mut().find(|r| r.id == id("garage")).unwrap().state = RowState::Plain;
     assert_eq!(view(&s).notice.map(|n| n.kind), Some(K::Donation));
+    s.situation.confirm_in_panel = Some(Confirm::ChimeBusy { speaker: kitchen(), who: None });
+    assert_eq!(view(&s).notice, None);
+    s.situation.confirm_in_panel = None;
     s.situation.first_run = Some(FirstRunStep::One);
     assert_eq!(view(&s).notice, None);
 }
@@ -1479,10 +1487,10 @@ fn outputs_and_volume_belong_to_the_place() {
     assert_eq!(
         (
             p.list.this_pc.output.as_str(),
-            p.list.this_pc.arrow,
+            p.list.this_pc.outputs.len(),
             p.list.this_pc.marked
         ),
-        ("Speakers", None, false)
+        ("Speakers", 0, false)
     );
     assert_eq!(p.list.this_pc.command, Some(to_pc()));
     assert_eq!(p.list.this_pc.tooltip.as_deref(), Some("Switch to this PC"));
@@ -1493,11 +1501,7 @@ fn outputs_and_volume_belong_to_the_place() {
     assert_eq!(v.number, "35");
     s.outputs.push(output("Headphones", OutputKind::Headphones));
     on_pc(&mut s);
-    assert_eq!(
-        view(&s).list.this_pc.arrow.unwrap().command,
-        Command::ShowPcOutputs(true)
-    );
-    s.outputs_open = true;
+    assert_eq!(view(&s).list.this_pc.outputs.len(), 2);
     s.volume.pc = Some(Level {
         value: 42,
         muted: true,
@@ -1506,10 +1510,6 @@ fn outputs_and_volume_belong_to_the_place() {
     let p = view(&s);
     let row = p.list.this_pc;
     assert!(row.marked && row.command.is_none());
-    assert_button(
-        row.arrow.as_ref(),
-        Some(("This PC’s outputs", Command::ShowPcOutputs(false))),
-    );
     assert_eq!(row.outputs.len(), 2);
     assert!(row.outputs[0].marked && !row.outputs[1].marked);
     for (row, output) in row.outputs.iter().zip(&s.outputs) {
@@ -1554,7 +1554,7 @@ fn outputs_and_volume_belong_to_the_place() {
     s.outputs.clear();
     s.volume.pc = None;
     let p = view(&s);
-    assert!(p.place.volume.is_none() && p.list.this_pc.arrow.is_none());
+    assert!(p.place.volume.is_none() && p.list.this_pc.outputs.is_empty());
     assert_eq!(p.list.this_pc.output, "No output connected");
     assert_eq!(
         p.links.map(|a| (a.label, a.command)),
@@ -1665,14 +1665,14 @@ fn tray_and_window_words() {
             "Open",
             "This PC",
             "Kitchen",
-            "Room 8",
-            "Room 2",
             "Room 0",
-            "Room 9",
-            "Room 7",
-            "Room 5",
+            "Room 1",
+            "Room 2",
             "Room 3",
-            "More speakers…",
+            "Room 5",
+            "Room 7",
+            "Room 8",
+            "Room 9",
             "Settings",
             "Quit, and play the sound on this PC"
         ]
@@ -1683,8 +1683,8 @@ fn tray_and_window_words() {
     assert_eq!(tray.menu[1].command, Some(Command::Open(Open::Panel)));
     assert_eq!(tray.menu[2].command, Some(to_pc()));
     assert_eq!(tray.menu[3].command, None);
-    assert_eq!(tray.menu[4].command, Some(switch_to(id("Room 8"))));
-    assert_eq!(tray.menu[11].command, Some(Command::Open(Open::Panel)));
+    assert_eq!(tray.menu[4].command, Some(switch_to(id("Room 0"))));
+    assert_eq!(tray.menu[11].command, Some(switch_to(id("Room 9"))));
     assert_eq!(tray.menu[12].command, Some(Command::Open(Open::Settings)));
     assert_eq!(tray.menu[13].command, Some(Command::Quit));
     let w = by_clock::window_words(&s);
@@ -1891,5 +1891,38 @@ pub(super) fn check_words_allowing(what: &str, kind: &str, text: &str, twins: &[
     assert!(!lower.split(|c: char| !c.is_alphanumeric()).any(|w| w == "pad" || w == "later"), "{what}: {text}");
     if has_address(text) {
         assert!(twins.iter().any(|t| text.contains(t.as_str())), "{what}: an address in {kind}: {text}");
+    }
+}
+
+#[test]
+fn every_pickable_speaker_and_pc_output_has_its_own_tray_command() {
+    let mut s = named("thirty-speakers");
+    s.outputs = named("pc-outputs-open").outputs;
+    s.speakers[0].name = "rOOM 10".into();
+    s.speakers[1].name = "Room 2".into();
+    s.speakers.push(seen(SpeakerId::music_assistant(), "A"));
+    s.speakers.reverse();
+    let list = view(&s).list;
+    let menu = by_clock::tray(&s).menu;
+    // Several outputs: each is an entry that says it is this PC's, in place
+    // of the one "This PC" entry; the one that plays is ticked and does nothing.
+    let outputs = &menu[2..2 + s.outputs.len()];
+    assert_eq!(outputs.len(), 3);
+    assert!(!menu.iter().any(|e| e.label == "This PC"));
+    for (entry, row) in outputs.iter().zip(list.this_pc.outputs) {
+        assert_eq!(entry.label, format!("This PC: {}", row.name));
+        assert_eq!(entry.checked, row.marked);
+        assert_eq!(entry.command, (!row.marked).then_some(row.command));
+    }
+    assert_eq!(outputs.iter().filter(|e| e.checked).count(), 1);
+    let speakers = &menu[2 + s.outputs.len()..menu.len() - 2];
+    let rows: Vec<_> = list.rows.iter().filter(|r| !r.grey).collect();
+    assert_eq!(speakers.len(), rows.len());
+    assert_eq!(rows.last().unwrap().place, Place::MusicAssistant);
+    let two = list.rows.iter().position(|r| r.name == "Room 2").unwrap();
+    let ten = list.rows.iter().position(|r| r.name == "rOOM 10").unwrap();
+    assert!(two < ten);
+    for (entry,row) in speakers.iter().zip(rows) {
+        assert_eq!((&entry.label, &entry.command), (&row.name, &row.command));
     }
 }
