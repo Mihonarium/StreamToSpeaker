@@ -25,7 +25,7 @@ const WIDTH: f32 = crate::surface::panel::WIDTH;
 pub fn scenes() -> Vec<Scene> {
     let s = |name, h: f32, draw| Scene { name, size: [WIDTH + 2.0 * MARGIN, h], draw };
     vec![
-        s("view-speaker-sonos-playing", 1360.0, speaker_kitchen),
+        s("view-speaker-sonos-playing", 1380.0, speaker_kitchen),
         s("view-speaker-office", 1220.0, speaker_office),
         s("view-speaker-office-sonos", 1220.0, speaker_office_short),
         s("view-speaker-needs-code", 1080.0, speaker_needs_code),
@@ -36,12 +36,12 @@ pub fn scenes() -> Vec<Scene> {
         s("view-speaker-sonos-group", 1260.0, speaker_living),
         s("view-speaker-fixed-delay", 1180.0, speaker_den),
         s("view-speaker-sendspin", 1100.0, speaker_desk),
-        s("view-speaker-all-bands", 1800.0, speaker_bands),
+        s("view-speaker-all-bands", 1820.0, speaker_bands),
         s("view-speaker-details", 1500.0, speaker_details),
-        s("view-speaker-amount", 1400.0, speaker_exact_delay),
+        s("view-speaker-amount", 1420.0, speaker_exact_delay),
         s("view-speaker-busy-chime", 1510.0, speaker_busy),
-        s("view-speaker-long-name", 1490.0, speaker_long),
-        s("view-speaker-chinese-name", 1440.0, speaker_chinese),
+        s("view-speaker-long-name", 1500.0, speaker_long),
+        s("view-speaker-chinese-name", 1460.0, speaker_chinese),
         s("view-settings-all-off", 1040.0, settings_start),
         s("view-settings-all-on", 1590.0, settings_open),
         s("view-settings-listening", 0.0, |ui, _| settings_view(ui, "settings-listening", |s| {
