@@ -317,6 +317,11 @@ pub struct NativeOptions {
     #[cfg(feature = "glow")]
     pub startup_cancelled: Option<std::rc::Rc<dyn Fn() -> bool>>,
 
+    /// Maximum time to retry OpenGL startup after its first failure.
+    /// By default (`None`), a temporarily unavailable display is retried indefinitely.
+    #[cfg(feature = "glow")]
+    pub startup_patience: Option<std::time::Duration>,
+
     /// Hook into the building of an event loop before it is run.
     ///
     /// Specify a callback here in case you need to make platform specific changes to the
@@ -420,6 +425,8 @@ impl Default for NativeOptions {
             run_and_return: true,
             #[cfg(feature = "glow")]
             startup_cancelled: None,
+            #[cfg(feature = "glow")]
+            startup_patience: None,
 
             #[cfg(any(feature = "glow", feature = "wgpu"))]
             event_loop_builder: None,

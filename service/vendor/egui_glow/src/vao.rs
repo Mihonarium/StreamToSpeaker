@@ -111,49 +111,76 @@ impl VertexArrayObject {
 // ----------------------------------------------------------------------------
 
 fn supports_vao(gl: &glow::Context) -> bool {
-    const WEBGL_PREFIX: &str = "WebGL ";
-    const OPENGL_ES_PREFIX: &str = "OpenGL ES ";
+    let version = gl.version();
+    if version.major >= 3 {
+        return true;
+    }
 
-    let version_string = unsafe { gl.get_parameter_string(glow::VERSION) };
-    log::debug!("GL version: {:?}.", version_string);
-
-    // Examples:
-    // * "WebGL 2.0 (OpenGL ES 3.0 Chromium)"
-    // * "WebGL 2.0"
-
-    if let Some(pos) = version_string.rfind(WEBGL_PREFIX) {
-        let version_str = &version_string[pos + WEBGL_PREFIX.len()..];
-        if version_str.contains("1.0") {
-            // need to test OES_vertex_array_object .
-            let supported_extensions = gl.supported_extensions();
-            log::debug!("Supported OpenGL extensions: {:?}", supported_extensions);
-            supported_extensions.contains("OES_vertex_array_object")
-                || supported_extensions.contains("GL_OES_vertex_array_object")
-        } else {
-            true
-        }
-    } else if version_string.contains(OPENGL_ES_PREFIX) {
-        // glow targets es2.0+ so we don't concern about OpenGL ES-CM,OpenGL ES-CL
-        if version_string.contains("2.0") {
-            // need to test OES_vertex_array_object .
-            let supported_extensions = gl.supported_extensions();
-            log::debug!("Supported OpenGL extensions: {:?}", supported_extensions);
-            supported_extensions.contains("OES_vertex_array_object")
-                || supported_extensions.contains("GL_OES_vertex_array_object")
-        } else {
-            true
-        }
+    let extensions = gl.supported_extensions();
+    if version.is_embedded {
+        extensions.contains("OES_vertex_array_object") || extensions.contains("GL_OES_vertex_array_object")
     } else {
-        // from OpenGL 3 vao into core
-        if version_string.starts_with('2') {
-            // I found APPLE_vertex_array_object , GL_ATI_vertex_array_object ,ARB_vertex_array_object
-            // but APPLE's and ATI's very old extension.
-            let supported_extensions = gl.supported_extensions();
-            log::debug!("Supported OpenGL extensions: {:?}", supported_extensions);
-            supported_extensions.contains("ARB_vertex_array_object")
-                || supported_extensions.contains("GL_ARB_vertex_array_object")
-        } else {
-            true
+        extensions.contains("ARB_vertex_array_object") || extensions.contains("GL_ARB_vertex_array_object")
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        static VERSION: Cell<Option<&'static [u8]>> = const { Cell::new(None) };
+        static TEXTURE_LIMIT: Cell<i32> = const { Cell::new(0) };
+    }
+
+    fn context(version: &'static [u8], limit: i32) -> Result<glow::Context, crate::PainterError> {
+        extern "system" fn string(parameter: u32) -> *const u8 {
+            match parameter {
+                glow::VERSION => VERSION.with(Cell::take).map_or(std::ptr::null(), |s| s.as_ptr()),
+                glow::EXTENSIONS => b"GL_ARB_vertex_array_object\0".as_ptr(),
+                _ => b"mock\0".as_ptr(),
+            }
+        }
+        unsafe extern "system" fn integer(parameter: u32, value: *mut i32) {
+            if parameter == glow::MAX_TEXTURE_SIZE {
+                unsafe { *value = TEXTURE_LIMIT.with(Cell::get) };
+            }
+        }
+        extern "system" fn error() -> u32 { glow::NO_ERROR }
+
+        VERSION.with(|v| v.set(Some(version)));
+        TEXTURE_LIMIT.with(|v| v.set(limit));
+        unsafe {
+            glow::Context::try_from_loader_function_with_version_check(|name| match name.to_bytes() {
+                b"glGetString" => string as *const _,
+                b"glGetIntegerv" if version != b"1.1\0" => integer as *const _,
+                b"glGetError" => error as *const _,
+                _ => std::ptr::null(),
+            }, crate::PainterError::check_version)
+        }
+    }
+
+    #[test]
+    fn vao_support_uses_the_version_already_read_from_the_driver() {
+        assert!(supports_vao(&context(b"2.1\0", 1024).unwrap()));
+        assert!(!supports_vao(&context(b"OpenGL ES 2.0\0", 1024).unwrap()));
+        assert!(supports_vao(&context(b"3.2\0", 1024).unwrap()));
+    }
+
+    #[test]
+    fn only_readable_capability_limits_rule_out_the_display() {
+        assert!(!context(b"unavailable\0", 0).unwrap_err().unsupported_display());
+        for (version, limit, permanent) in [
+            (b"1.1\0", 0, true), (b"2.1\0", 512, true), (b"2.1\0", 0, false),
+        ] {
+            let err = context(version, limit)
+                .and_then(|gl| crate::Painter::new(std::sync::Arc::new(gl), "", None, false))
+                .err().unwrap();
+            assert_eq!(err.unsupported_display(), permanent);
+            if version == b"1.1\0" {
+                assert_eq!(err.to_string(), "OpenGL: egui_glow requires opengl 2.0+. ");
+            }
         }
     }
 }

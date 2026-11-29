@@ -48,6 +48,43 @@ pub(crate) struct DrawHealth {
     told_at: Option<Instant>,
 }
 
+/// A pending startup retry. Each failure replaces the error and wake time;
+/// the deadline belongs to the first failure across all startup stages.
+pub(crate) struct StartupRetry<E> {
+    error: E,
+    at: Instant,
+    deadline: Option<Instant>,
+}
+
+impl<E> StartupRetry<E> {
+    pub(crate) fn failed(
+        pending: &mut Option<Self>, error: E, now: Instant, retry_at: Instant, patience: Option<Duration>,
+    ) -> Result<Instant, E> {
+        let deadline = match pending {
+            Some(last) => last.deadline,
+            None => patience.and_then(|duration| now.checked_add(duration)),
+        };
+        if deadline.is_some_and(|end| now >= end) {
+            return Err(error);
+        }
+        let at = deadline.map_or(retry_at, |end| retry_at.min(end));
+        *pending = Some(Self { error, at, deadline });
+        Ok(at)
+    }
+
+    /// An early resume must keep the scheduled wake, including a wake at the deadline.
+    pub(crate) fn wait(pending: &mut Option<Self>, now: Instant) -> Result<Option<Instant>, E> {
+        match pending.take() {
+            Some(last) if last.deadline.is_some_and(|end| now >= end) => Err(last.error),
+            last => {
+                let at = last.as_ref().map(|last| last.at).filter(|&at| now < at);
+                *pending = last;
+                Ok(at)
+            }
+        }
+    }
+}
+
 /// What the log says about a failed try.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Report {
@@ -181,6 +218,21 @@ pub(crate) fn needs_drawing(
         frame == this_frame && now.saturating_duration_since(at) < REDRAW_BLANK_EVERY
     };
     !blank || actions_waiting || !shown.is_some_and(fresh)
+}
+
+/// Consume uploads only after the driver accepts them. Frees wait for painting.
+pub(crate) fn upload_pending<E>(
+    pending: &mut egui::TexturesDelta,
+    mut upload: impl FnMut(egui::TextureId, &egui::epaint::ImageDelta) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut accepted = 0;
+    let result = pending.set.iter().try_for_each(|(id, image)| {
+        upload(*id, image)?;
+        accepted += 1;
+        Ok(())
+    });
+    pending.set.drain(..accepted);
+    result
 }
 
 /// Add the texture changes of a pass, `newer`, to those waiting for a frame
@@ -357,6 +409,22 @@ mod tests {
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
+    }
+
+    #[test]
+    fn startup_waits_until_the_shared_deadline_and_returns_the_last_error() {
+        let now = Instant::now();
+        let end = now + ms(150);
+        let patience = Some(ms(150));
+        let mut retry = None;
+        assert_eq!(StartupRetry::failed(&mut retry, "setup", now, now + ms(100), patience), Ok(now + ms(100)));
+        assert_eq!(StartupRetry::wait(&mut retry, now + ms(100)), Ok(None));
+        assert_eq!(StartupRetry::failed(&mut retry, "surface", now + ms(100), now + ms(300), patience), Ok(end));
+        assert_eq!(StartupRetry::wait(&mut retry, now + ms(110)), Ok(Some(end)));
+        assert_eq!(StartupRetry::wait(&mut retry, end), Err("surface"));
+        assert_eq!(StartupRetry::failed(&mut retry, "painter", now, end, Some(Duration::ZERO)), Err("painter"));
+        assert_eq!(StartupRetry::failed(&mut retry, "sign-in", now, end, None), Ok(end));
+        assert_eq!(StartupRetry::wait(&mut retry, end + Duration::from_secs(3600)), Ok(None));
     }
 
     #[test]
@@ -623,6 +691,32 @@ mod tests {
                 d
             })
             .collect()
+    }
+
+    #[test]
+    fn a_refused_upload_keeps_the_image_later_patches_and_frees_for_the_next_frame() {
+        let id = TextureId::Managed(0);
+        let other = TextureId::Managed(1);
+        let mut pending = TexturesDelta {
+            set: vec![(other, whole([2, 2], 1)), (id, whole([2, 2], 2)), (id, part([0, 0], [1, 1], 3))],
+            free: vec![other],
+        };
+        let mut uploaded = Vec::new();
+        let fail = upload_pending(&mut pending, |tex, _| {
+            if tex == id { Err(()) } else { uploaded.push(tex); Ok(()) }
+        });
+        assert_eq!(fail, Err(()));
+        assert_eq!(uploaded, [other]);
+        assert_eq!(pending.free, [other]);
+        let mut positions = Vec::new();
+        upload_pending(&mut pending, |tex, image| {
+            assert_eq!(tex, id);
+            positions.push(image.pos);
+            Ok::<_, ()>(())
+        }).unwrap();
+        assert_eq!(positions, [None, Some([0, 0])]);
+        assert!(pending.set.is_empty());
+        assert_eq!(pending.free, [other]);
     }
 
     #[test]

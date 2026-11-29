@@ -53,6 +53,34 @@ fn absent_gl_context_returns_an_error() {
     assert!(missing.is_err());
 }
 
+#[cfg(test)]
+#[test]
+fn zero_names_from_the_driver_are_allocation_errors() {
+    extern "system" fn string(parameter: u32) -> *const u8 {
+        if parameter == VERSION { b"2.1\0".as_ptr() } else { b"\0".as_ptr() }
+    }
+    extern "system" fn integer(_: u32, _: *mut i32) {}
+    extern "system" fn gen_names(_: i32, _: *mut u32) {}
+    extern "system" fn shader(_: u32) -> u32 { 0 }
+    extern "system" fn program() -> u32 { 0 }
+
+    unsafe {
+        let gl = Context::try_from_loader_function_cstr(|name| match name.to_bytes() {
+            b"glGetString" => string as *const _,
+            b"glGetIntegerv" => integer as *const _,
+            b"glCreateShader" => shader as *const _,
+            b"glCreateProgram" => program as *const _,
+            b"glGenTextures" | b"glGenBuffers" | b"glGenVertexArrays" => gen_names as *const _,
+            _ => std::ptr::null(),
+        }).unwrap();
+        assert!(gl.create_texture().is_err());
+        assert!(gl.create_shader(crate::VERTEX_SHADER).is_err());
+        assert!(gl.create_program().is_err());
+        assert!(gl.create_buffer().is_err());
+        assert!(gl.create_vertex_array().is_err());
+    }
+}
+
 impl Context {
     pub unsafe fn from_loader_function_cstr<F>(loader_function: F) -> Self
     where
@@ -62,9 +90,21 @@ impl Context {
     }
 
     /// Load a current native context, returning an error if the driver cannot describe it.
-    pub unsafe fn try_from_loader_function_cstr<F>(mut loader_function: F) -> Result<Self, String>
+    pub unsafe fn try_from_loader_function_cstr<F>(loader_function: F) -> Result<Self, String>
     where
         F: FnMut(&CStr) -> *const std::os::raw::c_void,
+    {
+        Self::try_from_loader_function_with_version_check(loader_function, |_| Ok(()))
+    }
+
+    /// Check the parsed version before querying the rest of the context's capabilities.
+    pub unsafe fn try_from_loader_function_with_version_check<F, E>(
+        mut loader_function: F,
+        check_version: impl FnOnce(&Version) -> Result<(), E>,
+    ) -> Result<Self, E>
+    where
+        F: FnMut(&CStr) -> *const std::os::raw::c_void,
+        E: From<String>,
     {
         let raw: native_gl::GlFns =
             native_gl::GlFns::load_with(|p: *const std::os::raw::c_char| {
@@ -73,11 +113,16 @@ impl Context {
             });
 
         // Retrieve and parse `GL_VERSION`
-        if !raw.GetString_is_loaded() || !raw.GetIntegerv_is_loaded() {
-            return Err("OpenGL did not provide its context queries".into());
+        if !raw.GetString_is_loaded() {
+            return Err(String::from("OpenGL did not provide its context queries").into());
         }
         let raw_version = driver_string(raw.GetString(VERSION))?;
         let version = Version::parse(&raw_version).map_err(str::to_owned)?;
+
+        check_version(&version)?;
+        if !raw.GetIntegerv_is_loaded() {
+            return Err(String::from("OpenGL did not provide its context queries").into());
+        }
 
         // Setup extensions and constants after the context has been built
         let mut context = Self {
@@ -94,7 +139,7 @@ impl Context {
         {
             let num_extensions = context.get_parameter_i32(NUM_EXTENSIONS);
             if num_extensions > 0 && !context.raw.GetStringi_is_loaded() {
-                return Err("OpenGL did not provide its extension query".into());
+                return Err(String::from("OpenGL did not provide its extension query").into());
             }
             for i in 0..num_extensions {
                 let extension_name = driver_string(context.raw.GetStringi(EXTENSIONS, i as u32))?;
@@ -165,6 +210,10 @@ impl std::fmt::Debug for Context {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "Native_GL_Context")
     }
+}
+
+fn allocated_gl_name(value: native_gl::GLuint, object: &str) -> Result<NonZeroU32, String> {
+    NonZeroU32::new(value).ok_or_else(|| format!("OpenGL returned a zero name for {object}"))
 }
 
 fn non_zero_gl_name(value: native_gl::GLuint) -> NonZeroU32 {
@@ -248,14 +297,14 @@ impl HasContext for Context {
         let gl = &self.raw;
         let mut name = 0;
         gl.GenFramebuffers(1, &mut name);
-        Ok(NativeFramebuffer(non_zero_gl_name(name)))
+        allocated_gl_name(name, "framebuffer").map(NativeFramebuffer)
     }
 
     unsafe fn create_named_framebuffer(&self) -> Result<Self::Framebuffer, String> {
         let gl = &self.raw;
         let mut name = 0;
         gl.CreateFramebuffers(1, &mut name);
-        Ok(NativeFramebuffer(non_zero_gl_name(name)))
+        allocated_gl_name(name, "framebuffer").map(NativeFramebuffer)
     }
 
     unsafe fn is_framebuffer(&self, framebuffer: Self::Framebuffer) -> bool {
@@ -267,14 +316,14 @@ impl HasContext for Context {
         let gl = &self.raw;
         let mut name = 0;
         gl.GenQueries(1, &mut name);
-        Ok(NativeQuery(non_zero_gl_name(name)))
+        allocated_gl_name(name, "query").map(NativeQuery)
     }
 
     unsafe fn create_renderbuffer(&self) -> Result<Self::Renderbuffer, String> {
         let gl = &self.raw;
         let mut name = 0;
         gl.GenRenderbuffers(1, &mut name);
-        Ok(NativeRenderbuffer(non_zero_gl_name(name)))
+        allocated_gl_name(name, "renderbuffer").map(NativeRenderbuffer)
     }
 
     unsafe fn is_renderbuffer(&self, renderbuffer: Self::Renderbuffer) -> bool {
@@ -286,14 +335,12 @@ impl HasContext for Context {
         let gl = &self.raw;
         let mut name = 0;
         gl.GenSamplers(1, &mut name);
-        Ok(NativeSampler(non_zero_gl_name(name)))
+        allocated_gl_name(name, "sampler").map(NativeSampler)
     }
 
     unsafe fn create_shader(&self, shader_type: u32) -> Result<Self::Shader, String> {
         let gl = &self.raw;
-        Ok(NativeShader(non_zero_gl_name(
-            gl.CreateShader(shader_type as u32),
-        )))
+        allocated_gl_name(gl.CreateShader(shader_type as u32), "shader").map(NativeShader)
     }
 
     unsafe fn is_shader(&self, shader: Self::Shader) -> bool {
@@ -305,14 +352,14 @@ impl HasContext for Context {
         let gl = &self.raw;
         let mut name = 0;
         gl.GenTextures(1, &mut name);
-        Ok(NativeTexture(non_zero_gl_name(name)))
+        allocated_gl_name(name, "texture").map(NativeTexture)
     }
 
     unsafe fn create_named_texture(&self, target: u32) -> Result<Self::Texture, String> {
         let gl = &self.raw;
         let mut name = 0;
         gl.CreateTextures(target, 1, &mut name);
-        Ok(NativeTexture(non_zero_gl_name(name)))
+        allocated_gl_name(name, "texture").map(NativeTexture)
     }
 
     unsafe fn is_texture(&self, texture: Self::Texture) -> bool {
@@ -397,7 +444,7 @@ impl HasContext for Context {
 
     unsafe fn create_program(&self) -> Result<Self::Program, String> {
         let gl = &self.raw;
-        Ok(NativeProgram(non_zero_gl_name(gl.CreateProgram())))
+        allocated_gl_name(gl.CreateProgram(), "program").map(NativeProgram)
     }
 
     unsafe fn is_program(&self, program: Self::Program) -> bool {
@@ -1109,14 +1156,14 @@ impl HasContext for Context {
         let gl = &self.raw;
         let mut buffer = 0;
         gl.GenBuffers(1, &mut buffer);
-        Ok(NativeBuffer(non_zero_gl_name(buffer)))
+        allocated_gl_name(buffer, "buffer").map(NativeBuffer)
     }
 
     unsafe fn create_named_buffer(&self) -> Result<Self::Buffer, String> {
         let gl = &self.raw;
         let mut buffer = 0;
         gl.CreateBuffers(1, &mut buffer);
-        Ok(NativeBuffer(non_zero_gl_name(buffer)))
+        allocated_gl_name(buffer, "buffer").map(NativeBuffer)
     }
 
     unsafe fn is_buffer(&self, buffer: Self::Buffer) -> bool {
@@ -1233,14 +1280,14 @@ impl HasContext for Context {
         let gl = &self.raw;
         let mut vertex_array = 0;
         gl.GenVertexArrays(1, &mut vertex_array);
-        Ok(NativeVertexArray(non_zero_gl_name(vertex_array)))
+        allocated_gl_name(vertex_array, "vertex array").map(NativeVertexArray)
     }
 
     unsafe fn create_named_vertex_array(&self) -> Result<Self::VertexArray, String> {
         let gl = &self.raw;
         let mut vertex_array = 0;
         gl.CreateVertexArrays(1, &mut vertex_array);
-        Ok(NativeVertexArray(non_zero_gl_name(vertex_array)))
+        allocated_gl_name(vertex_array, "vertex array").map(NativeVertexArray)
     }
 
     unsafe fn delete_vertex_array(&self, vertex_array: Self::VertexArray) {
@@ -3974,7 +4021,7 @@ impl HasContext for Context {
         let gl = &self.raw;
         let mut name = 0;
         gl.GenTransformFeedbacks(1, &mut name);
-        Ok(NativeTransformFeedback(non_zero_gl_name(name)))
+        allocated_gl_name(name, "transform feedback").map(NativeTransformFeedback)
     }
 
     unsafe fn delete_transform_feedback(&self, transform_feedback: Self::TransformFeedback) {

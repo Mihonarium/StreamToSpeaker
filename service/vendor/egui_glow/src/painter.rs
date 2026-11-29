@@ -53,20 +53,59 @@ impl TextureWrapModeExt for egui::TextureWrapMode {
 }
 
 #[derive(Debug)]
-pub struct PainterError(String);
+pub enum PainterError {
+    UnsupportedVersion,
+    TextureLimit,
+    Driver(String),
+}
+
+impl PainterError {
+    /// Check the native GL version before asking for any other capabilities.
+    pub fn check_version(version: &glow::Version) -> Result<(), Self> {
+        if version.major < 2 { Err(Self::UnsupportedVersion) } else { Ok(()) }
+    }
+
+    /// Whether a successful capability query ruled out this display.
+    pub fn unsupported_display(&self) -> bool {
+        matches!(self, Self::UnsupportedVersion | Self::TextureLimit)
+    }
+}
 
 impl std::error::Error for PainterError {}
 
 impl std::fmt::Display for PainterError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "OpenGL: {}", self.0)
+        let message = match self {
+            Self::UnsupportedVersion => "egui_glow requires opengl 2.0+. ",
+            Self::TextureLimit => "OpenGL cannot allocate the font atlas",
+            Self::Driver(message) => message,
+        };
+        write!(f, "OpenGL: {message}")
     }
 }
 
 impl From<String> for PainterError {
     #[inline]
     fn from(value: String) -> Self {
-        Self(value)
+        Self::Driver(value)
+    }
+}
+
+#[cfg(debug_assertions)]
+enum FontUploadTest {
+    Off,
+    Refuse,
+    AwaitRetry(egui::TextureId),
+}
+
+/// Read away the error flags earlier calls left, so that the next read
+/// tells about the calls made after this. It stops after a few reads: a
+/// lost context answers every read with an error.
+fn forget_gl_errors(gl: &glow::Context) {
+    for _ in 0..16 {
+        if unsafe { gl.get_error() } == glow::NO_ERROR {
+            break;
+        }
     }
 }
 
@@ -97,6 +136,8 @@ pub struct Painter {
     textures: HashMap<egui::TextureId, glow::Texture>,
     #[cfg(debug_assertions)]
     refuse_first_texture: bool,
+    #[cfg(debug_assertions)]
+    font_upload_test: FontUploadTest,
 
     next_native_tex_id: u64,
 
@@ -149,12 +190,10 @@ impl Painter {
         crate::profile_function!();
         crate::check_for_gl_error_even_in_release!(&gl, "before Painter::new");
 
-        // some useful debug info. all three of them are present in gl 1.1.
+        #[cfg(not(target_arch = "wasm32"))]
+        PainterError::check_version(gl.version())?;
+
         unsafe {
-            #[cfg(not(target_arch = "wasm32"))]
-            let version = gl.try_parameter_string(glow::VERSION)?;
-            #[cfg(target_arch = "wasm32")]
-            let version = gl.get_parameter_string(glow::VERSION);
             #[cfg(not(target_arch = "wasm32"))]
             let renderer = gl.try_parameter_string(glow::RENDERER)?;
             #[cfg(target_arch = "wasm32")]
@@ -163,22 +202,18 @@ impl Painter {
             let vendor = gl.try_parameter_string(glow::VENDOR)?;
             #[cfg(target_arch = "wasm32")]
             let vendor = gl.get_parameter_string(glow::VENDOR);
-            log::debug!(
-                "\nopengl version: {version}\nopengl renderer: {renderer}\nopengl vendor: {vendor}"
-            );
+            log::debug!("OpenGL {:?}, renderer: {renderer}, vendor: {vendor}", gl.version());
         }
 
-        #[cfg(not(target_arch = "wasm32"))]
-        if gl.version().major < 2 {
-            // this checks on desktop that we are not using opengl 1.1 microsoft sw rendering context.
-            // ShaderVersion::get fn will segfault due to SHADING_LANGUAGE_VERSION (added in gl2.0)
-            return Err(PainterError("egui_glow requires opengl 2.0+. ".to_owned()));
-        }
-
+        forget_gl_errors(&gl);
         let max_texture_side = unsafe { gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE) };
-        // The font atlas needs at least 1024 texels across.
+        // The atlas needs 1024 texels across. Only a successful, positive
+        // limit describes what this display can support.
+        if unsafe { gl.get_error() } != glow::NO_ERROR || max_texture_side <= 0 {
+            return Err(PainterError::Driver("OpenGL cannot allocate the font atlas".into()));
+        }
         if max_texture_side < 1024 {
-            return Err(PainterError("OpenGL cannot allocate the font atlas".into()));
+            return Err(PainterError::TextureLimit);
         }
         let max_texture_side = max_texture_side as usize;
         let shader_version = match shader_version {
@@ -235,14 +270,14 @@ impl Painter {
             gl.detach_shader(program, frag);
             gl.delete_shader(vert);
             gl.delete_shader(frag);
-            let u_screen_size = gl.get_uniform_location(program, "u_screen_size").ok_or_else(|| PainterError("OpenGL did not locate u_screen_size".into()))?;
-            let u_sampler = gl.get_uniform_location(program, "u_sampler").ok_or_else(|| PainterError("OpenGL did not locate u_sampler".into()))?;
+            let u_screen_size = gl.get_uniform_location(program, "u_screen_size").ok_or_else(|| PainterError::Driver("OpenGL did not locate u_screen_size".into()))?;
+            let u_sampler = gl.get_uniform_location(program, "u_sampler").ok_or_else(|| PainterError::Driver("OpenGL did not locate u_sampler".into()))?;
 
             let vbo = gl.create_buffer()?;
 
-            let a_pos_loc = gl.get_attrib_location(program, "a_pos").ok_or_else(|| PainterError("OpenGL did not locate a_pos".into()))?;
-            let a_tc_loc = gl.get_attrib_location(program, "a_tc").ok_or_else(|| PainterError("OpenGL did not locate a_tc".into()))?;
-            let a_srgba_loc = gl.get_attrib_location(program, "a_srgba").ok_or_else(|| PainterError("OpenGL did not locate a_srgba".into()))?;
+            let a_pos_loc = gl.get_attrib_location(program, "a_pos").ok_or_else(|| PainterError::Driver("OpenGL did not locate a_pos".into()))?;
+            let a_tc_loc = gl.get_attrib_location(program, "a_tc").ok_or_else(|| PainterError::Driver("OpenGL did not locate a_tc".into()))?;
+            let a_srgba_loc = gl.get_attrib_location(program, "a_srgba").ok_or_else(|| PainterError::Driver("OpenGL did not locate a_srgba".into()))?;
 
             let stride = std::mem::size_of::<Vertex>() as i32;
             let buffer_infos = vec![
@@ -292,6 +327,12 @@ impl Painter {
                 textures: Default::default(),
                 #[cfg(debug_assertions)]
                 refuse_first_texture: std::env::var("EFRAME_FAIL_FIRST_GL_TEXTURE").as_deref() == Ok("1"),
+                #[cfg(debug_assertions)]
+                font_upload_test: if std::env::var("EFRAME_FAIL_FIRST_GL_FONT_UPLOAD").as_deref() == Ok("1") {
+                    FontUploadTest::Refuse
+                } else {
+                    FontUploadTest::Off
+                },
                 next_native_tex_id: 1 << 32,
                 textures_to_destroy: Vec::new(),
                 destroyed: false,
@@ -536,7 +577,7 @@ impl Painter {
                 #[cfg(debug_assertions)]
                 if std::mem::take(&mut self.refuse_first_texture) {
                     log::warn!("EFRAME_FAIL_FIRST_GL_TEXTURE: refused the first texture");
-                    return Err(PainterError("Texture allocation refused".into()));
+                    return Err(PainterError::Driver("Texture allocation refused".into()));
                 }
                 *entry.insert(unsafe { self.gl.create_texture()? })
             }
@@ -552,17 +593,16 @@ impl Painter {
     }
 
     pub fn set_texture(&mut self, tex_id: egui::TextureId, delta: &egui::epaint::ImageDelta) {
+        if let Err(err) = self.try_set_texture(tex_id, delta) {
+            log::warn!("Texture upload failed: {err}");
+        }
+    }
+
+    /// Allocate and upload an image, including a partial update of an existing texture.
+    pub fn try_set_texture(&mut self, tex_id: egui::TextureId, delta: &egui::epaint::ImageDelta) -> Result<(), PainterError> {
         crate::profile_function!();
-
         self.assert_not_destroyed();
-
-        let glow_texture = match self.texture_handle(tex_id) {
-            Ok(texture) => texture,
-            Err(err) => {
-                log::warn!("Texture allocation failed: {err}");
-                return;
-            }
-        };
+        let glow_texture = self.texture_handle(tex_id)?;
         unsafe {
             self.gl.bind_texture(glow::TEXTURE_2D, Some(glow_texture));
         }
@@ -577,7 +617,7 @@ impl Painter {
 
                 let data: &[u8] = bytemuck::cast_slice(image.pixels.as_ref());
 
-                self.upload_texture_srgb(delta.pos, image.size, delta.options, data);
+                self.upload_texture_srgb(delta.pos, image.size, delta.options, data, 0)
             }
             egui::ImageData::Font(image) => {
                 assert_eq!(
@@ -594,9 +634,22 @@ impl Painter {
                         .collect()
                 };
 
-                self.upload_texture_srgb(delta.pos, image.size, delta.options, &data);
+                let level = 0;
+                #[cfg(debug_assertions)]
+                let level = if matches!(self.font_upload_test, FontUploadTest::Refuse) {
+                    self.font_upload_test = FontUploadTest::AwaitRetry(tex_id);
+                    log::warn!("EFRAME_FAIL_FIRST_GL_FONT_UPLOAD: asking GL to refuse the font image");
+                    -1 // Invalid mip level: the driver must report GL_INVALID_VALUE.
+                } else { level };
+                self.upload_texture_srgb(delta.pos, image.size, delta.options, &data, level)?;
+                #[cfg(debug_assertions)]
+                if matches!(self.font_upload_test, FontUploadTest::AwaitRetry(id) if id == tex_id) {
+                    log::warn!("EFRAME_FAIL_FIRST_GL_FONT_UPLOAD: GL accepted the font image");
+                    self.font_upload_test = FontUploadTest::Off;
+                }
+                Ok(())
             }
-        };
+        }
     }
 
     fn upload_texture_srgb(
@@ -605,7 +658,8 @@ impl Painter {
         [w, h]: [usize; 2],
         options: egui::TextureOptions,
         data: &[u8],
-    ) {
+        level: i32,
+    ) -> Result<(), PainterError> {
         crate::profile_function!();
         assert_eq!(data.len(), w * h * 4);
         assert!(
@@ -638,7 +692,7 @@ impl Painter {
                 glow::TEXTURE_WRAP_T,
                 options.wrap_mode.glow_code() as i32,
             );
-            check_for_gl_error!(&self.gl, "tex_parameter");
+
 
             let (internal_format, src_format) = if self.is_webgl_1 {
                 let format = if self.srgb_textures {
@@ -655,7 +709,11 @@ impl Painter {
 
             self.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
 
-            let level = 0;
+            // Only what the upload itself raises counts as its failure: a
+            // flag an earlier call left (drawing raises some on older
+            // drivers, and release builds don't read them) is read away
+            // first.
+            forget_gl_errors(&self.gl);
             if let Some([x, y]) = pos {
                 crate::profile_scope!("gl.tex_sub_image_2d");
                 self.gl.tex_sub_image_2d(
@@ -669,7 +727,6 @@ impl Painter {
                     glow::UNSIGNED_BYTE,
                     glow::PixelUnpackData::Slice(data),
                 );
-                check_for_gl_error!(&self.gl, "tex_sub_image_2d");
             } else {
                 let border = 0;
                 crate::profile_scope!("gl.tex_image_2d");
@@ -684,7 +741,11 @@ impl Painter {
                     glow::UNSIGNED_BYTE,
                     Some(data),
                 );
-                check_for_gl_error!(&self.gl, "tex_image_2d");
+            }
+
+            let error = self.gl.get_error();
+            if error != glow::NO_ERROR {
+                return Err(PainterError::Driver(format!("texture upload failed (GL error {error:#x})")));
             }
 
             if options.mipmap_mode.is_some() {
@@ -692,6 +753,7 @@ impl Painter {
                 check_for_gl_error!(&self.gl, "generate_mipmap");
             }
         }
+        Ok(())
     }
 
     pub fn free_texture(&mut self, tex_id: egui::TextureId) {

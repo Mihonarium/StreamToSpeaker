@@ -18,6 +18,9 @@
       starting with the switch to the app's root window.
     - EFRAME_FAIL_FIRST_GL_SETUP and EFRAME_FAIL_FIRST_GL_SURFACE refuse the
       first display configuration and the first window surface.
+    - EFRAME_FAIL_FIRST_GL_TEXTURE refuses the first texture name.
+    - EFRAME_FAIL_FIRST_GL_FONT_UPLOAD makes GL reject the first font image
+      after it has a texture name.
     Both runs require logged refusals. Use -AllowMissingRefusals to compare
     a build that predates these switches.
 
@@ -360,6 +363,8 @@ $common = @{
     "EFRAME_FAIL_FIRST_GL_SWITCHES" = $null
     "EFRAME_FAIL_FIRST_GL_SETUP"    = $null
     "EFRAME_FAIL_FIRST_GL_SURFACE"  = $null
+    "EFRAME_FAIL_FIRST_GL_TEXTURE"  = $null
+    "EFRAME_FAIL_FIRST_GL_FONT_UPLOAD" = $null
 }
 
 # Run 1: the display's moments, the ordinary window open (it redraws about
@@ -425,6 +430,7 @@ $env3["EFRAME_FAIL_FIRST_GL_SWITCHES"] = "$FailFirst"
 $env3["EFRAME_FAIL_FIRST_GL_SETUP"] = "1"
 $env3["EFRAME_FAIL_FIRST_GL_SURFACE"] = "1"
 $env3["EFRAME_FAIL_FIRST_GL_TEXTURE"] = "1"
+$env3["EFRAME_FAIL_FIRST_GL_FONT_UPLOAD"] = "1"
 $app = Start-App $env3
 Start-Sleep -Seconds 5
 $null = Test-App "refused at start" $app
@@ -438,6 +444,11 @@ if (-not $AllowMissingRefusals -or $log3.Contains("EFRAME_FAIL_FIRST_GL_SURFACE:
 $startupInjection = $log3.Contains("EFRAME_FAIL_FIRST_GL_SWITCHES: ")
 if (-not $AllowMissingRefusals -or $log3.Contains("EFRAME_FAIL_FIRST_GL_TEXTURE:")) {
     Add-Result "first texture" ($log3.Contains("EFRAME_FAIL_FIRST_GL_TEXTURE:") -and $log3.Contains("a texture for its window couldn't be made")) "The app retried drawing its first texture."
+}
+if (-not $AllowMissingRefusals -or $log3.Contains("EFRAME_FAIL_FIRST_GL_FONT_UPLOAD:")) {
+    $refused = $log3.IndexOf("texture upload failed (GL error 0x501)")
+    $accepted = $log3.IndexOf("EFRAME_FAIL_FIRST_GL_FONT_UPLOAD: GL accepted the font image")
+    Add-Result "first font upload" ($refused -ge 0 -and $accepted -gt $refused) "The driver refused the first font upload and accepted its retry."
 }
 if ($startupInjection -or -not $AllowMissingRefusals) {
     $refusedAtStart = ([regex]::Matches($log3, "couldn't be made current on its window")).Count

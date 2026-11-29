@@ -153,6 +153,7 @@ pub fn run_app(app: Arc<crate::app::App>, engine: Arc<crate::engine::Engine>, op
 
 /// Run the shell until Quit.
 pub fn run(opts: ShellOptions, wiring: Wiring) -> anyhow::Result<()> {
+    let mut native = native_options(opts);
     let opts = opts.effective();
     log::info!(
         "shell: the panel as {:?}, the root as {:?}, tray icon {}, the ordinary window opens at start: {}",
@@ -161,7 +162,6 @@ pub fn run(opts: ShellOptions, wiring: Wiring) -> anyhow::Result<()> {
         if opts.tray { "on" } else { "off" },
         if opts.open_at_start { "yes" } else { "no" }
     );
-    let mut native = native_options(opts.root);
     native.startup_cancelled = Some(wiring.quitting.clone());
     eframe::run_native(
         ROOT_TITLE,
@@ -240,10 +240,19 @@ pub fn run(opts: ShellOptions, wiring: Wiring) -> anyhow::Result<()> {
     .map_err(|e| anyhow!("the windows couldn't start: {e}"))
 }
 
+/// How long a person opening the app waits for an unavailable display.
+const PERSONAL_STARTUP_PATIENCE: Duration = Duration::from_secs(20);
+
 /// eframe's options for the windows. eframe keeps nothing on disk for
 /// them: the app keeps the ordinary window's height and zoom in config.json.
-fn native_options(root: RootMode) -> eframe::NativeOptions {
-    eframe::NativeOptions { viewport: root_builder(root).with_icon(app_icon()), persist_window: false, storage: false, ..Default::default() }
+fn native_options(opts: ShellOptions) -> eframe::NativeOptions {
+    eframe::NativeOptions {
+        viewport: root_builder(opts.root).with_icon(app_icon()),
+        startup_patience: opts.open_at_start.then_some(PERSONAL_STARTUP_PATIENCE),
+        persist_window: false,
+        storage: false,
+        ..Default::default()
+    }
 }
 
 /// Keep the zoom before removing the files earlier versions saved beside the log and
@@ -858,9 +867,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_personal_launch_bounds_display_startup_even_without_a_tray() {
+        for tray in [true, false] {
+            let sign_in = ShellOptions::from(|_| None, tray);
+            let personal = ShellOptions { open_at_start: true, ..sign_in };
+            assert_eq!(native_options(personal).startup_patience, Some(PERSONAL_STARTUP_PATIENCE));
+            assert_eq!(native_options(sign_in).startup_patience, None);
+        }
+    }
+
+    #[test]
     fn eframe_keeps_nothing_on_disk_for_the_windows() {
         for root in [RootMode::Hidden, RootMode::ToolWindow] {
-            let options = native_options(root);
+            let options = native_options(ShellOptions { root, ..ShellOptions::from(|_| None, true) });
             // No store: no folder of eframe's own, no file read back, no
             // saved window settings put onto the root.
             assert!(!options.storage, "{root:?}");
