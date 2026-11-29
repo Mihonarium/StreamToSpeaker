@@ -625,7 +625,10 @@ mod tests {
         let s = status_of("kitchen-muted");
         let v = s.place.volume.unwrap();
         assert!(v.muted);
-        assert_eq!((v.number.as_str(), v.mute_label.as_str()), ("32", "Unmute Kitchen"));
+        // Muted, the panel says so where the level is, and so does the page.
+        assert_eq!((v.number.as_str(), v.mute_label.as_str()), ("Muted", "Unmute Kitchen"));
+        let v = status_of("kitchen-playing").place.volume.unwrap();
+        assert_eq!((v.muted, v.number.as_str()), (false, "32"));
     }
 
     #[test]
