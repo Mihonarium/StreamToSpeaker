@@ -59,8 +59,9 @@ on:
       tray:
         description: "on: click the tray icon. off: --no-tray opens the ordinary window and closing it quits (icon, click and panel inputs don't apply)"
         type: choice
-        options: [on, off]
-        default: on
+        # Quoted: a bare on or off is YAML for true or false.
+        options: ["on", "off"]
+        default: "on"
   push:
     branches: ['rig/**']
 
