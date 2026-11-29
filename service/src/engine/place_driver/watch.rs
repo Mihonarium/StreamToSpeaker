@@ -58,7 +58,36 @@ fn changes(old: &Observation, obs: &Observation, at_ms: u64) -> Vec<Event> {
             }
         }
     }
+    events.extend(group_changes(before, now));
     events
+}
+
+/// A Sonos room taken into another room's group, and one listed on its
+/// own again after it left a group.
+fn group_changes(before: &World, now: &World) -> Vec<Event> {
+    let mut events = Vec::new();
+    for s in &now.speakers {
+        let was = before.speakers.iter().find(|p| p.id == s.id).and_then(|p| p.grouped_with.as_ref());
+        let signal = match (&s.grouped_with, was) {
+            (Some(with), was) if was != Some(with) => SpeakerSignal::GroupedInto { with: with.clone() },
+            (None, Some(_)) if s.found => SpeakerSignal::LeftGroup,
+            _ => continue,
+        };
+        events.push(Event::Speaker { id: s.id.clone(), signal });
+    }
+    events
+}
+
+/// What the world at the app's start says of rooms that are inside
+/// another room's group already.
+pub(super) fn grouped_at_start(now: &World) -> Vec<Event> {
+    now.speakers
+        .iter()
+        .filter_map(|s| {
+            let with = s.grouped_with.clone()?;
+            Some(Event::Speaker { id: s.id.clone(), signal: SpeakerSignal::GroupedInto { with } })
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -77,6 +106,67 @@ struct UpnpFetch {
     state: Option<String>,
     uri: Option<String>,
     group: Option<Vec<String>>,
+    /// The units of the other rooms it played with, as last known.
+    members: Vec<String>,
+    /// The rooms of them asked whether this PC's stream plays on there.
+    asked: Vec<String>,
+    /// A stop that arrived before the room reported who leads its group now.
+    pending_stop: Option<PendingStop>,
+    /// The asking under way.
+    following: Option<Following>,
+}
+
+/// A genuine stop needn't change the group or produce a group event.
+#[derive(Default)]
+struct PendingStop {
+    read: Option<std::sync::mpsc::Receiver<Vec<crate::sonos::ZoneGroup>>>,
+    next_ask_ms: u64,
+}
+
+impl PendingStop {
+    /// Ask off the driver thread while waiting for the room's next event.
+    /// The receiver belongs to this stream and is dropped if the stop is superseded.
+    fn groups(&mut self, app: &Arc<App>, number: u64, now: Clock) -> Option<Vec<crate::sonos::ZoneGroup>> {
+        if let Some(read) = &self.read {
+            match read.try_recv() {
+                Ok(groups) => {
+                    self.read = None;
+                    return Some(groups);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.read = None,
+            }
+        }
+        if now.mono_ms < self.next_ask_ms {
+            return None;
+        }
+        self.next_ask_ms = now.mono_ms.saturating_add(signals::ASK_EVERY_AT_FIRST.as_millis() as u64);
+        let (tell, read) = std::sync::mpsc::channel();
+        let app = Arc::clone(app);
+        let started = std::thread::Builder::new().name("stream-to-speaker-stop-topology".into()).spawn(move || {
+            if let Some(groups) = app.groups_after_stop(number) {
+                let _ = tell.send(groups);
+            }
+        });
+        if started.is_ok() {
+            self.read = Some(read);
+        }
+        None
+    }
+}
+
+/// Asking a room of the group whether the sound goes on there now (see
+/// `signals::new_leader`). Until it answers, what the room that played
+/// says is held: if the sound moved, it no longer counts.
+struct Following {
+    /// The place whose room played.
+    from: SpeakerId,
+    /// The id of the room the session moved to, if it did.
+    answer: std::sync::mpsc::Receiver<Option<String>>,
+    /// The room's transport signals meanwhile.
+    held: Vec<SpeakerSignal>,
+    /// What the group change says of the room if the sound didn't move.
+    otherwise: Option<SpeakerSignal>,
 }
 
 impl PlaceDriver {
@@ -209,13 +299,27 @@ impl PlaceDriver {
             app.delay.catch_up().speaker_rebuffered();
         }
         let mut events = Vec::new();
-        let Some(place) = self.core.connected_speaker() else { return events };
+        let Some(place) = self.core.connected_speaker().cloned() else { return events };
+        // A room of the place's group answered: the place follows the
+        // sound there, or what the room that played said meanwhile counts,
+        // while that room is still the place.
+        if let Some((from, answer)) = self.followed().filter(|(from, _)| *from == place) {
+            match answer {
+                Ok(to) => {
+                    let to = self.speaker_of(&to);
+                    events.push(Event::Speaker { id: from, signal: SpeakerSignal::MovedTo { to } });
+                    return events;
+                }
+                Err(said) => events.extend(said.into_iter().map(|signal| Event::Speaker { id: from.clone(), signal })),
+            }
+        }
+        let app = &self.app;
         let (id, number, dead, ended, fault, busy, upnp) = {
             let guard = app.session.lock().unwrap();
             let Some(s) = guard.as_ref() else { return events };
             let id = s.stable_id();
             let number = app.session_number();
-            if self.speaker_of(&id) != *place || self.parked.as_ref().is_some_and(|p| p.number == number) {
+            if self.speaker_of(&id) != place || self.parked.as_ref().is_some_and(|p| p.number == number) {
                 return events;
             }
             let upnp = match s {
@@ -225,6 +329,11 @@ impl PlaceDriver {
                     r.renderer.stream_peers(),
                     r.renderer.udn.clone(),
                     driver::upnp_info(s),
+                    // The rooms it played to when it connected: a change
+                    // after that is news even when the room's first event
+                    // came before the session was bound.
+                    r.renderer.zone_name.clone().map(|room| std::iter::once(room).chain(r.renderer.group_members.iter().cloned()).collect::<Vec<_>>()),
+                    r.renderer.group_member_ids.iter().map(|m| m.trim_start_matches("uuid:").to_string()).collect::<Vec<_>>(),
                 )),
                 _ => None,
             };
@@ -247,7 +356,7 @@ impl PlaceDriver {
             self.session.busy = true;
             say(SpeakerSignal::PlayingElse { who: None });
         }
-        let Some((given_at, played_at, peers, uuid, ours)) = upnp else { return events };
+        let Some((given_at, played_at, peers, uuid, ours, connected_group, members)) = upnp else { return events };
         if self.session.fetch.as_ref().is_none_or(|u| u.given_at != given_at) {
             self.session.fetch = Some(UpnpFetch {
                 given_at,
@@ -256,11 +365,15 @@ impl PlaceDriver {
                 reported: false,
                 state: None,
                 uri: None,
-                group: None,
+                group: connected_group,
+                members,
+                asked: Vec::new(),
+                pending_stop: None,
+                following: None,
             });
         }
         let u = self.session.fetch.as_mut().expect("the bound UPnP stream");
-        if let Some(mut change) = change {
+        let mut signal = change.and_then(|mut change| {
             if let Some(state) = &change.state {
                 u.state = Some(state.to_ascii_uppercase());
             }
@@ -269,13 +382,57 @@ impl PlaceDriver {
             } else {
                 change.uri.clone_from(&u.uri);
             }
-            if let Some(signal) = ours.and_then(|ours| signals::upnp_transport(&change, &ours)) {
+            ours.and_then(|ours| signals::upnp_transport(&change, &ours))
+        });
+        if u.state.as_deref() == Some("TRANSITIONING")
+            || signal.as_ref().is_some_and(|s| *s != SpeakerSignal::StoppedAtSpeaker)
+        {
+            u.pending_stop = None;
+        }
+        // Prefer the room's event if the independent read finished in the same look.
+        let groups = groups.or_else(|| u.pending_stop.as_mut()?.groups(app, number, now));
+        let room = groups.as_ref().zip(uuid.as_deref()).and_then(|(groups, uuid)| {
+            signals::sonos_group(groups, uuid, u.group.as_deref().unwrap_or_default())
+        });
+        if room.is_some() && u.pending_stop.take().is_some() {
+            signal = Some(SpeakerSignal::StoppedAtSpeaker);
+        }
+        // The rooms it played with go on under one of them: does this PC's
+        // stream play on there? That room is asked, once.
+        let leader = match (&groups, &uuid) {
+            (Some(groups), Some(uuid)) if u.following.is_none() => {
+                signals::new_leader(groups, uuid, &u.members).filter(|l| !u.asked.contains(l))
+            }
+            _ => None,
+        };
+        if let (Some(leader), Some(groups)) = (leader, &groups) {
+            u.asked.push(leader.clone());
+            let (tell, answer) = std::sync::mpsc::channel();
+            let (app, groups) = (Arc::clone(app), groups.clone());
+            let asking = std::thread::Builder::new()
+                .name("stream-to-speaker-sonos-follow".into())
+                .spawn(move || {
+                    let _ = tell.send(app.follow_sound_to(number, &leader, &groups));
+                });
+            if asking.is_ok() {
+                u.following = Some(Following { from: place.clone(), answer, held: Vec::new(), otherwise: None });
+            }
+        }
+        if let Some(signal) = signal {
+            if let Some(f) = &mut u.following {
+                f.held.push(signal);
+            } else if signal == SpeakerSignal::StoppedAtSpeaker && room.is_none() && !u.members.is_empty() {
+                u.pending_stop.get_or_insert_with(PendingStop::default);
+            } else {
                 say(signal);
             }
         }
         if let (Some(groups), Some(uuid)) = (groups, uuid) {
-            match signals::sonos_group(&groups, &uuid, u.group.as_deref().unwrap_or_default()) {
-                Some(signals::SonosRoom::TakenInto { with }) => say(SpeakerSignal::GroupedInto { with }),
+            match room {
+                Some(signals::SonosRoom::TakenInto { with }) => match u.following.as_mut() {
+                    Some(f) => f.otherwise = Some(SpeakerSignal::GroupedInto { with }),
+                    None => say(SpeakerSignal::GroupedInto { with }),
+                },
                 Some(signals::SonosRoom::Leads { members, joined }) => {
                     if u.group.replace(members).is_some() {
                         for room in joined {
@@ -285,12 +442,18 @@ impl PlaceDriver {
                 }
                 None => {}
             }
+            // The rooms it leads now are those it plays with.
+            let unit = uuid.trim_start_matches("uuid:");
+            if let Some(g) = groups.iter().find(|g| g.coordinator_uuid == unit) {
+                u.members = g.members.iter().filter(|m| m.uuid != unit && !m.invisible).map(|m| m.uuid.clone()).collect();
+            }
         }
         if app.hub.has_listener_from(&peers) {
             u.seen_ms = Some(now.mono_ms);
             u.reported = false;
         } else if !u.reported
             && !reconnecting
+            && u.following.is_none()
             && !matches!(u.state.as_deref(), Some("STOPPED" | "PAUSED_PLAYBACK" | "NO_MEDIA_PRESENT"))
         {
             let (since, wait) =
@@ -302,6 +465,25 @@ impl PlaceDriver {
             }
         }
         events
+    }
+}
+
+impl PlaceDriver {
+    /// The answer of a room asked whether the sound goes on there, once it
+    /// came, with the place whose room played: the id of the room the
+    /// session moved to, or else what the room that played said meanwhile.
+    fn followed(&mut self) -> Option<(SpeakerId, Result<String, Vec<SpeakerSignal>>)> {
+        let u = self.session.fetch.as_mut()?;
+        let moved = match u.following.as_ref()?.answer.try_recv() {
+            Ok(moved) => moved,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+        };
+        let f = u.following.take()?;
+        Some((f.from, match moved {
+            Some(to) => Ok(to),
+            None => Err(f.held.into_iter().chain(f.otherwise).collect()),
+        }))
     }
 }
 

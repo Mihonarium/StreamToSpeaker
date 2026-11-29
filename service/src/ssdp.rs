@@ -47,9 +47,14 @@ pub struct Renderer {
     pub group_rendering_control_control_url: Option<String>,
     /// Sonos only: GroupRenderingControl event URL (GroupVolume NOTIFYs).
     pub group_rendering_control_event_url: Option<String>,
-    /// Room name from zone topology ("Living Room") — cleaner than the
-    /// device-description friendlyName for group display. Sonos only.
+    /// Sonos only: the room's name ("Living Room"), as the Sonos app shows
+    /// it: the description's `roomName`, then the zone topology's name
+    /// once one is read. A Sonos description's friendlyName is the
+    /// device's address and model ("192.168.1.30 - Sonos One - RINCON_…").
     pub zone_name: Option<String>,
+    /// Sonos only: the room is a stereo pair, two speakers that play as
+    /// one (from the zone topology).
+    pub stereo_pair: bool,
     /// Zone names of the OTHER visible members of the group this
     /// renderer coordinates. Empty ⇒ standalone (or non-Sonos). Filled
     /// by `sonos::apply_topology`.
@@ -59,6 +64,15 @@ pub struct Renderer {
     /// privacy mode admits the whole group — any member may end up
     /// fetching the stream. Filled by `sonos::resolve_group_coordinator`.
     pub group_member_addrs: Vec<IpAddr>,
+    /// Sonos only: the ids (`uuid:RINCON_…`) of the OTHER rooms of the
+    /// group this renderer coordinates, from the zone topology. A room
+    /// that plays as part of a group has no row of its own.
+    pub group_member_ids: Vec<String>,
+    /// Devices discovery folded into this group on their own reports,
+    /// each with its address and its own name. This identifies a device
+    /// asking for the sound and suppresses its separate AirPlay row.
+    /// Stream admission uses `group_member_addrs`.
+    pub hidden_devices: Vec<(IpAddr, String)>,
     /// Every address the LOCATION host resolves to (just `ip` when the
     /// LOCATION carries a literal address). Privacy mode admits all of
     /// them, so a hostname resolving AAAA-first can't get the speaker
@@ -89,12 +103,29 @@ pub struct ScanMemory {
     pub(crate) self_reports: crate::sonos::SelfReports,
     /// The targets and devices whose refusal is already in the log.
     pub(crate) reported: Reported,
+    /// The Sonos systems the last scan read, each with the unit its zone
+    /// topology came from.
+    pub(crate) topology_sources: Mutex<Vec<crate::sonos::TopologySource>>,
+    /// Where a unit sends this PC its events, for reading a topology the
+    /// unit won't give when asked; the app sets it.
+    topology_events: Mutex<Option<crate::sonos::EventsTo>>,
 }
 
 impl ScanMemory {
     fn clear(&self) {
         self.self_reports.clear();
         self.reported.clear();
+        self.topology_sources.lock().unwrap().clear();
+    }
+
+    /// From now on, a unit that won't give its topology when asked is read
+    /// from the event it sends to `to`.
+    pub fn send_topology_events_to(&self, to: crate::sonos::EventsTo) {
+        *self.topology_events.lock().unwrap() = Some(to);
+    }
+
+    pub(crate) fn topology_events(&self) -> Option<crate::sonos::EventsTo> {
+        self.topology_events.lock().unwrap().clone()
     }
 }
 
@@ -385,20 +416,20 @@ impl Renderer {
         !self.group_members.is_empty()
     }
 
-    /// Name to show the user. Standalone speakers keep their device
-    /// friendlyName; group coordinators use the Sonos convention —
-    /// "Living Room + Kitchen" for a pair, "Living Room + 2" beyond.
+    /// This room's own name, even while it leads other rooms.
+    pub(crate) fn room_name(&self) -> &str {
+        self.zone_name.as_deref().filter(|n| !n.trim().is_empty()).unwrap_or(&self.friendly_name)
+    }
+
+    /// Name to show the user: a Sonos zone by its room ("Kitchen", also a
+    /// stereo pair or a home-theatre set), a Sonos group by every room
+    /// that plays ("Living Room + Kitchen + Patio"), any other speaker by
+    /// its device friendlyName.
     pub fn display_name(&self) -> String {
-        let name = if !self.is_group() {
-            self.friendly_name.clone()
-        } else {
-            let base = self.zone_name.as_deref().unwrap_or(&self.friendly_name);
-            if self.group_members.len() == 1 {
-                format!("{} + {}", base, self.group_members[0])
-            } else {
-                format!("{} + {}", base, self.group_members.len())
-            }
-        };
+        let name = std::iter::once(self.room_name())
+            .chain(self.group_members.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(" + ");
         if self.udn_conflict {
             // Another device claims the same identity: tell them apart.
             format!("{} ({})", name, self.ip)
@@ -451,6 +482,39 @@ impl Renderer {
     }
 }
 
+#[cfg(test)]
+impl Renderer {
+    /// A Sonos room at `ip`, every service on that address, for tests
+    /// elsewhere in the crate.
+    pub(crate) fn sonos_for_tests(udn: &str, room: &str, ip: &str) -> Renderer {
+        let ip: IpAddr = ip.parse().unwrap();
+        let base = format!("http://{ip}:1400");
+        Renderer {
+            friendly_name: format!("{ip} - Sonos One - {}", udn.trim_start_matches("uuid:")),
+            ip,
+            av_transport_control_url: format!("{base}/MediaRenderer/AVTransport/Control"),
+            rendering_control_control_url: format!("{base}/MediaRenderer/RenderingControl/Control"),
+            rendering_control_event_url: format!("{base}/MediaRenderer/RenderingControl/Event"),
+            av_transport_event_url: Some(format!("{base}/MediaRenderer/AVTransport/Event")),
+            connection_manager_control_url: None,
+            udn: Some(udn.into()),
+            zone_group_topology_control_url: Some(format!("{base}/ZoneGroupTopology/Control")),
+            group_rendering_control_control_url: Some(format!("{base}/MediaRenderer/GroupRenderingControl/Control")),
+            group_rendering_control_event_url: Some(format!("{base}/MediaRenderer/GroupRenderingControl/Event")),
+            zone_name: Some(room.into()),
+            stereo_pair: false,
+            group_members: Vec::new(),
+            group_member_addrs: Vec::new(),
+            group_member_ids: Vec::new(),
+            hidden_devices: Vec::new(),
+            host_addrs: vec![ip],
+            model_name: Some("Sonos One".into()),
+            udn_conflict: false,
+            base_url: base,
+        }
+    }
+}
+
 /// Search Targets we hunt for. Sonos answers to both.
 const SEARCH_TARGETS: &[&str] = &[
     "urn:schemas-upnp-org:device:MediaRenderer:1",
@@ -489,15 +553,19 @@ pub type ScopeFn = Arc<dyn Fn() -> SearchScope + Send + Sync>;
 /// immediately and then every `interval` afterwards, each sweep from
 /// wherever `scope` says at that moment (see [`discover_once`]). A sweep
 /// whose scope changed while it ran is discarded — its results belong to
-/// the old network.
-pub fn spawn_discovery(state: Arc<DiscoveryState>, interval: Duration, scope: ScopeFn) {
-    spawn_discovery_on(thread::Builder::new(), state, interval, scope);
+/// the old network. `after` runs once a sweep's list is in place.
+pub fn spawn_discovery(state: Arc<DiscoveryState>, interval: Duration, scope: ScopeFn, after: Box<dyn Fn() + Send>) {
+    spawn_discovery_on(thread::Builder::new(), state, interval, scope, after);
 }
 
-/// [`spawn_discovery`] on a thread `builder` makes. One that can't be made
-/// is said in the log, and the app goes on: speakers are then found when
-/// the window searches again.
-fn spawn_discovery_on(builder: thread::Builder, state: Arc<DiscoveryState>, interval: Duration, scope: ScopeFn) {
+/// If the search thread can't start, the window can still search again.
+fn spawn_discovery_on(
+    builder: thread::Builder,
+    state: Arc<DiscoveryState>,
+    interval: Duration,
+    scope: ScopeFn,
+    after: Box<dyn Fn() + Send>,
+) {
     let spawned = builder
         .name("stream-to-speaker-ssdp".to_string())
         .spawn(move || loop {
@@ -508,6 +576,7 @@ fn spawn_discovery_on(builder: thread::Builder, state: Arc<DiscoveryState>, inte
                     Ok(found) if scope() == used => {
                         info!("SSDP discovery: {} renderer(s) found", found.len());
                         state.replace(found);
+                        after();
                     }
                     Ok(_) => debug!("SSDP sweep discarded: discovery scope changed meanwhile"),
                     Err(e) => warn!("SSDP discovery failed: {}", e),
@@ -586,7 +655,7 @@ fn collect_renderers(sockets: Vec<UdpSocket>, timeout: Duration, memory: &ScanMe
 
     // Sonos: fold zone-group topology in — hides bonded/grouped members,
     // annotates group coordinators. No-op without Sonos devices.
-    crate::sonos::annotate_with_topology(&mut renderers, reach, &memory.self_reports);
+    crate::sonos::annotate_with_topology(&mut renderers, reach, memory);
 
     Ok(renderers)
 }
@@ -757,6 +826,15 @@ fn parse_device_description(xml: &str, base_url: &str, ip: IpAddr, urls: Service
         .and_then(|n| n.text())
         .map(|s| s.trim().to_string());
 
+    // A Sonos names its room on the root device (used below only when the
+    // device has Sonos zone grouping).
+    let room_name = device
+        .children()
+        .find(|n| n.tag_name().name() == "roomName")
+        .and_then(|n| n.text())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     let udn = device
         .descendants()
         .find(|n| n.tag_name().name() == "UDN")
@@ -875,6 +953,7 @@ fn parse_device_description(xml: &str, base_url: &str, ip: IpAddr, urls: Service
     let av_ctrl = av_ctrl.ok_or_else(|| anyhow!("no usable AVTransport controlURL in {:?}", friendly_name))?;
     let rc_ctrl = rc_ctrl.ok_or_else(|| anyhow!("no usable RenderingControl controlURL in {:?}", friendly_name))?;
     let rc_event = rc_event.ok_or_else(|| anyhow!("no usable RenderingControl eventSubURL in {:?}", friendly_name))?;
+    let room_name = room_name.filter(|_| zgt_ctrl.is_some());
 
     Ok(Renderer {
         friendly_name,
@@ -889,9 +968,12 @@ fn parse_device_description(xml: &str, base_url: &str, ip: IpAddr, urls: Service
         zone_group_topology_control_url: zgt_ctrl,
         group_rendering_control_control_url: grc_ctrl,
         group_rendering_control_event_url: grc_event,
-        zone_name: None,
+        zone_name: room_name,
+        stereo_pair: false,
         group_members: Vec::new(),
         group_member_addrs: Vec::new(),
+        group_member_ids: Vec::new(),
+        hidden_devices: Vec::new(),
         host_addrs: vec![ip],
         model_name,
         udn_conflict: false,
@@ -968,7 +1050,7 @@ mod tests {
         // the thread, as when either runs short of memory or threads.
         assert!(thread::Builder::new().stack_size(1 << 47).spawn(|| ()).is_err(), "this host makes such a thread");
         let builder = thread::Builder::new().stack_size(1 << 47);
-        spawn_discovery_on(builder, DiscoveryState::new(), Duration::from_secs(60), Arc::new(|| SearchScope::Paused));
+        spawn_discovery_on(builder, DiscoveryState::new(), Duration::from_secs(60), Arc::new(|| SearchScope::Paused), Box::new(|| ()));
     }
 
     fn r(name: &str, udn: &str, ip: &str) -> Renderer {
@@ -988,8 +1070,11 @@ mod tests {
             group_rendering_control_control_url: None,
             group_rendering_control_event_url: None,
             zone_name: None,
+            stereo_pair: false,
             group_members: Vec::new(),
             group_member_addrs: Vec::new(),
+            group_member_ids: Vec::new(),
+            hidden_devices: Vec::new(),
             host_addrs: vec![ip],
             model_name: Some("Model".into()),
             udn_conflict: false,
@@ -1116,10 +1201,40 @@ mod tests {
         g.group_members = vec!["Küche".into(), "Детская".into()];
         state.replace(vec![g, r("Bad Ems", "uuid:B", "192.168.1.11")]);
         for q in ["Küche", "küche", "KÜCHE", "salón", "SALÓN", "детская", "ДЕТСКАЯ"] {
-            assert_eq!(state.find(q).map(|x| x.display_name()).as_deref(), Some("Salón + 2"), "{q}");
+            assert_eq!(state.find(q).map(|x| x.display_name()).as_deref(), Some("Salón + Küche + Детская"), "{q}");
         }
         assert_eq!(state.find("BAD").map(|x| x.friendly_name).as_deref(), Some("Bad Ems"));
         assert!(state.find("Köln").is_none());
+    }
+
+    /// A Sonos is listed by its room, as the Sonos app shows it: its
+    /// description's friendlyName is its address, model and identity.
+    #[test]
+    fn a_sonos_is_named_by_its_room() {
+        let xml = r#"<?xml version="1.0"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0"><device>
+<friendlyName>192.168.1.30 - Sonos Play:1 - RINCON_B8E9372C898401400</friendlyName><modelName>Sonos Play:1</modelName>
+<UDN>uuid:RINCON_B8E9372C898401400</UDN><roomName>Kitchen</roomName><displayName>Play:1</displayName>
+<serviceList>
+<service><serviceType>urn:schemas-upnp-org:service:ZoneGroupTopology:1</serviceType><controlURL>/ZoneGroupTopology/Control</controlURL><eventSubURL>/ZoneGroupTopology/Event</eventSubURL></service>
+</serviceList>
+<deviceList><device><friendlyName>Kitchen - Sonos Play:1 Media Renderer - RINCON_B8E9372C898401400</friendlyName><serviceList>
+<service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType><controlURL>/MediaRenderer/AVTransport/Control</controlURL><eventSubURL>/MediaRenderer/AVTransport/Event</eventSubURL></service>
+<service><serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType><controlURL>/MediaRenderer/RenderingControl/Control</controlURL><eventSubURL>/MediaRenderer/RenderingControl/Event</eventSubURL></service>
+</serviceList></device></deviceList>
+</device></root>"#;
+        let ip: IpAddr = "192.168.1.30".parse().unwrap();
+        let base = "http://192.168.1.30:1400";
+        let sonos = parse_device_description(xml, base, ip, ServiceUrls::OnItsHost(None)).unwrap();
+        assert_eq!(sonos.display_name(), "Kitchen");
+        // A stereo pair or a home-theatre set is one zone, named the same.
+        let mut zone = sonos.clone();
+        zone.zone_name = Some("Living Room".into());
+        assert_eq!(zone.display_name(), "Living Room");
+        // A device without Sonos grouping keeps its friendlyName.
+        let other = xml.replace("service:ZoneGroupTopology:1", "service:Other:1");
+        let other = parse_device_description(&other, base, ip, ServiceUrls::OnItsHost(None)).unwrap();
+        assert_eq!(other.display_name(), "192.168.1.30 - Sonos Play:1 - RINCON_B8E9372C898401400");
     }
 
     #[test]

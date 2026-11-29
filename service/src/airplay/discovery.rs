@@ -724,6 +724,22 @@ impl AirPlayDiscoveryState {
         Self { lan: LanView { fixed: Some(lan), cached: Mutex::new(None) }, ..Default::default() }
     }
 
+    /// The stereo pairs seen: each pair's group id and the identities of
+    /// its HomePods (only pairs of two or more).
+    pub fn pair_memory(&self) -> std::collections::BTreeMap<String, BTreeSet<String>> {
+        let memory = self.pair_members.lock().unwrap();
+        memory.iter().filter(|(_, macs)| macs.len() >= 2).map(|(tsid, macs)| (tsid.clone(), macs.clone())).collect()
+    }
+
+    /// Pairs seen in an earlier run (see [`Self::pair_memory`]): a pair
+    /// whose other HomePod hasn't announced itself yet is still a pair.
+    pub fn remember_pairs(&self, pairs: &std::collections::BTreeMap<String, BTreeSet<String>>) {
+        let mut memory = self.pair_members.lock().unwrap();
+        for (tsid, macs) in pairs {
+            memory.entry(tsid.clone()).or_default().extend(macs.iter().cloned());
+        }
+    }
+
     /// Launch reconnect for a saved stereo pair (or a saved id of one of
     /// its members): wait up to `max` for every member to resolve and
     /// return the pair's id. `None` when the id isn't a HomePod pair (or
@@ -1387,6 +1403,33 @@ mod tests {
         assert_eq!(v[0].transport(), None);
         // No gpn: named after the member present.
         assert_eq!(v[0].friendly_name, "Pod AA");
+    }
+
+    /// A pair seen in an earlier run is a pair from the start: with one of
+    /// its HomePods announced it is one entry, 1 of 2; and the pairs seen
+    /// are there to keep for the next run.
+    #[test]
+    fn a_pair_seen_before_is_a_pair_while_a_homepod_is_away() {
+        let state = AirPlayDiscoveryState::with_lan(LanTargets::from_networks([("10.0.0.1".parse().unwrap(), 24)]));
+        let earlier: std::collections::BTreeMap<String, BTreeSet<String>> =
+            [("t1".to_string(), ["AA".to_string(), "BB".to_string()].into_iter().collect())].into_iter().collect();
+        state.remember_pairs(&earlier);
+        let info = AirPlayInfo {
+            friendly_name: "x".into(),
+            addresses: vec!["10.0.0.2".parse().unwrap()],
+            port: 7000,
+            features: Some(HOMEPOD_FT),
+            pk: None,
+            model: Some("AudioAccessory5,1".into()),
+            group: group_txt(Some("t1"), Some("Pair".into()), true),
+            status_flags: None,
+        };
+        state.upsert_airplay("AA".into(), "a._airplay._tcp.local.", info);
+        let v = state.renderers();
+        assert_eq!(v.len(), 1);
+        let p = v[0].pair.as_ref().expect("still a pair");
+        assert_eq!((p.members.len(), p.expected), (1, 2));
+        assert_eq!(state.pair_memory(), earlier);
     }
 
     #[test]

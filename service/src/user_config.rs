@@ -141,6 +141,11 @@ pub struct UserConfig {
     /// stored sealed in the file's `protected` section.
     #[serde(default)]
     pub airplay_pairings: HashMap<String, PairingCredentials>,
+    /// HomePod stereo pairs seen: each pair's group id and its HomePods'
+    /// identities, so that a pair with a HomePod missing is known as one
+    /// after a restart.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub homepod_pairs: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     /// Persistent per-install HomeKit controller identity (pairing id +
     /// Ed25519 seed, hex), minted by the first PIN ceremony and reused
     /// for every later pair-setup: HAP accessories key stored pairings on
@@ -405,6 +410,10 @@ pub struct SpeakerSettings {
     /// *Show as*: the name every surface of this app uses for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_as: Option<String>,
+    /// The name it was last listed under, its own (not *Show as*): what
+    /// its row and the notes call it while it isn't found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen_name: Option<String>,
     /// This speaker's settings that a newer version wrote and this one
     /// doesn't know, kept as they are across saves.
     #[serde(flatten)]
@@ -1174,6 +1183,11 @@ const RELEARNED: &[&[&str]] = &[
     // The AirPlay 1 opener that worked for a speaker when it wasn't the
     // usual one (see `airplay::session::Opener`).
     &["speaker_settings", "*", "airplay_opener"],
+    // The name a speaker was last listed under: written whenever it is
+    // listed.
+    &["speaker_settings", "*", "seen_name"],
+    // HomePod stereo pairs seen: learned again from their announcements.
+    &["homepod_pairs"],
 ];
 
 /// Whether `path` is one of [`RELEARNED`].
@@ -2315,6 +2329,7 @@ mod tests {
                 last_played: Some(1_790_000_000),
                 volume_limit: Some(70),
                 show_as: Some("Kitchen speaker".into()),
+                seen_name: Some("Kitchen".into()),
                 unknown_keys: [("future_speaker_setting".to_string(), serde_json::json!({"x": 1}))].into_iter().collect(),
             },
         );

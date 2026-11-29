@@ -248,6 +248,9 @@ impl Core {
             }
             return RowState::Connecting;
         }
+        if let Some((found, of)) = s.pair_waiting {
+            return RowState::PairWaiting { found, of };
+        }
         if !s.found && !self.in_grace(now) {
             return RowState::NotFound;
         }

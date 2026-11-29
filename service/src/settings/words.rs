@@ -56,6 +56,7 @@ pub(crate) fn is_settings_key(k: Key) -> bool {
 pub fn kind_short(lang: Lang, k: &SpeakerKind) -> String {
     match k {
         SpeakerKind::Sonos => w!(lang, KindSonos),
+        SpeakerKind::SonosPair => w!(lang, KindSonosPair),
         SpeakerKind::SonosGroup => w!(lang, KindSonosGroup),
         SpeakerKind::HomePod => w!(lang, KindHomePod),
         SpeakerKind::HomePodPair => w!(lang, KindHomePodPair),

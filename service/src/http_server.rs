@@ -517,8 +517,11 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const BODY_TIMEOUT: Duration = Duration::from_secs(10);
 /// Writing an ordinary (non-stream) response.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
-/// GENA event bodies: a full RenderingControl LastChange is a few KB.
-const MAX_NOTIFY_BODY: usize = 64 * 1024;
+/// GENA event bodies: a full RenderingControl LastChange is a few KB, but
+/// a Sonos group-change event carries the whole system's topology
+/// (escaped), tens of KB in a large household. Only a NOTIFY for a
+/// subscription this app holds, from that subscription's speaker, is read.
+const MAX_NOTIFY_BODY: usize = 1024 * 1024;
 /// `/api/select` bodies: `{"id":"..."}`.
 const MAX_API_BODY: usize = 4 * 1024;
 /// Connections from everyone but the active speaker (see [`ConnLimiter`]).
@@ -564,7 +567,7 @@ pub fn start_stream_server_with(cfg: HttpServerConfig, bound: impl FnOnce(&Liste
     let bind = cfg.bind;
     let (listener, refused) =
         bind_stream_listener(bind, cfg.port_asked, &crate::platform::bind_tcp_listener, &crate::platform::tcp_port_holder)?;
-    let port = listener.local_addr().map(|a| a.port()).unwrap_or(bind.port());
+    let port = listener.local_addr()?.port();
     info!("HTTP server listening on {}", port);
 
     let listening = Listening { port, refused };
@@ -1148,7 +1151,9 @@ impl Ctx {
         let path = redact_target(path);
         if let Some(cb) = &self.gena_callback {
             let _serial = self.notify_lock.lock().unwrap();
-            cb(&path, &body);
+            // The callback can tell which of the app's subscriptions this
+            // event came on: the one just checked, from its own publisher.
+            gena::delivering(sid, peer, || cb(&path, &body));
         } else {
             debug!("NOTIFY received but no callback registered; path={}", path);
         }
@@ -2686,14 +2691,36 @@ mod tests {
 
     // ---- live server --------------------------------------------------
 
-    fn start(cfg: HttpServerConfig) -> u16 {
-        start_http_server(cfg).unwrap()
+    struct TestServer {
+        address: SocketAddr,
+        stopped: Arc<AtomicBool>,
+        listener: Option<thread::JoinHandle<()>>,
     }
 
-    fn minimal() -> (u16, Arc<StreamHub>) {
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            self.stopped.store(true, Ordering::Release);
+            // Wake accept so the listening thread ends with this test.
+            let _ = TcpStream::connect(self.address);
+            if let Some(listener) = self.listener.take() {
+                let _ = listener.join();
+            }
+        }
+    }
+
+    fn start(cfg: HttpServerConfig) -> (u16, TestServer) {
+        let socket = TcpListener::bind(cfg.bind).unwrap();
+        let address = socket.local_addr().unwrap();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stopping = stopped.clone();
+        let listener = serve_on(socket, cfg, move || stopping.load(Ordering::Acquire)).unwrap();
+        (address.port(), TestServer { address, stopped, listener: Some(listener) })
+    }
+
+    fn minimal() -> (u16, Arc<StreamHub>, TestServer) {
         let hub = StreamHub::new();
-        let port = start(HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), hub.clone()));
-        (port, hub)
+        let (port, server) = start(HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), hub.clone()));
+        (port, hub, server)
     }
 
     fn connect(port: u16) -> TcpStream {
@@ -2740,50 +2767,121 @@ mod tests {
 
     #[test]
     fn stalled_stream_listeners_cannot_lock_out_the_speaker() {
+        // When the system refuses the server a thread for a connection,
+        // the server says so and closes the connection unanswered.
+        log_capture::start();
+        let refusals = || log_capture::lines().iter().filter(|l| l.starts_with("http: could not spawn connection thread")).count();
+        let refused_before = refusals();
         let hub = StreamHub::new();
         let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), hub.clone());
         let speaker: IpAddr = "127.0.0.1".parse().unwrap();
         cfg.speaker_peer = Some(Arc::new(move |ip| ip == speaker));
-        let port = start(cfg);
-        let h = hub.clone();
+        let (port, _server) = start(cfg);
+        // The stream goes on throughout. Each frame notes how many
+        // listeners had no room left for it in their queues.
+        let no_room = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (h, n) = (hub.clone(), no_room.clone());
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
         thread::spawn(move || {
             while !stop2.load(Ordering::Relaxed) {
+                let before = h.dropped_frames();
                 h.publish(PcmFrame(Arc::new(vec![1u8; 4096])));
+                n.store((h.dropped_frames() - before) as usize, Ordering::Relaxed);
                 thread::sleep(Duration::from_millis(2));
             }
         });
         // Many hosts open streams and never read them. (Loopback sources
         // are protected themselves; eviction of LAN hosts is covered by
-        // the limiter test above.)
+        // the limiter test above.) Each takes a small window in small
+        // segments, so it stalls after a few kilobytes and all of them
+        // together hold little of the machine's memory.
+        let open = |host: u8| {
+            use socket2::{Domain, Socket, Type};
+            let sock = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+            sock.set_recv_buffer_size(4096).unwrap();
+            #[cfg(unix)]
+            sock.set_mss(536).unwrap();
+            sock.bind(&SocketAddr::from(([127, 0, 0, host], 0)).into()).unwrap();
+            sock.connect(&SocketAddr::from(([127, 0, 0, 1], port)).into()).unwrap();
+            let mut s: TcpStream = sock.into();
+            s.write_all(b"GET /stream.raw HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+            (host, s)
+        };
         let mut hogs = Vec::new();
         for host in 2..=12u8 {
             for _ in 0..MAX_CONNECTIONS_PER_PEER {
-                let mut s = connect_from([127, 0, 0, host], port);
-                s.write_all(b"GET /stream.raw HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
-                hogs.push(s);
+                hogs.push(open(host));
             }
         }
-        thread::sleep(Duration::from_millis(300));
+        // Closed without a word: the server never took the connection.
+        let unanswered = |s: &TcpStream| {
+            s.set_nonblocking(true).unwrap();
+            let seen = s.peek(&mut [0u8; 1]);
+            s.set_nonblocking(false).unwrap();
+            match seen {
+                Ok(n) => n == 0,
+                Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+            }
+        };
+        // Nobody else asks before every listener has stalled: served,
+        // with its socket full and its queue full. No fixed wait: on a
+        // busy machine that comes later, never before.
+        let mut opened_again = 0;
+        let t = Instant::now();
+        while hub.subscriber_count() != hogs.len() || no_room.load(Ordering::Relaxed) != hogs.len() {
+            for hog in hogs.iter_mut() {
+                if unanswered(&hog.1) {
+                    *hog = open(hog.0);
+                    opened_again += 1;
+                }
+            }
+            assert!(
+                t.elapsed() < STREAM_WRITE_TIMEOUT / 4,
+                "{} of {} listeners served, {} stalled ({} threads refused)",
+                hub.subscriber_count(),
+                hogs.len(),
+                no_room.load(Ordering::Relaxed),
+                refusals() - refused_before
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        // The speaker gets through, and so does a newcomer, on every path:
+        // the stream's whole head.
         let probe = |src: [u8; 4], path: &str| {
             let mut s = connect_from(src, port);
+            s.set_read_timeout(Some(STREAM_WRITE_TIMEOUT / 4)).unwrap();
             s.write_all(format!("HEAD {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_bytes()).unwrap();
+            let mut reply = Vec::new();
             let mut buf = [0u8; 512];
-            let n = s.read(&mut buf).unwrap_or(0);
-            String::from_utf8_lossy(&buf[..n]).to_string()
+            while !reply.ends_with(b"\r\n\r\n") {
+                match s.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => reply.extend_from_slice(&buf[..n]),
+                }
+            }
+            String::from_utf8_lossy(&reply).into_owned()
         };
-        // The speaker gets through, and so does a newcomer, on every path.
         for path in crate::stream_profile::ALL.map(|p| p.path()) {
-            assert!(probe([127, 0, 0, 1], path).starts_with("HTTP/1.1 200"), "{path}");
-            assert!(probe([127, 0, 0, 13], path).starts_with("HTTP/1.1 200"), "{path}");
+            for src in [[127, 0, 0, 1], [127, 0, 0, 13]] {
+                let reply = probe(src, path);
+                let refused = refusals() - refused_before;
+                assert!(reply.starts_with("HTTP/1.1 200"), "{src:?} {path}: {reply:?} ({refused} threads refused)");
+            }
         }
+        // Every listener stayed stalled while the two were answered, and a
+        // listener was opened again only where the system had refused the
+        // server its thread.
+        assert_eq!(hub.subscriber_count(), hogs.len());
+        assert_eq!(no_room.load(Ordering::Relaxed), hogs.len());
+        let refused = refusals() - refused_before;
+        assert!(opened_again <= refused, "{opened_again} listeners opened again, {refused} threads refused");
         stop.store(true, Ordering::Relaxed);
     }
 
     #[test]
     fn huge_content_length_is_refused_without_reading() {
-        let (port, _hub) = minimal();
+        let (port, _hub, _server) = minimal();
         let r = exchange(
             port,
             b"NOTIFY /gena HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 99999999999999\r\n\r\n",
@@ -2802,7 +2900,7 @@ mod tests {
 
     #[test]
     fn stalled_clients_do_not_block_others() {
-        let (port, hub) = minimal();
+        let (port, hub, _server) = minimal();
         // Half a request head, and a body that never arrives.
         let mut a = connect(port);
         a.write_all(b"GET /stream.raw HTTP/1.1\r\nHo").unwrap();
@@ -2833,7 +2931,7 @@ mod tests {
 
     #[test]
     fn head_probe_then_get_on_one_connection() {
-        let (port, hub) = minimal();
+        let (port, hub, _server) = minimal();
         let mut s = connect(port);
         s.write_all(b"HEAD /stream.raw HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
         let mut buf = [0u8; 512];
@@ -2861,7 +2959,7 @@ mod tests {
             Ok(())
         }));
         cfg.stream_goes_on = Some(Arc::new(move |_| if o.load(Ordering::Acquire) { Ok(()) } else { Err(Refusal::NotGranted) }));
-        let port = start(cfg);
+        let (port, _server) = start(cfg);
         let h = hub.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
@@ -2905,7 +3003,7 @@ mod tests {
             1 => Err(Refusal::StreamingOff),
             _ => Err(Refusal::NotGranted),
         }));
-        let port = start(cfg);
+        let (port, _server) = start(cfg);
         let h = hub.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
@@ -2961,7 +3059,7 @@ mod tests {
 
     #[test]
     fn rebinding_host_is_refused() {
-        let (port, _hub) = minimal();
+        let (port, _hub, _server) = minimal();
         let r = exchange(port, b"GET /stream.raw HTTP/1.1\r\nHost: evil.example:5901\r\n\r\n", 4096);
         assert!(r.starts_with("HTTP/1.1 421"), "{r}");
     }
@@ -3034,7 +3132,7 @@ mod tests {
         let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), hub.clone());
         cfg.speaker_peer = Some(Arc::new(|ip: IpAddr| ip == IpAddr::from([127, 0, 0, 2])));
         cfg.catch_up = Some(catch_up.clone());
-        let port = start(cfg);
+        let (port, _server) = start(cfg);
         let request = b"GET /stream.raw HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
         let mut speaker = connect_from([127, 0, 0, 2], port);
         speaker.write_all(request).unwrap();
@@ -3086,7 +3184,7 @@ mod tests {
 
     #[test]
     fn every_profile_is_served_at_its_path_with_its_type_on_head_and_get_alike() {
-        let (port, hub) = minimal();
+        let (port, hub, _server) = minimal();
         let stop = keep_publishing(&hub, vec![1, 2, 3, 4]);
         for p in new_profiles() {
             let want = format!(
@@ -3120,7 +3218,7 @@ mod tests {
         let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), hub.clone());
         cfg.stream_client_allowed =
             Some(Arc::new(move |_| if gate.load(Ordering::Acquire) { Ok(()) } else { Err(Refusal::NotGranted) }));
-        let port = start(cfg);
+        let (port, _server) = start(cfg);
         let stop = keep_publishing(&hub, vec![0; 256]);
         // Streams already open on every path, cut together when the gate closes.
         let mut streams = Vec::new();
@@ -3166,7 +3264,7 @@ mod tests {
 
     #[test]
     fn a_speakers_stream_fetch_is_seen_by_whoever_waits_for_it() {
-        let (port, hub) = minimal();
+        let (port, hub, _server) = minimal();
         let speaker: IpAddr = "127.0.0.1".parse().unwrap();
         let since = Instant::now();
         let wav = StreamProfile::Wav;
@@ -3195,7 +3293,7 @@ mod tests {
 
     #[test]
     fn an_absolute_form_target_is_served_when_its_authority_is_ours() {
-        let (port, hub) = minimal();
+        let (port, hub, _server) = minimal();
         let r = exchange(port, format!("GET http://127.0.0.1:{port}/healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes(), 4096);
         assert!(r.starts_with("HTTP/1.1 200") && r.ends_with("ok"), "{r}");
         // The target's authority is what counts (RFC 9112 3.2.2), whatever Host says.
@@ -3217,7 +3315,7 @@ mod tests {
 
     #[test]
     fn header_values_need_not_be_utf8() {
-        let (port, _hub) = minimal();
+        let (port, _hub, _server) = minimal();
         let mut req = b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: Caf\xe9 Renderer/1.0\r\nConnection: close\r\n\r\n".to_vec();
         let r = String::from_utf8_lossy(&exchange_raw(port, &req, 4096)).into_owned();
         assert!(r.starts_with("HTTP/1.1 200"), "{r}");
@@ -3237,7 +3335,7 @@ mod tests {
     fn a_range_value_with_a_character_across_its_unit_is_just_another_range() {
         // Eight bytes long, with a character straddling byte 6: a UTF-8
         // "é", and an invalid byte read as U+FFFD (three bytes).
-        let (port, hub) = minimal();
+        let (port, hub, _server) = minimal();
         let stop = keep_publishing(&hub, vec![1, 2, 3, 4]);
         for range in [&b"12345\xc3\xa9x"[..], &b"1234\xffx"[..]] {
             for method in ["HEAD", "GET"] {
@@ -3263,7 +3361,7 @@ mod tests {
         let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), hub);
         let speaker: IpAddr = "127.0.0.1".parse().unwrap();
         cfg.speaker_peer = Some(Arc::new(move |ip| ip == speaker));
-        let port = start(cfg);
+        let (port, _server) = start(cfg);
         let bad = b"GET  /stream.raw HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
         let mut s = connect(port);
         s.write_all(bad).unwrap();
@@ -3283,7 +3381,7 @@ mod tests {
 
     #[test]
     fn a_range_from_the_start_gets_206_on_the_new_paths_only() {
-        let (port, hub) = minimal();
+        let (port, hub, _server) = minimal();
         let stop = keep_publishing(&hub, vec![1, 2, 3, 4]);
         for p in new_profiles() {
             for method in ["HEAD", "GET"] {
@@ -3323,7 +3421,7 @@ mod tests {
         cfg.gena_callback = Some(Arc::new(move |_p: &str, body: &str| {
             seen2.lock().unwrap().push(body.to_string());
         }));
-        let port = start(cfg);
+        let (port, _server) = start(cfg);
         let reg = gena::registry();
         let token = reg.begin_subscribe(vec!["127.0.0.1".parse().unwrap()]);
         reg.finish_subscribe(token, Some("uuid:test-http-notify"));
@@ -3365,6 +3463,7 @@ mod tests {
     }
 
     struct ApiServer {
+        _server: TestServer,
         port: u16,
         picked: Arc<Mutex<Vec<String>>>,
         resyncs: Arc<Mutex<u32>>,
@@ -3485,7 +3584,8 @@ mod tests {
         let remote = Arc::new(FakeRemote { picked: picked.clone(), ..Default::default() });
         cfg.remote = Some(remote.clone());
         cfg.web_access = Some(access.clone());
-        ApiServer { port: start(cfg), picked, resyncs, access, remote }
+        let (port, server) = start(cfg);
+        ApiServer { port, _server: server, picked, resyncs, access, remote }
     }
 
     /// A `POST` of `body` to `path` with the key, as the phone page sends it.
@@ -3603,7 +3703,8 @@ mod tests {
         let access = WebAccess::with_secret(crate::web_access::WebSecret::parse(KEY).unwrap());
         let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), StreamHub::new());
         cfg.web_access = Some(access);
-        assert!(get(start(cfg), "/api/status", &auth()).starts_with("HTTP/1.1 503"));
+        let (port, _server) = start(cfg);
+        assert!(get(port, "/api/status", &auth()).starts_with("HTTP/1.1 503"));
     }
 
     #[test]
@@ -3690,7 +3791,7 @@ mod tests {
             picked2.lock().unwrap().push(id.to_string());
             if id == "office" { Err("Office didn’t answer.".into()) } else { Ok(()) }
         }));
-        let port = start(cfg);
+        let (port, _server) = start(cfg);
         assert!(post_json(port, "/api/select", r#"{"id":"kitchen"}"#).starts_with("HTTP/1.1 200"));
         assert!(post_json(port, "/api/select", r#"{"id":"office"}"#).starts_with("HTTP/1.1 500"));
         assert_eq!(*picked.lock().unwrap(), ["kitchen", "office"]);
@@ -3914,7 +4015,7 @@ mod tests {
         let api = get(srv.port, "/api/speakers", &auth());
         assert!(api.starts_with("HTTP/1.1 404") && api.contains("API access is off"), "{api}");
         // No web access configured at all: the same.
-        let (port, _hub) = minimal();
+        let (port, _hub, _server) = minimal();
         assert!(get(port, &format!("/r/{KEY}/"), "").starts_with("HTTP/1.1 404"));
         assert!(get(port, "/api/speakers", &auth()).starts_with("HTTP/1.1 404"));
     }

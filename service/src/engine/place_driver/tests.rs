@@ -751,11 +751,171 @@ fn settings_from_before_restore_the_place_and_the_device_name() {
     }
 }
 
+/// A speaker used here that isn't found any more keeps the name it was
+/// last listed under, on its row and its page: never its id.
+#[test]
+fn a_speaker_that_is_gone_keeps_the_name_it_was_last_listed_under() {
+    use crate::settings::{port::SettingsPort, real::AppSettings};
+    let fake = FakeRenderer::start(answer);
+    let mut r = Rig::new(&fake, UserConfig::in_memory());
+    r.pick();
+    r.settle();
+    r.driver.look();
+    assert_eq!(r.app.speaker_settings(DEN).seen_name.as_deref(), Some("Den"));
+    r.app.discovery.as_ref().unwrap().replace(Vec::new());
+    r.advance(1_500);
+    let scene = r.driver.scene();
+    assert_eq!(scene.speaker(&id()).map(|s| s.name.as_str()), Some("Den"));
+    let page = AppSettings::new(r.app.clone()).speaker(DEN).unwrap();
+    assert_eq!(page.row.name, "Den");
+}
+
+/// The place, a room used here, is taken into another room's group while
+/// the app is idle. It has no row of its own then; when sound starts the
+/// note says it was grouped (not that it can't be found), and once it is
+/// listed on its own again the note says it can play again.
+#[test]
+fn a_room_taken_into_a_group_says_so_and_can_play_again_once_it_leaves() {
+    let fake = FakeRenderer::start(answer);
+    let mut cfg = remembered();
+    cfg.last_speaker_id = Some(DEN.into());
+    let mut r = Rig::new(&fake, cfg);
+    let found = r.app.discovery.clone().unwrap();
+    let den = found.renderers().remove(0);
+    let mut leader = crate::ssdp::Renderer::sonos_for_tests("uuid:fake-living", "Living Room", "192.168.1.20");
+    leader.group_members = vec!["Den".into()];
+    leader.group_member_ids = vec![DEN.into()];
+    found.replace(vec![leader]);
+    // The list is read again, and the look at the start is over.
+    r.advance(3_010);
+    r.windows.app_plays("Music", OURS, Some(0.5));
+    r.windows.player("Music", Some(Status::Playing));
+    r.driver.look();
+    r.settle();
+    let scene = r.driver.scene();
+    let note = scene.situation.note.clone().expect("a note about the room");
+    assert_eq!(note.cause, Cause::GroupedInto { speaker: id(), with: "Living Room".into() });
+    assert!(matches!(scene.situation.spot, Spot::ThisPc(_)));
+    assert!(scene.speaker(&id()).is_none(), "the room has no row while it is in the group");
+    assert_eq!(crate::model::notes::note(&scene, &note).title, "Den was grouped with Living Room");
+    found.replace(vec![den]);
+    r.advance(1_500);
+    let scene = r.driver.scene();
+    assert!(scene.situation.note.as_ref().is_some_and(|n| n.available_again));
+    assert!(scene.speaker(&id()).is_some());
+}
+
+/// Den, the Sonos room that plays this PC's sound, leaves its group, and
+/// Kitchen, which leads the rest, is asked what it plays. On its own word
+/// that it plays this PC's stream, the session and the place follow the
+/// sound to Kitchen, and the stop Den reports meanwhile pauses nothing.
+/// When Kitchen plays something else, Den's stop counts as it always did.
+#[test]
+fn the_sound_is_followed_to_the_room_that_leads_the_group_on_its_own_word() {
+    for (follows, early_stop) in [(true, true), (true, false), (false, true), (false, false)] {
+        let fake = FakeRenderer::start(answer);
+        let mut r = Rig::new(&fake, UserConfig::in_memory());
+        r.playing();
+        let ours = match r.app.session.lock().unwrap().as_ref() {
+            Some(crate::app::ActiveSession::Upnp(s)) => s.stream_uri.clone(),
+            _ => panic!("a UPnP session"),
+        };
+        let uri = if follows { ours } else { "x-sonos-spotify:spotify%3atrack%3a1".into() };
+        let kitchen = FakeRenderer::start(move |req| match req.soap_action() {
+            Some("GetTransportInfo") => Reply::soap_ok(AV_TRANSPORT, "GetTransportInfo", &[("CurrentTransportState", "PLAYING")]),
+            Some("GetMediaInfo") => Reply::soap_ok(AV_TRANSPORT, "GetMediaInfo", &[("CurrentURI", &uri)]),
+            Some(action) => Reply::soap_ok(AV_TRANSPORT, action, &[]),
+            None if req.method == "GET" => Reply::ok(&renderer_description("Kitchen", &["ZoneGroupTopology"])),
+            None => Reply::raw("HTTP/1.1 200 OK\r\nSID: uuid:kitchen-1\r\nTIMEOUT: Second-1800\r\nContent-Length: 0\r\n\r\n".to_string()),
+        });
+        let (den_at, kitchen_at) = (fake.url("/description.xml"), kitchen.url("/description.xml"));
+        let room = |uuid: &str, name: &str, at: &str| format!(r#"<ZoneGroupMember UUID="{uuid}" ZoneName="{name}" Location="{at}"/>"#);
+        let together = format!(
+            r#"<ZoneGroups><ZoneGroup Coordinator="fake-den">{}{}</ZoneGroup></ZoneGroups>"#,
+            room("fake-den", "Den", &den_at),
+            room("fake-kitchen", "Kitchen", &kitchen_at)
+        );
+        let apart = format!(
+            r#"<ZoneGroups><ZoneGroup Coordinator="fake-den">{}</ZoneGroup><ZoneGroup Coordinator="fake-kitchen">{}</ZoneGroup></ZoneGroups>"#,
+            room("fake-den", "Den", &den_at),
+            room("fake-kitchen", "Kitchen", &kitchen_at)
+        );
+        r.app.heard_own_topology(crate::sonos::parse_zone_group_state(&together));
+        r.driver.look();
+        r.app.note_transport(crate::gena::TransportChange { state: Some("STOPPED".into()), ..Default::default() });
+        if early_stop {
+            r.driver.look();
+            assert!(r.windows.asked().is_empty(), "Den stopped before it reported the new groups");
+        }
+        r.app.heard_own_topology(crate::sonos::parse_zone_group_state(&apart));
+        r.driver.look();
+        let kitchen_id = SpeakerId::new("uuid:fake-kitchen");
+        let end = Instant::now() + WAIT;
+        let answered = |r: &mut Rig| if follows { r.driver.situation().spot == Spot::Speaker(kitchen_id.clone()) } else { !r.windows.asked().is_empty() };
+        while !answered(&mut r) {
+            assert!(Instant::now() < end, "Kitchen's answer didn't come");
+            std::thread::sleep(Duration::from_millis(10));
+            r.driver.look();
+        }
+        let sit = r.driver.situation();
+        if follows {
+            assert_eq!(sit.doing, Doing::Playing);
+            assert_eq!(crate::model::panel::panel(&r.driver.scene()).place.name, "Kitchen", "named before any search");
+            assert!(r.windows.asked().is_empty(), "Den's stop paused nothing");
+            let session = r.app.session.lock().unwrap().as_ref().map(|s| s.stable_id());
+            assert_eq!(session.as_deref(), Some("uuid:fake-kitchen"));
+        } else {
+            assert_eq!(sit.spot, Spot::Speaker(id()));
+            assert_eq!(r.windows.asked(), [Asked::Pause("music".into())], "Den's stop counts");
+        }
+        assert!(kitchen.soap_actions().iter().all(|a| a == "GetTransportInfo" || a == "GetMediaInfo"), "nothing sent to Kitchen to play");
+    }
+}
+
+#[test]
+fn a_stopped_group_that_stays_together_pauses_the_player_once() {
+    const GROUP: &str = r#"<ZoneGroups><ZoneGroup Coordinator="fake-den"><ZoneGroupMember UUID="fake-den" ZoneName="Den"/><ZoneGroupMember UUID="fake-kitchen" ZoneName="Kitchen"/></ZoneGroup></ZoneGroups>"#;
+    let fake = FakeRenderer::start(|req| match req.soap_action() {
+        Some("GetZoneGroupState") => Reply::soap_ok("urn:schemas-upnp-org:service:ZoneGroupTopology:1",
+            "GetZoneGroupState", &[("ZoneGroupState", GROUP)]),
+        None if req.method == "GET" => Reply::ok(&renderer_description("Den", &["ZoneGroupTopology"])),
+        _ => answer(req),
+    });
+    let mut r = Rig::new(&fake, UserConfig::in_memory());
+    r.playing();
+    r.app.heard_own_topology(crate::sonos::parse_zone_group_state(GROUP));
+    r.driver.look();
+    // A room already starting the stream again supersedes its earlier stop.
+    r.app.note_transport(crate::gena::TransportChange { state: Some("STOPPED".into()), ..Default::default() });
+    r.driver.look();
+    r.app.note_transport(crate::gena::TransportChange { state: Some("TRANSITIONING".into()), ..Default::default() });
+    r.app.heard_own_topology(crate::sonos::parse_zone_group_state(GROUP));
+    r.driver.look();
+    assert!(r.windows.asked().is_empty(), "the room has already started again");
+
+    let reads = || fake.soap_actions().iter().filter(|a| *a == "GetZoneGroupState").count();
+    let before = reads();
+    r.app.note_transport(crate::gena::TransportChange { state: Some("NO_MEDIA_PRESENT".into()), ..Default::default() });
+    r.driver.look();
+    assert!(r.windows.asked().is_empty(), "wait for the current group");
+    let until = Instant::now() + WAIT;
+    while r.windows.asked().is_empty() {
+        assert!(Instant::now() < until, "the stop was lost without a group event");
+        r.driver.look();
+        std::thread::yield_now();
+    }
+    r.driver.look();
+    assert_eq!(reads(), before + 1);
+    assert_eq!(r.windows.asked(), [Asked::Pause("music".into())]);
+    assert_eq!(r.driver.situation().spot, Spot::Speaker(id()));
+}
+
 #[test]
 fn a_sonos_and_its_twin_share_a_row_and_airplay_follows_the_delay_choice() {
     let row = |id: &str, kind, twin: Option<&str>| SpeakerFacts {
         id: SpeakerId::new(id),
         name: id.into(),
+        own_name: id.into(),
         address: String::new(),
         kind,
         presence: Presence::Found,
@@ -1098,6 +1258,39 @@ fn a_device_allowed_from_the_playback_check_gets_the_sound_whenever_its_speaker_
     r.settle();
     assert!(!r.app.is_speaker_peer(other));
     assert!(settings.speaker(DEN).unwrap().allowed.is_empty());
+}
+
+#[test]
+fn a_refused_room_keeps_its_name_when_a_search_lists_it_in_the_group() {
+    use crate::model::{view::view, PortCore};
+    use crate::settings::{real::AppSettings, port::SettingsPort};
+    let fake = FakeRenderer::start(answer);
+    let mut r = Rig::new(&fake, UserConfig::in_memory());
+    r.playing();
+    r.app.set_privacy_mode(true);
+    let discovery = r.app.discovery.as_ref().unwrap();
+    let mut den = discovery.find_by_id(DEN).unwrap();
+    let bedroom = crate::ssdp::Renderer::sonos_for_tests("uuid:bedroom", "Bedroom", "192.0.2.73");
+    let ip = bedroom.ip;
+    discovery.replace(vec![den.clone(), bedroom]);
+    assert!(r.app.check_stream_client(ip).is_err());
+    den.zone_name = Some("Den".into());
+    den.group_members = vec!["Bedroom".into()];
+    den.group_member_ids = vec!["uuid:bedroom".into()];
+    den.hidden_devices = vec![(ip, "Bedroom".into())];
+    assert_eq!(den.display_name(), "Den + Bedroom");
+    discovery.replace(vec![den]);
+    // The joined room asks again after its own row has gone.
+    assert!(r.app.check_stream_client(ip).is_err());
+    let port = Arc::new(PortCore::new(view(r.driver.scene(), None, false, 1)));
+    r.app.engine_port.set(Arc::downgrade(&port)).unwrap();
+    let settings = AppSettings::new(r.app.clone());
+    let refused = settings.privacy().refused.unwrap().pop().unwrap();
+    assert_eq!(refused.name.as_deref(), Some("Bedroom"));
+    assert_eq!(refused.group_of, Some((DEN.into(), "Den".into())));
+    let check = settings.playback_check();
+    assert_eq!(check.group_leader.as_deref(), Some("Den"));
+    assert_eq!(check.turned_away[0].device.as_deref(), Some("Bedroom"));
 }
 
 #[test]

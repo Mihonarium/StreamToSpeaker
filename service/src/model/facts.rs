@@ -59,6 +59,9 @@ pub struct SpeakerFacts {
     /// The name as the speaker's own app shows it (or the person's *Show
     /// as* name).
     pub name: String,
+    /// Its own name, without *Show as*: kept as the name it was last seen
+    /// under.
+    pub own_name: String,
     pub kind: SpeakerKind,
     /// Its network address, shown only when two entries share a name.
     pub address: String,
@@ -77,6 +80,8 @@ pub struct SpeakerFacts {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SpeakerKind {
     Sonos,
+    /// A Sonos stereo pair: two speakers that play as one room.
+    SonosPair,
     SonosGroup,
     HomePod,
     HomePodPair,
@@ -115,8 +120,9 @@ pub enum Presence {
     /// Found, but this app can't play to it (left out of the panel; its
     /// page in Settings says why).
     CantPlay,
-    /// A stereo pair with one HomePod missing.
-    WaitingForPair,
+    /// A stereo pair with `found` of its `of` HomePods present: it can't
+    /// play until they all are.
+    WaitingForPair { found: u8, of: u8 },
 }
 
 /// The search for speakers.

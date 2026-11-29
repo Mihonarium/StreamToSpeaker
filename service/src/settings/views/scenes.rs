@@ -25,21 +25,23 @@ const WIDTH: f32 = crate::surface::panel::WIDTH;
 pub fn scenes() -> Vec<Scene> {
     let s = |name, h: f32, draw| Scene { name, size: [WIDTH + 2.0 * MARGIN, h], draw };
     vec![
-        s("view-speaker-sonos-playing", 1300.0, speaker_kitchen),
+        s("view-speaker-sonos-playing", 1360.0, speaker_kitchen),
         s("view-speaker-office", 1220.0, speaker_office),
         s("view-speaker-office-sonos", 1220.0, speaker_office_short),
         s("view-speaker-needs-code", 1080.0, speaker_needs_code),
         s("view-speaker-needs-password", 1220.0, speaker_needs_password),
         s("view-speaker-not-found", 1120.0, speaker_garage),
         s("view-speaker-homepod-pair", 1220.0, speaker_bedroom),
+        s("view-speaker-pair-waiting", 1100.0, speaker_bedroom_waiting),
+        s("view-speaker-sonos-group", 1260.0, speaker_living),
         s("view-speaker-fixed-delay", 1180.0, speaker_den),
         s("view-speaker-sendspin", 1100.0, speaker_desk),
-        s("view-speaker-all-bands", 1740.0, speaker_bands),
+        s("view-speaker-all-bands", 1800.0, speaker_bands),
         s("view-speaker-details", 1500.0, speaker_details),
-        s("view-speaker-amount", 1340.0, speaker_exact_delay),
-        s("view-speaker-busy-chime", 1450.0, speaker_busy),
-        s("view-speaker-long-name", 1420.0, speaker_long),
-        s("view-speaker-chinese-name", 1380.0, speaker_chinese),
+        s("view-speaker-amount", 1400.0, speaker_exact_delay),
+        s("view-speaker-busy-chime", 1510.0, speaker_busy),
+        s("view-speaker-long-name", 1490.0, speaker_long),
+        s("view-speaker-chinese-name", 1440.0, speaker_chinese),
         s("view-settings-all-off", 1040.0, settings_start),
         s("view-settings-all-on", 1590.0, settings_open),
         s("view-speaker-refused", 1380.0, speaker_kitchen),
@@ -64,6 +66,7 @@ pub fn scenes() -> Vec<Scene> {
         s("view-missing-nothing", 800.0, missing_nothing),
         s("view-missing-by-hand", 900.0, missing_by_hand),
         s("view-missing-hidden", 980.0, missing_hidden),
+        s("view-missing-pair-waiting", 720.0, missing_pair_waiting),
         s("view-check-step-by-step", 860.0, check),
         s("view-check-step-by-step-public", 860.0, check_public),
         s("view-cant-hear-all-good", 860.0, cant_hear_good),
@@ -202,6 +205,10 @@ fn speaker_kitchen(ui: &mut Ui, _: &mut Stage) {
     speaker_view(ui, "kitchen", "kitchen-playing", Names::Usual, "kitchen", |_| (), |v| v);
 }
 
+fn speaker_living(ui: &mut Ui, _: &mut Stage) {
+    speaker_view(ui, "living", "kitchen-playing", Names::Usual, "living", |_| (), |v| v);
+}
+
 fn speaker_office(ui: &mut Ui, _: &mut Stage) {
     speaker_view(ui, "office", "kitchen-playing", Names::Usual, "office", |s| s.general.shortcuts.as_mut().unwrap().on = false, |v| v);
 }
@@ -226,6 +233,10 @@ fn speaker_garage(ui: &mut Ui, _: &mut Stage) {
 
 fn speaker_bedroom(ui: &mut Ui, _: &mut Stage) {
     speaker_view(ui, "bedroom", "kitchen-playing", Names::Usual, "bedroom", |_| (), |v| v);
+}
+
+fn speaker_bedroom_waiting(ui: &mut Ui, _: &mut Stage) {
+    speaker_view(ui, "bedroom-waiting", "kitchen-pairs", Names::Usual, "bedroom", |_| (), |v| v);
 }
 
 fn speaker_den(ui: &mut Ui, _: &mut Stage) {
@@ -381,6 +392,15 @@ fn missing_view(ui: &mut Ui, key: &str, f: impl FnOnce(&mut State), tune: impl F
     // state to show is set after.
     scripted.set(f);
     frame(ui, key, &mut v, &snap("kitchen-playing"));
+}
+
+/// A HomePod pair waits for one of its HomePods.
+fn missing_pair_waiting(ui: &mut Ui, _: &mut Stage) {
+    let scripted = Arc::new(ScriptedSettings::with_names(Names::Usual));
+    let p: Arc<dyn SettingsPort> = scripted.clone();
+    let mut v = MissingView::new(p);
+    scripted.set(no_hidden);
+    frame(ui, "missing-pair-waiting", &mut v, &snap("kitchen-pairs"));
 }
 
 fn no_hidden(s: &mut State) {
