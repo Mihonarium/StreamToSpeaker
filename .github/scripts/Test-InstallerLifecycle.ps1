@@ -792,6 +792,14 @@ function Assert-Installed {
         Check (-not (Test-Path -LiteralPath (Join-Path $app "scripts\Pre-Install.ps1"))) "no Pre-Install.ps1 left from an earlier version"
     }
     foreach ($f in $required) { Check (Test-Path -LiteralPath (Join-Path $app $f)) "installed $f" }
+    # Files of the person's in the folder they chose (phase person-file) stay
+    # theirs, and Setup recorded its document of that name as theirs.
+    Assert-PersonFiles $app
+    $s = Read-State
+    if ($Full -and $s.readme -and $s.plantedDir -and $app -ieq $s.plantedDir) {
+        $record = (Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\StreamToSpeaker\Setup" -Name PersonsFiles -ErrorAction SilentlyContinue).PersonsFiles
+        Check ("$record" -match '\|readme\.md\|') "Setup recorded README.md as the person's (record: '$record')"
+    }
 
     if ($ExpectExe) {
         Check ((Get-Sha256 (Join-Path $app $ExeName)) -eq (Get-Sha256 $ExpectExe)) "installed $ExeName is this build's"
@@ -976,14 +984,15 @@ function Assert-OutputRepair([string]$from, [uint32]$installedProblem, [string]$
 
 function Assert-Removed([string]$app, [string]$uninstallLog) {
     Check (-not (Test-Path $UninstallKey)) "Apps & Features entry removed"
-    # A file of the person's (phase plant) keeps the folder, with only that
-    # file in it, untouched.
+    # Files of the person's (phases plant and person-file) keep the folder,
+    # with only those files in it, untouched.
     $s = Read-State
     if ($s.plantedDir -and $app -ieq $s.plantedDir) {
-        $left = @(Get-ChildItem -LiteralPath $app -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
-        Check (($left -join ',') -eq "notes.txt") "the install directory holds only the person's own file now (holds: $($left -join ', '))"
-        $notes = Join-Path $app "notes.txt"
-        Check ((Test-Path -LiteralPath $notes) -and (Get-Sha256 $notes) -eq $s.planted) "the person's own file is untouched"
+        $want = if ($s.readme) { @("logs", "logs\mine.txt", "notes.txt", "README.md") } else { @("notes.txt") }
+        $left = @(Get-ChildItem -LiteralPath $app -Recurse -Force -ErrorAction SilentlyContinue |
+            ForEach-Object { $_.FullName.Substring($app.TrimEnd("\").Length + 1) } | Sort-Object)
+        Check (($left -join ',') -eq (($want | Sort-Object) -join ',')) "the install directory holds only the person's own files now (holds: $($left -join ', '))"
+        Assert-PersonFiles $app
     } else {
         Check (-not (Test-Path -LiteralPath $app)) "install directory removed"
         if (Test-Path -LiteralPath $app) {
@@ -1090,15 +1099,43 @@ function Invoke-SetupOverRunningApp([string]$label, [pscredential]$Credential = 
 
 # A file of the person's in -InstallDir (made when missing): Setup installs
 # beside it, and neither an update nor the uninstall may touch it.
-function Write-PersonFile {
+# With -Documents also a README.md of the person's (one of Setup's own
+# documents has that name) and a file of theirs in a logs folder (where the
+# app's tools write their logs).
+function Write-PersonFile([switch]$Documents) {
     $null = New-Item -ItemType Directory -Force -Path $InstallDir
     $notes = Join-Path $InstallDir "notes.txt"
     Set-Content -LiteralPath $notes -Value "A file of the person's, kept in the install folder." -Encoding ascii
     $s = Read-State
     $s.planted = Get-Sha256 $notes
     $s.plantedDir = $InstallDir.TrimEnd("\")
+    $s.readme = $null
+    $s.mine = $null
+    if ($Documents) {
+        $readme = Join-Path $InstallDir "README.md"
+        Set-Content -LiteralPath $readme -Value "The person's own notes on the tools in this folder." -Encoding ascii
+        $mine = Join-Path $InstallDir "logs\mine.txt"
+        $null = New-Item -ItemType Directory -Force -Path (Split-Path -Parent $mine)
+        Set-Content -LiteralPath $mine -Value "A log of the person's own." -Encoding ascii
+        $s.readme = Get-Sha256 $readme
+        $s.mine = Get-Sha256 $mine
+    }
     Write-State $s
     $notes
+}
+
+# The person's own files in the install folder (Write-PersonFile) are as
+# they wrote them, and Setup recorded its document of that name as theirs.
+function Assert-PersonFiles([string]$app) {
+    $s = Read-State
+    if (-not $s.plantedDir -or $app -ine $s.plantedDir) { return }
+    $notes = Join-Path $app "notes.txt"
+    Check ((Test-Path -LiteralPath $notes) -and (Get-Sha256 $notes) -eq $s.planted) "the person's own notes.txt is untouched"
+    if (-not $s.readme) { return }
+    $readme = Join-Path $app "README.md"
+    $mine = Join-Path $app "logs\mine.txt"
+    Check ((Test-Path -LiteralPath $readme) -and (Get-Sha256 $readme) -eq $s.readme) "the person's own README.md is untouched"
+    Check ((Test-Path -LiteralPath $mine) -and (Get-Sha256 $mine) -eq $s.mine) "the person's own logs\mine.txt is untouched"
 }
 
 # What releases put in their install folder, by name (as
@@ -1468,8 +1505,8 @@ switch ($Phase) {
         Assert-Sentinel
     }
     "person-file" {
-        $notes = Write-PersonFile
-        Ok "put $notes in $InstallDir"
+        $notes = Write-PersonFile -Documents
+        Ok "put $notes, README.md and logs\mine.txt in $InstallDir"
     }
     "plant" {
         # What a person (or another program) left in the earlier install's

@@ -158,10 +158,21 @@ Repair runs from the folder its own program is in. Setup:
    administrator who approved it;
 6. when the person chose another folder than the earlier install's, takes
    over its uninstall entry, shortcuts and start-at-sign-in entries and
-   removes from that folder, by name, only the files releases put there
-   (nothing in it is run; nothing is deleted through a link or junction); the
-   folder goes when it is empty (`scripts\Remove-EarlierInstall.ps1`). The
-   person's own files in either folder stay.
+   removes from that folder, by name, only the files releases put there and
+   the logs of the app's Repair and of installing the driver again (nothing
+   in it is run; nothing is deleted through a link or junction); the folder
+   goes when it is empty (`scripts\Remove-EarlierInstall.ps1`). A new folder
+   inside the earlier one keeps everything in it.
+
+Files of the person's in the folder they chose stay theirs. Setup writes its
+documents (README.md and the licence files) only where no file of theirs has
+the name: at the first install in a folder, a file of one of those names that
+is there already is the person's, Setup leaves it as it is and records its
+name (`HKLM\SOFTWARE\StreamToSpeaker\Setup`, value `PersonsFiles`), and
+updates leave it alone too. Uninstall removes only what Setup wrote and, by
+name, what the app's own tools wrote (`logs\install.log`,
+`logs\repair-output-<run>.log`, `logs\reinstall-driver-<run>.log`); the
+`logs` folder goes only when that leaves it empty.
 
 The Start-menu entry is always made and carries the AppUserModelID
 `StreamToSpeaker.App`, which the app must use too when it shows Windows

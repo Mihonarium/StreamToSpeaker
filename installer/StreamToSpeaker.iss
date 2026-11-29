@@ -1,10 +1,14 @@
 ; -----------------------------------------------------------------------------
 ; Stream To Speaker: Inno Setup script.
 ;
-; The person chooses the install folder (Program Files by default, /DIR= on
-; the command line); an update goes to the folder the app is in, without the
-; folder page. Every step, the uninstaller's included, finds its files by
-; where the app is.
+; The person chooses the install folder at the first install (Program Files
+; by default, or /DIR= on the command line); an update goes to the folder
+; the app is in, without the folder page, unless /DIR= names another one.
+; Every step, the uninstaller's included, finds its files by where the app
+; is. Files of the person's in the folder they chose stay theirs: Setup
+; writes a document of its own only where no file of theirs has the name
+; (OwnsDoc), and uninstall removes only what Setup and the app's own tools
+; wrote, by name.
 ;
 ; What Setup does, in order:
 ;   1. Refuses, before it changes anything (exit code 7): Windows Server,
@@ -100,9 +104,10 @@ AppSupportURL={#MyAppURL}/issues
 AppUpdatesURL={#MyAppURL}/releases
 VersionInfoVersion={#VersionInfoVersion}
 ; The person chooses the folder, Program Files by default. An update goes
-; to the folder the app is in, without the folder page. No network folders:
-; Setup and the uninstaller run with administrator rights, which usually
-; don't see the person's mapped drives.
+; to the folder the app is in, without the folder page. No network drives
+; or shares (Inno Setup checks this on the folder page, so an update with
+; /DIR= isn't checked): Setup and the uninstaller run with administrator
+; rights, and a drive the person mapped is usually not there for them.
 DefaultDirName={autopf}\{#MyAppName}
 DisableDirPage=auto
 UsePreviousAppDir=yes
@@ -290,11 +295,12 @@ Source: "{#SourcePath}\staging\StreamToSpeaker.cer"; DestDir: "{app}\driver"; Fl
 ; LICENSE (MPL-2.0) covers the source; LICENSE-BINARIES.md covers the
 ; signed artifacts; LICENSE-INSTALLER.txt is the combined summary the
 ; user accepted on the wizard's license page. Install all three so the
-; accepted terms stay on disk.
-Source: "{#SourcePath}\..\README.md";           DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourcePath}\..\LICENSE";             DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourcePath}\..\LICENSE-BINARIES.md"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourcePath}\LICENSE-INSTALLER.txt";  DestDir: "{app}"; Flags: ignoreversion
+; accepted terms stay on disk. A file of the person's with one of these
+; names, in the folder they chose, stays theirs (OwnsDoc).
+Source: "{#SourcePath}\..\README.md";           DestDir: "{app}"; Flags: ignoreversion; Check: OwnsDoc('README.md')
+Source: "{#SourcePath}\..\LICENSE";             DestDir: "{app}"; Flags: ignoreversion; Check: OwnsDoc('LICENSE')
+Source: "{#SourcePath}\..\LICENSE-BINARIES.md"; DestDir: "{app}"; Flags: ignoreversion; Check: OwnsDoc('LICENSE-BINARIES.md')
+Source: "{#SourcePath}\LICENSE-INSTALLER.txt";  DestDir: "{app}"; Flags: ignoreversion; Check: OwnsDoc('LICENSE-INSTALLER.txt')
 
 [Icons]
 ; The Start-menu entry is always made: people find the app there, and it
@@ -336,10 +342,14 @@ Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; \
     Flags: runhidden waituntilterminated logoutput; RunOnceId: "RemoveSignInEntries"
 
 [UninstallDelete]
-; The scripts keep their transcript in {app}\logs\install.log. They create
-; it, not [Files], so uninstall only knows to remove it from here (a link
-; put in the folder's place is removed, not followed).
-Type: filesandordirs; Name: "{app}\logs"
+; What the app's own tools write in the install folder, by name: the
+; scripts' transcript, and the logs of the app's Repair and of installing
+; the driver again. The logs folder goes only when that leaves it empty:
+; in a folder the person chose it can hold files of their own.
+Type: files; Name: "{app}\logs\install.log"
+Type: files; Name: "{app}\logs\repair-output-*.log"
+Type: files; Name: "{app}\logs\reinstall-driver-*.log"
+Type: dirifempty; Name: "{app}\logs"
 
 [Code]
 
@@ -348,6 +358,11 @@ const
   RunOnceKey = 'HKCU\Software\Microsoft\Windows\CurrentVersion\RunOnce';
   StartupApprovedKey = 'HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run';
   InstallerKey = 'SOFTWARE\StreamToSpeaker\Installer';
+  // Setup's record of the person's own files with the names of its
+  // documents (OwnsDoc). Apart from InstallerKey, which the driver step
+  // removes when it has no certificate to record.
+  SetupKey = 'SOFTWARE\StreamToSpeaker\Setup';
+  PersonsFilesValue = 'PersonsFiles';
 
 var
   // Stream To Speaker was installed before this run, and where.
@@ -358,6 +373,11 @@ var
   Moving: Boolean;
   // The files are in place (Setup can no longer roll back).
   Installed: Boolean;
+  // Setup's documents that are the person's files in the install folder
+  // ('|name|...|', in lower case), the same for the earlier install's
+  // folder as recorded, and the documents decided so far (OwnsDoc).
+  DocsTheirs, EarlierTheirs, DocsDecided: String;
+  DocsRead: Boolean;
   // Copies of the app Setup closes: the person's own, and another account's;
   // and how many of each the last try closed.
   CopiesMine, CopiesOther, CopiesMineClosed, CopiesOtherClosed: Integer;
@@ -499,6 +519,84 @@ end;
 function IsUpgrade(): Boolean;
 begin
   Result := Upgrading;
+end;
+
+// Setup's record of the person's own files in the earlier install's
+// folder, and where the install stays in that folder, the starting point
+// for this one (OwnsDoc).
+procedure ReadDocsRecord();
+var
+  Recorded: String;
+begin
+  if DocsRead then
+    Exit;
+  DocsRead := True;
+  EarlierTheirs := '|';
+  if Upgrading and RegQueryStringValue(HKLM64, SetupKey, PersonsFilesValue, Recorded) and (Recorded <> '') then
+    EarlierTheirs := Recorded;
+  if (EarlierDir <> '') and not IsMoving() then
+    DocsTheirs := EarlierTheirs
+  else
+    DocsTheirs := '|';
+end;
+
+// Setup's four documents (README.md and the licence files) go into the
+// install folder only where they can't be files of the person's. At the
+// first install in a folder (a new install, or one in another folder than
+// the earlier install's), a file with one of their names that is there
+// already is the person's: Setup leaves it as it is and records its name
+// (WriteDocsRecord), and later updates leave it alone too. Inno Setup
+// removes at uninstall only the files it wrote, so it never removes one of
+// theirs either. Setup can call this more than once for each document:
+// the first call once the folder is known decides.
+function OwnsDoc(const Name: String): Boolean;
+var
+  Here, Key: String;
+begin
+  Result := True;
+  Here := '';
+  try
+    Here := AppDir();
+  except
+    Here := '';
+  end;
+  // The folder isn't known yet: nothing is decided now.
+  if Here = '' then
+    Exit;
+  ReadDocsRecord();
+  Key := '|' + Lowercase(Name) + '|';
+  if Pos(Key, '|' + DocsDecided) = 0 then begin
+    DocsDecided := DocsDecided + Lowercase(Name) + '|';
+    if not FileExists(AddBackslash(Here) + Name) then
+      // Not there (any more): Setup's own from now on.
+      StringChangeEx(DocsTheirs, Key, '|', True)
+    else if (EarlierDir = '') or IsMoving() then begin
+      DocsTheirs := DocsTheirs + Lowercase(Name) + '|';
+      Log('Leaving ' + Name + ' in ' + Here + ' as it is: a file of the person''s own.');
+    end;
+  end;
+  Result := Pos(Key, DocsTheirs) = 0;
+end;
+
+// Once the files are in place: which of Setup's documents in the folder
+// are the person's, for the next update and for moving the app elsewhere.
+procedure WriteDocsRecord();
+begin
+  if not DocsRead then
+    Exit;
+  if DocsTheirs = '|' then begin
+    RegDeleteValue(HKLM64, SetupKey, PersonsFilesValue);
+    RegDeleteKeyIfEmpty(HKLM64, SetupKey);
+  end else if not RegWriteStringValue(HKLM64, SetupKey, PersonsFilesValue, DocsTheirs) then
+    Log('Could not record the person''s own files: ' + DocsTheirs);
+end;
+
+// The record goes with the install.
+procedure RemoveDocsRecord();
+begin
+  RegDeleteValue(HKLM64, SetupKey, PersonsFilesValue);
+  RegDeleteKeyIfEmpty(HKLM64, SetupKey);
+  RegDeleteKeyIfEmpty(HKLM64, 'SOFTWARE\StreamToSpeaker');
 end;
 
 function UninstallKeyName(): String;
@@ -1078,12 +1176,18 @@ end;
 procedure RemoveEarlierInstall();
 var
   Code: Integer;
+  Params: String;
 begin
   if not Moving then
     Exit;
   WizardForm.StatusLabel.Caption := CustomMessage('StatusEarlier');
   EarlierLine := '';
-  RunScript('Remove-EarlierInstall.ps1', ' -Folder ' + Quoted(EarlierDir), Code);
+  ReadDocsRecord();
+  Params := ' -Folder ' + Quoted(EarlierDir);
+  // The person's own files there with the names of Setup's documents stay.
+  if EarlierTheirs <> '|' then
+    Params := Params + ' -KeepFiles ' + Quoted(EarlierTheirs);
+  RunScript('Remove-EarlierInstall.ps1', Params, Code);
   EarlierResult := ResultWord(EarlierLine, 'earlier-install-result');
   if EarlierResult = '' then
     EarlierResult := 'left-alone';
@@ -1164,6 +1268,7 @@ begin
     SavePreviousCertificate()
   else if CurStep = ssPostInstall then begin
     Installed := True;
+    WriteDocsRecord();
     InstallDriver();
     AddFirewallRule();
     ApplySignIn();
@@ -1238,7 +1343,9 @@ begin
     RunScript('Remove-TestCertificate.ps1', ' -CerPath ' + Quoted(ExpandConstant('{app}\driver\StreamToSpeaker.cer')), Code);
     RunScript('Set-FirewallRule.ps1', ' -Remove', Code);
     RunScript('Remove-SignInEntries.ps1', '', Code);
-  end else if (CurUninstallStep = usPostUninstall) and (LeftLines <> '') then begin
+  end else if CurUninstallStep = usPostUninstall then
+    RemoveDocsRecord();
+  if (CurUninstallStep = usPostUninstall) and (LeftLines <> '') then begin
     // Said before Inno Setup's own last message, which then no longer
     // reads as if everything went.
     Log('Left on this PC:' + #13#10 + LeftLines);
