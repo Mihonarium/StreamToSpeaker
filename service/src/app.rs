@@ -5606,7 +5606,23 @@ impl App {
         let reach = crate::discovery_net::Reach { lan: &lan, reported: &d.memory().reported };
         let found = d.clone();
         let to = crate::sonos::group_leader(groups, leader, &move |id| found.find_by_id(id), Some(reach))?;
-        self.move_session_to(number, to)
+        let listed = to.clone();
+        let id = self.move_session_to(number, to)?;
+        // Until the next search the list shows the groups as the room that
+        // played told them: the room the sound moved to is listed, named,
+        // and that room's group is no longer the room that left.
+        let mut list = d.renderers();
+        for r in list.iter_mut() {
+            let unit = r.udn.as_deref().map(|u| u.trim_start_matches("uuid:").to_string());
+            if let Some(g) = groups.iter().find(|g| Some(&g.coordinator_uuid) == unit.as_ref()) {
+                crate::sonos::follow_group(r, g);
+            }
+        }
+        if !list.iter().any(|r| r.stable_id() == id) {
+            list.push(listed);
+        }
+        d.replace(list);
+        Some(id)
     }
 
     /// Move session `number`, a Sonos room's, to `to`, a room that played

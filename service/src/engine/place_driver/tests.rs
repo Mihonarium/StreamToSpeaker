@@ -856,6 +856,7 @@ fn the_sound_is_followed_to_the_room_that_leads_the_group_on_its_own_word() {
         let sit = r.driver.situation();
         if follows {
             assert_eq!(sit.doing, Doing::Playing);
+            assert_eq!(crate::model::panel::panel(&r.driver.scene()).place.name, "Kitchen", "named before any search");
             assert!(r.windows.asked().is_empty(), "Den's stop paused nothing");
             let session = r.app.session.lock().unwrap().as_ref().map(|s| s.stable_id());
             assert_eq!(session.as_deref(), Some("uuid:fake-kitchen"));
