@@ -72,11 +72,23 @@ impl PanelUi {
 /// until the pointer leaves, and one that goes (its × was clicked) leaves
 /// its place empty until then. When the panel opens, it takes the line as
 /// it is.
+///
+/// What a click on one of the line's links brings is the answer to that
+/// click, and shows at once in the line's place ("Allow Kitchen Sub", then
+/// that it is allowed, with Undo): the same kind of line follows the model
+/// from then on. What comes under the pointer there doesn't take a click
+/// until the pointer moves, as with the part about the place: the second
+/// click of a double-click would land on Undo.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Held {
     line: Option<NoticeLine>,
     /// Its place is kept, empty.
     blank: bool,
+    /// The person clicked a link of the line, since the pointer came onto
+    /// the panel.
+    answering: bool,
+    /// Where the pointer was at that click, until it moves.
+    clicked_at: Option<Pos2>,
 }
 
 impl Held {
@@ -86,6 +98,7 @@ impl Held {
         match (&self.line, now) {
             _ if !aimed_at => (now.cloned(), false),
             (Some(held), Some(now)) if held == now && !self.blank => (Some(held.clone()), false),
+            (Some(held), Some(now)) if self.answering && !self.blank && held.kind == now.kind => (Some(now.clone()), false),
             (Some(held), _) => (Some(held.clone()), true),
             (None, _) => (None, false),
         }
@@ -93,6 +106,22 @@ impl Held {
 
     fn follow(&mut self, now: Option<&NoticeLine>, aimed_at: bool) {
         (self.line, self.blank) = self.next(now, aimed_at);
+    }
+
+    /// Where the pointer is in this frame, on the panel or not.
+    fn pointer(&mut self, at: Option<Pos2>, aimed_at: bool) {
+        if !aimed_at {
+            (self.answering, self.clicked_at) = (false, None);
+        }
+        // Once the pointer moves, what is under it takes clicks again.
+        if self.clicked_at.zip(at).is_some_and(|(clicked, p)| clicked.distance(p) > 3.0) {
+            self.clicked_at = None;
+        }
+    }
+
+    /// A link of the line was clicked with the pointer at `at`.
+    fn clicked(&mut self, at: Option<Pos2>) {
+        (self.answering, self.clicked_at) = (true, at);
     }
 }
 
@@ -386,6 +415,7 @@ pub fn show(ui: &mut Ui, panel: &Panel, state: &mut PanelUi, max_height: f32) ->
     let pressing = ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released());
     let keep_press = aimed_at && pressing && state.notice.line.as_ref().is_some_and(|n|
         n.kind != crate::model::command::NoticeKind::Donation || Some(n) == panel.notice.as_ref());
+    state.notice.pointer(pointer, aimed_at);
     if !keep_press {
         state.notice.follow(panel.notice.as_ref(), aimed_at);
     }
@@ -463,10 +493,19 @@ pub fn show(ui: &mut Ui, panel: &Panel, state: &mut PanelUi, max_height: f32) ->
                 if let Some(n) = notice.as_ref().filter(|_| !state.notice.blank) {
                     let before = out.commands.len();
                     n.draw(&mut part, r, &t, &mut out);
+                    if state.notice.clicked_at.is_some() {
+                        out.commands.truncate(before);
+                    }
                     if line.as_ref() != panel.notice.as_ref() {
+                        // The line shown is no longer the model's (a press
+                        // held it): only what names its own target is sent.
                         let mut stale = out.commands.split_off(before);
-                        stale.retain(|c| matches!(c, Command::HideUpdate(_)));
+                        stale.retain(|c| matches!(c, Command::HideUpdate(_) | Command::Listening { .. }));
                         out.commands.extend(stale);
+                    }
+                    let close = line.as_ref().and_then(|l| l.close.as_ref()).map(|a| &a.command);
+                    if out.commands[before..].iter().any(|c| Some(c) != close) {
+                        state.notice.clicked(pointer);
                     }
                 }
             }

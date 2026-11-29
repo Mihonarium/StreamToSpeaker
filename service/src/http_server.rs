@@ -32,7 +32,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::gena::{self, NotifyAdmission};
-use crate::stream_gate::{canonical_ip, Refusal};
+use crate::stream_gate::{canonical_ip, Peer, Refusal};
 use crate::stream_profile::StreamProfile;
 use crate::web_access::{redact_target, WebAccess, LINK_PREFIX};
 use crate::{WIRE_CHANNELS, WIRE_SAMPLE_RATE};
@@ -95,7 +95,7 @@ pub trait Remote: Send + Sync {
     fn volume(&self, place: Option<&str>, level: Option<u8>, muted: Option<bool>) -> Result<(), Declined>;
     /// `POST /api/delay`: change the delay of `speaker`, or of the place's
     /// speaker when `None`.
-    fn delay(&self, speaker: Option<&str>, ask: DelayAsk) -> Result<(), Declined>;
+    fn delay(&self, speaker: Option<&str>, _connection: Option<&str>, ask: DelayAsk) -> Result<(), Declined>;
     /// `POST /api/act`: do what the act named `act` does, while the status
     /// offers it.
     fn act(&self, act: &str) -> Result<(), Declined>;
@@ -144,11 +144,11 @@ pub enum DelayAsk {
 /// streaming, flip the setting or switch speakers without re-binding the
 /// socket.
 pub type StreamClientAllowedCallback =
-    Arc<dyn Fn(std::net::IpAddr) -> Result<(), Refusal> + Send + Sync>;
+    Arc<dyn Fn(Peer, Option<u64>) -> Result<(), Refusal> + Send + Sync>;
 
 /// Callback answering whether a client IP is the active speaker's (see
 /// [`HttpServerConfig::speaker_peer`]).
-pub type SpeakerPeerCallback = Arc<dyn Fn(std::net::IpAddr) -> bool + Send + Sync>;
+pub type SpeakerPeerCallback = Arc<dyn Fn(Peer) -> bool + Send + Sync>;
 
 /// One PCM packet to broadcast to subscribers. Pre-encoded as bytes so the
 /// audio thread does the conversion once.
@@ -158,6 +158,7 @@ pub struct PcmFrame(pub Arc<Vec<u8>>);
 /// Hub used by the audio thread to push PCM and by HTTP workers to pull.
 pub struct StreamHub {
     subscribers: Mutex<Vec<HubSubscriber>>,
+    next_subscriber: std::sync::atomic::AtomicU64,
     /// Frames a subscriber's full queue had no room for (dropped for that
     /// subscriber only), since launch.
     dropped: std::sync::atomic::AtomicU64,
@@ -179,10 +180,11 @@ pub struct StreamFetch {
 }
 
 struct HubSubscriber {
+    id: u64,
     tx: Sender<PcmFrame>,
     /// Peer IP for HTTP stream clients; `None` for internal
     /// consumers (the AirPlay senders), which privacy mode never prunes.
-    peer: Option<std::net::IpAddr>,
+    peer: Option<Peer>,
     /// A speaker's fetch: its queue holds up to [`SPEAKER_QUEUE_FRAMES`]
     /// of audio, however the packets are cut.
     speaker: Option<Arc<SpeakerQueue>>,
@@ -221,6 +223,7 @@ impl StreamHub {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             subscribers: Mutex::new(Vec::new()),
+            next_subscriber: Default::default(),
             dropped: std::sync::atomic::AtomicU64::new(0),
             fetches: Mutex::new(std::collections::VecDeque::new()),
             fetched: Condvar::new(),
@@ -229,30 +232,30 @@ impl StreamHub {
 
     /// Subscribe an internal (in-process) consumer.
     pub fn subscribe(&self) -> Receiver<PcmFrame> {
-        self.subscribe_inner(None)
+        self.register(None, None).0
     }
 
     /// Subscribe an HTTP stream client, remembering its peer IP so
     /// [`StreamHub::disconnect_clients`] can cut it off later.
     pub fn subscribe_from(&self, peer: std::net::IpAddr) -> Receiver<PcmFrame> {
-        self.subscribe_inner(Some(peer))
+        self.register(Some(peer.into()), None).0
     }
 
-    fn subscribe_inner(&self, peer: Option<std::net::IpAddr>) -> Receiver<PcmFrame> {
-        // Bounded; if a subscriber stalls we drop frames rather than
-        // back-pressure the audio path.
-        let (tx, rx) = bounded::<PcmFrame>(128);
-        self.subscribers.lock().unwrap().push(HubSubscriber { tx, peer, speaker: None });
-        rx
+    fn register(&self, peer: Option<Peer>, speaker: Option<Arc<SpeakerQueue>>) -> (Receiver<PcmFrame>, u64) {
+        let capacity = if speaker.is_some() { SPEAKER_QUEUE_PACKETS } else { 128 };
+        let (tx, rx) = bounded(capacity);
+        let id = self.next_subscriber.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.subscribers.lock().unwrap().push(HubSubscriber { id, tx, peer, speaker });
+        (rx, id)
     }
 
-    /// Subscribe a fetch by the speaker that plays, from `peer`: its queue
-    /// is bounded by the audio it holds (see [`SPEAKER_QUEUE_FRAMES`]).
-    pub fn subscribe_speaker(&self, peer: std::net::IpAddr) -> (Receiver<PcmFrame>, Arc<SpeakerQueue>) {
-        let (tx, rx) = bounded::<PcmFrame>(SPEAKER_QUEUE_PACKETS);
+    fn end_fetch(&self, id: u64) {
+        self.subscribers.lock().unwrap().retain(|s| s.id != id);
+    }
+
+    pub fn subscribe_speaker(&self, peer: impl Into<Peer>) -> (Receiver<PcmFrame>, Arc<SpeakerQueue>) {
         let queue = Arc::new(SpeakerQueue::default());
-        self.subscribers.lock().unwrap().push(HubSubscriber { tx, peer: Some(peer), speaker: Some(queue.clone()) });
-        (rx, queue)
+        (self.register(Some(peer.into()), Some(queue.clone())).0, queue)
     }
 
     /// Publish a PCM frame to all subscribers, dropping any whose channel
@@ -301,7 +304,7 @@ impl StreamHub {
     /// admitting someone (streaming disabled, privacy turned on, speaker
     /// switched), so a listener connected *before* that doesn't keep
     /// receiving audio. Returns how many were cut.
-    pub fn disconnect_clients(&self, pred: impl Fn(std::net::IpAddr) -> bool) -> usize {
+    pub fn disconnect_clients(&self, pred: impl Fn(Peer) -> bool) -> usize {
         let mut subs = self.subscribers.lock().unwrap();
         let before = subs.len();
         subs.retain(|sub| !sub.peer.map(&pred).unwrap_or(false));
@@ -318,14 +321,19 @@ impl StreamHub {
         self.subscribers.lock().unwrap().len()
     }
 
-    /// Whether one of `peers` is fetching a stream now.
+    /// The addresses of current HTTP subscribers, including their IPv6 interfaces.
+    pub fn listeners(&self) -> Vec<Peer> {
+        self.subscribers.lock().unwrap().iter().filter_map(|s| s.peer).collect()
+    }
+
+    /// Whether any of the given addresses has a current subscriber.
     pub fn has_listener_from(&self, peers: &[IpAddr]) -> bool {
         let peers: Vec<IpAddr> = peers.iter().copied().map(canonical_ip).collect();
         self.subscribers
             .lock()
             .unwrap()
             .iter()
-            .any(|s| s.peer.is_some_and(|p| peers.contains(&canonical_ip(p))))
+            .any(|s| s.peer.is_some_and(|p| p.scope == 0 && peers.contains(&p.ip)))
     }
 
     /// Note that `peer` started fetching `profile`'s stream.
@@ -712,21 +720,17 @@ fn accept_loop(listener: TcpListener, ctx: Arc<Ctx>, stopped: impl Fn() -> bool)
         match listener.accept() {
             _ if stopped() => return,
             Ok((stream, peer)) => {
-                let speaker = ctx.speaker_peer.as_ref().is_some_and(|f| f(peer.ip()));
+                let speaker = ctx.speaker_peer.as_ref().is_some_and(|f| f(peer.into()));
                 // This PC's own clients (the local web UI, tools) are
                 // protected like the speaker; other LAN hosts are not.
-                let protected = speaker || canonical_ip(peer.ip()).is_loopback();
-                let Some(permit) = limiter.admit(peer.ip(), protected, &stream) else {
+                let Some(permit) = limiter.admit(peer.ip(), speaker, &stream) else {
                     debug!("http: could not track connection from {}, dropping", peer);
                     continue;
                 };
                 let ctx = ctx.clone();
                 let spawned = thread::Builder::new()
                     .name("stream-to-speaker-http-conn".to_string())
-                    .spawn(move || {
-                        let _permit = permit;
-                        handle_connection(stream, peer, speaker, &ctx);
-                    });
+                    .spawn(move || permit.serve(|| handle_connection(stream, peer, speaker, &ctx)));
                 if let Err(e) = spawned {
                     warn!("http: could not spawn connection thread: {}", e);
                 }
@@ -744,13 +748,9 @@ fn accept_loop(listener: TcpListener, ctx: Arc<Ctx>, stopped: impl Fn() -> bool)
     }
 }
 
-/// Bounds concurrent connections without ever turning a newcomer away:
-/// when a budget is full, the oldest connection charged to it is shut
-/// down to make room. Protected connections — from the active speaker's
-/// addresses or from this PC itself (loopback) — are never evicted on
-/// behalf of other clients and don't count towards the shared budget,
-/// so no other host can crowd the speaker out of the stream or its
-/// event callbacks, or lock the local web UI out.
+/// Budgets live workers separately for the speaker, loopback and other
+/// clients. Evicted workers count until they leave, with spare slots for
+/// new requests while the evicted ones finish.
 #[derive(Default)]
 struct ConnLimiter {
     inner: Mutex<LimiterInner>,
@@ -766,21 +766,36 @@ struct Tracked {
     id: u64,
     peer: IpAddr,
     priority: bool,
+    cancel: Option<Sender<()>>,
     /// Second handle on the socket, used to shut it down on eviction.
     stream: TcpStream,
 }
 
+thread_local! {
+    static WORKER_CANCEL: std::cell::RefCell<Receiver<()>> = std::cell::RefCell::new(crossbeam_channel::never());
+}
+
+pub(crate) fn worker_cancelled() -> bool {
+    WORKER_CANCEL.with(|c| matches!(c.borrow().try_recv(), Err(crossbeam_channel::TryRecvError::Disconnected)))
+}
+
 struct ConnPermit {
+    cancel: Receiver<()>,
     limiter: Arc<ConnLimiter>,
     id: u64,
 }
 
+impl ConnPermit {
+    fn serve(self, work: impl FnOnce()) {
+        WORKER_CANCEL.with(|c| *c.borrow_mut() = self.cancel.clone());
+        work();
+    }
+}
+
 impl LimiterInner {
-    /// Shut down and forget the oldest connection matching `pred`.
     fn evict_oldest(&mut self, pred: impl Fn(&Tracked) -> bool) {
-        if let Some(pos) = self.conns.iter().position(pred) {
-            let t = self.conns.remove(pos);
-            debug!("http: connection budget full, closing oldest from {}", t.peer);
+        if let Some(t) = self.conns.iter_mut().find(|t| t.cancel.is_some() && pred(t)) {
+            t.cancel.take();
             let _ = t.stream.shutdown(std::net::Shutdown::Both);
         }
     }
@@ -788,22 +803,29 @@ impl LimiterInner {
 
 impl ConnLimiter {
     fn admit(self: &Arc<Self>, peer: IpAddr, priority: bool, stream: &TcpStream) -> Option<ConnPermit> {
-        let handle = stream.try_clone().ok()?;
         let peer = canonical_ip(peer);
+        let local = peer.is_loopback();
+        let same_class = |t: &Tracked| t.priority == priority && (priority || t.peer.is_loopback() == local);
+        let per_peer = if priority || local { MAX_PROTECTED_CONNECTIONS_PER_PEER } else { MAX_CONNECTIONS_PER_PEER };
+        // Separate capacity for the speaker, local tools and other network
+        // clients. One worker per peer can finish an evicted request.
+        let capacity = if priority { 2 * MAX_PROTECTED_CONNECTIONS_PER_PEER }
+            else if local { 2 * MAX_CONNECTIONS } else { MAX_CONNECTIONS };
         let mut g = self.inner.lock().unwrap();
-        let same_peer = g.conns.iter().filter(|t| t.peer == peer).count();
-        let per_peer_cap =
-            if priority { MAX_PROTECTED_CONNECTIONS_PER_PEER } else { MAX_CONNECTIONS_PER_PEER };
-        if same_peer >= per_peer_cap {
-            // A host past its own budget only displaces itself.
-            g.evict_oldest(|t| t.peer == peer);
-        } else if !priority && g.conns.iter().filter(|t| !t.priority).count() >= MAX_CONNECTIONS {
-            g.evict_oldest(|t| !t.priority);
+        let same = |t: &Tracked| t.peer == peer && same_class(t);
+        if g.conns.iter().filter(|t| same(t)).count() > per_peer
+            || g.conns.iter().filter(|t| same_class(t)).count() >= capacity + 8 { return None; }
+        if g.conns.iter().filter(|t| same(t) && t.cancel.is_some()).count() >= per_peer {
+            g.evict_oldest(same);
+        } else if g.conns.iter().filter(|t| same_class(t) && t.cancel.is_some()).count() >= capacity {
+            g.evict_oldest(same_class);
         }
+        let handle = stream.try_clone().ok()?;
+        let (tx, cancel) = bounded(0);
         g.next_id += 1;
         let id = g.next_id;
-        g.conns.push(Tracked { id, peer, priority, stream: handle });
-        Some(ConnPermit { limiter: self.clone(), id })
+        g.conns.push(Tracked { id, peer, priority, cancel: Some(tx), stream: handle });
+        Some(ConnPermit { limiter: self.clone(), id, cancel })
     }
 
     #[cfg(test)]
@@ -885,7 +907,7 @@ impl Ctx {
         let stream = StreamProfile::from_path(path);
         let reply = match (head.method.as_str(), path, stream) {
             ("GET", _, Some(profile)) => {
-                if let Some(refusal) = self.check_stream_client(conn.peer.ip(), &head.method, path) {
+                if let Some(refusal) = self.check_stream_client(conn.peer.into(), head, path) {
                     refusal
                 } else {
                     self.serve_stream(conn, head, profile);
@@ -899,7 +921,7 @@ impl Ctx {
                  * original stream's one difference). Without it Sonos
                  * gives up with "Couldn't connect" before ever trying the
                  * GET. */
-                if let Some(refusal) = self.check_stream_client(conn.peer.ip(), &head.method, path) {
+                if let Some(refusal) = self.check_stream_client(conn.peer.into(), head, path) {
                     refusal
                 } else {
                     let ok = write_stream_head(&mut conn.stream, head.minor, profile, StreamRequest::Head, from_start(head, profile)).is_ok();
@@ -1060,6 +1082,7 @@ impl Ctx {
         #[derive(serde::Deserialize)]
         struct Body {
             speaker: Option<String>,
+            connection: Option<String>,
             remove_ms: Option<u32>,
             add_ms: Option<u32>,
             delay_ms: Option<u32>,
@@ -1084,7 +1107,7 @@ impl Ctx {
         let Some(remote) = &self.remote else {
             return Reply::error(503, "delay unavailable");
         };
-        Self::done(remote.delay(body.speaker.as_deref(), ask))
+        Self::done(remote.delay(body.speaker.as_deref(), body.connection.as_deref(), ask))
     }
 
     /// `POST /api/act`: `{"act": "<name>"}`, a button the status offers.
@@ -1114,9 +1137,11 @@ impl Ctx {
     /// The stream gate, the same for every stream path: `None` when the
     /// client may proceed, else the 403 to send, which says why, as the
     /// log does.
-    fn check_stream_client(&self, peer: IpAddr, method: &str, path: &str) -> Option<Reply> {
+    fn check_stream_client(&self, peer: Peer, head: &Head, path: &str) -> Option<Reply> {
         let cb = self.stream_client_allowed.as_ref()?;
-        let refusal = cb(peer).err()?;
+        let offer = head.target.split_once('?').and_then(|(_, q)| q.strip_prefix("connection=")).map(|n| n.parse().unwrap_or(0));
+        let refusal = cb(peer, offer).err()?;
+        let method = &head.method;
         info!("stream: refused {} {} from {}: {}", method, path, peer, refusal.reason());
         Some(Reply::text(403, &format!("forbidden: {}", refusal.reason())))
     }
@@ -1243,18 +1268,20 @@ impl Ctx {
         // Subscribe BEFORE we send headers so we don't miss the first
         // frame. Tagged with the peer IP so the stream gate can cut the
         // connection off later if this client stops being allowed.
-        let peer = conn.peer.ip();
+        let peer = Peer::from(conn.peer);
         // The speaker that plays gets a queue sized in audio, and what was
         // removed from or added to its delay (each fetch from its own
         // start); anyone else gets the stream as it is.
-        let (rx, speaker) = match &self.catch_up {
-            Some(catch_up) if conn.speaker => {
-                let (rx, queue) = self.hub.subscribe_speaker(peer);
-                (rx, Some((catch_up.listener(), queue)))
-            }
-            _ => (self.hub.subscribe_from(peer), None),
-        };
-        self.hub.note_fetch(peer, profile);
+        let speaker = self.catch_up.as_ref().filter(|_| conn.speaker)
+            .map(|catch_up| (catch_up.listener(), Arc::new(SpeakerQueue::default())));
+        let (rx, id) = self.hub.register(Some(peer), speaker.as_ref().map(|(_, q)| q.clone()));
+        let live_gate = self.stream_goes_on.as_ref().or(self.stream_client_allowed.as_ref());
+        if let Some(Err(denied)) = live_gate.map(|check| check(peer, None)) {
+            self.hub.end_fetch(id);
+            let _ = write_reply(&mut conn.stream, head.minor, &Reply::text(403, denied.reason()), false, true);
+            return;
+        }
+        self.hub.note_fetch(peer.ip, profile);
         // The reader also re-asks the gate once a second while streaming,
         // so a listener that stops being allowed (streaming disabled,
         // speaker switched, privacy turned on) is cut within a second even
@@ -1272,6 +1299,7 @@ impl Ctx {
         let result = write_stream_head(&mut out, head.minor, profile, StreamRequest::Get, from_start(head, profile))
             .and_then(|_| std::io::copy(&mut reader, &mut out).map(|_| ()))
             .and_then(|_| out.flush());
+        self.hub.end_fetch(id);
         if let Err(e) = result {
             debug!("stream client ended: {}", e);
         }
@@ -2312,7 +2340,7 @@ struct StreamReader {
     /// The stream gate + this client's address; re-checked every
     /// [`GATE_RECHECK`]. `None` when the server has no gate (it then
     /// serves anyone).
-    gate: Option<(StreamClientAllowedCallback, std::net::IpAddr)>,
+    gate: Option<(StreamClientAllowedCallback, Peer)>,
     last_gate_check: std::time::Instant,
     /// Raw big-endian samples (L16) instead of the hub's little-endian WAV
     /// data.
@@ -2326,7 +2354,7 @@ struct StreamReader {
 impl StreamReader {
     fn new(
         rx: Receiver<PcmFrame>,
-        gate: Option<(StreamClientAllowedCallback, std::net::IpAddr)>,
+        gate: Option<(StreamClientAllowedCallback, Peer)>,
         profile: StreamProfile,
     ) -> Self {
         Self {
@@ -2386,15 +2414,20 @@ impl Read for StreamReader {
             if let Some((cb, peer)) = &self.gate {
                 if self.last_gate_check.elapsed() >= GATE_RECHECK {
                     self.last_gate_check = std::time::Instant::now();
-                    if let Err(refusal) = cb(*peer) {
+                    if let Err(refusal) = cb(*peer, None) {
                         info!("stream: stopped serving {}: {}", peer, refusal.reason());
                         return Ok(0);
                     }
                 }
             }
             // Need a new frame.  Wait up to 30 s; if nothing, signal EOF.
-            match self.rx.recv_timeout(Duration::from_secs(30)) {
-                Ok(frame) => {
+            let frame = WORKER_CANCEL.with(|cancel| crossbeam_channel::select! {
+                recv(self.rx) -> frame => frame.ok(),
+                recv(cancel.borrow()) -> _ => None,
+                default(Duration::from_secs(30)) => None,
+            });
+            match frame {
+                Some(frame) => {
                     self.leftover = (*frame.0).clone();
                     if let Some((listener, queue)) = self.speaker.as_mut() {
                         queue.taken(frame.0.len() / 4);
@@ -2414,8 +2447,7 @@ impl Read for StreamReader {
                     }
                     self.leftover_pos = 0;
                 }
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => return Ok(0),
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return Ok(0),
+                None => return Ok(0),
             }
         }
 
@@ -2522,7 +2554,7 @@ mod tests {
         let speaker = hub.subscribe_from("192.168.1.50".parse::<IpAddr>().unwrap());
         assert_eq!(hub.subscriber_count(), 3);
 
-        let cut = hub.disconnect_clients(|ip| ip != "192.168.1.50".parse::<IpAddr>().unwrap());
+        let cut = hub.disconnect_clients(|ip| ip.ip != "192.168.1.50".parse::<IpAddr>().unwrap());
         assert_eq!(cut, 1);
         assert_eq!(hub.subscriber_count(), 2);
 
@@ -2678,15 +2710,48 @@ mod tests {
             }
         }
         assert!(is_shut(first.as_mut().unwrap()));
-        assert_eq!(l.count(), 1 + MAX_CONNECTIONS_PER_PEER);
+        assert_eq!(l.count(), 2 + MAX_CONNECTIONS_PER_PEER);
+        assert!(matches!(permits[0].cancel.try_recv(), Err(crossbeam_channel::TryRecvError::Disconnected)));
         // Many hosts filling the shared budget never touch the speaker.
         for i in 0..MAX_CONNECTIONS + 8 {
             let (_c, s) = socket_pair(&lst);
             let ip = IpAddr::from([10, 0, (i / 200) as u8, (i % 200) as u8 + 1]);
-            permits.push(l.admit(ip, false, &s).unwrap());
+            if let Some(permit) = l.admit(ip, false, &s) { permits.push(permit); }
         }
-        assert_eq!(l.count(), 1 + MAX_CONNECTIONS);
+        assert_eq!(l.count(), 1 + MAX_CONNECTIONS + 8);
+        let (_, s) = socket_pair(&lst);
+        assert!(l.admit(a, false, &s).is_none());
+        assert!(l.admit(speaker, true, &s).is_some());
         assert!(!is_shut(&mut sc));
+    }
+
+    #[test]
+    fn eviction_wakes_a_worker_waiting_for_sound_and_counts_it_to_exit() {
+        let limiter = Arc::new(ConnLimiter::default());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (_, socket) = socket_pair(&listener);
+        let peer = IpAddr::from([192, 0, 2, 10]);
+        let first = limiter.admit(peer, false, &socket).unwrap();
+        let (waiting, started) = bounded(1);
+        let (finished, stopped) = bounded(1);
+        let (release, hold) = bounded(1);
+        let worker = thread::spawn(move || first.serve(|| {
+            let (_quiet, frames) = bounded(1);
+            let mut reader = StreamReader::new(frames, None, StreamProfile::L16);
+            waiting.send(()).unwrap();
+            assert_eq!(reader.read(&mut [0u8]).unwrap(), 0);
+            finished.send(()).unwrap();
+            hold.recv().unwrap();
+        }));
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        let peers: Vec<_> = (0..MAX_CONNECTIONS_PER_PEER)
+            .map(|_| limiter.admit(peer, false, &socket).unwrap()).collect();
+        stopped.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(limiter.count(), peers.len() + 1);
+        assert!(limiter.admit(IpAddr::from([192, 0, 2, 20]), true, &socket).is_some());
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        assert_eq!(limiter.count(), peers.len());
     }
 
     // ---- live server --------------------------------------------------
@@ -2775,7 +2840,7 @@ mod tests {
         let hub = StreamHub::new();
         let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), hub.clone());
         let speaker: IpAddr = "127.0.0.1".parse().unwrap();
-        cfg.speaker_peer = Some(Arc::new(move |ip| ip == speaker));
+        cfg.speaker_peer = Some(Arc::new(move |ip| ip == Peer::from(speaker)));
         let (port, _server) = start(cfg);
         // The stream goes on throughout. Each frame notes how many
         // listeners had no room left for it in their queues.
@@ -2946,6 +3011,36 @@ mod tests {
     }
 
     #[test]
+    fn revocation_between_admission_and_registration_sends_no_fresh_audio() {
+        let hub = StreamHub::new();
+        let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), hub.clone());
+        let (entered, wait) = bounded(1);
+        let (resume, resume_rx) = bounded(1);
+        cfg.stream_client_allowed = Some(Arc::new(move |_, _| {
+            entered.send(()).unwrap();
+            resume_rx.recv().unwrap();
+            Ok(())
+        }));
+        let permitted = Arc::new(AtomicBool::new(true));
+        let live = permitted.clone();
+        cfg.stream_goes_on = Some(Arc::new(move |_, _| if live.load(Ordering::Acquire) { Ok(()) } else { Err(Refusal::NotGranted) }));
+        let (port, _server) = start(cfg);
+        let mut sock = connect(port);
+        sock.write_all(b"GET /stream.raw HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        permitted.store(false, Ordering::Release);
+        assert_eq!(hub.disconnect_clients(|_| true), 0);
+        resume.send(()).unwrap();
+        let stop = keep_publishing(&hub, b"fresh PCM".to_vec());
+        let mut response = Vec::new();
+        sock.read_to_end(&mut response).unwrap();
+        stop.store(true, Ordering::Release);
+        assert!(response.starts_with(b"HTTP/1.1 403"));
+        assert!(!response.windows(9).any(|s| s == b"fresh PCM"));
+        assert!(hub.listeners().is_empty());
+    }
+
+    #[test]
     fn an_open_stream_is_rechecked_by_its_own_callback() {
         // A request and the re-check of a stream that is already open ask
         // separately, so the app can note only a device that asked.
@@ -2954,11 +3049,11 @@ mod tests {
         let open = Arc::new(AtomicBool::new(true));
         let (a, o) = (asked.clone(), open.clone());
         let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), hub.clone());
-        cfg.stream_client_allowed = Some(Arc::new(move |_| {
+        cfg.stream_client_allowed = Some(Arc::new(move |_, _| {
             a.fetch_add(1, Ordering::AcqRel);
             Ok(())
         }));
-        cfg.stream_goes_on = Some(Arc::new(move |_| if o.load(Ordering::Acquire) { Ok(()) } else { Err(Refusal::NotGranted) }));
+        cfg.stream_goes_on = Some(Arc::new(move |_, _| if o.load(Ordering::Acquire) { Ok(()) } else { Err(Refusal::NotGranted) }));
         let (port, _server) = start(cfg);
         let h = hub.clone();
         let stop = Arc::new(AtomicBool::new(false));
@@ -2998,7 +3093,7 @@ mod tests {
         let state = Arc::new(AtomicU8::new(0));
         let gate = state.clone();
         let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), hub.clone());
-        cfg.stream_client_allowed = Some(Arc::new(move |_| match gate.load(Ordering::Acquire) {
+        cfg.stream_client_allowed = Some(Arc::new(move |_, _| match gate.load(Ordering::Acquire) {
             0 => Ok(()),
             1 => Err(Refusal::StreamingOff),
             _ => Err(Refusal::NotGranted),
@@ -3130,7 +3225,7 @@ mod tests {
         // packets.
         catch_up.begin_session(-1);
         let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), hub.clone());
-        cfg.speaker_peer = Some(Arc::new(|ip: IpAddr| ip == IpAddr::from([127, 0, 0, 2])));
+        cfg.speaker_peer = Some(Arc::new(|ip: Peer| ip.ip == IpAddr::from([127, 0, 0, 2])));
         cfg.catch_up = Some(catch_up.clone());
         let (port, _server) = start(cfg);
         let request = b"GET /stream.raw HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
@@ -3217,7 +3312,7 @@ mod tests {
         let gate = open.clone();
         let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), hub.clone());
         cfg.stream_client_allowed =
-            Some(Arc::new(move |_| if gate.load(Ordering::Acquire) { Ok(()) } else { Err(Refusal::NotGranted) }));
+            Some(Arc::new(move |_, _| if gate.load(Ordering::Acquire) { Ok(()) } else { Err(Refusal::NotGranted) }));
         let (port, _server) = start(cfg);
         let stop = keep_publishing(&hub, vec![0; 256]);
         // Streams already open on every path, cut together when the gate closes.
@@ -3360,7 +3455,7 @@ mod tests {
         let hub = StreamHub::new();
         let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), hub);
         let speaker: IpAddr = "127.0.0.1".parse().unwrap();
-        cfg.speaker_peer = Some(Arc::new(move |ip| ip == speaker));
+        cfg.speaker_peer = Some(Arc::new(move |ip| ip == Peer::from(speaker)));
         let (port, _server) = start(cfg);
         let bad = b"GET  /stream.raw HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
         let mut s = connect(port);
@@ -3503,7 +3598,7 @@ mod tests {
         fn volume(&self, place: Option<&str>, level: Option<u8>, muted: Option<bool>) -> Result<(), Declined> {
             self.answer(format!("volume {place:?} {level:?} {muted:?}"))
         }
-        fn delay(&self, speaker: Option<&str>, ask: DelayAsk) -> Result<(), Declined> {
+        fn delay(&self, speaker: Option<&str>, _connection: Option<&str>, ask: DelayAsk) -> Result<(), Declined> {
             self.answer(format!("delay {speaker:?} {ask:?}"))
         }
         fn act(&self, act: &str) -> Result<(), Declined> {

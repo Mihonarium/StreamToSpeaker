@@ -299,10 +299,6 @@ impl ViewContent for LabView {
             }
             crate::settings::widgets::note(ui, &w!(lang, SetLabAlacLine));
         }
-        let p = self.port.privacy();
-        if let Some(on) = super::parts::switch_line(ui, &w!(lang, SetAnyoneListens), !p.only_playing) { self.port.act(Act::OnlyPlaying(!on)); }
-        if !p.only_playing { marked(ui, Mark::Warning, Tone::Primary, &w!(lang, SetAnyDeviceLine), &[]); }
-        for r in p.refused.iter().flatten().filter(|r| r.group_of.is_none()) { super::settings_list::refused(ui, self.port.as_ref(), r); }
         if let Some(counters) = &v.counters {
             thin(ui);
             let open = self.st.is_open("counters");

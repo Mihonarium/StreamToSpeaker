@@ -1085,11 +1085,11 @@ fn start_http(app: &Arc<App>, port_asked: bool) -> Result<u16> {
     };
     let stream_client_allowed: StreamClientAllowedCallback = {
         let app2 = app.clone();
-        Arc::new(move |ip| app2.check_stream_client(ip))
+        Arc::new(move |ip, offer| app2.check_listening_peer(ip, offer))
     };
     let stream_goes_on: StreamClientAllowedCallback = {
         let app2 = app.clone();
-        Arc::new(move |ip| app2.check_open_stream(ip))
+        Arc::new(move |ip, _| app2.check_open_peer(ip))
     };
 
     let listening = start_stream_server_with(HttpServerConfig {
@@ -1110,7 +1110,7 @@ fn start_http(app: &Arc<App>, port_asked: bool) -> Result<u16> {
         extra_hosts: app.config.advertise_ip.iter().map(|ip| ip.to_string()).collect(),
         speaker_peer: Some({
             let app2 = app.clone();
-            Arc::new(move |ip| app2.is_speaker_peer(ip))
+            Arc::new(move |ip| app2.stream_gate.grants_peer(ip))
         }),
         catch_up: Some(app.delay.catch_up()),
     }, |listening| app.stream_server_started(listening))?;

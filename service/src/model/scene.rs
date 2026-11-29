@@ -14,6 +14,8 @@ use super::text::{t, Lang};
 #[derive(Clone, Debug, PartialEq)]
 pub struct Scene {
     pub lang: Lang,
+    pub connection: u64,
+    pub attempt: Option<u64>,
     pub situation: Situation,
     /// The Windows sign-in entry, read while the final welcome page is visible.
     pub start_at_sign_in: bool,

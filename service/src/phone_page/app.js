@@ -25,7 +25,7 @@
   // The speaker whose delay is being typed in, while the field is open.
   let exactFor = null;
 
-  function call(method, path, body, timeoutMs) {
+  async function call(method, path, body, timeoutMs) {
     const ctrl = new AbortController();
     const t = setTimeout(() => ctrl.abort(), timeoutMs);
     const opts = { method: method, headers: { 'Authorization': 'Bearer ' + key }, signal: ctrl.signal, cache: 'no-store' };
@@ -33,7 +33,13 @@
       opts.headers['Content-Type'] = 'application/json';
       opts.body = JSON.stringify(body);
     }
-    return fetch(path, opts).finally(() => clearTimeout(t));
+    try {
+      const response = await fetch(path, opts);
+      const text = await response.text();
+      return { status: response.status, ok: response.ok, json: () => JSON.parse(text) };
+    } finally {
+      clearTimeout(t);
+    }
   }
 
   function setText(el, text) {
@@ -200,7 +206,7 @@
     $('volume').hidden = !v;
     if (!v) return;
     const mute = $('mute');
-    level.dataset.place = p.id;
+    if (sliderHeldUntil !== Infinity) level.dataset.place = v.owner;
     level.dataset.max = String(v.max);
     level.disabled = !v.enabled;
     level.setAttribute('aria-label', v.label);
@@ -270,6 +276,7 @@
       return;
     }
     box.dataset.speaker = d.speaker_id;
+    box.dataset.connection = d.connection;
     renderWays(d.ways);
     const text = $('delay-text');
     text.hidden = !!d.ways;
@@ -369,7 +376,7 @@
   function renderExact(d) {
     const e = d.exact;
     $('exact').hidden = !e;
-    if (!e || (exactFor !== null && exactFor !== d.speaker_id)) closeExact();
+    if (!e || (exactFor !== null && exactFor.connection !== d.connection)) closeExact();
     if (!e) return;
     setText($('exact-open'), e.open);
     const def = $('exact-default');
@@ -386,7 +393,7 @@
   function openExact() {
     const d = status && status.delay;
     if (!d || !d.exact) return;
-    exactFor = d.speaker_id;
+    exactFor = { speaker: d.speaker_id, connection: d.connection };
     const input = $('exact-ms');
     input.value = String(d.exact.ms);
     $('exact-set').disabled = false;
@@ -404,13 +411,13 @@
 
   function typedMs() {
     const text = $('exact-ms').value.trim();
-    return /^[0-9]{1,5}$/.test(text) ? Number(text) : null;
+    return /^[0-9]{1,5}$/.test(text) && Number(text) <= 60000 ? Number(text) : null;
   }
 
   async function setExact() {
     const ms = typedMs();
     if (ms === null || exactFor === null) return;
-    if (await act('/api/delay', { speaker: exactFor, delay_ms: ms }, 10000)) closeExact();
+    if (await act('/api/delay', Object.assign({ delay_ms: ms }, exactFor), 10000)) closeExact();
   }
 
   function sendVolume(change) {
@@ -456,9 +463,14 @@
     });
   }
 
-  $('mute').addEventListener('click', () => {
+  let mutePress = null;
+  const muteTarget = () => status && status.place.volume && { place: status.place.volume.owner, muted: !status.place.volume.muted };
+  $('mute').addEventListener('pointerdown', () => { mutePress = muteTarget(); });
+  $('mute').addEventListener('pointercancel', () => { mutePress = null; });
+  $('mute').addEventListener('click', (event) => {
     if (!status || !status.place.volume) return;
-    act('/api/volume', { place: status.place.id, muted: !status.place.volume.muted }, 5000);
+    act('/api/volume', (event.detail && mutePress) || muteTarget(), 5000);
+    mutePress = null;
   });
 
   const placesList = $('places');
@@ -488,10 +500,15 @@
     });
   });
 
+  let delayPress = null;
+  const delayTarget = () => ({ speaker: $('delay').dataset.speaker, connection: $('delay').dataset.connection });
+  $('columns').addEventListener('pointerdown', () => { delayPress = delayTarget(); });
+  $('columns').addEventListener('pointercancel', () => { delayPress = null; });
   $('columns').addEventListener('click', (ev) => {
     const b = ev.target.closest('button');
     if (!b || b.disabled) return;
-    const body = { speaker: $('delay').dataset.speaker };
+    const body = (ev.detail && delayPress) || delayTarget();
+    delayPress = null;
     body[b.dataset.change + '_ms'] = Number(b.dataset.ms);
     act('/api/delay', body, 10000);
   });

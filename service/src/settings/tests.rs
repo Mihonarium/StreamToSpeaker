@@ -807,7 +807,15 @@ fn the_real_app_lists_refused_devices_and_allows_one() {
     assert_eq!(port.privacy().refused.unwrap().len(), 1);
     port.act(Act::Allow { address: "192.0.2.77".into(), speaker: String::new() });
     assert!(port.privacy().refused.unwrap().is_empty());
-    assert!(app.check_stream_client(peer).is_ok(), "allowed for this run");
+    assert!(app.check_stream_client(peer).is_err(), "nothing fetches while the place is This PC");
+    assert_eq!(port.privacy().permissions[0].scope, ListeningScope::UntilClose);
+    for id in ["Kitchen", "Den"] {
+        let _session = app.stream_gate.grant_beside(id, [], []);
+        assert!(app.check_stream_client(peer).is_ok());
+    }
+    port.act(Act::StopAllowing { address: peer.to_string(), speaker: String::new() });
+    let _session = app.stream_gate.grant_beside("Den", [], []);
+    assert!(app.check_stream_client(peer).is_err());
 }
 
 #[test]
@@ -817,8 +825,8 @@ fn a_speakers_page_lists_the_devices_allowed_for_it_and_takes_one_back() {
     let garage = with_speaker(&app);
     // Allowed for Den, as kept from an earlier run: listed on Den's page,
     // in the order they were allowed, and on no other.
-    app.allow_for(&den, "192.0.2.51".parse().unwrap(), Some("Den Sub".into()));
-    app.allow_for(&den, "192.0.2.52".parse().unwrap(), None);
+    app.allow_for(&den, "192.0.2.51".parse::<std::net::IpAddr>().unwrap(), Some("Den Sub".into()));
+    app.allow_for(&den, "192.0.2.52".parse::<std::net::IpAddr>().unwrap(), None);
     let listed = |id: &str| port.speaker(id).unwrap().allowed;
     let sub = Allowed { name: Some("Den Sub".into()), address: "192.0.2.51".into() };
     let other = Allowed { name: None, address: "192.0.2.52".into() };

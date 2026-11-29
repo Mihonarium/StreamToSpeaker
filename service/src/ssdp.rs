@@ -59,10 +59,7 @@ pub struct Renderer {
     /// renderer coordinates. Empty ⇒ standalone (or non-Sonos). Filled
     /// by `sonos::apply_topology`.
     pub group_members: Vec<String>,
-    /// Sonos only: addresses of the OTHER members of the group this
-    /// renderer coordinates (from their topology `Location` hosts), so
-    /// privacy mode admits the whole group — any member may end up
-    /// fetching the stream. Filled by `sonos::resolve_group_coordinator`.
+    /// Addresses reported by the coordinator and independently confirmed by those members.
     pub group_member_addrs: Vec<IpAddr>,
     /// Sonos only: the ids (`uuid:RINCON_…`) of the OTHER rooms of the
     /// group this renderer coordinates, from the zone topology. A room
@@ -73,6 +70,8 @@ pub struct Renderer {
     /// asking for the sound and suppresses its separate AirPlay row.
     /// Stream admission uses `group_member_addrs`.
     pub hidden_devices: Vec<(IpAddr, String)>,
+    /// Member address and id corroborated by that member's discovery answer.
+    pub confirmed_members: Vec<(IpAddr, String)>,
     /// Every address the LOCATION host resolves to (just `ip` when the
     /// LOCATION carries a literal address). Privacy mode admits all of
     /// them, so a hostname resolving AAAA-first can't get the speaker
@@ -506,6 +505,7 @@ impl Renderer {
             group_members: Vec::new(),
             group_member_addrs: Vec::new(),
             group_member_ids: Vec::new(),
+            confirmed_members: Vec::new(),
             hidden_devices: Vec::new(),
             host_addrs: vec![ip],
             model_name: Some("Sonos One".into()),
@@ -973,6 +973,7 @@ fn parse_device_description(xml: &str, base_url: &str, ip: IpAddr, urls: Service
         group_members: Vec::new(),
         group_member_addrs: Vec::new(),
         group_member_ids: Vec::new(),
+        confirmed_members: Vec::new(),
         hidden_devices: Vec::new(),
         host_addrs: vec![ip],
         model_name,
@@ -1074,6 +1075,7 @@ mod tests {
             group_members: Vec::new(),
             group_member_addrs: Vec::new(),
             group_member_ids: Vec::new(),
+            confirmed_members: Vec::new(),
             hidden_devices: Vec::new(),
             host_addrs: vec![ip],
             model_name: Some("Model".into()),

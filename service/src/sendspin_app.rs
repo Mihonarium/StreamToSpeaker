@@ -336,7 +336,7 @@ impl App {
             .ok();
     }
 
-    fn sendspin_discovery(&self) -> Option<Arc<SendspinDiscoveryState>> {
+    pub(crate) fn sendspin_discovery(&self) -> Option<Arc<SendspinDiscoveryState>> {
         self.sendspin.discovery.lock().unwrap().clone()
     }
 

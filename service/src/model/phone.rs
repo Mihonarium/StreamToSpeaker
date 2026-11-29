@@ -57,6 +57,7 @@ pub struct PlaceNow {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Volume {
+    pub owner: String,
     pub level: u8,
     pub muted: bool,
     /// What the panel shows where the number is.
@@ -114,6 +115,7 @@ pub struct Button {
 /// buttons under each symptom, the line under them, the exact delay.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct DelayPart {
+    pub connection: String,
     pub speaker_id: String,
     /// *Kitchen is about 150 ms behind the picture.*, or the way in use
     /// with its delay where there are several.
@@ -262,6 +264,7 @@ pub fn act(view: &View, act: &str) -> Option<Command> {
 /// phone. The rest (a question's answer, the note's ×, a window or page to
 /// open, a repair, a chime) only the app's own windows send.
 pub fn doable(cmd: &Command) -> bool {
+    if let Command::PhoneControl { command, .. } = cmd { return doable(command); }
     matches!(
         cmd,
         Command::Switch { .. }
@@ -301,12 +304,46 @@ pub fn done_here(view: &View, cmd: &Command) -> bool {
 /// asks again keeps its buttons, and a tap names what the page showed.
 fn act_name(cmd: &Command) -> String {
     // FNV-1a over the command as Rust describes it.
+    hash_text(&format!("{cmd:?}"))
+}
+
+fn hash_text(text: &str) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in format!("{cmd:?}").bytes() {
+    for byte in text.bytes() {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     format!("{hash:016x}")
+}
+
+pub(crate) fn volume_owner(scene: &super::scene::Scene) -> String {
+    match &scene.situation.spot {
+        Spot::ThisPc(Some(id)) => format!("pc-output:{}", id.as_str()),
+        Spot::ThisPc(None) => THIS_PC_ID.to_owned(),
+        Spot::Speaker(id) => id.as_str().to_owned(),
+    }
+}
+
+pub(crate) fn delay_connection(scene: &super::scene::Scene) -> String {
+    let place = scene.situation.place_speaker();
+    let way = place.and_then(|id| scene.speaker(id)).map(|s| s.way);
+    hash_text(&format!("{place:?}/{way:?}/{}", scene.connection))
+}
+
+pub(crate) fn control_target(scene: &super::scene::Scene, cmd: &Command) -> Option<String> {
+    match cmd {
+        Command::CancelSwitch => Some(hash_text(&format!("{:?}/{:?}", scene.situation.picking, scene.attempt))),
+        Command::SetVolume { .. } | Command::SetMuted { .. } => Some(volume_owner(scene)),
+        Command::ChangeDelay { .. } | Command::SetDelay { .. } | Command::UseDefaultDelay(_) => Some(delay_connection(scene)),
+        _ => None,
+    }
+}
+
+pub(crate) fn guarded(scene: &super::scene::Scene, cmd: Command) -> Command {
+    match control_target(scene, &cmd) {
+        Some(target) => Command::PhoneControl { target, command: Box::new(cmd) },
+        None => cmd,
+    }
 }
 
 /// The page being made from a view, with every act it offers by name.
@@ -322,7 +359,8 @@ impl<'a> Page<'a> {
     }
 
     fn name(&mut self, cmd: &Command) -> String {
-        let name = act_name(cmd);
+        let cmd = guarded(&self.view.scene, cmd.clone());
+        let name = act_name(&cmd);
         if !self.acts.iter().any(|(known, _)| *known == name) {
             self.acts.push((name.clone(), cmd.clone()));
         }
@@ -365,6 +403,7 @@ impl<'a> Page<'a> {
             Sign::Warn => "warn",
         };
         let volume = place.volume.as_ref().map(|v| Volume {
+            owner: volume_owner(&view.scene),
             level: v.level,
             muted: v.muted,
             number: v.number.clone(),
@@ -501,7 +540,7 @@ impl<'a> Page<'a> {
             }
             None => None,
         };
-        DelayPart { speaker_id: d.speaker.as_str().to_string(), text, ways, columns, line: d.line.clone(), exact }
+        DelayPart { connection: delay_connection(&self.view.scene), speaker_id: d.speaker.as_str().to_string(), text, ways, columns, line: d.line.clone(), exact }
     }
 }
 
@@ -686,8 +725,20 @@ mod tests {
         let [cancel] = m.offers.buttons.as_slice() else { panic!("{m:?}") };
         assert_eq!(cancel.label, "Cancel");
         assert_eq!(cancel.spoken.as_deref(), Some("Cancel connecting to Kitchen"));
-        assert_eq!(act(&v, &cancel.act), Some(Command::CancelSwitch));
+        assert_eq!(act(&v, &cancel.act), Some(guarded(&v.scene, Command::CancelSwitch)));
         assert_eq!(m.offers.on_pc, None);
+    }
+
+    #[test]
+    fn cancel_is_bound_to_the_attempt_and_speaker_shown() {
+        let mut v = view_of("pc-connecting-to-kitchen");
+        v.scene.attempt = Some(7);
+        let cancel = status(&v).message.unwrap().offers.buttons[0].act.clone();
+        assert!(act(&v, &cancel).is_some());
+        v.scene.attempt = Some(8);
+        assert!(act(&v, &cancel).is_none());
+        v.scene.situation.picking.as_mut().unwrap().speaker = super::super::state::SpeakerId::new("den");
+        assert!(act(&v, &cancel).is_none());
     }
 
     #[test]
@@ -703,7 +754,7 @@ mod tests {
                             here += 1;
                             let [button] = m.offers.buttons.as_slice() else { panic!("{name}: {m:?}") };
                             assert_eq!(button.label, b.label, "{name}");
-                            assert_eq!(act(&v, &button.act).as_ref(), Some(&b.command), "{name}");
+                            assert_eq!(act(&v, &button.act).as_ref(), Some(&guarded(&v.scene, b.command.clone())), "{name}");
                             assert_eq!(m.offers.on_pc, None, "{name}");
                         }
                         Some(b) => {
@@ -769,7 +820,7 @@ mod tests {
             let Some(default) = exact.default else { continue };
             found = true;
             assert!(default.label.starts_with("Use the default: "), "{name}: {default:?}");
-            assert!(matches!(act(&v, &default.act), Some(Command::UseDefaultDelay(_))), "{name}");
+            assert!(matches!(act(&v, &default.act), Some(Command::PhoneControl { command, .. }) if matches!(*command, Command::UseDefaultDelay(_))), "{name}");
         }
         assert!(found, "no sample has a changed delay");
     }

@@ -16,6 +16,16 @@ impl PlaceDriver {
     }
 
     pub(crate) fn command(&mut self, from: Surface, cmd: &Command) -> Result<Effect, Refusal> {
+        let cmd = match cmd {
+            Command::PhoneControl { target, command } => {
+                let scene = self.scene_and_output().0;
+                if crate::model::phone::control_target(&scene, command).as_ref() != Some(target) {
+                    return Err(Refusal::ControlChanged);
+                }
+                command.as_ref()
+            }
+            cmd => cmd,
+        };
         if *cmd == Command::Quit { self.platform.ending.begin(); }
         let now = self.clock();
         let obs = self.observe(now, false);
@@ -147,11 +157,8 @@ impl PlaceDriver {
                 self.opener.lock().unwrap().get_or_insert(open);
                 Ok(Effect::Done)
             }
-            Command::AllowDevice { key } => {
-                if let Ok(address) = key.parse::<std::net::IpAddr>() {
-                    app.allow_device(address);
-                }
-                Ok(Effect::Done)
+            Command::Listening { session, address, action } => {
+                if app.listening_action(*session, *address, *action) { Ok(Effect::Done) } else { Err(Refusal::ControlChanged) }
             }
             Command::TurnOffLab => {
                 app.turn_off_lab();
@@ -159,10 +166,6 @@ impl PlaceDriver {
             }
             Command::DismissNotice(NoticeKind::Updated) => {
                 app.version_seen();
-                Ok(Effect::Done)
-            }
-            Command::DismissNotice(NoticeKind::RefusedInGroup) => {
-                app.dismiss_refusals();
                 Ok(Effect::Done)
             }
             Command::HideUpdate(version) => {

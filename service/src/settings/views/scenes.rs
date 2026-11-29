@@ -44,6 +44,12 @@ pub fn scenes() -> Vec<Scene> {
         s("view-speaker-chinese-name", 1440.0, speaker_chinese),
         s("view-settings-all-off", 1040.0, settings_start),
         s("view-settings-all-on", 1590.0, settings_open),
+        s("view-settings-listening", 0.0, |ui, _| settings_view(ui, "settings-listening", |s| {
+            s.general.shortcuts.as_mut().unwrap().on = false;
+            s.privacy.phone.as_mut().unwrap().on = false;
+            s.privacy.permissions.push(ListeningPermission { speaker: String::new(), speaker_name: String::new(),
+                device: Allowed { name: Some("Desk radio".into()), address: "192.168.1.80".into() }, scope: ListeningScope::UntilClose, unsaved: false });
+        })),
         s("view-speaker-refused", 1380.0, speaker_kitchen),
         s("view-speaker-allowed", 1600.0, speaker_allowed),
         s("view-settings-update-offered", 1080.0, settings_update),
@@ -708,6 +714,7 @@ fn speaker_allowed(ui: &mut Ui, _: &mut Stage) {
     speaker_view(ui, "allowed", "kitchen-playing", Names::Usual, "kitchen", |s| {
         s.pages[0].allowed.push(Allowed { name: Some("Kitchen Sub".into()), address: "192.168.1.51".into() });
         s.privacy.refused.as_mut().unwrap().push(Refused {
+            temporary: false,
             name: None,
             address: "192.168.1.53".into(),
             at: Seen::Yesterday(LocalTime::new(22, 10)),

@@ -31,8 +31,28 @@ use crate::manual_speakers::ManualSpeaker;
 use crate::stream_profile::StreamProfile;
 use crate::equalizer::EqSettings;
 
+/// Whether anyone on the network may fetch sound before a person chooses.
+pub const ANY_DEVICE_LISTENS_BY_DEFAULT: bool = false;
+
+fn listening_privacy(any_by_default: bool, saved: Option<bool>, chosen: bool) -> bool {
+    match saved {
+        Some(value) if chosen || value => value,
+        _ => !any_by_default,
+    }
+}
+
+fn default_privacy_mode() -> bool {
+    listening_privacy(ANY_DEVICE_LISTENS_BY_DEFAULT, None, false)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UserConfig {
+    /// Only the picked speaker and devices allowed beside it may fetch sound.
+    #[serde(default = "default_privacy_mode")]
+    pub privacy_mode: bool,
+    /// Whether the person has set the listening switch on this installation.
+    #[serde(default)]
+    pub listening_chosen: bool,
     #[serde(default)]
     pub last_speaker_id: Option<String>,
     /// Where the sound plays, and what the app remembers about it.
@@ -218,17 +238,6 @@ pub struct UserConfig {
     /// Edit config.json by hand to flip; no GUI.
     #[serde(default)]
     pub airplay_uncompressed_alac: bool,
-    /// Privacy mode: only serve `/stream.raw` (the system-audio stream)
-    /// to this PC and the speaker we're currently streaming to (with the
-    /// other members of its Sonos group, as grouped when it was picked).
-    /// Without it, anyone on the LAN who knows the URL can listen to
-    /// everything the PC plays while streaming is enabled, whatever kind
-    /// of speaker is playing. **Off by default** — anything else that
-    /// fetches the stream is refused: a speaker grouped after the pick, a
-    /// player on another PC, any setup where the fetching IP differs from
-    /// the selected speaker's.
-    #[serde(default)]
-    pub privacy_mode: bool,
     /// AirPlay sender-side buffer, in milliseconds: how far behind the RTP
     /// write head our sync packets place "now", i.e. how much audio the
     /// receiver holds before playing it. This is the bulk of the delay
@@ -309,7 +318,7 @@ pub struct UserConfig {
     #[serde(default)]
     pub speaker_settings: HashMap<String, SpeakerSettings>,
     /// Devices the person allowed to fetch the stream whenever a speaker
-    /// plays (by UPnP) while privacy mode admits only that speaker: its
+    /// plays while privacy mode admits only that speaker: its
     /// sub, the other speaker of a pair, a room grouped with it. Keyed by
     /// the speaker's id, in the order they were allowed; each asked for
     /// the sound and was refused first. Kept apart from `speaker_settings`,
@@ -318,6 +327,9 @@ pub struct UserConfig {
     /// together with the stream gate.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub allowed_devices: HashMap<String, Vec<AllowedDevice>>,
+    /// Address-only permissions last until this process exits.
+    #[serde(skip)]
+    pub(crate) temporary_devices: HashMap<String, Vec<AllowedDevice>>,
     /// Ten-band equalizer applied to everything streamed (all output
     /// types). Off by default; disabling keeps the curve. A malformed
     /// entry falls back to the default rather than failing the file.
@@ -424,10 +436,43 @@ pub struct SpeakerSettings {
 /// A device allowed for a speaker (see `UserConfig::allowed_devices`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AllowedDevice {
-    pub address: std::net::IpAddr,
+    pub address: crate::stream_gate::Peer,
+    #[serde(default)]
+    pub identity: DeviceIdentity,
     /// Its name, when the search knew one when it was allowed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceIdentity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListeningScope {
+    UntilClose,
+    Remembered,
+    AwaitingIdentity,
+}
+
+impl DeviceIdentity {
+    pub fn known(&self) -> bool { self.discovery_id.is_some() || self.hardware.is_some() }
+    /// Whether what is known about the device at the address `now` fits the
+    /// device that was allowed. Only evidence of another device speaks
+    /// against it: a search that hasn't found the device again yet (right
+    /// after the app starts) or a neighbour entry Windows has dropped says
+    /// nothing, and must not cut off a device that plays.
+    pub fn matches(&self, now: &Self) -> bool {
+        let fits = |saved: &Option<String>, seen: &Option<String>| match (saved, seen) {
+            (Some(saved), Some(seen)) => saved == seen,
+            _ => true,
+        };
+        self.known() && fits(&self.discovery_id, &now.discovery_id) && fits(&self.hardware, &now.hardware)
+    }
 }
 
 impl SpeakerSettings {
@@ -1207,7 +1252,6 @@ const SETTING_LABELS: &[(&str, &str, bool)] = &[
     ("forward_now_playing", "Show song titles", true),
     ("airplay_uncompressed_alac", "Send uncompressed ALAC", true),
     // Its switch says the opposite: on, privacy mode is off.
-    ("privacy_mode", "Let any device on this network listen", true),
     ("airplay_latency_ms", "AirPlay buffer", true),
     ("airplay_homepod_buffered", "Single HomePods use the buffered stream", true),
     ("airplay_homepod_latency_ms", "HomePod delay", true),
@@ -1263,6 +1307,7 @@ const SPEAKER_LABELS: &[(&str, &str, bool)] = &[
 /// Anything the person chose, or would notice losing (a pairing, a
 /// password, the saved speaker), is labelled above instead.
 const RELEARNED: &[&[&str]] = &[
+    &["privacy_mode"], &["listening_chosen"],
     // The stream profile a UPnP speaker last played (see `stream_profile`).
     &["speaker_settings", "*", "upnp_stream_profile"],
     // The AirPlay 1 opener that worked for a speaker when it wasn't the
@@ -1607,6 +1652,7 @@ fn parse_settings(bytes: &[u8], codec: &dyn SecretCodec) -> Result<Parsed, Strin
     let (mut tree, encoding) = settings_tree(bytes)?;
     let report = secret_store::unseal(&mut tree, codec);
     let (mut config, rejected) = lenient_json::from_value::<UserConfig>(&tree)?;
+    config.privacy_mode = listening_privacy(ANY_DEVICE_LISTENS_BY_DEFAULT, Some(config.privacy_mode), config.listening_chosen);
     config.equalizer = config.equalizer.sanitized();
     let reset = (!rejected.is_empty()).then_some((rejected, tree));
     Ok(Parsed { config, report, encoding, reset })
@@ -2379,7 +2425,8 @@ mod tests {
         c.unknown_keys.insert("future_setting".into(), serde_json::json!({"x": 1}));
         c.forward_now_playing = true;
         c.airplay_uncompressed_alac = true;
-        c.privacy_mode = true;
+        c.listening_chosen = true;
+        c.privacy_mode = ANY_DEVICE_LISTENS_BY_DEFAULT;
         c.airplay_latency_ms = 300;
         c.airplay_homepod_buffered = true;
         c.airplay_homepod_latency_ms = 150;
@@ -2429,8 +2476,8 @@ mod tests {
         c.allowed_devices.insert(
             "uuid:RINCON_ALL".into(),
             vec![
-                AllowedDevice { address: "192.168.1.51".parse().unwrap(), name: Some("Kitchen Sub".into()) },
-                AllowedDevice { address: "fe80::51".parse().unwrap(), name: None },
+                AllowedDevice { identity: DeviceIdentity { discovery_id: Some("uuid:sub".into()), hardware: Some("020000000051".into()) }, address: "192.168.1.51".parse().unwrap(), name: Some("Kitchen Sub".into()) },
+                AllowedDevice { identity: DeviceIdentity { discovery_id: None, hardware: Some("020000000052".into()) }, address: "fe80::51%3".parse().unwrap(), name: None },
             ],
         );
         c.equalizer = EqSettings { enabled: true, preamp_db: -3.0, bands_db: [1.5; crate::equalizer::EQ_BANDS] };
@@ -2635,7 +2682,10 @@ mod tests {
                 let rest = without(&saved, &p[..depth]);
                 assert!(serde_json::from_value::<UserConfig>(rest).is_err(), "{p:?}: {:?} would do", &p[..depth]);
             }
-            let expected = serde_json::from_value::<UserConfig>(without(&saved, lost)).unwrap();
+            let mut expected = serde_json::from_value::<UserConfig>(without(&saved, lost)).unwrap();
+            if lost.as_slice() == ["listening_chosen"] {
+                expected.privacy_mode = !ANY_DEVICE_LISTENS_BY_DEFAULT || expected.privacy_mode;
+            }
             assert_eq!(serde_json::to_value(&loaded).unwrap(), serde_json::to_value(&expected).unwrap(), "{p:?}");
             assert!(notice.reset_kept_as.is_some(), "{p:?}");
         }
@@ -2979,8 +3029,49 @@ mod tests {
         assert_eq!(
             many.describe(&no_names).unwrap(),
             "Some settings couldn't be read and were reset or left out: Equalizer; Sendspin and Music \
-             Assistant; Speakers added by address; Let any device on this network listen; and 2 more."
+             Assistant; Speakers added by address; Control from your phone; and 1 more."
         );
+    }
+
+    #[test]
+    fn an_allowed_device_counts_as_another_only_on_evidence() {
+        let id = |d: Option<&str>, h: Option<&str>| DeviceIdentity { discovery_id: d.map(Into::into), hardware: h.map(Into::into) };
+        let saved = id(Some("uuid:sub"), Some("020000000051"));
+        assert!(saved.matches(&saved));
+        // Not found again yet, or no neighbour entry: nothing speaks against it.
+        assert!(saved.matches(&id(None, Some("020000000051"))));
+        assert!(saved.matches(&id(Some("uuid:sub"), None)));
+        assert!(saved.matches(&id(None, None)));
+        // Another device at the address.
+        assert!(!saved.matches(&id(Some("uuid:guest"), Some("020000000051"))));
+        assert!(!saved.matches(&id(None, Some("020000000099"))));
+        // An allowance that never had an identity isn't one that can be matched.
+        assert!(!id(None, None).matches(&id(None, None)));
+    }
+
+    #[test]
+    fn listening_defaults_and_saved_choices() {
+        let dir = temp_config_dir("listening-default");
+        let file = dir.join("config.json");
+        assert_eq!(UserConfig::load_from(&file).privacy_mode, !ANY_DEVICE_LISTENS_BY_DEFAULT);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (json, private) in [
+            (r#"{"privacy_mode":false}"#, !ANY_DEVICE_LISTENS_BY_DEFAULT),
+            (r#"{"privacy_mode":true}"#, true),
+            (r#"{"privacy_mode":false,"listening_chosen":true}"#, false),
+        ] {
+            std::fs::write(&file, json).unwrap();
+            let cfg = UserConfig::load_from(&file);
+            assert_eq!(cfg.privacy_mode, private);
+            assert!(cfg.load_notice().reset.is_empty());
+        }
+        for any in [true, false] {
+            assert_eq!(listening_privacy(any, None, false), !any);
+            assert_eq!(listening_privacy(any, Some(false), false), !any);
+            assert!(listening_privacy(any, Some(true), false));
+            assert!(!listening_privacy(any, Some(false), true));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

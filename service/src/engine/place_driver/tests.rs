@@ -149,6 +149,13 @@ impl Rig {
 impl Drop for TestApp {
     fn drop(&mut self) {
         self.app.request_shutdown();
+        // The fake speaker's event renewers live until its subscriptions end.
+        let upnp = self.app.session.lock().is_ok_and(|s| matches!(s.as_ref(), Some(crate::app::ActiveSession::Upnp(_))));
+        if upnp {
+            if let Some(released) = self.app.release_number_then(None, false, Box::new(|| {}), None) {
+                let _ = released.join();
+            }
+        }
         if let Some(server) = self.server.take() {
             let _ = std::net::TcpStream::connect_timeout(&self.app.config.bind, WAIT);
             let end = Instant::now() + WAIT;
@@ -209,6 +216,14 @@ fn panel_switch_moves_windows_only_when_ready_and_keeps_both_settings() {
     reached.recv_timeout(WAIT).unwrap();
     assert_eq!(r.default(), output(SPEAKERS));
     assert_eq!(r.driver.situation().picking.unwrap().speaker, id());
+    // A probe for this stream can arrive while the previous speaker still has a grant.
+    let previous = r.app.stream_gate.grant_beside("office", [], []);
+    let uri = fake.requests().into_iter().find_map(|req| req.soap_arg("CurrentURI")).unwrap();
+    let uri = url::Url::parse(&uri).unwrap();
+    let offer = uri.query_pairs().find(|(k, _)| k == "connection").unwrap().1.parse().unwrap();
+    assert!(r.app.check_listening_peer("192.0.2.75".parse().unwrap(), Some(offer)).is_err());
+    assert_eq!(r.app.recently_refused()[0].speaker.as_deref(), Some(DEN));
+    drop(previous);
     go.send(()).unwrap();
     r.settle();
     assert_eq!(r.default(), output(OURS));
@@ -702,7 +717,14 @@ fn cancel_while_connecting_leaves_windows_and_the_session_alone() {
     let mut r = Rig::new(&fake, UserConfig::in_memory());
     r.pick();
     reached.recv_timeout(WAIT).unwrap();
-    r.send(Command::CancelSwitch);
+    let scene = r.driver.scene();
+    let mut earlier = scene.clone();
+    earlier.attempt = Some(scene.attempt.unwrap().wrapping_sub(1));
+    let old = crate::model::phone::guarded(&earlier, Command::CancelSwitch);
+    assert_eq!(r.driver.command(Surface::Phone, &old), Err(crate::model::Refusal::ControlChanged));
+    assert!(r.driver.situation().picking.is_some());
+    let current = crate::model::phone::guarded(&scene, Command::CancelSwitch);
+    r.driver.command(Surface::Phone, &current).unwrap();
     go.send(()).unwrap();
     r.settle();
     assert!(r.driver.bound().is_none());
@@ -1212,23 +1234,23 @@ fn a_device_allowed_from_the_playback_check_gets_the_sound_whenever_its_speaker_
     assert!(r.app.is_speaker_peer(other) && r.app.check_stream_client(other).is_ok());
     assert_eq!(found(), said(&[("192.0.2.77", true)]));
     assert_eq!(settings.speaker(DEN).unwrap().allowed, vec![Allowed { name: None, address: "192.0.2.77".into() }]);
-    assert_eq!(r.app.allowed_for(DEN), vec![AllowedDevice { address: other, name: None }]);
+    assert_eq!(r.app.allowed_for(DEN), vec![AllowedDevice { identity: Default::default(), address: other.into(), name: None }]);
     assert!(settings.privacy().refused.unwrap().is_empty());
     // With any device let to listen, a refusal explains nothing.
     let another: std::net::IpAddr = "192.0.2.78".parse().unwrap();
     assert!(r.app.check_stream_client(another).is_err());
-    assert_eq!(found(), said(&[("192.0.2.78", false), ("192.0.2.77", true)]));
+    assert_eq!(found(), said(&[("192.0.2.77", true), ("192.0.2.78", false)]));
     r.app.set_privacy_mode(false);
     assert_eq!(found(), said(&[]));
     r.app.set_privacy_mode(true);
-    assert_eq!(found(), said(&[("192.0.2.78", false), ("192.0.2.77", true)]));
+    assert_eq!(found(), said(&[("192.0.2.77", true), ("192.0.2.78", false)]));
     // A device that last asked on an earlier day isn't said beside today's
     // silence; Den's page lists it, with its day.
     let earlier: std::net::IpAddr = "192.0.2.79".parse().unwrap();
     assert!(r.app.check_stream_client(earlier).is_err());
-    assert_eq!(found(), said(&[("192.0.2.79", false), ("192.0.2.78", false), ("192.0.2.77", true)]));
+    assert_eq!(found(), said(&[("192.0.2.77", true), ("192.0.2.78", false), ("192.0.2.79", false)]));
     r.app.backdate_refusal(earlier, Duration::from_secs(25 * 3600));
-    assert_eq!(found(), said(&[("192.0.2.78", false), ("192.0.2.77", true)]));
+    assert_eq!(found(), said(&[("192.0.2.77", true), ("192.0.2.78", false)]));
     let listed = settings.privacy().refused.unwrap().into_iter().find(|x| x.address == "192.0.2.79").unwrap();
     assert!(matches!(listed.at, Seen::Yesterday(_) | Seen::On(_)), "{listed:?}");
     assert_eq!(listed.group_of.map(|(id, _)| id).as_deref(), Some(DEN));
@@ -1258,6 +1280,93 @@ fn a_device_allowed_from_the_playback_check_gets_the_sound_whenever_its_speaker_
     r.settle();
     assert!(!r.app.is_speaker_peer(other));
     assert!(settings.speaker(DEN).unwrap().allowed.is_empty());
+}
+
+#[test]
+fn a_phone_delay_tap_cannot_change_another_place_way_or_connection() {
+    use crate::model::phone;
+    let fake = FakeRenderer::start(answer);
+    let mut r = Rig::new(&fake, UserConfig::in_memory());
+    r.playing();
+    let scene = r.driver.scene();
+    let set = Command::SetDelay { speaker: id(), ms: 333 };
+    let before = r.app.delay_status_of(DEN).change_ms;
+    let mut previous_way = scene.clone();
+    previous_way.speakers.iter_mut().find(|s| s.id == id()).unwrap().way = crate::model::situation::WayChoice::AirPlaySteady;
+    let mut previous_session = scene.clone();
+    previous_session.connection += 1;
+    for old in [&previous_way, &previous_session] {
+        assert_eq!(r.driver.command(Surface::Phone, &phone::guarded(old, set.clone())), Err(crate::model::Refusal::ControlChanged));
+    }
+    r.send(Command::StayOnThisPc);
+    r.settle();
+    assert_eq!(r.driver.command(Surface::Phone, &phone::guarded(&scene, set)), Err(crate::model::Refusal::ControlChanged));
+    assert_eq!(r.app.delay_status_of(DEN).change_ms, before);
+}
+
+#[test]
+fn closing_a_playing_fixture_ends_its_event_subscriptions() {
+    let fake = FakeRenderer::start(answer);
+    let mut r = Rig::new(&fake, UserConfig::in_memory());
+    r.playing();
+    drop(r);
+    assert!(fake.requests().iter().any(|request| request.method == "UNSUBSCRIBE"));
+}
+
+#[test]
+fn a_listener_allowed_for_the_speaker_counts_in_both_playback_checks() {
+    use crate::settings::{real::AppSettings, port::{SettingsPort, Taking}};
+    use crate::model::{view::view, PortCore};
+    let fake = FakeRenderer::start(answer);
+    let mut r = Rig::new(&fake, UserConfig::in_memory());
+    r.playing();
+    let port = Arc::new(PortCore::new(view(r.driver.scene(), None, false, 1)));
+    r.app.engine_port.set(Arc::downgrade(&port)).unwrap();
+    let settings = AppSettings::new(r.app.clone());
+    let _local = r.app.hub.subscribe_from("127.0.0.2".parse().unwrap());
+    assert!(matches!(settings.playback_check().taking, Some(Err(Taking::NotAsking { .. }))));
+    let sub: std::net::IpAddr = "192.0.2.71".parse().unwrap();
+    r.app.allow_for(DEN, sub, None);
+    let _listener = r.app.hub.subscribe_from(sub);
+    r.driver.look();
+    let number = r.app.session_number();
+    r.advance(20_000);
+    r.driver.look();
+    assert_eq!(r.app.session_number(), number);
+    assert!(matches!(settings.playback_check().taking, Some(Ok(Taking::Yes))));
+}
+
+#[test]
+fn a_standalone_speakers_notice_stays_with_one_device_through_allow_undo_and_close() {
+    use crate::model::{panel::panel, command::ListeningAction};
+    let fake = FakeRenderer::start(answer);
+    let mut r = Rig::new(&fake, UserConfig::in_memory());
+    r.playing();
+    let a = "192.0.2.71".parse().unwrap();
+    let b = "192.0.2.72".parse().unwrap();
+    assert!(r.app.check_stream_client(a).is_err());
+    let first = panel(&r.driver.scene()).notice.unwrap();
+    assert!(first.text.contains("Unknown device (192.0.2.71)"));
+    assert!(r.app.check_stream_client(b).is_err());
+    let more = panel(&r.driver.scene()).notice.unwrap();
+    assert_eq!(first.link, more.link);
+    assert_eq!(more.other_links[1].label, "1 more waiting");
+    assert!(matches!(more.other_links[1].command, Command::Open(crate::model::Open::SpeakerSettings(_))));
+    r.send(first.link.unwrap().command);
+    let allowed = panel(&r.driver.scene()).notice.unwrap();
+    assert!(allowed.text.contains("until this app closes"));
+    assert!(r.app.check_stream_client(a).is_ok() && r.app.check_stream_client(b).is_err());
+    r.send(allowed.link.unwrap().command);
+    r.send(more.other_links[0].command.clone());
+    assert!(r.app.check_stream_client(b).is_ok());
+    let any = panel(&r.driver.scene()).notice.unwrap();
+    assert!(any.text.contains("Anyone on this network"));
+    r.send(any.link.unwrap().command);
+    assert!(r.app.check_stream_client(b).is_err());
+    r.send(any.close.unwrap().command);
+    let next = panel(&r.driver.scene()).notice.unwrap();
+    assert!(next.text.contains("192.0.2.72"));
+    assert!(matches!(next.link.unwrap().command, Command::Listening { address, action: ListeningAction::Allow, .. } if address == b.into()));
 }
 
 #[test]
