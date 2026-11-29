@@ -149,6 +149,16 @@ pub struct ChannelReader {
     reassembly: Option<(u8, Vec<u8>)>,
 }
 
+#[cfg(test)]
+impl ChannelReader {
+    /// The unencrypted channel on `stream`, whose peer writes as a
+    /// WebSocket client.
+    pub(crate) fn plain_for_tests(stream: std::net::TcpStream) -> Self {
+        let (ws, _writer) = super::ws::test_pair_from_stream(stream);
+        ChannelReader { ws, cipher: None, reassembly: None }
+    }
+}
+
 impl ChannelReader {
     pub fn recv(&mut self) -> Result<Incoming> {
         loop {
@@ -171,6 +181,7 @@ impl ChannelReader {
             if let Some(done) = self.handle_plaintext(plaintext)? {
                 return Ok(match done {
                     (MSG_JSON, body) => {
+                        if body.len() > super::ws::MAX_CONTROL_BYTES { bail!("Sendspin control message too large"); }
                         let raw = String::from_utf8(body).map_err(|_| anyhow!("JSON body is not UTF-8"))?;
                         let value: Value = serde_json::from_str(&raw).context("parsing JSON message")?;
                         Incoming::Json { value, raw, received_at }
@@ -209,10 +220,10 @@ impl ChannelReader {
                     }
                     self.reassembly = Some((orig, pt[3..].to_vec()));
                 } else {
-                    let Some((_, buf)) = self.reassembly.as_mut() else {
+                    let Some((orig, buf)) = self.reassembly.as_mut() else {
                         bail!("continuation fragment with none in flight");
                     };
-                    buf.extend_from_slice(&pt[2..]);
+                    append_fragment(*orig, buf, &pt[2..])?;
                 }
                 self.check_reassembly_size()?;
                 if last {
@@ -229,7 +240,7 @@ impl ChannelReader {
                         }
                         self.reassembly = Some((orig, pt[2..].to_vec()));
                     }
-                    Some((_, buf)) => buf.extend_from_slice(&pt[1..]),
+                    Some((orig, buf)) => append_fragment(*orig, buf, &pt[1..])?,
                 }
                 self.check_reassembly_size()?;
                 Ok(None)
@@ -238,7 +249,7 @@ impl ChannelReader {
                 let Some((orig, mut buf)) = self.reassembly.take() else {
                     bail!("fragment-end with none in flight");
                 };
-                buf.extend_from_slice(&pt[1..]);
+                append_fragment(orig, &mut buf, &pt[1..])?;
                 Ok(Some((orig, buf)))
             }
             _ => {
@@ -251,8 +262,8 @@ impl ChannelReader {
     }
 
     fn check_reassembly_size(&self) -> Result<()> {
-        if let Some((_, b)) = &self.reassembly {
-            if b.len() > super::ws::MAX_MESSAGE_BYTES {
+        if let Some((orig, b)) = &self.reassembly {
+            if b.len() > message_limit(*orig) {
                 bail!("fragmented message too large");
             }
         }
@@ -270,6 +281,29 @@ impl ChannelReader {
     /// Raw WebSocket access (handshake phase only).
     pub fn ws_mut(&mut self) -> &mut WsReader {
         &mut self.ws
+    }
+}
+
+fn message_limit(ty: u8) -> usize {
+    if ty == MSG_JSON { super::ws::MAX_CONTROL_BYTES } else { super::ws::MAX_MESSAGE_BYTES - 1 }
+}
+
+fn append_fragment(ty: u8, buf: &mut Vec<u8>, fragment: &[u8]) -> Result<()> {
+    if fragment.len() > message_limit(ty).saturating_sub(buf.len()) {
+        bail!("fragmented message too large");
+    }
+    buf.extend_from_slice(fragment);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn final_fragment_obeys_the_control_and_binary_limits() {
+    for ty in [MSG_JSON, 9] {
+        let mut buf = vec![0; message_limit(ty) - 1];
+        append_fragment(ty, &mut buf, &[0]).unwrap();
+        assert!(append_fragment(ty, &mut buf, &[0]).is_err());
+        assert_eq!(buf.len(), message_limit(ty));
     }
 }
 
@@ -344,6 +378,21 @@ mod tests {
         let (ty, body) = r.handle_plaintext(vec![1, 0b01, b'"', b':', b'1', b'}']).unwrap().unwrap();
         assert_eq!(ty, 0);
         assert_eq!(body, b"{\"a\":1}".to_vec());
+    }
+
+    #[test]
+    fn final_fragment_enforces_the_control_and_binary_limits_in_both_dialects() {
+        let mut reader = reader_stub();
+        for message_type in [MSG_JSON, 4] {
+            for (first, last) in [(vec![MSG_FRAGMENT_MORE, message_type], vec![MSG_FRAGMENT_END, 1]),
+                                  (vec![MSG_FRAGMENT_SPEC, 2, message_type], vec![MSG_FRAGMENT_SPEC, 1, 1])] {
+                let mut first = first;
+                first.resize(first.len() + message_limit(message_type), 0);
+                reader.handle_plaintext(first).unwrap();
+                assert!(reader.handle_plaintext(last).is_err());
+                reader.reassembly = None;
+            }
+        }
     }
 
     #[test]

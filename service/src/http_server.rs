@@ -1,12 +1,14 @@
 //! HTTP server.
 //!
 //! Responsibilities:
-//!   1. `GET /stream.raw` — endless WAV stream of L16 PCM for UPnP
-//!      speakers (plus the `HEAD` probe Sonos sends first).
+//!   1. The audio stream for UPnP speakers: an endless stream of the PC's
+//!      16-bit 44.1 kHz stereo PCM at each `stream_profile` path (WAV at
+//!      `/stream.raw` and three others, raw L16 at one), plus the `HEAD`
+//!      probe renderers send first.
 //!   2. `NOTIFY ...` — GENA event callbacks from the speaker we hold a
 //!      subscription with.
-//!   3. The optional web UI and JSON API (`/r/<key>/`, `/api/*`), both
-//!      needing the key in the web UI's link (see `web_access`).
+//!   3. The optional web UI and JSON API (`/r/<key>/`, `/api/*`), with
+//!      separate switches for phone and script access (see `web_access`).
 //!
 //! The PCM stream is fed by a single producer thread (audio path) that
 //! broadcasts each packet to all current subscribers via a fan-out.
@@ -25,14 +27,15 @@ use log::{debug, info, warn};
 use serde::Serialize;
 use std::io::{BufWriter, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::gena::{self, NotifyAdmission};
-use crate::stream_gate::{canonical_ip, Refusal};
+use crate::stream_gate::{canonical_ip, Peer, Refusal};
+use crate::stream_profile::StreamProfile;
 use crate::web_access::{redact_target, WebAccess, LINK_PREFIX};
-use crate::{WIRE_BYTES_PER_FRAME, WIRE_CHANNELS, WIRE_SAMPLE_RATE};
+use crate::{WIRE_CHANNELS, WIRE_SAMPLE_RATE};
 
 /// Callback invoked from the GENA NOTIFY route with the request path and
 /// the raw XML body. Only called for NOTIFYs that match a live
@@ -79,18 +82,73 @@ pub type ResyncCallback = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 /// counter so the caller can see how much remains to be applied.
 pub type LatencyAdjustCallback = Arc<dyn Fn(i32) -> i64 + Send + Sync>;
 
-/// Callback deciding whether a client IP may fetch `/stream.raw` (the
+/// What the phone page, and the API routes it uses, ask of the app.
+pub trait Remote: Send + Sync {
+    /// `GET /api/status`: where the sound plays and what the panel shows,
+    /// in its words; `None` until the app has a view.
+    fn status(&self) -> Option<crate::model::phone::Status>;
+    /// `POST /api/select`: switch to `id`, a speaker's or This PC's.
+    fn select(&self, id: &str) -> Result<(), Declined>;
+    /// `POST /api/volume`: `place` is the place the asker saw (an id the
+    /// status gave); a request about a place that isn't the place any
+    /// more changes nothing.
+    fn volume(&self, place: Option<&str>, level: Option<u8>, muted: Option<bool>) -> Result<(), Declined>;
+    /// `POST /api/delay`: change the delay of `speaker`, or of the place's
+    /// speaker when `None`.
+    fn delay(&self, speaker: Option<&str>, _connection: Option<&str>, ask: DelayAsk) -> Result<(), Declined>;
+    /// `POST /api/act`: do what the act named `act` does, while the status
+    /// offers it.
+    fn act(&self, act: &str) -> Result<(), Declined>;
+}
+
+/// Why the app didn't do what a request asked, in its words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Declined {
+    /// The app refuses it in its current state: `409`.
+    Refused(String),
+    /// It was tried and didn't happen, or the app couldn't be asked: `500`.
+    Failed(String),
+}
+
+impl Declined {
+    pub fn into_text(self) -> String {
+        match self {
+            Declined::Refused(text) | Declined::Failed(text) => text,
+        }
+    }
+
+    fn reply(&self) -> Reply {
+        match self {
+            Declined::Refused(text) => Reply::error(409, text),
+            Declined::Failed(text) => Reply::error(500, text),
+        }
+    }
+}
+
+/// What `POST /api/delay` asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DelayAsk {
+    /// Remove or add this much.
+    Step(crate::model::DelayStep),
+    /// The delay itself, in ms.
+    To(u32),
+    /// The speaker's own delay again.
+    Default,
+}
+
+/// Callback deciding whether a client IP may fetch the stream (the
 /// stream gate: streaming enabled, privacy mode), and if not, why: the
 /// refused device and the log are told which rule it was. Consulted per
-/// request and once a second per open stream, so the user can disable
+/// request, and once a second per open stream (see
+/// [`HttpServerConfig::stream_goes_on`]), so the user can disable
 /// streaming, flip the setting or switch speakers without re-binding the
 /// socket.
 pub type StreamClientAllowedCallback =
-    Arc<dyn Fn(std::net::IpAddr) -> Result<(), Refusal> + Send + Sync>;
+    Arc<dyn Fn(Peer, Option<u64>) -> Result<(), Refusal> + Send + Sync>;
 
 /// Callback answering whether a client IP is the active speaker's (see
 /// [`HttpServerConfig::speaker_peer`]).
-pub type SpeakerPeerCallback = Arc<dyn Fn(std::net::IpAddr) -> bool + Send + Sync>;
+pub type SpeakerPeerCallback = Arc<dyn Fn(Peer) -> bool + Send + Sync>;
 
 /// One PCM packet to broadcast to subscribers. Pre-encoded as bytes so the
 /// audio thread does the conversion once.
@@ -100,60 +158,142 @@ pub struct PcmFrame(pub Arc<Vec<u8>>);
 /// Hub used by the audio thread to push PCM and by HTTP workers to pull.
 pub struct StreamHub {
     subscribers: Mutex<Vec<HubSubscriber>>,
+    next_subscriber: std::sync::atomic::AtomicU64,
     /// Frames a subscriber's full queue had no room for (dropped for that
     /// subscriber only), since launch.
     dropped: std::sync::atomic::AtomicU64,
+    /// The latest stream fetches (GETs of a stream path), oldest first, so
+    /// the app can tell whether a speaker it gave the stream to fetched it.
+    fetches: Mutex<std::collections::VecDeque<StreamFetch>>,
+    fetched: Condvar,
+}
+
+/// Stream fetches remembered (see [`StreamHub::wait_for_fetch`]).
+const REMEMBERED_FETCHES: usize = 64;
+
+/// One GET of a stream path.
+#[derive(Clone, Debug)]
+pub struct StreamFetch {
+    pub peer: IpAddr,
+    pub profile: StreamProfile,
+    pub at: Instant,
 }
 
 struct HubSubscriber {
+    id: u64,
     tx: Sender<PcmFrame>,
-    /// Peer IP for HTTP `/stream.raw` clients; `None` for internal
+    /// Peer IP for HTTP stream clients; `None` for internal
     /// consumers (the AirPlay senders), which privacy mode never prunes.
-    peer: Option<std::net::IpAddr>,
+    peer: Option<Peer>,
+    /// A speaker's fetch: its queue holds up to [`SPEAKER_QUEUE_FRAMES`]
+    /// of audio, however the packets are cut.
+    speaker: Option<Arc<SpeakerQueue>>,
+}
+
+/// How much audio a speaker's fetch can have queued before the stream
+/// drops packets for it: three seconds, so that delay added to the
+/// speaker (up to a second) never fills it, whatever size the packets
+/// from Windows come in.
+pub const SPEAKER_QUEUE_FRAMES: usize = 3 * WIRE_SAMPLE_RATE as usize;
+
+/// Packets a speaker's fetch can have queued, whatever their size.
+const SPEAKER_QUEUE_PACKETS: usize = 8192;
+
+/// What a speaker's fetch has queued, and what the stream couldn't queue
+/// for it.
+#[derive(Default)]
+pub struct SpeakerQueue {
+    queued_frames: std::sync::atomic::AtomicUsize,
+    dropped_frames: std::sync::atomic::AtomicU64,
+}
+
+impl SpeakerQueue {
+    /// The fetch took a packet of `frames` off its queue.
+    fn taken(&self, frames: usize) {
+        self.queued_frames.fetch_sub(frames, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// Frames dropped for this fetch so far.
+    pub fn dropped_frames(&self) -> u64 {
+        self.dropped_frames.load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 impl StreamHub {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             subscribers: Mutex::new(Vec::new()),
+            next_subscriber: Default::default(),
             dropped: std::sync::atomic::AtomicU64::new(0),
+            fetches: Mutex::new(std::collections::VecDeque::new()),
+            fetched: Condvar::new(),
         })
     }
 
     /// Subscribe an internal (in-process) consumer.
     pub fn subscribe(&self) -> Receiver<PcmFrame> {
-        self.subscribe_inner(None)
+        self.register(None, None).0
     }
 
     /// Subscribe an HTTP stream client, remembering its peer IP so
     /// [`StreamHub::disconnect_clients`] can cut it off later.
     pub fn subscribe_from(&self, peer: std::net::IpAddr) -> Receiver<PcmFrame> {
-        self.subscribe_inner(Some(peer))
+        self.register(Some(peer.into()), None).0
     }
 
-    fn subscribe_inner(&self, peer: Option<std::net::IpAddr>) -> Receiver<PcmFrame> {
-        // Bounded; if a subscriber stalls we drop frames rather than
-        // back-pressure the audio path.
-        let (tx, rx) = bounded::<PcmFrame>(128);
-        self.subscribers.lock().unwrap().push(HubSubscriber { tx, peer });
-        rx
+    fn register(&self, peer: Option<Peer>, speaker: Option<Arc<SpeakerQueue>>) -> (Receiver<PcmFrame>, u64) {
+        let capacity = if speaker.is_some() { SPEAKER_QUEUE_PACKETS } else { 128 };
+        let (tx, rx) = bounded(capacity);
+        let id = self.next_subscriber.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.subscribers.lock().unwrap().push(HubSubscriber { id, tx, peer, speaker });
+        (rx, id)
+    }
+
+    fn end_fetch(&self, id: u64) {
+        self.subscribers.lock().unwrap().retain(|s| s.id != id);
+    }
+
+    pub fn subscribe_speaker(&self, peer: impl Into<Peer>) -> (Receiver<PcmFrame>, Arc<SpeakerQueue>) {
+        let queue = Arc::new(SpeakerQueue::default());
+        (self.register(Some(peer.into()), Some(queue.clone())).0, queue)
     }
 
     /// Publish a PCM frame to all subscribers, dropping any whose channel
     /// is closed or full.
     pub fn publish(&self, frame: PcmFrame) {
+        use std::sync::atomic::Ordering;
+        let frames = frame.0.len() / 4;
         let mut subs = self.subscribers.lock().unwrap();
         subs.retain(|sub| {
+            if let Some(q) = &sub.speaker {
+                if q.queued_frames.fetch_add(frames, Ordering::AcqRel) + frames > SPEAKER_QUEUE_FRAMES {
+                    q.queued_frames.fetch_sub(frames, Ordering::AcqRel);
+                    q.dropped_frames.fetch_add(frames as u64, Ordering::AcqRel);
+                    self.dropped.fetch_add(1, Ordering::Relaxed);
+                    return true;
+                }
+            }
+            let undo = || {
+                if let Some(q) = &sub.speaker {
+                    q.queued_frames.fetch_sub(frames, Ordering::AcqRel);
+                }
+            };
             match sub.tx.try_send(frame.clone()) {
                 Ok(()) => true,
                 Err(crossbeam_channel::TrySendError::Full(_)) => {
                     // Drop the frame for this slow subscriber; they'll
                     // catch up.  We keep them subscribed.
-                    self.dropped
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    undo();
+                    if let Some(q) = &sub.speaker {
+                        q.dropped_frames.fetch_add(frames as u64, Ordering::AcqRel);
+                    }
+                    self.dropped.fetch_add(1, Ordering::Relaxed);
                     true
                 }
-                Err(crossbeam_channel::TrySendError::Disconnected(_)) => false,
+                Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                    undo();
+                    false
+                }
             }
         });
     }
@@ -164,7 +304,7 @@ impl StreamHub {
     /// admitting someone (streaming disabled, privacy turned on, speaker
     /// switched), so a listener connected *before* that doesn't keep
     /// receiving audio. Returns how many were cut.
-    pub fn disconnect_clients(&self, pred: impl Fn(std::net::IpAddr) -> bool) -> usize {
+    pub fn disconnect_clients(&self, pred: impl Fn(Peer) -> bool) -> usize {
         let mut subs = self.subscribers.lock().unwrap();
         let before = subs.len();
         subs.retain(|sub| !sub.peer.map(&pred).unwrap_or(false));
@@ -180,11 +320,127 @@ impl StreamHub {
     pub fn subscriber_count(&self) -> usize {
         self.subscribers.lock().unwrap().len()
     }
+
+    /// The addresses of current HTTP subscribers, including their IPv6 interfaces.
+    pub fn listeners(&self) -> Vec<Peer> {
+        self.subscribers.lock().unwrap().iter().filter_map(|s| s.peer).collect()
+    }
+
+    /// Whether any of the given addresses has a current subscriber.
+    pub fn has_listener_from(&self, peers: &[IpAddr]) -> bool {
+        let peers: Vec<IpAddr> = peers.iter().copied().map(canonical_ip).collect();
+        self.subscribers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.peer.is_some_and(|p| p.scope == 0 && peers.contains(&p.ip)))
+    }
+
+    /// Note that `peer` started fetching `profile`'s stream.
+    fn note_fetch(&self, peer: IpAddr, profile: StreamProfile) {
+        let mut f = self.fetches.lock().unwrap();
+        f.push_back(StreamFetch { peer: canonical_ip(peer), profile, at: Instant::now() });
+        while f.len() > REMEMBERED_FETCHES {
+            f.pop_front();
+        }
+        drop(f);
+        self.fetched.notify_all();
+    }
+
+    /// The first fetch of `profile`'s stream from one of `peers` at or
+    /// after `since`, waiting up to `timeout` for one.
+    pub fn wait_for_fetch(
+        &self,
+        peers: &[IpAddr],
+        profile: StreamProfile,
+        since: Instant,
+        timeout: Duration,
+    ) -> Option<StreamFetch> {
+        let peers: Vec<IpAddr> = peers.iter().copied().map(canonical_ip).collect();
+        let deadline = Instant::now() + timeout;
+        let mut f = self.fetches.lock().unwrap();
+        loop {
+            if let Some(hit) = f.iter().find(|x| x.at >= since && x.profile == profile && peers.contains(&x.peer)) {
+                return Some(hit.clone());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            f = self.fetched.wait_timeout(f, deadline - now).unwrap().0;
+        }
+    }
+}
+
+/// The stream server's port when none is asked for (`--port`).
+pub const DEFAULT_PORT: u16 = 5901;
+
+/// Where the stream server listens when no port is asked for and
+/// [`DEFAULT_PORT`] can't be had (another program uses it, or Windows keeps
+/// it for something else): the first of these it can bind, else one the
+/// system picks. The same ports in the same order at every start, so the
+/// phone's link stays the same while the default port stays taken.
+const FALLBACK_PORTS: std::ops::RangeInclusive<u16> = 5902..=5910;
+
+/// The ports a copy of the app started without `--port` listens on, in
+/// the order it tries them (before one the system picks).
+pub fn default_ports() -> impl Iterator<Item = u16> {
+    std::iter::once(DEFAULT_PORT).chain(FALLBACK_PORTS)
+}
+
+/// Why the stream server didn't listen on the port it wanted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PortRefused {
+    /// Another program uses it: that program, when Windows can tell.
+    InUse(Option<String>),
+    /// Windows keeps it for other uses.
+    Kept,
+}
+
+/// The stream server can't have the port it has to listen on (the one
+/// `--port` asks for, or the last one left to try): another program uses
+/// it, or Windows keeps it. It reads as the sentence the app says it with,
+/// then the system's own words; the watcher's window, which says that the
+/// app couldn't start, finds it in the error's chain and shows
+/// [`PortUnavailable::sentence`].
+#[derive(Debug)]
+pub struct PortUnavailable {
+    pub port: u16,
+    pub why: PortRefused,
+    sentence: String,
+    details: String,
+}
+
+impl PortUnavailable {
+    /// What happened and what to do, for a person.
+    pub fn sentence(&self) -> &str {
+        &self.sentence
+    }
+}
+
+impl std::fmt::Display for PortUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} Details: {}", self.sentence, self.details)
+    }
+}
+
+impl std::error::Error for PortUnavailable {}
+
+/// Where the stream server listens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listening {
+    pub port: u16,
+    /// The port it wanted and didn't get, and why.
+    pub refused: Option<(u16, PortRefused)>,
 }
 
 /// Configuration for the HTTP server.
 pub struct HttpServerConfig {
     pub bind: SocketAddr,
+    /// `bind`'s port was asked for (`--port`): the server listens there or
+    /// doesn't start. Otherwise it may take another (see [`FALLBACK_PORTS`]);
+    /// [`start_http_server`] returns the one it took.
+    pub port_asked: bool,
     pub hub: Arc<StreamHub>,
     pub gena_callback: Option<GenaNotifyCallback>,
     /// If set, exposes `GET /api/speakers` returning a JSON list.
@@ -197,15 +453,25 @@ pub struct HttpServerConfig {
     /// If set, exposes `POST /api/latency/adjust?ms=N` for gradual
     /// runtime latency trim / pad.
     pub latency_adjust: Option<LatencyAdjustCallback>,
+    /// If set, exposes `GET /api/status`, `POST /api/volume`, `POST
+    /// /api/delay` and `POST /api/act`, which the phone page lives on, and
+    /// answers `POST /api/select` in place of `speaker_select`.
+    pub remote: Option<Arc<dyn Remote>>,
     /// The web page (under `/r/<key>/`) and the JSON API (`/api/*`):
     /// whether they are on, and the key they need (see `web_access`).
-    /// The `/stream.raw` route is always served regardless — the speaker
+    /// The stream paths are always served regardless — the speaker
     /// can't function without it. `None` ⇒ no web page or API.
     pub web_access: Option<Arc<WebAccess>>,
-    /// If set, GET/HEAD `/stream.raw` is only served when this admits the
+    /// If set, GET/HEAD of a stream path is only served when this admits the
     /// client's IP — the stream gate. `None` ⇒ the stream is served to
     /// anyone who connects.
     pub stream_client_allowed: Option<StreamClientAllowedCallback>,
+    /// The same question for a stream that is already open, asked once a
+    /// second: one the gate stops admitting is cut. Kept apart from
+    /// [`stream_client_allowed`](Self::stream_client_allowed) so the app
+    /// can tell a device that asks for the sound from a speaker whose
+    /// stream outlived its turn. `None` ⇒ `stream_client_allowed` is asked.
+    pub stream_goes_on: Option<StreamClientAllowedCallback>,
     /// Host names / addresses accepted in the `Host` header on top of
     /// `localhost`, this machine's name, the bound address and every
     /// address assigned to this machine — e.g. an `--advertise-ip` that
@@ -215,22 +481,30 @@ pub struct HttpServerConfig {
     /// exempt from the shared connection budget, so other clients can't
     /// lock the speaker out.
     pub speaker_peer: Option<SpeakerPeerCallback>,
+    /// What was removed from or added to the delay of the speaker that
+    /// plays: applied to its fetches of the stream (see
+    /// `delay::catch_up`). Other clients get the stream as it is.
+    pub catch_up: Option<Arc<crate::delay::catch_up::CatchUp>>,
 }
 
 impl HttpServerConfig {
     pub fn minimal(bind: SocketAddr, hub: Arc<StreamHub>) -> Self {
         Self {
             bind,
+            port_asked: true,
             hub,
             gena_callback: None,
             speaker_list: None,
             speaker_select: None,
             resync: None,
             latency_adjust: None,
+            remote: None,
             web_access: None,
             stream_client_allowed: None,
+            stream_goes_on: None,
             extra_hosts: Vec::new(),
             speaker_peer: None,
+            catch_up: None,
         }
     }
 }
@@ -251,8 +525,11 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const BODY_TIMEOUT: Duration = Duration::from_secs(10);
 /// Writing an ordinary (non-stream) response.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
-/// GENA event bodies: a full RenderingControl LastChange is a few KB.
-const MAX_NOTIFY_BODY: usize = 64 * 1024;
+/// GENA event bodies: a full RenderingControl LastChange is a few KB, but
+/// a Sonos group-change event carries the whole system's topology
+/// (escaped), tens of KB in a large household. Only a NOTIFY for a
+/// subscription this app holds, from that subscription's speaker, is read.
+const MAX_NOTIFY_BODY: usize = 1024 * 1024;
 /// `/api/select` bodies: `{"id":"..."}`.
 const MAX_API_BODY: usize = 4 * 1024;
 /// Connections from everyone but the active speaker (see [`ConnLimiter`]).
@@ -267,8 +544,9 @@ const MAX_PROTECTED_CONNECTIONS_PER_PEER: usize = 64;
 /// indefinitely while paused from its own app.
 const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(120);
 /// A speaker's initial event can arrive before we have read the SID
-/// out of its SUBSCRIBE response; wait this long for it to register.
-const NOTIFY_SUBSCRIBE_WAIT: Duration = Duration::from_secs(3);
+/// out of its SUBSCRIBE response; wait this long for it to register: as
+/// long as that response may take. (The wait ends when the SUBSCRIBE does.)
+const NOTIFY_SUBSCRIBE_WAIT: Duration = Duration::from_secs(crate::gena::SUBSCRIBE_DEADLINE.as_secs() + 1);
 
 /// Content-Security-Policy for the status page: scripts only from this
 /// server, i.e. the page's `app.js` (no inline script, so markup injected
@@ -281,33 +559,136 @@ const STATUS_PAGE_CSP: &str = "default-src 'none'; script-src 'self'; connect-sr
 // -----------------------------------------------------------------------------
 
 /// Start the HTTP server on a background thread.  Returns the actual port
-/// it bound to.
+/// it bound to (see [`HttpServerConfig::port_asked`]).
 pub fn start_http_server(cfg: HttpServerConfig) -> Result<u16> {
-    let bind = cfg.bind;
-    let listener = TcpListener::bind(bind)
-        .map_err(|e| anyhow::anyhow!("HTTP server bind {} failed: {}", bind, e))?;
-    let actual = listener.local_addr().map(|a| a.port()).unwrap_or(bind.port());
-    info!("HTTP server listening on {}", actual);
+    start_stream_server(cfg).map(|l| l.port)
+}
 
+/// [`start_http_server`], saying also which port it wanted and didn't get.
+/// The socket is the port's only one on Windows (see
+/// `platform::bind_tcp_listener`).
+pub fn start_stream_server(cfg: HttpServerConfig) -> Result<Listening> {
+    start_stream_server_with(cfg, |_| Ok(()))
+}
+
+/// Run `bound` once the port is ours and before the first request is read.
+pub fn start_stream_server_with(cfg: HttpServerConfig, bound: impl FnOnce(&Listening) -> Result<()>) -> Result<Listening> {
+    let bind = cfg.bind;
+    let (listener, refused) =
+        bind_stream_listener(bind, cfg.port_asked, &crate::platform::bind_tcp_listener, &crate::platform::tcp_port_holder)?;
+    let port = listener.local_addr()?.port();
+    info!("HTTP server listening on {}", port);
+
+    let listening = Listening { port, refused };
+    bound(&listening)?;
+    serve_on(listener, cfg, || false)?;
+    Ok(listening)
+}
+
+/// A port another program uses, or one Windows keeps for other uses (it
+/// sets ranges aside for Hyper-V and the like, and refuses those).
+fn unavailable(e: &std::io::Error) -> bool {
+    matches!(e.kind(), std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied)
+}
+
+/// The stream server's socket, bound with `try_bind`: on `bind`, or, when
+/// its port wasn't asked for and is [`unavailable`], on the first of
+/// [`FALLBACK_PORTS`] that isn't, else on one the system picks; then also
+/// the port it wanted and why it didn't get it. `holder` names the program
+/// listening on a port, when that can be known.
+fn bind_stream_listener(
+    bind: SocketAddr,
+    asked: bool,
+    try_bind: &dyn Fn(SocketAddr) -> std::io::Result<TcpListener>,
+    holder: &dyn Fn(u16) -> Option<String>,
+) -> Result<(TcpListener, Option<(u16, PortRefused)>)> {
+    let error = match try_bind(bind) {
+        Ok(listener) => return Ok((listener, None)),
+        Err(e) => e,
+    };
+    let refused =
+        |addr: SocketAddr, asked: bool, e: &std::io::Error| port_refused(addr, asked, e, holder(addr.port()).as_deref());
+    if asked || bind.port() == 0 || !unavailable(&error) {
+        return Err(refused(bind, asked, &error));
+    }
+    let held_by = holder(bind.port());
+    let why = match error.kind() {
+        std::io::ErrorKind::AddrInUse => PortRefused::InUse(held_by.clone()),
+        _ if held_by.is_some() => PortRefused::InUse(held_by.clone()),
+        _ => PortRefused::Kept,
+    };
+    let took = |listener: TcpListener| {
+        let port = listener.local_addr().map_or(0, |a| a.port());
+        let who = held_by.as_ref().map(|h| format!("in use by {h}: ")).unwrap_or_default();
+        warn!("stream server: port {} can't be used ({}{}); listening on port {} instead", bind.port(), who, error, port);
+        (listener, Some((bind.port(), why.clone())))
+    };
+    for port in FALLBACK_PORTS.filter(|&p| p != bind.port()) {
+        match try_bind(SocketAddr::new(bind.ip(), port)) {
+            Ok(listener) => return Ok(took(listener)),
+            Err(e) if unavailable(&e) => {}
+            Err(e) => return Err(refused(SocketAddr::new(bind.ip(), port), false, &e)),
+        }
+    }
+    let any = SocketAddr::new(bind.ip(), 0);
+    try_bind(any).map(took).map_err(|e| refused(any, false, &e))
+}
+
+/// Why the stream server can't listen on `addr`, and what to do, for the
+/// message the app doesn't start with: a [`PortUnavailable`] when the port
+/// is taken or kept, else what the system said. `asked`: the port came from
+/// `--port`; `holder`: the program that listens on it, if known.
+fn port_refused(addr: SocketAddr, asked: bool, error: &std::io::Error, holder: Option<&str>) -> anyhow::Error {
+    let port = addr.port();
+    let which = if asked { format!("Port {port}, which --port asks for,") } else { format!("Port {port}") };
+    let (why, sentence) = match (error.kind(), holder) {
+        (_, Some(program)) if unavailable(error) => (
+            PortRefused::InUse(Some(program.to_string())),
+            format!("{which} is in use by {program}. Close that program, or choose another port with --port."),
+        ),
+        (std::io::ErrorKind::AddrInUse, None) => (
+            PortRefused::InUse(None),
+            format!("{which} is in use by another program. Close that program, or choose another port with --port."),
+        ),
+        (std::io::ErrorKind::PermissionDenied, None) => (
+            PortRefused::Kept,
+            format!(
+                "{which} can't be used: Windows keeps it for other uses (it sets ranges of ports aside for \
+                 Hyper-V, for example). Choose another port with --port."
+            ),
+        ),
+        _ => return anyhow::anyhow!("HTTP server bind {addr} failed: {error}"),
+    };
+    anyhow::Error::new(PortUnavailable { port, why, sentence, details: error.to_string() })
+}
+
+/// Serve an already bound socket. A scoped server can wake accept after
+/// setting `stopped` and join the listener when it is finished with it.
+pub(crate) fn serve_on(
+    listener: TcpListener,
+    cfg: HttpServerConfig,
+    stopped: impl Fn() -> bool + Send + 'static,
+) -> Result<thread::JoinHandle<()>> {
     let ctx = Arc::new(Ctx {
-        hosts: HostPolicy::new(bind.ip(), &cfg.extra_hosts, is_local_ip),
+        hosts: HostPolicy::new(cfg.bind.ip(), &cfg.extra_hosts, is_local_ip),
         hub: cfg.hub,
         gena_callback: cfg.gena_callback,
         speaker_list: cfg.speaker_list,
         speaker_select: cfg.speaker_select,
         resync: cfg.resync,
         latency_adjust: cfg.latency_adjust,
+        remote: cfg.remote,
         web_access: cfg.web_access,
         stream_client_allowed: cfg.stream_client_allowed,
+        stream_goes_on: cfg.stream_goes_on,
         speaker_peer: cfg.speaker_peer,
+        catch_up: cfg.catch_up,
         notify_lock: Mutex::new(()),
     });
     thread::Builder::new()
         .name("stream-to-speaker-http".to_string())
-        .spawn(move || accept_loop(listener, ctx))
-        .context("spawning HTTP server thread")?;
-
-    Ok(actual)
+        .spawn(move || accept_loop(listener, ctx, stopped))
+        .context("spawning HTTP server thread")
 }
 
 fn is_local_ip(ip: IpAddr) -> bool {
@@ -321,36 +702,36 @@ struct Ctx {
     speaker_select: Option<SpeakerSelectCallback>,
     resync: Option<ResyncCallback>,
     latency_adjust: Option<LatencyAdjustCallback>,
+    remote: Option<Arc<dyn Remote>>,
     web_access: Option<Arc<WebAccess>>,
     stream_client_allowed: Option<StreamClientAllowedCallback>,
+    stream_goes_on: Option<StreamClientAllowedCallback>,
     speaker_peer: Option<SpeakerPeerCallback>,
+    catch_up: Option<Arc<crate::delay::catch_up::CatchUp>>,
     hosts: HostPolicy,
     /// Event callbacks run one at a time, in arrival order, as they did
     /// when a single thread served every request.
     notify_lock: Mutex<()>,
 }
 
-fn accept_loop(listener: TcpListener, ctx: Arc<Ctx>) {
+fn accept_loop(listener: TcpListener, ctx: Arc<Ctx>, stopped: impl Fn() -> bool) {
     let limiter = Arc::new(ConnLimiter::default());
     let mut last_error_log: Option<Instant> = None;
     loop {
         match listener.accept() {
+            _ if stopped() => return,
             Ok((stream, peer)) => {
-                let speaker = ctx.speaker_peer.as_ref().is_some_and(|f| f(peer.ip()));
+                let speaker = ctx.speaker_peer.as_ref().is_some_and(|f| f(peer.into()));
                 // This PC's own clients (the local web UI, tools) are
                 // protected like the speaker; other LAN hosts are not.
-                let protected = speaker || canonical_ip(peer.ip()).is_loopback();
-                let Some(permit) = limiter.admit(peer.ip(), protected, &stream) else {
+                let Some(permit) = limiter.admit(peer.ip(), speaker, &stream) else {
                     debug!("http: could not track connection from {}, dropping", peer);
                     continue;
                 };
                 let ctx = ctx.clone();
                 let spawned = thread::Builder::new()
                     .name("stream-to-speaker-http-conn".to_string())
-                    .spawn(move || {
-                        let _permit = permit;
-                        handle_connection(stream, peer, speaker, &ctx);
-                    });
+                    .spawn(move || permit.serve(|| handle_connection(stream, peer, speaker, &ctx)));
                 if let Err(e) = spawned {
                     warn!("http: could not spawn connection thread: {}", e);
                 }
@@ -368,13 +749,9 @@ fn accept_loop(listener: TcpListener, ctx: Arc<Ctx>) {
     }
 }
 
-/// Bounds concurrent connections without ever turning a newcomer away:
-/// when a budget is full, the oldest connection charged to it is shut
-/// down to make room. Protected connections — from the active speaker's
-/// addresses or from this PC itself (loopback) — are never evicted on
-/// behalf of other clients and don't count towards the shared budget,
-/// so no other host can crowd the speaker out of `/stream.raw` or its
-/// event callbacks, or lock the local web UI out.
+/// Budgets live workers separately for the speaker, loopback and other
+/// clients. Evicted workers count until they leave, with spare slots for
+/// new requests while the evicted ones finish.
 #[derive(Default)]
 struct ConnLimiter {
     inner: Mutex<LimiterInner>,
@@ -390,21 +767,36 @@ struct Tracked {
     id: u64,
     peer: IpAddr,
     priority: bool,
+    cancel: Option<Sender<()>>,
     /// Second handle on the socket, used to shut it down on eviction.
     stream: TcpStream,
 }
 
+thread_local! {
+    static WORKER_CANCEL: std::cell::RefCell<Receiver<()>> = std::cell::RefCell::new(crossbeam_channel::never());
+}
+
+pub(crate) fn worker_cancelled() -> bool {
+    WORKER_CANCEL.with(|c| matches!(c.borrow().try_recv(), Err(crossbeam_channel::TryRecvError::Disconnected)))
+}
+
 struct ConnPermit {
+    cancel: Receiver<()>,
     limiter: Arc<ConnLimiter>,
     id: u64,
 }
 
+impl ConnPermit {
+    fn serve(self, work: impl FnOnce()) {
+        WORKER_CANCEL.with(|c| *c.borrow_mut() = self.cancel.clone());
+        work();
+    }
+}
+
 impl LimiterInner {
-    /// Shut down and forget the oldest connection matching `pred`.
     fn evict_oldest(&mut self, pred: impl Fn(&Tracked) -> bool) {
-        if let Some(pos) = self.conns.iter().position(pred) {
-            let t = self.conns.remove(pos);
-            debug!("http: connection budget full, closing oldest from {}", t.peer);
+        if let Some(t) = self.conns.iter_mut().find(|t| t.cancel.is_some() && pred(t)) {
+            t.cancel.take();
             let _ = t.stream.shutdown(std::net::Shutdown::Both);
         }
     }
@@ -412,22 +804,29 @@ impl LimiterInner {
 
 impl ConnLimiter {
     fn admit(self: &Arc<Self>, peer: IpAddr, priority: bool, stream: &TcpStream) -> Option<ConnPermit> {
-        let handle = stream.try_clone().ok()?;
         let peer = canonical_ip(peer);
+        let local = peer.is_loopback();
+        let same_class = |t: &Tracked| t.priority == priority && (priority || t.peer.is_loopback() == local);
+        let per_peer = if priority || local { MAX_PROTECTED_CONNECTIONS_PER_PEER } else { MAX_CONNECTIONS_PER_PEER };
+        // Separate capacity for the speaker, local tools and other network
+        // clients. One worker per peer can finish an evicted request.
+        let capacity = if priority { 2 * MAX_PROTECTED_CONNECTIONS_PER_PEER }
+            else if local { 2 * MAX_CONNECTIONS } else { MAX_CONNECTIONS };
         let mut g = self.inner.lock().unwrap();
-        let same_peer = g.conns.iter().filter(|t| t.peer == peer).count();
-        let per_peer_cap =
-            if priority { MAX_PROTECTED_CONNECTIONS_PER_PEER } else { MAX_CONNECTIONS_PER_PEER };
-        if same_peer >= per_peer_cap {
-            // A host past its own budget only displaces itself.
-            g.evict_oldest(|t| t.peer == peer);
-        } else if !priority && g.conns.iter().filter(|t| !t.priority).count() >= MAX_CONNECTIONS {
-            g.evict_oldest(|t| !t.priority);
+        let same = |t: &Tracked| t.peer == peer && same_class(t);
+        if g.conns.iter().filter(|t| same(t)).count() > per_peer
+            || g.conns.iter().filter(|t| same_class(t)).count() >= capacity + 8 { return None; }
+        if g.conns.iter().filter(|t| same(t) && t.cancel.is_some()).count() >= per_peer {
+            g.evict_oldest(same);
+        } else if g.conns.iter().filter(|t| same_class(t) && t.cancel.is_some()).count() >= capacity {
+            g.evict_oldest(same_class);
         }
+        let handle = stream.try_clone().ok()?;
+        let (tx, cancel) = bounded(0);
         g.next_id += 1;
         let id = g.next_id;
-        g.conns.push(Tracked { id, peer, priority, stream: handle });
-        Some(ConnPermit { limiter: self.clone(), id })
+        g.conns.push(Tracked { id, peer, priority, cancel: Some(tx), stream: handle });
+        Some(ConnPermit { limiter: self.clone(), id, cancel })
     }
 
     #[cfg(test)]
@@ -462,7 +861,13 @@ fn handle_connection(stream: TcpStream, peer: SocketAddr, speaker: bool, ctx: &C
                     HeadErr::NotImplemented => Some(501),
                 };
                 if let Some(status) = status {
-                    debug!("http: bad request from {}: {}", peer, status);
+                    // The speaker's requests are the ones that matter: a
+                    // refused one may be why it plays nothing.
+                    if speaker {
+                        info!("http: refused a request from the speaker at {}: {}", peer.ip(), status);
+                    } else {
+                        debug!("http: bad request from {}: {}", peer, status);
+                    }
                     let _ = write_reply(&mut conn.stream, 1, &Reply::text(status, ""), false, true);
                 }
                 return;
@@ -485,13 +890,14 @@ impl Ctx {
 
         // DNS-rebinding guard: a browser tricked into treating this
         // server as some other site still sends that site's name.
-        if !self.hosts.allows(head.header("host")) {
+        let host = head.host();
+        if !self.hosts.allows(host) {
             info!(
                 "http: refused {} {} from {}: unrecognised Host {:?}",
                 head.method,
                 redact_target(path),
                 conn.peer.ip(),
-                head.header("host").unwrap_or("")
+                host.unwrap_or("")
             );
             let reply = Reply::text(421, "unrecognised Host header");
             let _ = write_reply(&mut conn.stream, head.minor, &reply, head_only, true);
@@ -499,36 +905,47 @@ impl Ctx {
         }
 
         let mut body_read = false;
-        let reply = match (head.method.as_str(), path) {
-            ("GET", "/stream.raw") => {
-                if let Some(refusal) = self.check_stream_client(conn.peer.ip(), &head.method) {
+        let stream = StreamProfile::from_path(path);
+        let reply = match (head.method.as_str(), path, stream) {
+            ("GET", _, Some(profile)) => {
+                if let Some(refusal) = self.check_stream_client(conn.peer.into(), head, path) {
                     refusal
                 } else {
-                    self.serve_stream(conn, head);
+                    self.serve_stream(conn, head, profile);
                     return false;
                 }
             }
-            ("HEAD", "/stream.raw") => {
+            ("HEAD", _, Some(profile)) => {
                 /* Sonos and other DLNA renderers HEAD-probe the URI before
-                 * committing to GET. Reply with the same headers we would
-                 * on GET, but no body. Without this Sonos gives up with
-                 * "Couldn't connect" before ever trying the GET. */
-                if let Some(refusal) = self.check_stream_client(conn.peer.ip(), &head.method) {
+                 * committing to GET, some of them checking its type. The
+                 * answer is GET's head (see `write_stream_head` for the
+                 * original stream's one difference). Without it Sonos
+                 * gives up with "Couldn't connect" before ever trying the
+                 * GET. */
+                if let Some(refusal) = self.check_stream_client(conn.peer.into(), head, path) {
                     refusal
                 } else {
-                    let ok = write_stream_head(&mut conn.stream, head.minor, 0).is_ok();
+                    let ok = write_stream_head(&mut conn.stream, head.minor, profile, StreamRequest::Head, from_start(head, profile)).is_ok();
                     return ok && head.keep_alive() && head.body == BodyKind::None;
                 }
             }
-            ("GET", "/healthz") => Reply::text(200, "ok"),
+            ("GET", "/healthz", _) => Reply::text(200, "ok"),
+            // The test chime, for a speaker that plays it beside the place:
+            // no sound of this PC's, so no stream gate.
+            ("GET" | "HEAD", crate::app::CHIME_PATH, _) => Reply {
+                status: 200,
+                content_type: Some("audio/wav"),
+                headers: Vec::new(),
+                body: chime_wav(),
+            },
             // `/`, `/app.js` and everything under the link's prefix,
             // whatever the key.
-            ("GET", p) if p == "/" || p == "/app.js" || p.starts_with(LINK_PREFIX) => self.page(p),
-            ("GET", "/api/speakers")
-            | ("POST", "/api/select" | "/api/resync" | "/api/latency/adjust") => {
+            ("GET", p, _) if p == "/" || p == "/app.js" || p.starts_with(LINK_PREFIX) => self.page(p),
+            ("GET", "/api/speakers" | "/api/status", _)
+            | ("POST", "/api/select" | "/api/resync" | "/api/latency/adjust" | "/api/volume" | "/api/delay" | "/api/act", _) => {
                 self.api(conn, head, path, &mut body_read)
             }
-            (m, _) if m.eq_ignore_ascii_case("NOTIFY") => self.notify(conn, head, path, &mut body_read),
+            (m, _, _) if m.eq_ignore_ascii_case("NOTIFY") => self.notify(conn, head, path, &mut body_read),
             _ => Reply::text(404, "not found"),
         };
 
@@ -578,11 +995,11 @@ impl Ctx {
         reply.private()
     }
 
-    /// The JSON API. Every route needs the web UI's key as a bearer token;
+    /// The JSON API. Every route needs an enabled phone or scripts key as a bearer token;
     /// the state-changing ones are also refused to other sites' pages.
     fn api(&self, conn: &mut Conn, head: &Head, path: &str, body_read: &mut bool) -> Reply {
-        let Some(access) = self.web_on() else {
-            return Reply::error(404, "web UI is disabled — enable it in the GUI");
+        let Some(access) = self.web_access.as_deref().filter(|a| a.api_enabled()) else {
+            return Reply::error(404, "API access is off. In Settings turn on Control from your phone or Let scripts and home automation control this app.");
         };
         if !access.bearer_ok(head.header("authorization")) {
             debug!("http: refused {} {} from {}: no valid API key", head.method, path, conn.peer.ip());
@@ -593,13 +1010,13 @@ impl Ctx {
             // show UTF-8.
             return Reply::unauthorized(
                 "missing or wrong API key: send the header 'Authorization: Bearer' followed by a \
-                 space and the key, the 32 hex digits after /r/ in the web UI's link. The Stream \
-                 To Speaker window shows the link in its Web UI card, and stream-to-speaker.exe \
-                 --web-link prints it",
+                 space and an enabled key. In Settings use Copy key under Let scripts and home \
+                 automation control this app, or use the 32 hex digits after /r/ in the Control \
+                 from your phone link",
             );
         }
         if head.method == "GET" {
-            return self.speakers_json();
+            return if path == "/api/status" { self.status_json() } else { self.speakers_json() };
         }
         if let Some(why) = cross_site_refusal(head) {
             info!("http: refused POST {} from {}: {}", path, conn.peer.ip(), why);
@@ -608,16 +1025,125 @@ impl Ctx {
         match path {
             "/api/select" => self.select(conn, head, body_read),
             "/api/resync" => self.resync(),
+            "/api/volume" => self.volume(conn, head, body_read),
+            "/api/delay" => self.delay(conn, head, body_read),
+            "/api/act" => self.act(conn, head, body_read),
             _ => self.latency_adjust(&head.target),
         }
     }
 
-    /// The stream gate for `/stream.raw`: `None` when the client may
-    /// proceed, else the 403 to send, which says why, as the log does.
-    fn check_stream_client(&self, peer: IpAddr, method: &str) -> Option<Reply> {
+    /// `GET /api/status`: the phone page's view of the app.
+    fn status_json(&self) -> Reply {
+        match self.remote.as_ref().and_then(|r| r.status()) {
+            Some(status) => Reply::json(200, &status),
+            None => Reply::error(503, "status unavailable"),
+        }
+    }
+
+    /// The JSON body of a `POST`, read under the API's limits; `Err` is the
+    /// reply that says what was wrong with it.
+    fn json_body<T: serde::de::DeserializeOwned>(&self, conn: &mut Conn, head: &Head, body_read: &mut bool) -> Result<T, Reply> {
+        if !is_json_content_type(head.header("content-type")) {
+            return Err(Reply::error(415, "Content-Type must be application/json"));
+        }
+        let body = read_body(conn, head, MAX_API_BODY).map_err(|e| e.reply())?;
+        *body_read = true;
+        serde_json::from_slice(&body).map_err(|_| Reply::error(400, "the body isn't the JSON this route takes"))
+    }
+
+    /// `POST /api/volume`: `{"level": 0-100}` and/or `{"muted": bool}`,
+    /// with the place they are for as `"place"` (optional).
+    fn volume(&self, conn: &mut Conn, head: &Head, body_read: &mut bool) -> Reply {
+        #[derive(serde::Deserialize)]
+        struct Body {
+            place: Option<String>,
+            level: Option<u8>,
+            muted: Option<bool>,
+        }
+        let body: Body = match self.json_body(conn, head, body_read) {
+            Ok(b) => b,
+            Err(reply) => return reply,
+        };
+        if body.level.is_some_and(|l| l > 100) {
+            return Reply::error(400, "level must be from 0 to 100");
+        }
+        if body.level.is_none() && body.muted.is_none() {
+            return Reply::error(400, "missing 'level' or 'muted' field");
+        }
+        let Some(remote) = &self.remote else {
+            return Reply::error(503, "volume unavailable");
+        };
+        Self::done(remote.volume(body.place.as_deref(), body.level, body.muted))
+    }
+
+    /// `POST /api/delay`: one of `{"remove_ms": N}`, `{"add_ms": N}`,
+    /// `{"delay_ms": N}` (the delay itself) and `{"use_default": true}`,
+    /// with the speaker as `"speaker"` (optional: the place's speaker).
+    fn delay(&self, conn: &mut Conn, head: &Head, body_read: &mut bool) -> Reply {
+        #[derive(serde::Deserialize)]
+        struct Body {
+            speaker: Option<String>,
+            connection: Option<String>,
+            remove_ms: Option<u32>,
+            add_ms: Option<u32>,
+            delay_ms: Option<u32>,
+            use_default: Option<bool>,
+        }
+        let body: Body = match self.json_body(conn, head, body_read) {
+            Ok(b) => b,
+            Err(reply) => return reply,
+        };
+        let ask = match (body.remove_ms, body.add_ms, body.delay_ms, body.use_default) {
+            (Some(ms), None, None, None) if (1..=5000).contains(&ms) => DelayAsk::Step(crate::model::DelayStep::Remove(ms)),
+            (None, Some(ms), None, None) if (1..=5000).contains(&ms) => DelayAsk::Step(crate::model::DelayStep::Add(ms)),
+            (None, None, Some(ms), None) if ms <= 60_000 => DelayAsk::To(ms),
+            (None, None, None, Some(true)) => DelayAsk::Default,
+            _ => {
+                return Reply::error(
+                    400,
+                    "give one of 'remove_ms' or 'add_ms' (1 to 5000), 'delay_ms' (0 to 60000) and 'use_default': true",
+                )
+            }
+        };
+        let Some(remote) = &self.remote else {
+            return Reply::error(503, "delay unavailable");
+        };
+        Self::done(remote.delay(body.speaker.as_deref(), body.connection.as_deref(), ask))
+    }
+
+    /// `POST /api/act`: `{"act": "<name>"}`, a button the status offers.
+    fn act(&self, conn: &mut Conn, head: &Head, body_read: &mut bool) -> Reply {
+        #[derive(serde::Deserialize)]
+        struct Body {
+            act: String,
+        }
+        let body: Body = match self.json_body(conn, head, body_read) {
+            Ok(b) => b,
+            Err(reply) => return reply,
+        };
+        let Some(remote) = &self.remote else {
+            return Reply::error(503, "acts unavailable");
+        };
+        Self::done(remote.act(&body.act))
+    }
+
+    /// The answer to a request the app was asked to carry out.
+    fn done(result: Result<(), Declined>) -> Reply {
+        match result {
+            Ok(()) => Reply::json(200, &ApiOk { ok: true }),
+            Err(why) => why.reply(),
+        }
+    }
+
+    /// The stream gate, the same for every stream path: `None` when the
+    /// client may proceed, else the 403 to send, which says why, as the
+    /// log does.
+    fn check_stream_client(&self, peer: Peer, head: &Head, path: &str) -> Option<Reply> {
         let cb = self.stream_client_allowed.as_ref()?;
-        let refusal = cb(peer).err()?;
-        info!("stream: refused {} /stream.raw from {}: {}", method, peer, refusal.reason());
+        let offer = head.target.split_once('?').and_then(|(_, q)| q.strip_prefix("connection=")).map(|n| n.parse().unwrap_or(0));
+        let refusal = cb(peer, offer).err()?;
+        let method = &head.method;
+        info!("stream: refused {} {} from {}: {}", method, path, peer, refusal.reason());
         Some(Reply::text(403, &format!("forbidden: {}", refusal.reason())))
     }
 
@@ -651,34 +1177,23 @@ impl Ctx {
         let path = redact_target(path);
         if let Some(cb) = &self.gena_callback {
             let _serial = self.notify_lock.lock().unwrap();
-            cb(&path, &body);
+            // The callback can tell which of the app's subscriptions this
+            // event came on: the one just checked, from its own publisher.
+            if registry.check(sid, peer) != NotifyAdmission::Live {
+                return Reply::text(412, "");
+            }
+            gena::delivering(sid, peer, || cb(&path, &body));
         } else {
             debug!("NOTIFY received but no callback registered; path={}", path);
         }
         Reply::text(200, "")
     }
 
+    /// The phone page. Its script asks `/api/status` for what to show; the
+    /// words it needs when it can't ask are put into the page here.
     fn status_page(&self) -> Reply {
-        let mut rows = String::new();
-        if let Some(cb) = &self.speaker_list {
-            let list = cb();
-            if list.is_empty() {
-                rows.push_str("<tr><td colspan=\"3\"><em>No speakers discovered yet.</em></td></tr>");
-            } else {
-                for s in list {
-                    let active_marker = if s.active { " &#9679;" } else { "" };
-                    rows.push_str(&format!(
-                        "<tr><td>{}{}</td><td>{}</td><td><button type=\"button\" data-select=\"{}\">select</button></td></tr>",
-                        html_escape(&s.friendly_name),
-                        active_marker,
-                        html_escape(&s.ip),
-                        html_escape(&s.id),
-                    ));
-                }
-            }
-        } else {
-            rows.push_str("<tr><td colspan=\"3\"><em>Speaker selection unavailable (--no-discovery?).</em></td></tr>");
-        }
+        let lang = crate::model::Lang::English;
+        let pc = crate::sendspin::machine_name();
         Reply {
             status: 200,
             content_type: Some("text/html; charset=utf-8"),
@@ -688,7 +1203,7 @@ impl Ctx {
                 ("Referrer-Policy", "no-referrer".into()),
                 ("Cache-Control", "no-store".into()),
             ],
-            body: STATUS_PAGE_HTML.replace("{rows}", &rows).into_bytes(),
+            body: phone_page(lang, &pc).into_bytes(),
         }
     }
 
@@ -715,6 +1230,11 @@ impl Ctx {
         let Some(id) = extract_json_string(&body, "id") else {
             return Reply::error(400, "missing 'id' field");
         };
+        // The app behind the phone page tells a switch it refuses (409) from
+        // one that didn't happen (500).
+        if let Some(remote) = &self.remote {
+            return Self::done(remote.select(&id));
+        }
         let Some(cb) = &self.speaker_select else {
             return Reply::error(503, "speaker switching unavailable");
         };
@@ -746,20 +1266,33 @@ impl Ctx {
         Reply::json(200, &LatencyOk { ok: true, pending_frames: pending })
     }
 
-    /// Serve a single `/stream.raw` connection until the stream ends or
-    /// the client goes away.
-    fn serve_stream(&self, conn: &mut Conn, head: &Head) {
+    /// Serve a single stream connection, in `profile`'s framing, until
+    /// the stream ends or the client goes away.
+    fn serve_stream(&self, conn: &mut Conn, head: &Head, profile: StreamProfile) {
         // Subscribe BEFORE we send headers so we don't miss the first
         // frame. Tagged with the peer IP so the stream gate can cut the
         // connection off later if this client stops being allowed.
-        let peer = conn.peer.ip();
-        let rx = self.hub.subscribe_from(peer);
+        let peer = Peer::from(conn.peer);
+        // The speaker that plays gets a queue sized in audio, and what was
+        // removed from or added to its delay (each fetch from its own
+        // start); anyone else gets the stream as it is.
+        let speaker = self.catch_up.as_ref().filter(|_| conn.speaker)
+            .map(|catch_up| (catch_up.listener(), Arc::new(SpeakerQueue::default())));
+        let (rx, id) = self.hub.register(Some(peer), speaker.as_ref().map(|(_, q)| q.clone()));
+        let live_gate = self.stream_goes_on.as_ref().or(self.stream_client_allowed.as_ref());
+        if let Some(Err(denied)) = live_gate.map(|check| check(peer, None)) {
+            self.hub.end_fetch(id);
+            let _ = write_reply(&mut conn.stream, head.minor, &Reply::text(403, denied.reason()), false, true);
+            return;
+        }
+        self.hub.note_fetch(peer.ip, profile);
         // The reader also re-asks the gate once a second while streaming,
         // so a listener that stops being allowed (streaming disabled,
         // speaker switched, privacy turned on) is cut within a second even
         // if no explicit prune ran.
-        let recheck = self.stream_client_allowed.clone().map(|cb| (cb, peer));
-        let mut reader = StreamReader::new(rx, recheck);
+        let recheck = self.stream_goes_on.clone().or_else(|| self.stream_client_allowed.clone()).map(|cb| (cb, peer));
+        let mut reader = StreamReader::new(rx, recheck, profile);
+        reader.speaker = speaker;
 
         // The active speaker may stop reading for as long as it is
         // paused and must find the stream still open afterwards. Any
@@ -767,9 +1300,10 @@ impl Ctx {
         let write_timeout = (!conn.speaker).then_some(STREAM_WRITE_TIMEOUT);
         let _ = conn.stream.set_write_timeout(write_timeout);
         let mut out = BufWriter::with_capacity(1024, &conn.stream);
-        let result = write_stream_head(&mut out, head.minor, FAKE_CONTENT_LEN)
+        let result = write_stream_head(&mut out, head.minor, profile, StreamRequest::Get, from_start(head, profile))
             .and_then(|_| std::io::copy(&mut reader, &mut out).map(|_| ()))
             .and_then(|_| out.flush());
+        self.hub.end_fetch(id);
         if let Err(e) = result {
             debug!("stream client ended: {}", e);
         }
@@ -908,7 +1442,7 @@ fn cross_site_refusal(head: &Head) -> Option<&'static str> {
     }
     if let Some(origin) = head.header("origin") {
         let same = head
-            .header("host")
+            .host()
             .map(|h| origin.trim().eq_ignore_ascii_case(&format!("http://{}", h.trim())))
             .unwrap_or(false);
         if !same {
@@ -981,7 +1515,11 @@ enum BodyKind {
 #[derive(Debug)]
 struct Head {
     method: String,
+    /// In origin form (`/path?query`), whichever form it came in.
     target: String,
+    /// The authority of an absolute-form target, which takes the place
+    /// of `Host` (RFC 9112 3.2.2).
+    authority: Option<String>,
     /// HTTP/1.x minor version (0 or 1).
     minor: u8,
     headers: Vec<(String, String)>,
@@ -994,6 +1532,12 @@ impl Head {
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
+    }
+
+    /// The host the request is for: an absolute-form target's authority,
+    /// else the `Host` header (RFC 9112 3.2.2).
+    fn host(&self) -> Option<&str> {
+        self.authority.as_deref().or(self.header("host"))
     }
 
     fn keep_alive(&self) -> bool {
@@ -1060,22 +1604,53 @@ fn is_token(s: &str) -> bool {
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 
+/// The head's lines, split at CRLF.
+fn crlf_lines(mut bytes: &[u8]) -> Vec<&[u8]> {
+    let mut lines = Vec::new();
+    while let Some(p) = bytes.windows(2).position(|w| w == b"\r\n") {
+        lines.push(&bytes[..p]);
+        bytes = &bytes[p + 2..];
+    }
+    lines.push(bytes);
+    lines
+}
+
+/// An absolute-form target (`http://host:port/path?query`, RFC 9112
+/// 3.2.2) as its authority and the origin-form target it names. None if
+/// it isn't one.
+fn absolute_form(target: &str) -> Option<(&str, String)> {
+    let scheme = target.get(..7).filter(|s| s.eq_ignore_ascii_case("http://"))?;
+    let rest = &target[scheme.len()..];
+    let end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(end);
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let path = if path.starts_with('/') { path.to_string() } else { format!("/{path}") };
+    Some((authority, path))
+}
+
+/// Parse a request head. The request line and field names are ASCII;
+/// field values may carry other bytes (a device name in Latin-1, say),
+/// which are read leniently.
 fn parse_head(bytes: &[u8]) -> Result<Head, HeadErr> {
-    let text = std::str::from_utf8(bytes).map_err(|_| HeadErr::Bad)?;
-    let mut lines = text.split("\r\n");
-    let request_line = lines.next().ok_or(HeadErr::Bad)?;
+    let lines = crlf_lines(bytes);
+    let request_line = std::str::from_utf8(lines[0]).ok().filter(|l| l.is_ascii()).ok_or(HeadErr::Bad)?;
     let mut parts = request_line.split(' ');
     let (Some(method), Some(target), Some(version), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
         return Err(HeadErr::Bad);
     };
-    if !is_token(method)
-        || !target.starts_with('/')
-        || target.bytes().any(|b| b <= b' ' || b == 0x7f)
-    {
+    if !is_token(method) || target.bytes().any(|b| b <= b' ' || b == 0x7f) {
         return Err(HeadErr::Bad);
     }
+    let (target, authority) = if target.starts_with('/') {
+        (target.to_string(), None)
+    } else {
+        let (authority, path) = absolute_form(target).ok_or(HeadErr::Bad)?;
+        (path, Some(authority.to_string()))
+    };
     let minor = match version {
         "HTTP/1.1" => 1,
         "HTTP/1.0" => 0,
@@ -1084,20 +1659,27 @@ fn parse_head(bytes: &[u8]) -> Result<Head, HeadErr> {
     };
 
     let mut headers: Vec<(String, String)> = Vec::new();
-    for line in lines {
+    for line in &lines[1..] {
         if headers.len() >= MAX_HEADERS {
             return Err(HeadErr::TooLarge);
         }
-        let (name, value) = line.split_once(':').ok_or(HeadErr::Bad)?;
+        let colon = line.iter().position(|&b| b == b':').ok_or(HeadErr::Bad)?;
+        let name = std::str::from_utf8(&line[..colon]).map_err(|_| HeadErr::Bad)?;
         if !is_token(name) {
             // Also rejects obsolete line folding (leading whitespace).
             return Err(HeadErr::Bad);
         }
-        let value = value.trim_matches(|c| c == ' ' || c == '\t');
-        if value.bytes().any(|b| (b < b' ' && b != b'\t') || b == 0x7f) {
+        let mut value = &line[colon + 1..];
+        while let [b' ' | b'\t', rest @ ..] = value {
+            value = rest;
+        }
+        while let [rest @ .., b' ' | b'\t'] = value {
+            value = rest;
+        }
+        if value.iter().any(|&b| (b < b' ' && b != b'\t') || b == 0x7f) {
             return Err(HeadErr::Bad);
         }
-        headers.push((name.to_string(), value.to_string()));
+        headers.push((name.to_string(), String::from_utf8_lossy(value).into_owned()));
     }
 
     let te = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding"));
@@ -1132,7 +1714,7 @@ fn parse_head(bytes: &[u8]) -> Result<Head, HeadErr> {
         BodyKind::None
     };
 
-    Ok(Head { method: method.to_string(), target: target.to_string(), minor, headers, body })
+    Ok(Head { method: method.to_string(), target, authority, minor, headers, body })
 }
 
 /// Path and query of a request target.
@@ -1399,23 +1981,69 @@ fn write_reply(
 /// even though both are technically legal HTTP.
 const FAKE_CONTENT_LEN: u64 = (u32::MAX - 1) as u64;
 
-/// Status line + headers for GET/HEAD `/stream.raw`. These are the exact
-/// bytes (name, order, values) speakers have been receiving, matching
-/// swyh-rs's stream responses: Sonos's DLNA stack is pedantic. The
+/// Whether `head` asks for `profile`'s stream from its first byte with
+/// `Range: bytes=0-`, as Linn streamers do (swyh-rs answers 206). Only
+/// that form, and only on the new paths: the original stream answers as
+/// it always has, which Sonos takes.
+fn from_start(head: &Head, profile: StreamProfile) -> bool {
+    profile != StreamProfile::Legacy
+        && head.header("range").is_some_and(|r| {
+            // Bytes, not string slices: the value came from the network
+            // and may hold any character at any position.
+            let r = r.trim().as_bytes();
+            r.len() == 8 && r[..6].eq_ignore_ascii_case(b"bytes=") && &r[6..] == b"0-"
+        })
+}
+
+/// Which request a stream head answers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamRequest {
+    Head,
+    Get,
+}
+
+/// Status line + headers of a stream, for GET or HEAD. These are the
+/// exact bytes (name, order, values) speakers have been receiving,
+/// matching swyh-rs's stream responses: Sonos's DLNA stack is pedantic.
+/// Only the `Content-Type` differs from one profile to the next. The
+/// original stream (`/stream.raw`, the legacy profile) answers a HEAD
+/// with `Content-Length: 0`, as it always has and as swyh-rs does; every
+/// other profile gives HEAD exactly GET's head. The
 /// `TransferMode.dlna.org: Streaming` header tells renderers the body is
 /// a live stream they mustn't seek. Do NOT add Accept-Ranges or
 /// contentFeatures.dlna.org — swyh-rs omits both.
-fn write_stream_head(w: &mut impl Write, minor: u8, content_length: u64) -> std::io::Result<()> {
+///
+/// `from_start`: the request asked for `Range: bytes=0-` (see
+/// [`from_start`]): the same stream as a `206` with its `Content-Range`.
+fn write_stream_head(
+    w: &mut impl Write,
+    minor: u8,
+    profile: StreamProfile,
+    request: StreamRequest,
+    from_start: bool,
+) -> std::io::Result<()> {
+    let content_length = match (profile, request) {
+        (StreamProfile::Legacy, StreamRequest::Head) => 0,
+        _ => FAKE_CONTENT_LEN,
+    };
+    let (status, range) = if from_start {
+        ("206 Partial Content", format!("Content-Range: bytes 0-{}/{}\r\n", FAKE_CONTENT_LEN - 1, FAKE_CONTENT_LEN))
+    } else {
+        ("200 OK", String::new())
+    };
     let head = format!(
-        "HTTP/1.{} 200 OK\r\n\
+        "HTTP/1.{} {}\r\n\
          Date: {}\r\n\
          Server: stream-to-speaker tiny-http\r\n\
-         Content-Type: audio/vnd.wave;codec=1\r\n\
+         Content-Type: {}\r\n\
          TransferMode.dlna.org: Streaming\r\n\
-         Content-Length: {}\r\n\
+         {}Content-Length: {}\r\n\
          \r\n",
         minor,
+        status,
         http_date(SystemTime::now()),
+        profile.content_type(),
+        range,
         content_length
     );
     w.write_all(head.as_bytes())?;
@@ -1456,84 +2084,35 @@ fn http_date(t: SystemTime) -> String {
 // Web UI
 // -----------------------------------------------------------------------------
 
-const STATUS_PAGE_HTML: &str = r#"<!doctype html>
-<html lang="en"><head>
-<meta charset="utf-8">
-<title>Stream To Speaker</title>
-<style>
-  body { font-family: -apple-system, system-ui, Segoe UI, sans-serif; max-width: 640px; margin: 2em auto; padding: 0 1em; }
-  h1 { margin-bottom: 0.2em; }
-  small { color: #666; }
-  table { border-collapse: collapse; width: 100%; margin-top: 1em; }
-  td, th { padding: 0.4em 0.6em; border-bottom: 1px solid #ddd; text-align: left; }
-  button { padding: 0.3em 0.8em; }
-  .actions { margin-top: 1.5em; }
-  .actions button { margin-right: 0.5em; }
-  #pending { margin-left: 0.6em; color: #666; font-size: 0.9em; }
-</style>
-<script src="app.js" defer></script>
-</head><body>
-<h1>Stream To Speaker</h1>
-<small>Active marker &#9679; shows the currently-targeted device.</small>
-<table>
-  <thead><tr><th>Speaker</th><th>IP</th><th></th></tr></thead>
-  <tbody>{rows}</tbody>
-</table>
-<div class="actions">
-  <button type="button" data-latency="-100" title="Pad 100 ms — sends a sample-doubled gap into the stream so Sonos buffers more, in case a drain went too far and Sonos is glitching">+100 ms latency</button>
-  <button type="button" data-latency="-25" title="Pad 25 ms">+25 ms</button>
-  <button type="button" data-latency="25" title="Drain 25 ms from Sonos's prebuffer by dropping that much audio, spread over ~0.5 s">&minus;25 ms</button>
-  <button type="button" data-latency="100" title="Drain 100 ms — same as above, larger step">&minus;100 ms latency</button>
-  &nbsp;
-  <button type="button" data-action="resync" title="Hard reset: UPnP Stop + Play, Sonos picks a fresh prebuffer. Brief audio glitch.">resync</button>
-  <span id="pending"></span>
-</div>
-</body></html>"#;
+/// The phone page, with `{lang}`, `{title}`, `{words}` and `{footer}` to
+/// fill (see [`phone_page`]). It holds no script of its own and nothing
+/// from the network: its script draws what `/api/status` says, as text.
+const STATUS_PAGE_HTML: &str = include_str!("phone_page/page.html");
 
-/// Served as `/r/<key>/app.js`. Speaker ids reach it only through `data-*`
-/// attributes (read as plain strings), never through generated code. The
-/// API's key is the one in the page's own address.
-const STATUS_PAGE_JS: &str = r#"'use strict';
-const key = location.pathname.split('/')[2] || '';
-function post(url, body) {
-  const opts = {method: 'POST', headers: {'Authorization': 'Bearer ' + key}};
-  if (body !== undefined) {
-    opts.headers['Content-Type'] = 'application/json';
-    opts.body = JSON.stringify(body);
-  }
-  return fetch(url, opts);
+/// Served as `/r/<key>/app.js`. The API's key is the one in the page's own
+/// address. Everything it shows from the app goes in as text, never as
+/// markup.
+const STATUS_PAGE_JS: &str = include_str!("phone_page/app.js");
+
+/// The phone page in `lang`, for this PC, `pc`: the words its script needs
+/// when the app can't be asked go into the page as attributes.
+fn phone_page(lang: crate::model::Lang, pc: &str) -> String {
+    let w = crate::model::phone::page_words(lang, pc);
+    let attribute = |name: &str, value: &str| format!(" data-{name}=\"{}\"", html_escape(value));
+    let words = [
+        attribute("cant-reach", &w.cant_reach),
+        attribute("try-again", &w.try_again),
+        attribute("link-gone", &w.link_gone),
+        attribute("close", &w.close),
+    ]
+    .concat();
+    let footer = lang.join_parts(&[w.title.clone(), pc.to_string()]);
+    STATUS_PAGE_HTML
+        .replace("{lang}", w.code)
+        .replace("{title}", &html_escape(&w.title))
+        .replace("{words}", &words)
+        .replace("{footer}", &html_escape(&footer))
 }
-function selectSpeaker(id) {
-  post('/api/select', {id: id}).then(() => location.reload());
-}
-function resync() {
-  post('/api/resync').then(r => r.json()).then(j => {
-    if (j.error) { alert('resync failed: ' + j.error); }
-  });
-}
-function adjustLatency(ms) {
-  post('/api/latency/adjust?ms=' + encodeURIComponent(ms))
-    .then(r => r.json()).then(j => {
-      if (j.error) { alert('latency adjust failed: ' + j.error); return; }
-      const f = j.pending_frames || 0;
-      const remaining_ms = (f / 44.1).toFixed(0);
-      document.getElementById('pending').textContent =
-        f === 0 ? '' : 'pending: ' + remaining_ms + ' ms';
-    });
-}
-document.addEventListener('click', ev => {
-  const b = ev.target.closest('button');
-  if (!b) { return; }
-  if (b.dataset.select !== undefined) {
-    selectSpeaker(b.dataset.select);
-  } else if (b.dataset.latency !== undefined) {
-    adjustLatency(parseInt(b.dataset.latency, 10));
-  } else if (b.dataset.action === 'resync') {
-    resync();
-  }
-});
-setTimeout(() => location.reload(), 5000);
-"#;
 
 /// The answer for `/`, `/app.js` and a link whose key is wrong or was
 /// replaced.
@@ -1544,12 +2123,13 @@ const LINK_NEEDED_HTML: &str = r#"<!doctype html>
 <style>body { font-family: -apple-system, system-ui, Segoe UI, sans-serif; max-width: 640px; margin: 2em auto; padding: 0 1em; }</style>
 </head><body>
 <h1>Stream To Speaker</h1>
-<p>The web UI opens only from its link, which holds a secret key. On the PC,
-open Stream To Speaker and use <b>Copy link</b> in its Web UI card. If it runs
-without a window (<code>--headless</code>, or as a service), run
-<code>stream-to-speaker.exe --web-link</code> as the Windows account it runs
-under: that prints the link.</p>
-<p>A link stops working when <b>Make a new link</b> is used.</p>
+<p>This address doesn't hold the app's current key: part of the link is
+missing, or <b>Make a new link</b> has replaced it. On the PC, open Settings:
+under <b>Control from your phone</b>, scan the code with your phone, or use
+<b>Copy link</b> and send the link to the phone.</p>
+<p>If the app runs without a window (<code>--headless</code>, or as a
+service), run <code>stream-to-speaker.exe --web-link</code> as the Windows
+account it runs under: that prints the link.</p>
 </body></html>"#;
 
 const WEB_UI_OFF_HTML: &str = r#"<!doctype html>
@@ -1559,8 +2139,8 @@ const WEB_UI_OFF_HTML: &str = r#"<!doctype html>
 <style>body { font-family: -apple-system, system-ui, Segoe UI, sans-serif; max-width: 640px; margin: 2em auto; padding: 0 1em; }</style>
 </head><body>
 <h1>Stream To Speaker</h1>
-<p>The web UI is off. Turn it on in the Stream To Speaker window (Web UI card),
-or start the app with <code>--web</code>, then open its link: the window shows
+<p><b>Control from your phone</b> is off. Turn it on in Settings on the PC,
+or start the app with <code>--web</code>, then open its link: Settings shows
 it, and <code>stream-to-speaker.exe --web-link</code> prints it.</p>
 </body></html>"#;
 
@@ -1752,10 +2332,9 @@ fn html_escape(s: &str) -> String {
 /// on, speaker switched) is cut within this long.
 const GATE_RECHECK: Duration = Duration::from_secs(1);
 
-/// `Read` adapter that pulls PCM frames from a crossbeam Receiver. Blocks
-/// up to a few seconds for a frame; if nothing arrives it returns EOF
-/// (closing the stream), which is the cleanest way to signal the client we
-/// have nothing to send.
+/// `Read` adapter that pulls PCM frames from a crossbeam Receiver. Waits
+/// up to 30 s for a frame; if none arrives it returns EOF, which closes
+/// the stream.
 struct StreamReader {
     rx: Receiver<PcmFrame>,
     /// Bytes not yet returned from the last received frame.
@@ -1765,24 +2344,35 @@ struct StreamReader {
     /// The stream gate + this client's address; re-checked every
     /// [`GATE_RECHECK`]. `None` when the server has no gate (it then
     /// serves anyone).
-    gate: Option<(StreamClientAllowedCallback, std::net::IpAddr)>,
+    gate: Option<(StreamClientAllowedCallback, Peer)>,
     last_gate_check: std::time::Instant,
+    /// Raw big-endian samples (L16) instead of the hub's little-endian WAV
+    /// data.
+    big_endian: bool,
+    /// For the speaker that plays: its delay change, and its queue.
+    speaker: Option<(crate::delay::catch_up::Listener, Arc<SpeakerQueue>)>,
+    /// Frames the stream dropped for it, as last counted.
+    dropped_seen: u64,
 }
 
 impl StreamReader {
     fn new(
         rx: Receiver<PcmFrame>,
-        gate: Option<(StreamClientAllowedCallback, std::net::IpAddr)>,
+        gate: Option<(StreamClientAllowedCallback, Peer)>,
+        profile: StreamProfile,
     ) -> Self {
         Self {
             rx,
             gate,
             last_gate_check: std::time::Instant::now(),
-            // Pre-load a 44-byte RIFF/WAVE header so the consumer (Sonos)
-            // sees a valid streaming WAV from byte 0. swyh-rs does the
-            // same thing in audio/rwstream.rs.
-            leftover: wav_header_streaming().to_vec(),
+            // A WAV profile starts with a 44-byte RIFF/WAVE header so the
+            // consumer (Sonos) sees a valid streaming WAV from byte 0.
+            // swyh-rs does the same thing in audio/rwstream.rs.
+            leftover: if profile.is_wav() { wav_header_streaming().to_vec() } else { Vec::new() },
             leftover_pos: 0,
+            big_endian: !profile.is_wav(),
+            speaker: None,
+            dropped_seen: 0,
         }
     }
 }
@@ -1821,25 +2411,47 @@ fn wav_header_streaming() -> [u8; 44] {
 
 impl Read for StreamReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.leftover_pos >= self.leftover.len() {
+        // A packet the delay change took whole leaves nothing to send: the
+        // next one is taken.
+        while self.leftover_pos >= self.leftover.len() {
             // Still allowed? EOF closes the connection if not.
             if let Some((cb, peer)) = &self.gate {
                 if self.last_gate_check.elapsed() >= GATE_RECHECK {
                     self.last_gate_check = std::time::Instant::now();
-                    if let Err(refusal) = cb(*peer) {
+                    if let Err(refusal) = cb(*peer, None) {
                         info!("stream: stopped serving {}: {}", peer, refusal.reason());
                         return Ok(0);
                     }
                 }
             }
             // Need a new frame.  Wait up to 30 s; if nothing, signal EOF.
-            match self.rx.recv_timeout(Duration::from_secs(30)) {
-                Ok(frame) => {
+            let frame = WORKER_CANCEL.with(|cancel| crossbeam_channel::select! {
+                recv(self.rx) -> frame => frame.ok(),
+                recv(cancel.borrow()) -> _ => None,
+                default(Duration::from_secs(30)) => None,
+            });
+            match frame {
+                Some(frame) => {
                     self.leftover = (*frame.0).clone();
+                    if let Some((listener, queue)) = self.speaker.as_mut() {
+                        queue.taken(frame.0.len() / 4);
+                        let dropped = queue.dropped_frames();
+                        if dropped > self.dropped_seen {
+                            debug!("stream: {} ms couldn't be queued for the speaker", crate::delay::frames_to_ms((dropped - self.dropped_seen) as i64));
+                            listener.dropped(dropped - self.dropped_seen);
+                            self.dropped_seen = dropped;
+                        }
+                        listener.edit(&mut self.leftover);
+                    }
+                    if self.big_endian {
+                        // Frames hold whole 16-bit samples.
+                        for sample in self.leftover.chunks_exact_mut(2) {
+                            sample.swap(0, 1);
+                        }
+                    }
                     self.leftover_pos = 0;
                 }
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => return Ok(0),
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return Ok(0),
+                None => return Ok(0),
             }
         }
 
@@ -1851,34 +2463,38 @@ impl Read for StreamReader {
     }
 }
 
-/// Convert a Vec<i16> sample buffer to PCM bytes.
-///
-/// We stream WAV (RIFF/WAVE) which uses **little-endian** samples — the
-/// same byte order as Windows i16 internally, so this is effectively a
-/// memcpy reinterpret. We keep the name "_l16_be_bytes" for ABI stability
-/// with main.rs but the impl is little-endian. Renderers receiving the
-/// WAV header (audio/vnd.wave;codec=1, fmt=PCM) decode accordingly.
-///
-/// If we ever support raw L16 over HTTP again (RFC 3551 big-endian, no
-/// WAV header), add a separate helper.
-pub fn samples_to_l16_be_bytes(samples: &[i16]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(samples.len() * 2);
-    for s in samples {
-        let b = s.to_le_bytes();
-        out.push(b[0]);
-        out.push(b[1]);
-    }
+/// The test chime as a complete WAV file (the wire's format).
+fn chime_wav() -> Vec<u8> {
+    let data = samples_to_wav_le_bytes(&crate::app::chime_pcm(crate::WIRE_CHANNELS));
+    let channels = crate::WIRE_CHANNELS as u32;
+    let rate = crate::WIRE_SAMPLE_RATE;
+    let mut out = Vec::with_capacity(44 + data.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&(channels as u16).to_le_bytes());
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * channels * 2).to_le_bytes());
+    out.extend_from_slice(&((channels * 2) as u16).to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&data);
     out
 }
 
-/// Suggested bytes-per-second on the wire, for buffer-sizing math.
-pub fn wire_bytes_per_second() -> usize {
-    (WIRE_SAMPLE_RATE as usize) * WIRE_BYTES_PER_FRAME
+/// Samples as WAV data: 16-bit little-endian, the byte order of a RIFF
+/// file and of Windows' own `i16`. What the hub carries; the L16 profile
+/// swaps each sample to network byte order as it serves it.
+pub fn samples_to_wav_le_bytes(samples: &[i16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(samples.len() * 2);
+    for s in samples {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    out
 }
-
-/// Just a const stash so users can confirm channel count without importing
-/// from lib.rs directly.
-pub const WIRE_CHANNELS_PUBLIC: u16 = WIRE_CHANNELS;
 
 #[cfg(test)]
 mod tests {
@@ -1893,6 +2509,8 @@ mod tests {
         use std::sync::{Mutex, Once};
 
         static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        /// The lines logged at info or above (what a release build keeps).
+        static INFO_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
         struct Capture;
 
@@ -1903,6 +2521,9 @@ mod tests {
             fn log(&self, record: &log::Record) {
                 if self.enabled(record.metadata()) {
                     LINES.lock().unwrap().push(record.args().to_string());
+                    if record.level() <= log::Level::Info {
+                        INFO_LINES.lock().unwrap().push(record.args().to_string());
+                    }
                 }
             }
             fn flush(&self) {}
@@ -1923,6 +2544,10 @@ mod tests {
         pub(super) fn lines() -> Vec<String> {
             LINES.lock().unwrap().clone()
         }
+
+        pub(super) fn info_lines() -> Vec<String> {
+            INFO_LINES.lock().unwrap().clone()
+        }
     }
 
     #[test]
@@ -1933,7 +2558,7 @@ mod tests {
         let speaker = hub.subscribe_from("192.168.1.50".parse::<IpAddr>().unwrap());
         assert_eq!(hub.subscriber_count(), 3);
 
-        let cut = hub.disconnect_clients(|ip| ip != "192.168.1.50".parse::<IpAddr>().unwrap());
+        let cut = hub.disconnect_clients(|ip| ip.ip != "192.168.1.50".parse::<IpAddr>().unwrap());
         assert_eq!(cut, 1);
         assert_eq!(hub.subscriber_count(), 2);
 
@@ -2024,6 +2649,12 @@ mod tests {
         assert!(cross_site_refusal(&null).is_some());
         let site = head("POST /api/resync HTTP/1.1\nHost: 192.168.1.10:5901\nSec-Fetch-Site: cross-site\n").unwrap();
         assert!(cross_site_refusal(&site).is_some());
+        // An absolute-form target's authority is the request's host, here
+        // as in the Host check.
+        let absolute = head("POST http://192.168.1.10:5901/api/resync HTTP/1.1\nHost: other\nOrigin: http://192.168.1.10:5901\n").unwrap();
+        assert_eq!(cross_site_refusal(&absolute), None);
+        let absolute = head("POST http://other/api/resync HTTP/1.1\nHost: 192.168.1.10:5901\nOrigin: http://192.168.1.10:5901\n").unwrap();
+        assert!(cross_site_refusal(&absolute).is_some());
         assert!(is_json_content_type(Some("application/json; charset=utf-8")));
         assert!(!is_json_content_type(Some("text/plain")));
         assert!(!is_json_content_type(None));
@@ -2083,27 +2714,82 @@ mod tests {
             }
         }
         assert!(is_shut(first.as_mut().unwrap()));
-        assert_eq!(l.count(), 1 + MAX_CONNECTIONS_PER_PEER);
+        assert_eq!(l.count(), 2 + MAX_CONNECTIONS_PER_PEER);
+        assert!(matches!(permits[0].cancel.try_recv(), Err(crossbeam_channel::TryRecvError::Disconnected)));
         // Many hosts filling the shared budget never touch the speaker.
         for i in 0..MAX_CONNECTIONS + 8 {
             let (_c, s) = socket_pair(&lst);
             let ip = IpAddr::from([10, 0, (i / 200) as u8, (i % 200) as u8 + 1]);
-            permits.push(l.admit(ip, false, &s).unwrap());
+            if let Some(permit) = l.admit(ip, false, &s) { permits.push(permit); }
         }
-        assert_eq!(l.count(), 1 + MAX_CONNECTIONS);
+        assert_eq!(l.count(), 1 + MAX_CONNECTIONS + 8);
+        let (_, s) = socket_pair(&lst);
+        assert!(l.admit(a, false, &s).is_none());
+        assert!(l.admit(speaker, true, &s).is_some());
         assert!(!is_shut(&mut sc));
+    }
+
+    #[test]
+    fn eviction_wakes_a_worker_waiting_for_sound_and_counts_it_to_exit() {
+        let limiter = Arc::new(ConnLimiter::default());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (_, socket) = socket_pair(&listener);
+        let peer = IpAddr::from([192, 0, 2, 10]);
+        let first = limiter.admit(peer, false, &socket).unwrap();
+        let (waiting, started) = bounded(1);
+        let (finished, stopped) = bounded(1);
+        let (release, hold) = bounded(1);
+        let worker = thread::spawn(move || first.serve(|| {
+            let (_quiet, frames) = bounded(1);
+            let mut reader = StreamReader::new(frames, None, StreamProfile::L16);
+            waiting.send(()).unwrap();
+            assert_eq!(reader.read(&mut [0u8]).unwrap(), 0);
+            finished.send(()).unwrap();
+            hold.recv().unwrap();
+        }));
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        let peers: Vec<_> = (0..MAX_CONNECTIONS_PER_PEER)
+            .map(|_| limiter.admit(peer, false, &socket).unwrap()).collect();
+        stopped.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(limiter.count(), peers.len() + 1);
+        assert!(limiter.admit(IpAddr::from([192, 0, 2, 20]), true, &socket).is_some());
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        assert_eq!(limiter.count(), peers.len());
     }
 
     // ---- live server --------------------------------------------------
 
-    fn start(cfg: HttpServerConfig) -> u16 {
-        start_http_server(cfg).unwrap()
+    struct TestServer {
+        address: SocketAddr,
+        stopped: Arc<AtomicBool>,
+        listener: Option<thread::JoinHandle<()>>,
     }
 
-    fn minimal() -> (u16, Arc<StreamHub>) {
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            self.stopped.store(true, Ordering::Release);
+            // Wake accept so the listening thread ends with this test.
+            let _ = TcpStream::connect(self.address);
+            if let Some(listener) = self.listener.take() {
+                let _ = listener.join();
+            }
+        }
+    }
+
+    fn start(cfg: HttpServerConfig) -> (u16, TestServer) {
+        let socket = TcpListener::bind(cfg.bind).unwrap();
+        let address = socket.local_addr().unwrap();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stopping = stopped.clone();
+        let listener = serve_on(socket, cfg, move || stopping.load(Ordering::Acquire)).unwrap();
+        (address.port(), TestServer { address, stopped, listener: Some(listener) })
+    }
+
+    fn minimal() -> (u16, Arc<StreamHub>, TestServer) {
         let hub = StreamHub::new();
-        let port = start(HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), hub.clone()));
-        (port, hub)
+        let (port, server) = start(HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), hub.clone()));
+        (port, hub, server)
     }
 
     fn connect(port: u16) -> TcpStream {
@@ -2150,48 +2836,121 @@ mod tests {
 
     #[test]
     fn stalled_stream_listeners_cannot_lock_out_the_speaker() {
+        // When the system refuses the server a thread for a connection,
+        // the server says so and closes the connection unanswered.
+        log_capture::start();
+        let refusals = || log_capture::lines().iter().filter(|l| l.starts_with("http: could not spawn connection thread")).count();
+        let refused_before = refusals();
         let hub = StreamHub::new();
         let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), hub.clone());
         let speaker: IpAddr = "127.0.0.1".parse().unwrap();
-        cfg.speaker_peer = Some(Arc::new(move |ip| ip == speaker));
-        let port = start(cfg);
-        let h = hub.clone();
+        cfg.speaker_peer = Some(Arc::new(move |ip| ip == Peer::from(speaker)));
+        let (port, _server) = start(cfg);
+        // The stream goes on throughout. Each frame notes how many
+        // listeners had no room left for it in their queues.
+        let no_room = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (h, n) = (hub.clone(), no_room.clone());
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
         thread::spawn(move || {
             while !stop2.load(Ordering::Relaxed) {
+                let before = h.dropped_frames();
                 h.publish(PcmFrame(Arc::new(vec![1u8; 4096])));
+                n.store((h.dropped_frames() - before) as usize, Ordering::Relaxed);
                 thread::sleep(Duration::from_millis(2));
             }
         });
         // Many hosts open streams and never read them. (Loopback sources
         // are protected themselves; eviction of LAN hosts is covered by
-        // the limiter test above.)
+        // the limiter test above.) Each takes a small window in small
+        // segments, so it stalls after a few kilobytes and all of them
+        // together hold little of the machine's memory.
+        let open = |host: u8| {
+            use socket2::{Domain, Socket, Type};
+            let sock = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+            sock.set_recv_buffer_size(4096).unwrap();
+            #[cfg(unix)]
+            sock.set_mss(536).unwrap();
+            sock.bind(&SocketAddr::from(([127, 0, 0, host], 0)).into()).unwrap();
+            sock.connect(&SocketAddr::from(([127, 0, 0, 1], port)).into()).unwrap();
+            let mut s: TcpStream = sock.into();
+            s.write_all(b"GET /stream.raw HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+            (host, s)
+        };
         let mut hogs = Vec::new();
         for host in 2..=12u8 {
             for _ in 0..MAX_CONNECTIONS_PER_PEER {
-                let mut s = connect_from([127, 0, 0, host], port);
-                s.write_all(b"GET /stream.raw HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
-                hogs.push(s);
+                hogs.push(open(host));
             }
         }
-        thread::sleep(Duration::from_millis(300));
-        let probe = |src: [u8; 4]| {
-            let mut s = connect_from(src, port);
-            s.write_all(b"HEAD /stream.raw HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
-            let mut buf = [0u8; 512];
-            let n = s.read(&mut buf).unwrap_or(0);
-            String::from_utf8_lossy(&buf[..n]).to_string()
+        // Closed without a word: the server never took the connection.
+        let unanswered = |s: &TcpStream| {
+            s.set_nonblocking(true).unwrap();
+            let seen = s.peek(&mut [0u8; 1]);
+            s.set_nonblocking(false).unwrap();
+            match seen {
+                Ok(n) => n == 0,
+                Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+            }
         };
-        // The speaker gets through, and so does a newcomer.
-        assert!(probe([127, 0, 0, 1]).starts_with("HTTP/1.1 200"));
-        assert!(probe([127, 0, 0, 13]).starts_with("HTTP/1.1 200"));
+        // Nobody else asks before every listener has stalled: served,
+        // with its socket full and its queue full. No fixed wait: on a
+        // busy machine that comes later, never before.
+        let mut opened_again = 0;
+        let t = Instant::now();
+        while hub.subscriber_count() != hogs.len() || no_room.load(Ordering::Relaxed) != hogs.len() {
+            for hog in hogs.iter_mut() {
+                if unanswered(&hog.1) {
+                    *hog = open(hog.0);
+                    opened_again += 1;
+                }
+            }
+            assert!(
+                t.elapsed() < STREAM_WRITE_TIMEOUT / 4,
+                "{} of {} listeners served, {} stalled ({} threads refused)",
+                hub.subscriber_count(),
+                hogs.len(),
+                no_room.load(Ordering::Relaxed),
+                refusals() - refused_before
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        // The speaker gets through, and so does a newcomer, on every path:
+        // the stream's whole head.
+        let probe = |src: [u8; 4], path: &str| {
+            let mut s = connect_from(src, port);
+            s.set_read_timeout(Some(STREAM_WRITE_TIMEOUT / 4)).unwrap();
+            s.write_all(format!("HEAD {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_bytes()).unwrap();
+            let mut reply = Vec::new();
+            let mut buf = [0u8; 512];
+            while !reply.ends_with(b"\r\n\r\n") {
+                match s.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => reply.extend_from_slice(&buf[..n]),
+                }
+            }
+            String::from_utf8_lossy(&reply).into_owned()
+        };
+        for path in crate::stream_profile::ALL.map(|p| p.path()) {
+            for src in [[127, 0, 0, 1], [127, 0, 0, 13]] {
+                let reply = probe(src, path);
+                let refused = refusals() - refused_before;
+                assert!(reply.starts_with("HTTP/1.1 200"), "{src:?} {path}: {reply:?} ({refused} threads refused)");
+            }
+        }
+        // Every listener stayed stalled while the two were answered, and a
+        // listener was opened again only where the system had refused the
+        // server its thread.
+        assert_eq!(hub.subscriber_count(), hogs.len());
+        assert_eq!(no_room.load(Ordering::Relaxed), hogs.len());
+        let refused = refusals() - refused_before;
+        assert!(opened_again <= refused, "{opened_again} listeners opened again, {refused} threads refused");
         stop.store(true, Ordering::Relaxed);
     }
 
     #[test]
     fn huge_content_length_is_refused_without_reading() {
-        let (port, _hub) = minimal();
+        let (port, _hub, _server) = minimal();
         let r = exchange(
             port,
             b"NOTIFY /gena HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 99999999999999\r\n\r\n",
@@ -2210,7 +2969,7 @@ mod tests {
 
     #[test]
     fn stalled_clients_do_not_block_others() {
-        let (port, hub) = minimal();
+        let (port, hub, _server) = minimal();
         // Half a request head, and a body that never arrives.
         let mut a = connect(port);
         a.write_all(b"GET /stream.raw HTTP/1.1\r\nHo").unwrap();
@@ -2241,7 +3000,7 @@ mod tests {
 
     #[test]
     fn head_probe_then_get_on_one_connection() {
-        let (port, hub) = minimal();
+        let (port, hub, _server) = minimal();
         let mut s = connect(port);
         s.write_all(b"HEAD /stream.raw HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
         let mut buf = [0u8; 512];
@@ -2256,6 +3015,78 @@ mod tests {
     }
 
     #[test]
+    fn revocation_between_admission_and_registration_sends_no_fresh_audio() {
+        let hub = StreamHub::new();
+        let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), hub.clone());
+        let (entered, wait) = bounded(1);
+        let (resume, resume_rx) = bounded(1);
+        cfg.stream_client_allowed = Some(Arc::new(move |_, _| {
+            entered.send(()).unwrap();
+            resume_rx.recv().unwrap();
+            Ok(())
+        }));
+        let permitted = Arc::new(AtomicBool::new(true));
+        let live = permitted.clone();
+        cfg.stream_goes_on = Some(Arc::new(move |_, _| if live.load(Ordering::Acquire) { Ok(()) } else { Err(Refusal::NotGranted) }));
+        let (port, _server) = start(cfg);
+        let mut sock = connect(port);
+        sock.write_all(b"GET /stream.raw HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        permitted.store(false, Ordering::Release);
+        assert_eq!(hub.disconnect_clients(|_| true), 0);
+        resume.send(()).unwrap();
+        let stop = keep_publishing(&hub, b"fresh PCM".to_vec());
+        let mut response = Vec::new();
+        sock.read_to_end(&mut response).unwrap();
+        stop.store(true, Ordering::Release);
+        assert!(response.starts_with(b"HTTP/1.1 403"));
+        assert!(!response.windows(9).any(|s| s == b"fresh PCM"));
+        assert!(hub.listeners().is_empty());
+    }
+
+    #[test]
+    fn an_open_stream_is_rechecked_by_its_own_callback() {
+        // A request and the re-check of a stream that is already open ask
+        // separately, so the app can note only a device that asked.
+        let hub = StreamHub::new();
+        let asked = Arc::new(AtomicU8::new(0));
+        let open = Arc::new(AtomicBool::new(true));
+        let (a, o) = (asked.clone(), open.clone());
+        let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), hub.clone());
+        cfg.stream_client_allowed = Some(Arc::new(move |_, _| {
+            a.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }));
+        cfg.stream_goes_on = Some(Arc::new(move |_, _| if o.load(Ordering::Acquire) { Ok(()) } else { Err(Refusal::NotGranted) }));
+        let (port, _server) = start(cfg);
+        let h = hub.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        thread::spawn(move || {
+            while !stop2.load(Ordering::Relaxed) {
+                h.publish(PcmFrame(Arc::new(vec![1u8; 256])));
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let mut s = connect(port);
+        s.write_all(b"GET /stream.raw HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+        let mut buf = vec![0u8; 8192];
+        let n = s.read(&mut buf).unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200 OK"));
+        open.store(false, Ordering::Release);
+        let closed_at = Instant::now();
+        loop {
+            match s.read(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => assert!(closed_at.elapsed() < Duration::from_secs(4), "still streaming"),
+                Err(e) => panic!("stream didn't end: {e}"),
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(asked.load(Ordering::Acquire), 1, "the request asked once; the open stream asked the other callback");
+    }
+
+    #[test]
     fn an_open_stream_ends_when_the_gate_closes() {
         // The gate closing for a listener — streaming disabled, say — ends
         // a stream already being served within about a second, and later
@@ -2266,12 +3097,12 @@ mod tests {
         let state = Arc::new(AtomicU8::new(0));
         let gate = state.clone();
         let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), hub.clone());
-        cfg.stream_client_allowed = Some(Arc::new(move |_| match gate.load(Ordering::Acquire) {
+        cfg.stream_client_allowed = Some(Arc::new(move |_, _| match gate.load(Ordering::Acquire) {
             0 => Ok(()),
             1 => Err(Refusal::StreamingOff),
             _ => Err(Refusal::NotGranted),
         }));
-        let port = start(cfg);
+        let (port, _server) = start(cfg);
         let h = hub.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
@@ -2327,9 +3158,357 @@ mod tests {
 
     #[test]
     fn rebinding_host_is_refused() {
-        let (port, _hub) = minimal();
+        let (port, _hub, _server) = minimal();
         let r = exchange(port, b"GET /stream.raw HTTP/1.1\r\nHost: evil.example:5901\r\n\r\n", 4096);
         assert!(r.starts_with("HTTP/1.1 421"), "{r}");
+    }
+
+    // ---- stream profiles ----------------------------------------------
+
+    use crate::stream_profile::ALL as PROFILES;
+
+    /// The profiles added beside the original `/stream.raw`.
+    fn new_profiles() -> impl Iterator<Item = StreamProfile> {
+        PROFILES.into_iter().filter(|p| *p != StreamProfile::Legacy)
+    }
+
+    /// A reply's head without its `Date` line, which changes by the second.
+    fn head_without_date(reply: &[u8]) -> String {
+        let at = reply.windows(4).position(|w| w == b"\r\n\r\n").expect("a complete head") + 4;
+        String::from_utf8_lossy(&reply[..at]).split("\r\n").filter(|l| !l.starts_with("Date: ")).collect::<Vec<_>>().join("\r\n")
+    }
+
+    /// Publish frames until the returned flag is set.
+    fn keep_publishing(hub: &Arc<StreamHub>, frame: Vec<u8>) -> Arc<AtomicBool> {
+        let (h, stop) = (hub.clone(), Arc::new(AtomicBool::new(false)));
+        let stop2 = stop.clone();
+        thread::spawn(move || {
+            while !stop2.load(Ordering::Relaxed) {
+                h.publish(PcmFrame(Arc::new(frame.clone())));
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        stop
+    }
+
+    #[test]
+    fn a_speakers_fetch_queues_three_seconds_however_the_packets_are_cut() {
+        let hub = StreamHub::new();
+        let peer: IpAddr = "192.168.1.40".parse().unwrap();
+        let (speaker, queue) = hub.subscribe_speaker(peer);
+        let other = hub.subscribe_from("192.168.1.77".parse().unwrap());
+        // 2 ms packets, as the driver hands them over, for four seconds.
+        let packet = vec![1u8; 88 * 4];
+        for _ in 0..2000 {
+            hub.publish(PcmFrame(Arc::new(packet.clone())));
+        }
+        let held = SPEAKER_QUEUE_FRAMES / 88;
+        assert_eq!(speaker.len(), held);
+        assert_eq!(queue.dropped_frames(), (2000 - held) as u64 * 88);
+        // Anyone else keeps the queue of 128 packets.
+        assert_eq!(other.len(), 128);
+        // What the speaker takes makes room again.
+        let mut taken = 0;
+        while let Ok(f) = speaker.try_recv() {
+            queue.taken(f.0.len() / 4);
+            taken += 1;
+            if taken == 10 {
+                break;
+            }
+        }
+        hub.publish(PcmFrame(Arc::new(packet.clone())));
+        assert_eq!(speaker.len(), held - 10 + 1);
+    }
+
+    #[test]
+    fn the_speaker_gets_its_delay_change_and_anyone_else_the_stream_as_it_is() {
+        use crate::delay::catch_up::CatchUp;
+        let hub = StreamHub::new();
+        let catch_up = CatchUp::new(Arc::new(std::sync::atomic::AtomicU32::new(4)));
+        // 1 ms removed: 44 frames, 4 from the end of each of the first 11
+        // packets.
+        catch_up.begin_session(-1);
+        let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), hub.clone());
+        cfg.speaker_peer = Some(Arc::new(|ip: Peer| ip.ip == IpAddr::from([127, 0, 0, 2])));
+        cfg.catch_up = Some(catch_up.clone());
+        let (port, _server) = start(cfg);
+        let request = b"GET /stream.raw HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        let mut speaker = connect_from([127, 0, 0, 2], port);
+        speaker.write_all(request).unwrap();
+        let mut other = connect_from([127, 0, 0, 3], port);
+        other.write_all(request).unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while hub.subscriber_count() < 2 {
+            assert!(Instant::now() < end, "never subscribed");
+            thread::sleep(Duration::from_millis(1));
+        }
+        // 20 packets of 441 frames whose frames are all different.
+        let packets: Vec<Vec<u8>> = (0..20u16)
+            .map(|p| (0..441u16).flat_map(|f| {
+                let v = (100 + p * 441 + f) as i16;
+                [v.to_le_bytes(), v.to_le_bytes()].concat()
+            }).collect())
+            .collect();
+        for p in &packets {
+            hub.publish(PcmFrame(Arc::new(p.clone())));
+        }
+        // The first `n` bytes of audio after the head and the WAV header.
+        let audio = |s: &mut TcpStream, n: usize| {
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut start = None;
+            while start.is_none_or(|at| got.len() < at + n) {
+                match s.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(k) => got.extend_from_slice(&buf[..k]),
+                }
+                if start.is_none() {
+                    start = got.windows(4).position(|w| w == b"\r\n\r\n").map(|at| at + 4 + 44);
+                }
+            }
+            got.split_off(start.expect("a head"))
+        };
+        let whole: Vec<u8> = packets.concat();
+        let edited: Vec<u8> =
+            packets.iter().enumerate().flat_map(|(i, p)| if i < 11 { p[..437 * 4].to_vec() } else { p.clone() }).collect();
+        assert_eq!(audio(&mut other, whole.len()), whole);
+        assert_eq!(audio(&mut speaker, edited.len()), edited);
+        assert_eq!(catch_up.ms_to_go(), 0);
+    }
+
+    #[test]
+    fn samples_become_little_endian_wav_data() {
+        assert_eq!(samples_to_wav_le_bytes(&[0x0102, -2, 0]), [0x02, 0x01, 0xFE, 0xFF, 0, 0]);
+    }
+
+    #[test]
+    fn every_profile_is_served_at_its_path_with_its_type_on_head_and_get_alike() {
+        let (port, hub, _server) = minimal();
+        let stop = keep_publishing(&hub, vec![1, 2, 3, 4]);
+        for p in new_profiles() {
+            let want = format!(
+                "HTTP/1.1 200 OK\r\nServer: stream-to-speaker tiny-http\r\nContent-Type: {}\r\n\
+                 TransferMode.dlna.org: Streaming\r\nContent-Length: 4294967294\r\n\r\n",
+                p.content_type()
+            );
+            let head = exchange_raw(port, format!("HEAD {} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", p.path()).as_bytes(), 4096);
+            assert_eq!(head_without_date(&head), want, "HEAD {p:?}");
+            assert!(head.ends_with(b"\r\n\r\n"), "HEAD {p:?} has a body");
+            let get = exchange_raw(port, format!("GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", p.path()).as_bytes(), 1024);
+            assert_eq!(head_without_date(&get), want, "GET {p:?}");
+            let body = &get[get.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4..];
+            if p.is_wav() {
+                assert_eq!(&body[..44], &wav_header_streaming()[..], "{p:?}");
+                assert_eq!(&body[44..48], &[1, 2, 3, 4], "{p:?}");
+            } else {
+                // RFC 2586: network byte order, no header.
+                assert_eq!(&body[..8], &[2, 1, 4, 3, 2, 1, 4, 3], "{p:?}");
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn every_stream_path_passes_the_same_host_check_and_gate() {
+        log_capture::start();
+        let hub = StreamHub::new();
+        let open = Arc::new(AtomicBool::new(true));
+        let gate = open.clone();
+        let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), hub.clone());
+        cfg.stream_client_allowed =
+            Some(Arc::new(move |_, _| if gate.load(Ordering::Acquire) { Ok(()) } else { Err(Refusal::NotGranted) }));
+        let (port, _server) = start(cfg);
+        let stop = keep_publishing(&hub, vec![0; 256]);
+        // Streams already open on every path, cut together when the gate closes.
+        let mut streams = Vec::new();
+        for p in PROFILES {
+            let r = exchange(port, format!("GET {} HTTP/1.1\r\nHost: evil.example:5901\r\n\r\n", p.path()).as_bytes(), 4096);
+            assert!(r.starts_with("HTTP/1.1 421"), "{p:?}: {r}");
+            let mut s = connect(port);
+            s.write_all(format!("GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", p.path()).as_bytes()).unwrap();
+            let mut buf = [0u8; 512];
+            let n = s.read(&mut buf).unwrap();
+            assert!(buf[..n].starts_with(b"HTTP/1.1 200 OK"), "{p:?}");
+            streams.push((p, s));
+        }
+        open.store(false, Ordering::Release);
+        let closed_at = Instant::now();
+        // Cut by the once-a-second recheck; ten times that is the margin.
+        for (p, mut s) in streams {
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut buf = vec![0u8; 8192];
+            loop {
+                match s.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => assert!(closed_at.elapsed() < GATE_RECHECK * 10, "{p:?} still streaming"),
+                    Err(e) => panic!("{p:?}: stream didn't end: {e}"),
+                }
+            }
+        }
+        assert!(closed_at.elapsed() < GATE_RECHECK * 10, "{:?}", closed_at.elapsed());
+        let refused = "privacy mode is on: only the speaker being played on (and its group) may listen";
+        for p in PROFILES {
+            for method in ["HEAD", "GET"] {
+                let r = exchange(port, format!("{method} {} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", p.path()).as_bytes(), 4096);
+                assert!(r.starts_with("HTTP/1.1 403"), "{method} {p:?}: {r}");
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        let log = log_capture::lines();
+        for p in PROFILES {
+            let line = format!("stream: refused GET {} from 127.0.0.1: {refused}", p.path());
+            assert!(log.contains(&line), "no {line:?} in {log:#?}");
+        }
+    }
+
+    #[test]
+    fn a_speakers_stream_fetch_is_seen_by_whoever_waits_for_it() {
+        let (port, hub, _server) = minimal();
+        let speaker: IpAddr = "127.0.0.1".parse().unwrap();
+        let since = Instant::now();
+        let wav = StreamProfile::Wav;
+        // Nothing fetched yet: the wait ends at its timeout.
+        assert!(hub.wait_for_fetch(&[speaker], wav, since, Duration::from_millis(100)).is_none());
+        let waiter = {
+            let hub = hub.clone();
+            thread::spawn(move || hub.wait_for_fetch(&[speaker], wav, since, Duration::from_secs(10)))
+        };
+        // A HEAD is a probe, not a fetch.
+        let _ = exchange(port, b"HEAD /wav/stream.wav HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", 4096);
+        let mut s = connect(port);
+        s.write_all(b"GET /wav/stream.wav HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+        let fetch = waiter.join().unwrap().expect("the GET was seen");
+        assert_eq!((fetch.peer, fetch.profile), (speaker, StreamProfile::Wav));
+        assert!(fetch.at >= since);
+        // Another address's fetches are not this speaker's, another
+        // profile's not this one's, and earlier ones not later ones.
+        assert!(hub.wait_for_fetch(&["192.168.1.50".parse().unwrap()], wav, since, Duration::from_millis(100)).is_none());
+        assert!(hub.wait_for_fetch(&[speaker], StreamProfile::Legacy, since, Duration::from_millis(100)).is_none());
+        assert!(hub.wait_for_fetch(&[speaker], wav, Instant::now(), Duration::from_millis(100)).is_none());
+        drop(s);
+    }
+
+    // ---- request forms a server must accept ----------------------------
+
+    #[test]
+    fn an_absolute_form_target_is_served_when_its_authority_is_ours() {
+        let (port, hub, _server) = minimal();
+        let r = exchange(port, format!("GET http://127.0.0.1:{port}/healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes(), 4096);
+        assert!(r.starts_with("HTTP/1.1 200") && r.ends_with("ok"), "{r}");
+        // The target's authority is what counts (RFC 9112 3.2.2), whatever Host says.
+        let r = exchange(port, b"GET HTTP://Evil.Example:5901/healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", 4096);
+        assert!(r.starts_with("HTTP/1.1 421"), "{r}");
+        let r = exchange(port, b"GET http://localhost/healthz?x=1 HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n", 4096);
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        // A stream, too.
+        let stop = keep_publishing(&hub, vec![1, 2, 3, 4]);
+        let r = exchange_raw(port, format!("GET http://127.0.0.1:{port}/wav/stream.wav HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_bytes(), 600);
+        stop.store(true, Ordering::Relaxed);
+        assert!(head_without_date(&r).contains("Content-Type: audio/wav\r\n"), "{}", String::from_utf8_lossy(&r));
+        // Not a URL: still refused.
+        for target in ["http://", "http:///healthz", "ftp://127.0.0.1/healthz", "healthz"] {
+            let r = exchange(port, format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").as_bytes(), 4096);
+            assert!(r.starts_with("HTTP/1.1 400"), "{target}: {r}");
+        }
+    }
+
+    #[test]
+    fn header_values_need_not_be_utf8() {
+        let (port, _hub, _server) = minimal();
+        let mut req = b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: Caf\xe9 Renderer/1.0\r\nConnection: close\r\n\r\n".to_vec();
+        let r = String::from_utf8_lossy(&exchange_raw(port, &req, 4096)).into_owned();
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        // Names and the request line stay ASCII.
+        req = b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nUs\xe9r: x\r\n\r\n".to_vec();
+        assert!(String::from_utf8_lossy(&exchange_raw(port, &req, 4096)).starts_with("HTTP/1.1 400"));
+        req = b"GET /h\xe9althz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".to_vec();
+        assert!(String::from_utf8_lossy(&exchange_raw(port, &req, 4096)).starts_with("HTTP/1.1 400"));
+        // Control characters in a value are still refused.
+        req = b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nX: a\x01b\r\n\r\n".to_vec();
+        assert!(String::from_utf8_lossy(&exchange_raw(port, &req, 4096)).starts_with("HTTP/1.1 400"));
+        let h = head("GET / HTTP/1.1\nX: Caf\u{e9}\n").unwrap();
+        assert_eq!(h.header("x"), Some("Caf\u{e9}"));
+    }
+
+    #[test]
+    fn a_range_value_with_a_character_across_its_unit_is_just_another_range() {
+        // Eight bytes long, with a character straddling byte 6: a UTF-8
+        // "é", and an invalid byte read as U+FFFD (three bytes).
+        let (port, hub, _server) = minimal();
+        let stop = keep_publishing(&hub, vec![1, 2, 3, 4]);
+        for range in [&b"12345\xc3\xa9x"[..], &b"1234\xffx"[..]] {
+            for method in ["HEAD", "GET"] {
+                let mut req = format!("{method} /wav/stream.wav HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nRange: ").into_bytes();
+                req.extend_from_slice(range);
+                req.extend_from_slice(b"\r\n\r\n");
+                let r = exchange_raw(port, &req, 300);
+                assert!(r.starts_with(b"HTTP/1.1 200 OK\r\n"), "{method} {range:?}: {}", String::from_utf8_lossy(&r));
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        assert!(healthz(port).starts_with("HTTP/1.1 200"));
+        for value in ["12345\u{e9}x", "1234\u{fffd}x", "bytes=\u{e9}", "\u{e9}\u{e9}\u{e9}\u{e9}"] {
+            let h = head(&format!("GET /wav/stream.wav HTTP/1.1\nRange: {value}\n")).unwrap();
+            assert!(!from_start(&h, StreamProfile::Wav), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn a_request_the_speaker_sends_that_is_refused_is_logged_where_it_is_seen() {
+        log_capture::start();
+        let hub = StreamHub::new();
+        let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), hub);
+        let speaker: IpAddr = "127.0.0.1".parse().unwrap();
+        cfg.speaker_peer = Some(Arc::new(move |ip| ip == Peer::from(speaker)));
+        let (port, _server) = start(cfg);
+        let bad = b"GET  /stream.raw HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        let mut s = connect(port);
+        s.write_all(bad).unwrap();
+        let mut buf = [0u8; 256];
+        let n = s.read(&mut buf).unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 400"));
+        let mut other = connect_from([127, 0, 0, 22], port);
+        other.write_all(bad).unwrap();
+        let n = other.read(&mut buf).unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 400"));
+        let info = log_capture::info_lines();
+        assert!(info.contains(&"http: refused a request from the speaker at 127.0.0.1: 400".to_string()), "{info:#?}");
+        // Anyone else's stays at debug.
+        assert!(!info.iter().any(|l| l.contains("127.0.0.22")), "{info:#?}");
+        assert!(log_capture::lines().iter().any(|l| l.starts_with("http: bad request from 127.0.0.22:")));
+    }
+
+    #[test]
+    fn a_range_from_the_start_gets_206_on_the_new_paths_only() {
+        let (port, hub, _server) = minimal();
+        let stop = keep_publishing(&hub, vec![1, 2, 3, 4]);
+        for p in new_profiles() {
+            for method in ["HEAD", "GET"] {
+                let r = exchange_raw(port, format!("{method} {} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-\r\nConnection: close\r\n\r\n", p.path()).as_bytes(), 600);
+                assert_eq!(
+                    head_without_date(&r),
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nServer: stream-to-speaker tiny-http\r\nContent-Type: {}\r\n\
+                         TransferMode.dlna.org: Streaming\r\nContent-Range: bytes 0-4294967293/4294967294\r\n\
+                         Content-Length: 4294967294\r\n\r\n",
+                        p.content_type()
+                    ),
+                    "{method} {p:?}"
+                );
+            }
+            // Any other range: the whole stream, as before.
+            for range in ["bytes=10-", "bytes=0-99", "bytes=-5", "items=0-"] {
+                let r = exchange_raw(port, format!("HEAD {} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: {range}\r\nConnection: close\r\n\r\n", p.path()).as_bytes(), 600);
+                assert!(r.starts_with(b"HTTP/1.1 200 OK\r\n"), "{range} {p:?}");
+            }
+        }
+        // The original stream answers as it always has.
+        let r = exchange_raw(port, b"GET /stream.raw HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-\r\n\r\n", 600);
+        let head = head_without_date(&r);
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n") && !head.contains("Content-Range"), "{head}");
+        let r = exchange_raw(port, b"HEAD /stream.raw HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-\r\nConnection: close\r\n\r\n", 600);
+        assert!(head_without_date(&r).ends_with("Content-Length: 0\r\n\r\n"));
+        stop.store(true, Ordering::Relaxed);
     }
 
     #[test]
@@ -2341,12 +3520,12 @@ mod tests {
         cfg.gena_callback = Some(Arc::new(move |_p: &str, body: &str| {
             seen2.lock().unwrap().push(body.to_string());
         }));
-        let port = start(cfg);
+        let (port, _server) = start(cfg);
         let reg = gena::registry();
         let token = reg.begin_subscribe(vec!["127.0.0.1".parse().unwrap()]);
-        reg.finish_subscribe(token, Some("uuid:test-http-notify"));
+        reg.finish_subscribe(token, Some(("uuid:test-http-notify", std::time::Instant::now() + std::time::Duration::from_secs(60))));
         let token = reg.begin_subscribe(vec!["192.0.2.7".parse().unwrap()]);
-        reg.finish_subscribe(token, Some("uuid:test-http-elsewhere"));
+        reg.finish_subscribe(token, Some(("uuid:test-http-elsewhere", std::time::Instant::now() + std::time::Duration::from_secs(60))));
 
         let send = |sid: &str, body: &str| {
             exchange(
@@ -2360,6 +3539,10 @@ mod tests {
             )
         };
         assert!(send("uuid:test-http-notify", "<a/>").starts_with("HTTP/1.1 200"));
+        let token = reg.begin_subscribe(vec!["127.0.0.1".parse().unwrap()]);
+        reg.finish_subscribe(token, Some(("uuid:expired", Instant::now())));
+        assert!(send("uuid:expired", "<expired/>").starts_with("HTTP/1.1 412"));
+        reg.remove("uuid:expired");
         assert!(send("uuid:forged", "<b/>").starts_with("HTTP/1.1 412"));
         // Right SID, wrong source address.
         assert!(send("uuid:test-http-elsewhere", "<c/>").starts_with("HTTP/1.1 412"));
@@ -2383,10 +3566,92 @@ mod tests {
     }
 
     struct ApiServer {
+        _server: TestServer,
         port: u16,
         picked: Arc<Mutex<Vec<String>>>,
         resyncs: Arc<Mutex<u32>>,
         access: Arc<WebAccess>,
+        remote: Arc<FakeRemote>,
+    }
+
+    /// The app as the phone page's routes see it: a sample's status, and
+    /// what was asked of it.
+    #[derive(Default)]
+    struct FakeRemote {
+        asked: Mutex<Vec<String>>,
+        /// The ids switched to, as the select callback keeps them.
+        picked: Arc<Mutex<Vec<String>>>,
+        refuse: Mutex<Option<Declined>>,
+    }
+
+    impl FakeRemote {
+        fn answer(&self, asked: String) -> Result<(), Declined> {
+            self.asked.lock().unwrap().push(asked);
+            self.refuse.lock().unwrap().clone().map_or(Ok(()), Err)
+        }
+    }
+
+    impl Remote for FakeRemote {
+        fn status(&self) -> Option<crate::model::phone::Status> {
+            let sample = crate::model::samples::named("kitchen-playing");
+            Some(crate::model::phone::status(&crate::model::view::view(sample, None, false, 7)))
+        }
+        fn select(&self, id: &str) -> Result<(), Declined> {
+            let answer = self.refuse.lock().unwrap().clone().map_or(Ok(()), Err);
+            if answer.is_ok() {
+                self.picked.lock().unwrap().push(id.to_string());
+            }
+            answer
+        }
+        fn volume(&self, place: Option<&str>, level: Option<u8>, muted: Option<bool>) -> Result<(), Declined> {
+            self.answer(format!("volume {place:?} {level:?} {muted:?}"))
+        }
+        fn delay(&self, speaker: Option<&str>, _connection: Option<&str>, ask: DelayAsk) -> Result<(), Declined> {
+            self.answer(format!("delay {speaker:?} {ask:?}"))
+        }
+        fn act(&self, act: &str) -> Result<(), Declined> {
+            self.answer(format!("act {act}"))
+        }
+    }
+
+    #[test]
+    fn first_requests_on_a_moved_port_refuse_old_keys_even_if_saving_fails() {
+        use crate::app::App;
+        use crate::settings::{real::AppSettings, SettingsPort};
+        use crate::user_config::UserConfig;
+        let mut saved = UserConfig::unsaveable();
+        let script = "ffeeddccbbaa99887766554433221100";
+        saved.phone_enabled = true;
+        saved.web_secret = Some(KEY.into());
+        saved.scripts_enabled = true;
+        saved.scripts_key = Some(script.into());
+        saved.stream_port = Some(1);
+        let app = App::with_settings(App::test_config(), saved, None, None);
+        let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), app.hub.clone());
+        cfg.web_access = Some(app.web_access.clone());
+        let mut queued = Vec::new();
+        start_stream_server_with(cfg, |listening| {
+            for (path, auth) in [(format!("/r/{KEY}/"), String::new()), ("/api/speakers".into(), format!("Authorization: Bearer {script}\r\n"))] {
+                let mut client = connect(listening.port);
+                write!(client, "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{auth}\r\n")?;
+                client.set_read_timeout(Some(Duration::from_millis(100)))?;
+                let err = client.peek(&mut [0]).expect_err("a request was served before the keys changed");
+                assert!(matches!(err.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut));
+                client.set_read_timeout(Some(Duration::from_secs(5)))?;
+                queued.push(client);
+            }
+            app.stream_server_started(listening)
+        }).unwrap();
+        for mut client in queued {
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+        }
+        let privacy = AppSettings::new(app.clone()).privacy();
+        assert!(privacy.phone.unwrap().moved.unwrap().contains("This link is new, and it works until the app closes"));
+        assert!(privacy.api.unwrap().moved.unwrap().contains("This key is new, and it works until the app closes"));
+        let key = app.web_access.secret_hex().unwrap();
+        assert!(get(app.stream_port(), &format!("/r/{key}/"), "").starts_with("HTTP/1.1 200"));
     }
 
     fn api_server() -> ApiServer {
@@ -2417,8 +3682,33 @@ mod tests {
             Ok(())
         }));
         cfg.latency_adjust = Some(Arc::new(|ms| ms as i64 * 10));
+        // Switches go to the app behind the phone page, which keeps them
+        // where the callback would.
+        let remote = Arc::new(FakeRemote { picked: picked.clone(), ..Default::default() });
+        cfg.remote = Some(remote.clone());
         cfg.web_access = Some(access.clone());
-        ApiServer { port: start(cfg), picked, resyncs, access }
+        let (port, server) = start(cfg);
+        ApiServer { port, _server: server, picked, resyncs, access, remote }
+    }
+
+    /// A `POST` of `body` to `path` with the key, as the phone page sends it.
+    fn post_json(port: u16, path: &str, body: &str) -> String {
+        exchange(
+            port,
+            format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost:5901\r\nConnection: close\r\n{}\
+                 Content-Type: application/json\r\nContent-Length: {}\r\nOrigin: http://localhost:5901\r\n\
+                 Sec-Fetch-Site: same-origin\r\n\r\n{body}",
+                auth(),
+                body.len()
+            )
+            .as_bytes(),
+            65536,
+        )
+    }
+
+    fn json_of(reply: &str) -> serde_json::Value {
+        serde_json::from_str(reply.split("\r\n\r\n").nth(1).unwrap()).unwrap()
     }
 
     fn get(port: u16, path: &str, extra: &str) -> String {
@@ -2443,15 +3733,204 @@ mod tests {
         let r = get(srv.port, &format!("/r/{KEY}/"), "");
         assert!(r.starts_with("HTTP/1.1 200"), "{r}");
         assert!(r.contains("Content-Security-Policy: default-src 'none'; script-src 'self'"), "{r}");
-        assert!(!r.contains("onclick"));
+        // No inline handler (` onclick=`, ` oninput=`…) anywhere.
+        let handler = r.match_indices(" on").any(|(at, _)| {
+            let rest = &r[at + 3..];
+            let name_len = rest.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(rest.len());
+            name_len > 0 && rest[name_len..].starts_with('=')
+        });
+        assert!(!handler, "an inline handler: {r}");
         assert!(!r.contains("<script>"));
         assert!(!r.contains("<img"));
-        assert!(r.contains("data-select=\"uuid:x&#39;);alert(1);//&quot;&gt;&lt;script&gt;"), "{r}");
+        // Nothing from the network is in the page itself: its script asks
+        // for it and draws it as text.
+        assert!(!r.contains("uuid:x") && !r.contains("onerror"), "{r}");
         // Its script is addressed relative to the page, under the link.
         assert!(r.contains("<script src=\"app.js\" defer>"), "{r}");
         let js = get(srv.port, &format!("/r/{KEY}/app.js"), "");
-        assert!(js.contains("application/javascript") && js.contains("dataset.select"));
+        assert!(js.contains("application/javascript"), "{js}");
         assert!(js.contains("'Authorization': 'Bearer ' + key"), "{js}");
+        for unsafe_sink in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "alert(", "location.reload"] {
+            assert!(!js.contains(unsafe_sink), "the page's script uses {unsafe_sink}");
+        }
+    }
+
+    #[test]
+    fn the_phone_page_carries_the_words_it_needs_when_the_app_cant_be_asked() {
+        let page = phone_page(crate::model::Lang::English, "DESK<TOP>-7Q");
+        assert!(page.starts_with("<!doctype html>\n<html lang=\"en\">"), "{page}");
+        assert!(page.contains("data-cant-reach=\"Can’t reach DESK&lt;TOP&gt;-7Q. Last update {time}.\""), "{page}");
+        assert!(page.contains("data-try-again=\"Try DESK&lt;TOP&gt;-7Q again\""), "{page}");
+        assert!(page.contains("data-link-gone=\"This link no longer works."), "{page}");
+        assert!(page.contains("data-close=\"Close\""), "{page}");
+        assert!(page.contains("<footer>Stream To Speaker · DESK&lt;TOP&gt;-7Q</footer>"), "{page}");
+        for slot in ["{lang}", "{title}", "{words}", "{footer}"] {
+            assert!(!page.contains(slot), "{slot} left unfilled");
+        }
+        // The script reads every word the page gives it.
+        for word in ["cantReach", "tryAgain", "linkGone", "close"] {
+            assert!(STATUS_PAGE_JS.contains(&format!("words.{word}")), "{word}");
+        }
+    }
+
+    #[test]
+    fn the_page_keeps_itself_current_in_place_and_says_when_it_cant() {
+        let js = STATUS_PAGE_JS;
+        // It asks the app what to show about once a second, instead of
+        // loading the page again.
+        assert!(js.contains("call('GET', '/api/status'") && js.contains("setTimeout(poll, failures >= 2 ? 3000 : 1000)"), "{js}");
+        // A link that was replaced, or phone control turned off.
+        assert!(js.contains("r.status === 401 || r.status === 404") && js.contains("showGone()"), "{js}");
+        // The PC out of reach: said, with the controls frozen.
+        assert!(js.contains("$('controls').disabled = on"), "{js}");
+        // A refused tap shows the app's words in the page.
+        assert!(js.contains("(await r.json()).error") && js.contains("showError(text)"), "{js}");
+        // Taps go to the API scripts use.
+        for route in ["'/api/select'", "'/api/volume'", "'/api/delay'", "'/api/act'"] {
+            assert!(js.contains(route), "{route}");
+        }
+    }
+
+    #[test]
+    fn the_status_route_gives_the_panel_on_a_phone() {
+        let srv = api_server();
+        let r = get(srv.port, "/api/status", &auth());
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        assert_eq!(header(&r, "Cache-Control"), Some("no-store"), "{r}");
+        let doc = json_of(&r);
+        assert_eq!(doc["version"], 7);
+        assert_eq!(doc["place"]["name"], "Kitchen");
+        assert_eq!(doc["places"][0]["id"], crate::model::phone::THIS_PC_ID);
+        assert_eq!(doc["delay"]["columns"][0]["buttons"][1]["label"], "Remove 25 ms");
+        // Without the app behind it: unavailable, not an empty page.
+        let access = WebAccess::with_secret(crate::web_access::WebSecret::parse(KEY).unwrap());
+        let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), StreamHub::new());
+        cfg.web_access = Some(access);
+        let (port, _server) = start(cfg);
+        assert!(get(port, "/api/status", &auth()).starts_with("HTTP/1.1 503"));
+    }
+
+    #[test]
+    fn the_volume_and_delay_routes_pass_on_what_they_were_asked() {
+        let srv = api_server();
+        for (path, body) in [
+            ("/api/volume", r#"{"place":"this-pc","level":40}"#),
+            ("/api/volume", r#"{"muted":true}"#),
+            ("/api/delay", r#"{"speaker":"kitchen","remove_ms":25}"#),
+            ("/api/delay", r#"{"add_ms":100}"#),
+            ("/api/delay", r#"{"delay_ms":180}"#),
+            ("/api/delay", r#"{"speaker":"kitchen","use_default":true}"#),
+            ("/api/act", r#"{"act":"0123456789abcdef"}"#),
+        ] {
+            let r = post_json(srv.port, path, body);
+            assert!(r.starts_with("HTTP/1.1 200"), "{path} {body}: {r}");
+            assert_eq!(json_of(&r)["ok"], true);
+        }
+        assert_eq!(
+            *srv.remote.asked.lock().unwrap(),
+            [
+                "volume Some(\"this-pc\") Some(40) None",
+                "volume None None Some(true)",
+                "delay Some(\"kitchen\") Step(Remove(25))",
+                "delay None Step(Add(100))",
+                "delay None To(180)",
+                "delay Some(\"kitchen\") Default",
+                "act 0123456789abcdef",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_volume_and_delay_routes_refuse_what_they_cant_do_in_words() {
+        let srv = api_server();
+        for (path, body) in [
+            ("/api/volume", r#"{"level":101}"#),
+            ("/api/volume", r#"{"place":"kitchen"}"#),
+            ("/api/volume", r#"{"level":"loud"}"#),
+            ("/api/delay", r#"{"remove_ms":25,"add_ms":25}"#),
+            ("/api/delay", r#"{"remove_ms":0}"#),
+            ("/api/delay", r#"{"add_ms":5001}"#),
+            ("/api/delay", r#"{"delay_ms":60001}"#),
+            ("/api/delay", r#"{"delay_ms":100,"add_ms":5}"#),
+            ("/api/delay", r#"{"use_default":false}"#),
+            ("/api/delay", "not json"),
+            ("/api/act", "{}"),
+            ("/api/act", r#"{"act":7}"#),
+        ] {
+            let r = post_json(srv.port, path, body);
+            assert!(r.starts_with("HTTP/1.1 400"), "{path} {body}: {r}");
+            assert!(json_of(&r)["error"].as_str().is_some_and(|e| !e.is_empty()), "{r}");
+        }
+        assert!(srv.remote.asked.lock().unwrap().is_empty());
+        // The app's own refusal reaches the asker as it was said, on every
+        // route that asks the app, switching too.
+        let refused = "Kitchen’s delay can’t be changed.";
+        *srv.remote.refuse.lock().unwrap() = Some(Declined::Refused(refused.into()));
+        for (path, body) in [
+            ("/api/delay", r#"{"remove_ms":25}"#),
+            ("/api/volume", r#"{"level":5}"#),
+            ("/api/act", r#"{"act":"0123456789abcdef"}"#),
+            ("/api/select", r#"{"id":"kitchen"}"#),
+        ] {
+            let r = post_json(srv.port, path, body);
+            assert!(r.starts_with("HTTP/1.1 409"), "{path}: {r}");
+            assert_eq!(json_of(&r)["error"], refused);
+        }
+        // What was tried and didn't happen is not a refusal.
+        *srv.remote.refuse.lock().unwrap() = Some(Declined::Failed("Kitchen didn’t answer.".into()));
+        let r = post_json(srv.port, "/api/select", r#"{"id":"kitchen"}"#);
+        assert!(r.starts_with("HTTP/1.1 500"), "{r}");
+        assert_eq!(json_of(&r)["error"], "Kitchen didn’t answer.");
+        assert!(srv.picked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn switching_works_as_before_without_the_phone_pages_app() {
+        let picked = Arc::new(Mutex::new(Vec::new()));
+        let picked2 = picked.clone();
+        let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), StreamHub::new());
+        cfg.web_access = Some(WebAccess::with_secret(crate::web_access::WebSecret::parse(KEY).unwrap()));
+        cfg.speaker_select = Some(Arc::new(move |id: &str| {
+            picked2.lock().unwrap().push(id.to_string());
+            if id == "office" { Err("Office didn’t answer.".into()) } else { Ok(()) }
+        }));
+        let (port, _server) = start(cfg);
+        assert!(post_json(port, "/api/select", r#"{"id":"kitchen"}"#).starts_with("HTTP/1.1 200"));
+        assert!(post_json(port, "/api/select", r#"{"id":"office"}"#).starts_with("HTTP/1.1 500"));
+        assert_eq!(*picked.lock().unwrap(), ["kitchen", "office"]);
+    }
+
+    #[test]
+    fn the_phone_pages_routes_need_the_key_and_refuse_other_sites() {
+        let srv = api_server();
+        for (method, path) in [("GET", "/api/status"), ("POST", "/api/volume"), ("POST", "/api/delay"), ("POST", "/api/act")] {
+            let r = exchange(
+                srv.port,
+                format!(
+                    "{method} {path} HTTP/1.1\r\nHost: localhost:5901\r\nConnection: close\r\n\
+                     Content-Type: application/json\r\nContent-Length: 14\r\n\r\n{{\"level\": 10 }}"
+                )
+                .as_bytes(),
+                65536,
+            );
+            assert!(r.starts_with("HTTP/1.1 401"), "{method} {path}: {r}");
+        }
+        for path in ["/api/volume", "/api/delay", "/api/act"] {
+            let body = r#"{"level":10}"#;
+            let r = exchange(
+                srv.port,
+                format!(
+                    "POST {path} HTTP/1.1\r\nHost: localhost:5901\r\nConnection: close\r\n{}\
+                     Origin: http://evil.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    auth(),
+                    body.len()
+                )
+                .as_bytes(),
+                65536,
+            );
+            assert!(r.starts_with("HTTP/1.1 403"), "{path}: {r}");
+        }
+        assert!(srv.remote.asked.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -2476,7 +3955,7 @@ mod tests {
             assert!(r.starts_with("HTTP/1.1 401"), "{path}: {r}");
             assert!(header(&r, "WWW-Authenticate").is_some(), "{r}");
             // Where the link is: the window, or --web-link without one.
-            assert!(r.contains("Copy link") && r.contains("--web-link"), "{r}");
+            assert!(r.contains("doesn't hold the app's current key") && r.contains("Copy link") && r.contains("--web-link"), "{r}");
             assert!(!r.contains("data-select") && !r.contains("192.168.1.50"), "{path}: {r}");
             assert_eq!(header(&r, "Referrer-Policy"), Some("no-referrer"), "{r}");
         }
@@ -2546,9 +4025,8 @@ mod tests {
         // escapes, quotes with a backslash.
         let expected = concat!(
             r#"{"error":"missing or wrong API key: send the header 'Authorization: Bearer' "#,
-            r#"followed by a space and the key, the 32 hex digits after /r/ in the web UI's "#,
-            r#"link. The Stream To Speaker window shows the link in its Web UI card, and "#,
-            r#"stream-to-speaker.exe --web-link prints it"}"#,
+            r#"followed by a space and an enabled key. In Settings use Copy key under Let scripts and home "#,
+            r#"automation control this app, or use the 32 hex digits after /r/ in the Control from your phone link"}"#,
         );
         let srv = api_server();
         for req in [
@@ -2606,7 +4084,7 @@ mod tests {
         let sid = format!("uuid:{marker}");
         let reg = gena::registry();
         let token = reg.begin_subscribe(vec!["127.0.0.1".parse().unwrap()]);
-        reg.finish_subscribe(token, Some(&sid));
+        reg.finish_subscribe(token, Some((&sid, std::time::Instant::now() + std::time::Duration::from_secs(60))));
         let notify = request("NOTIFY", KEY, &format!("Host: 127.0.0.1\r\nSID: {sid}\r\nContent-Length: 0\r\n"));
         reg.remove(&sid);
         assert!(notify.starts_with("HTTP/1.1 200"), "{notify}");
@@ -2634,13 +4112,13 @@ mod tests {
         let srv = api_server();
         srv.access.set_enabled(false);
         let page = get(srv.port, &format!("/r/{KEY}/"), "");
-        assert!(page.starts_with("HTTP/1.1 404") && page.contains("The web UI is off"), "{page}");
+        assert!(page.starts_with("HTTP/1.1 404") && page.contains("<b>Control from your phone</b> is off"), "{page}");
         assert!(page.contains("--web-link"), "{page}");
         assert!(!page.contains("data-select"));
         let api = get(srv.port, "/api/speakers", &auth());
-        assert!(api.starts_with("HTTP/1.1 404") && api.contains("web UI is disabled"), "{api}");
+        assert!(api.starts_with("HTTP/1.1 404") && api.contains("API access is off"), "{api}");
         // No web access configured at all: the same.
-        let (port, _hub) = minimal();
+        let (port, _hub, _server) = minimal();
         assert!(get(port, &format!("/r/{KEY}/"), "").starts_with("HTTP/1.1 404"));
         assert!(get(port, "/api/speakers", &auth()).starts_with("HTTP/1.1 404"));
     }
@@ -2830,5 +4308,130 @@ mod tests {
         assert_eq!(row["id"], "uuid:x');alert(1);//\"><script>alert(2)</script>");
         assert_eq!(row["name"], "<img src=x onerror=alert(3)>");
         assert_eq!(row["active"], true);
+    }
+
+    // ---- the stream port ----------------------------------------------
+
+    /// A bind that refuses the ports in `refused` with `kind` and binds any
+    /// other on loopback (wherever the system puts it), and every port it
+    /// was asked for, in order.
+    fn refusing_bind(
+        refused: &'static [u16],
+        kind: std::io::ErrorKind,
+    ) -> (impl Fn(SocketAddr) -> std::io::Result<TcpListener>, Arc<Mutex<Vec<u16>>>) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let bind = move |addr: SocketAddr| {
+            seen.lock().unwrap().push(addr.port());
+            if refused.contains(&addr.port()) {
+                Err(std::io::Error::from(kind))
+            } else {
+                TcpListener::bind("127.0.0.1:0")
+            }
+        };
+        (bind, asked)
+    }
+
+    fn any_ip(port: u16) -> SocketAddr {
+        SocketAddr::from(([0, 0, 0, 0], port))
+    }
+
+    #[test]
+    fn without_a_port_asked_for_the_server_takes_the_next_free_one() {
+        let nobody = |_: u16| None::<String>;
+        // The default in use: the next one, the same at every start, and
+        // why the default wasn't had, with the program when it is known.
+        let (bind, asked) = refusing_bind(&[5901], std::io::ErrorKind::AddrInUse);
+        let vnc = |port: u16| (port == 5901).then(|| "vncserver.exe (process 3120)".to_string());
+        let (_, refused) = bind_stream_listener(any_ip(DEFAULT_PORT), false, &bind, &vnc).unwrap();
+        assert_eq!(*asked.lock().unwrap(), [5901, 5902]);
+        assert_eq!(refused, Some((5901, PortRefused::InUse(Some("vncserver.exe (process 3120)".into())))));
+        // Ports Windows keeps for other uses are passed over the same way.
+        let (bind, asked) = refusing_bind(&[5901, 5902, 5903], std::io::ErrorKind::PermissionDenied);
+        let (_, refused) = bind_stream_listener(any_ip(DEFAULT_PORT), false, &bind, &nobody).unwrap();
+        assert_eq!(*asked.lock().unwrap(), [5901, 5902, 5903, 5904]);
+        assert_eq!(refused, Some((5901, PortRefused::Kept)));
+        // Free: nothing to say.
+        let (bind, _) = refusing_bind(&[], std::io::ErrorKind::AddrInUse);
+        assert_eq!(bind_stream_listener(any_ip(DEFAULT_PORT), false, &bind, &nobody).unwrap().1, None);
+        // All of them taken: one the system picks.
+        const ALL: &[u16] = &[5901, 5902, 5903, 5904, 5905, 5906, 5907, 5908, 5909, 5910];
+        let (bind, asked) = refusing_bind(ALL, std::io::ErrorKind::AddrInUse);
+        assert!(bind_stream_listener(any_ip(DEFAULT_PORT), false, &bind, &nobody).is_ok());
+        let tried = asked.lock().unwrap().clone();
+        assert_eq!(tried, ALL.iter().copied().chain([0]).collect::<Vec<_>>());
+        assert_eq!(default_ports().collect::<Vec<_>>(), ALL);
+    }
+
+    #[test]
+    fn a_port_asked_for_is_used_or_the_app_says_what_has_it() {
+        let (bind, asked) = refusing_bind(&[5901], std::io::ErrorKind::AddrInUse);
+        let vnc = |port: u16| (port == 5901).then(|| "vncserver.exe (process 3120)".to_string());
+        let said = bind_stream_listener(any_ip(5901), true, &bind, &vnc).unwrap_err().to_string();
+        assert_eq!(*asked.lock().unwrap(), [5901], "no other port is tried");
+        assert!(
+            said.starts_with(
+                "Port 5901, which --port asks for, is in use by vncserver.exe (process 3120). Close that \
+                 program, or choose another port with --port. Details: "
+            ),
+            "{said}"
+        );
+        // When Windows doesn't say which program has it.
+        let said = bind_stream_listener(any_ip(5901), true, &bind, &|_| None).unwrap_err().to_string();
+        assert!(said.starts_with("Port 5901, which --port asks for, is in use by another program."), "{said}");
+        // A port Windows keeps for other uses.
+        let (bind, _) = refusing_bind(&[5950], std::io::ErrorKind::PermissionDenied);
+        let said = bind_stream_listener(any_ip(5950), true, &bind, &|_| None).unwrap_err().to_string();
+        assert!(
+            said.starts_with("Port 5950, which --port asks for, can't be used: Windows keeps it for other uses"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn a_port_the_app_cant_have_is_said_in_its_couldnt_start_window_as_here() {
+        use crate::watcher::{start_failure, StartFailure};
+        // The error as the app's start meets it.
+        let failure = |err: anyhow::Error| start_failure(&err.context("starting the stream server"));
+        let (bind, _) = refusing_bind(&[5901], std::io::ErrorKind::AddrInUse);
+        let vnc = |port: u16| (port == 5901).then(|| "vncserver.exe (process 3120)".to_string());
+        let err = bind_stream_listener(any_ip(5901), true, &bind, &vnc).unwrap_err();
+        assert!(err.to_string().ends_with(&format!("Details: {}", std::io::Error::from(std::io::ErrorKind::AddrInUse))), "{err}");
+        assert_eq!(
+            failure(err),
+            StartFailure::Port {
+                port: 5901,
+                said: "Port 5901, which --port asks for, is in use by vncserver.exe (process 3120). Close that \
+                       program, or choose another port with --port."
+                    .into()
+            }
+        );
+        let err = bind_stream_listener(any_ip(5901), true, &bind, &|_| None).unwrap_err();
+        assert_eq!(
+            failure(err),
+            StartFailure::Port {
+                port: 5901,
+                said: "Port 5901, which --port asks for, is in use by another program. Close that program, or \
+                       choose another port with --port."
+                    .into()
+            }
+        );
+        let (bind, _) = refusing_bind(&[5950], std::io::ErrorKind::PermissionDenied);
+        let err = bind_stream_listener(any_ip(5950), true, &bind, &|_| None).unwrap_err();
+        let StartFailure::Port { port: 5950, said } = failure(err) else { panic!("a kept port reads as a port") };
+        assert!(said.starts_with("Port 5950, which --port asks for, can't be used: Windows keeps it"), "{said}");
+        // Anything else is told in the details.
+        let (bind, _) = refusing_bind(&[5901], std::io::ErrorKind::AddrNotAvailable);
+        let err = bind_stream_listener(SocketAddr::from(([192, 0, 2, 7], 5901)), false, &bind, &|_| None).unwrap_err();
+        assert_eq!(failure(err), StartFailure::Other);
+    }
+
+    #[test]
+    fn an_address_this_pc_lacks_is_no_reason_to_try_other_ports() {
+        let (bind, asked) = refusing_bind(&[5901], std::io::ErrorKind::AddrNotAvailable);
+        let at = SocketAddr::from(([192, 0, 2, 7], 5901));
+        let said = bind_stream_listener(at, false, &bind, &|_| None).unwrap_err().to_string();
+        assert_eq!(*asked.lock().unwrap(), [5901]);
+        assert!(said.starts_with("HTTP server bind 192.0.2.7:5901 failed"), "{said}");
     }
 }

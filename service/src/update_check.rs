@@ -23,12 +23,12 @@
 //!   unauthenticated request a day is nothing against GitHub's 60/h
 //!   per-IP limit, so there is no ETag / conditional-request machinery.
 //! - **Privacy:** a plain GET carrying only a `User-Agent` with the app
-//!   version; GitHub sees the IP address as for any web request. Off
-//!   switch in Advanced (`check_for_updates`).
-//! - **No auto-download, no auto-install.** The app only *tells* the user
-//!   and links to the release page; the installer (which also installs a
-//!   driver) is run by the user. Executing something we fetched ourselves
-//!   would need signature verification we don't have.
+//!   version; GitHub sees the IP address as for any web request. The
+//!   About page's switch turns the check off (`check_for_updates`).
+//! - **Nothing downloads or installs by itself.** The check only tells the
+//!   person; *Update now* downloads Setup and has it checked
+//!   ([`crate::update_install`]), and Setup runs only when they click
+//!   *Install*.
 
 use anyhow::{bail, Context, Result};
 use std::time::Duration;
@@ -41,8 +41,26 @@ pub const API_HOST: &str = "api.github.com";
 pub const API_PATH: &str = "/repos/Mihonarium/StreamToSpeaker/releases/latest";
 /// Human landing page, used when a release carries no `html_url`.
 pub const RELEASES_PAGE: &str = "https://github.com/Mihonarium/StreamToSpeaker/releases/latest";
-/// The stable-named installer asset CI attaches to every release.
-pub const INSTALLER_ASSET: &str = "StreamToSpeakerSetup.exe";
+
+/// The name of a release's Setup: `StreamToSpeakerSetup-<version>.exe`,
+/// the version being the tag without its `v`. Release builds attach it
+/// beside the service exe and a copy under the stable name
+/// `StreamToSpeakerSetup.exe` (see `.github/scripts/release_draft.py`);
+/// the versioned name ties the file to the release it belongs to, and a
+/// fallback build with a test-signed driver (`…-testsigned.exe`, published
+/// only as a pre-release) never matches it.
+pub fn setup_asset_name(tag: &str) -> String {
+    format!("StreamToSpeakerSetup-{}.exe", shown_version(tag))
+}
+
+/// A release's version as people read it: its tag without the `v`.
+pub fn shown_version(tag: &str) -> String {
+    tag.trim().trim_start_matches(['v', 'V']).to_string()
+}
+pub fn same_version(a: &str, b: &str) -> bool {
+    parse_tag_version(a).ok().is_some_and(|version| parse_tag_version(b).ok() == Some(version))
+}
+
 /// Minimum spacing between automatic checks.
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 /// Wait after launch before the first automatic check.
@@ -60,8 +78,22 @@ pub struct ReleaseInfo {
     pub version: semver::Version,
     /// Release page for humans (notes, checksums, all assets).
     pub url: String,
-    /// Direct link to [`INSTALLER_ASSET`] if the release has one.
-    pub installer_url: Option<String>,
+    /// The release's Setup ([`setup_asset_name`]), if it lists one.
+    pub installer: Option<SetupAsset>,
+}
+
+/// A release's Setup as the API lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetupAsset {
+    pub name: String,
+    /// Its download address, built by rule: this repository's download
+    /// path for the release's tag and the name.
+    pub url: String,
+    /// Its size in bytes.
+    pub size: u64,
+    /// The SHA-256 GitHub computed when it was uploaded (listed for
+    /// assets uploaded since mid-2025).
+    pub sha256: Option<[u8; 32]>,
 }
 
 /// `v0.1.4` / `V0.1.4` / `0.1.4` → `0.1.4`. Rejects anything that isn't a
@@ -95,7 +127,7 @@ pub fn banner_candidate(
     if !is_newer(&latest, current) {
         return None;
     }
-    if skipped_tag == Some(latest_tag) {
+    if skipped_tag.is_some_and(|tag| same_version(tag, latest_tag)) {
         return None;
     }
     if matches!(hidden_until, Some(t) if now_unix < t) {
@@ -133,15 +165,36 @@ pub fn parse_latest_release(json: &str) -> Result<ReleaseInfo> {
         .filter(|u| is_release_url(u, RELEASE_PAGE_PREFIX))
         .unwrap_or(RELEASES_PAGE)
         .to_string();
-    let installer_url = v["assets"].as_array().and_then(|assets| {
-        assets
-            .iter()
-            .find(|a| a["name"].as_str() == Some(INSTALLER_ASSET))
-            .and_then(|a| a["browser_download_url"].as_str())
-            .filter(|u| is_release_url(u, RELEASE_DOWNLOAD_PREFIX))
-            .map(str::to_string)
+    let name = setup_asset_name(tag);
+    // The address is built by rule, this repository's download path for
+    // this tag, and only the size and digest are taken from the asset the
+    // release lists under that name: the file can't be another release's or
+    // another repository's, and after a rename of the repository GitHub
+    // still redirects this address while the API lists the new one.
+    let download = format!("{RELEASE_DOWNLOAD_PREFIX}{tag}/{name}");
+    let installer = v["assets"].as_array().and_then(|assets| {
+        let a = assets.iter().find(|a| a["name"].as_str() == Some(name.as_str()))?;
+        if a["state"].as_str().is_some_and(|s| s != "uploaded") || !is_release_url(&download, RELEASE_DOWNLOAD_PREFIX) {
+            return None;
+        }
+        let size = a["size"].as_u64().filter(|s| *s > 0)?;
+        let sha256 = a["digest"].as_str().and_then(sha256_digest);
+        Some(SetupAsset { name: name.clone(), url: download.clone(), size, sha256 })
     });
-    Ok(ReleaseInfo { tag: tag.to_string(), version, url, installer_url })
+    Ok(ReleaseInfo { tag: tag.to_string(), version, url, installer })
+}
+
+/// `sha256:<64 hex digits>` as the API lists an asset's digest.
+fn sha256_digest(s: &str) -> Option<[u8; 32]> {
+    let hex = s.strip_prefix("sha256:")?;
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(out)
 }
 
 /// `stream-to-speaker/<version> (+repo url)` — GitHub requires a UA, and
@@ -325,43 +378,97 @@ mod tests {
         assert!(is_newer(&v("0.1.5-rc.1"), &v("0.1.4")));
     }
 
+    const SETUP_URL: &str = "https://github.com/Mihonarium/StreamToSpeaker/releases/download/v0.1.4/StreamToSpeakerSetup-0.1.4.exe";
+    const DIGEST: &str = "sha256:1822d8b8c11a6df22d90f4d3b81312aa7b1c3a45a38d6c22407f00ec0ad09a5f";
+
     #[test]
     fn parses_the_real_api_shape() {
-        // Trimmed from a live `releases/latest` response.
-        let json = r#"{
+        // The shape of a live `releases/latest` response, trimmed: a
+        // release holds the service exe, the versioned Setup and the copy
+        // under the stable name, each with its .sha256 sidecar.
+        let json = format!(
+            r#"{{
           "html_url": "https://github.com/Mihonarium/StreamToSpeaker/releases/tag/v0.1.4",
           "tag_name": "v0.1.4", "name": "v0.1.4", "draft": false, "prerelease": false,
           "assets": [
-            {"name": "stream-to-speaker-0.1.4.exe", "browser_download_url": "https://x/a"},
-            {"name": "StreamToSpeakerSetup.exe",
-             "browser_download_url": "https://github.com/Mihonarium/StreamToSpeaker/releases/download/v0.1.4/StreamToSpeakerSetup.exe"}
+            {{"name": "stream-to-speaker-0.1.4.exe", "size": 9000, "state": "uploaded",
+             "browser_download_url": "https://github.com/Mihonarium/StreamToSpeaker/releases/download/v0.1.4/stream-to-speaker-0.1.4.exe"}},
+            {{"name": "StreamToSpeakerSetup.exe", "size": 5, "state": "uploaded",
+             "browser_download_url": "https://github.com/Mihonarium/StreamToSpeaker/releases/download/v0.1.4/StreamToSpeakerSetup.exe"}},
+            {{"name": "StreamToSpeakerSetup-0.1.4.exe.sha256", "size": 99, "state": "uploaded",
+             "browser_download_url": "{SETUP_URL}.sha256"}},
+            {{"name": "StreamToSpeakerSetup-0.1.4.exe", "size": 12345678, "state": "uploaded", "digest": "{DIGEST}",
+             "browser_download_url": "{SETUP_URL}"}}
           ]
-        }"#;
-        let r = parse_latest_release(json).unwrap();
+        }}"#
+        );
+        let r = parse_latest_release(&json).unwrap();
         assert_eq!(r.tag, "v0.1.4");
         assert_eq!(r.version, v("0.1.4"));
         assert_eq!(r.url, "https://github.com/Mihonarium/StreamToSpeaker/releases/tag/v0.1.4");
-        assert_eq!(
-            r.installer_url.as_deref(),
-            Some("https://github.com/Mihonarium/StreamToSpeaker/releases/download/v0.1.4/StreamToSpeakerSetup.exe")
-        );
+        // Picked by its name, wherever it is in the list.
+        let setup = r.installer.expect("the release's Setup");
+        assert_eq!((setup.name.as_str(), setup.url.as_str(), setup.size), ("StreamToSpeakerSetup-0.1.4.exe", SETUP_URL, 12345678));
+        let digest = setup.sha256.unwrap();
+        assert_eq!((digest[0], digest[31]), (0x18, 0x5f));
+    }
+
+    #[test]
+    fn the_setup_is_the_one_named_for_the_release() {
+        assert_eq!(setup_asset_name("v0.2.1"), "StreamToSpeakerSetup-0.2.1.exe");
+        let release = |assets: &str| parse_latest_release(&format!(r#"{{"tag_name":"v0.2.1","assets":[{assets}]}}"#)).unwrap().installer;
+        let url = "https://github.com/Mihonarium/StreamToSpeaker/releases/download/v0.2.1/StreamToSpeakerSetup-0.2.1.exe";
+        let asset = |name: &str, url: &str, extra: &str| format!(r#"{{"name":{name:?},"browser_download_url":{url:?},"size":10{extra}}}"#);
+        assert!(release(&asset("StreamToSpeakerSetup-0.2.1.exe", url, "")).is_some());
+        // Only the stable copy, the test-signed fallback, another version's,
+        // or one still uploading: none is this release's Setup.
+        for other in [
+            asset("StreamToSpeakerSetup.exe", "https://github.com/Mihonarium/StreamToSpeaker/releases/download/v0.2.1/StreamToSpeakerSetup.exe", ""),
+            asset("StreamToSpeakerSetup-0.2.1-testsigned.exe", "https://github.com/Mihonarium/StreamToSpeaker/releases/download/v0.2.1/StreamToSpeakerSetup-0.2.1-testsigned.exe", ""),
+            asset("StreamToSpeakerSetup-0.2.0.exe", "https://github.com/Mihonarium/StreamToSpeaker/releases/download/v0.2.1/StreamToSpeakerSetup-0.2.0.exe", ""),
+            asset("StreamToSpeakerSetup-0.2.1.exe", url, r#","state":"starter""#),
+        ] {
+            assert_eq!(release(&other), None, "{other}");
+        }
+        // Whatever address the release lists for it (another release's,
+        // another repository's after a rename, another host), the file is
+        // asked for at this release's own address; with no size, it isn't
+        // taken.
+        for u in [
+            "https://github.com/Mihonarium/StreamToSpeaker/releases/download/v0.2.0/StreamToSpeakerSetup-0.2.1.exe",
+            "https://github.com/NewOwner/StreamToSpeaker/releases/download/v0.2.1/StreamToSpeakerSetup-0.2.1.exe",
+            "https://evil.example/StreamToSpeakerSetup-0.2.1.exe",
+        ] {
+            assert_eq!(release(&asset("StreamToSpeakerSetup-0.2.1.exe", u, "")).unwrap().url, url, "{u}");
+        }
+        assert_eq!(release(&format!(r#"{{"name":"StreamToSpeakerSetup-0.2.1.exe","browser_download_url":{url:?}}}"#)), None);
+        assert_eq!(shown_version(" v0.2.1 "), "0.2.1");
+        assert_eq!(shown_version("V1.0.0"), "1.0.0");
+        // A digest that isn't one is left out; the size still counts.
+        for bad in ["sha1:abc", "sha256:12", &format!("sha256:{}", "+1".repeat(32))] {
+            let a = release(&asset("StreamToSpeakerSetup-0.2.1.exe", url, &format!(r#","digest":{bad:?}"#))).unwrap();
+            assert_eq!(a.sha256, None, "{bad}");
+        }
     }
 
     #[test]
     fn foreign_or_unsafe_urls_are_ignored() {
         for (html, dl) in [
-            ("https://github.com/x&calc", "https://github.com/Mihonarium/StreamToSpeaker/releases/download/v1/a&calc"),
-            ("https://github.com/Mihonarium/StreamToSpeaker/releases/tag/v1\"&calc", "https://evil.example/StreamToSpeakerSetup.exe"),
+            ("https://github.com/x&calc", "https://github.com/Mihonarium/StreamToSpeaker/releases/download/v0.2.0/StreamToSpeakerSetup-0.2.0.exe&calc"),
+            ("https://github.com/Mihonarium/StreamToSpeaker/releases/tag/v1\"&calc", "https://evil.example/StreamToSpeakerSetup-0.2.0.exe"),
             ("https://github.com/other/repo/releases/tag/v1", "https://github.com/Mihonarium/StreamToSpeaker/releases/download/../../x"),
         ] {
             let json = format!(
-                r#"{{"tag_name":"v0.2.0","html_url":{},"assets":[{{"name":"StreamToSpeakerSetup.exe","browser_download_url":{}}}]}}"#,
+                r#"{{"tag_name":"v0.2.0","html_url":{},"assets":[{{"name":"StreamToSpeakerSetup-0.2.0.exe","size":5,"browser_download_url":{}}}]}}"#,
                 serde_json::to_string(html).unwrap(),
                 serde_json::to_string(dl).unwrap()
             );
             let r = parse_latest_release(&json).unwrap();
             assert_eq!(r.url, RELEASES_PAGE, "{html}");
-            assert_eq!(r.installer_url, None, "{dl}");
+            // The listed address is never used: the file is asked for at this
+            // release's own address.
+            let setup = r.installer.expect("the Setup, by its name");
+            assert_eq!(setup.url, "https://github.com/Mihonarium/StreamToSpeaker/releases/download/v0.2.0/StreamToSpeakerSetup-0.2.0.exe", "{dl}");
         }
     }
 
@@ -374,7 +481,7 @@ mod tests {
         // No assets / no html_url still yields a usable release.
         let r = parse_latest_release(r#"{"tag_name":"v0.2.0"}"#).unwrap();
         assert_eq!(r.url, RELEASES_PAGE);
-        assert_eq!(r.installer_url, None);
+        assert_eq!(r.installer, None);
     }
 
     #[test]

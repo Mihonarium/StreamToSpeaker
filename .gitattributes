@@ -1,0 +1,3 @@
+# The page the app serves to a phone is built into the program. Its line
+# ends stay the same on every machine, so every build serves the same bytes.
+service/src/phone_page/* text eol=lf

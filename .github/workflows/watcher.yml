@@ -1,0 +1,108 @@
+name: Watcher
+
+# Starts the app on a hosted Windows machine, a build with debug
+# assertions, and makes it panic, to see its watcher start it again, give
+# up when the copy started again panics within a minute (its window, with
+# the record that the next start begins on this PC), and start it as a
+# person does from that window. It also kills the app, which the watcher
+# must not take for a crash (nothing started, no window), kills the app and
+# the watcher together, and makes the app panic after an end it announced;
+# neither may be followed by a start. Hosted machines have no output of the
+# app's: what the watcher does to Windows' output is shown only where one
+# exists. The checks are in .github/scripts/Test-Watcher.ps1.
+#
+# It runs in two ways, and in no other: started by hand
+# (workflow_dispatch), or on a push to a branch whose name starts with
+# rig/. The app is built from the commit the run is for. The workflow uses
+# no secrets and reads the repository; the Rust cache is restored only. It
+# keeps the check's output folder (the app's log, the watcher's record, the
+# pictures of its window, the verdict) as a run artifact for 14 days and
+# writes a step summary.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['rig/**']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  watcher:
+    # The same image the installer's build uses.
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # First, before anything is built: Windows PowerShell 5.1, which the
+      # check runs in, parses it, so that a mistake there fails the run in a
+      # minute with its line and column.
+      - name: Parse the check's PowerShell (Windows PowerShell)
+        shell: powershell
+        run: |
+          $errors = $null
+          $null = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path ".github/scripts/Test-Watcher.ps1").Path, [ref]$null, [ref]$errors)
+          foreach ($e in @($errors)) { Write-Host "::error file=.github/scripts/Test-Watcher.ps1,line=$($e.Extent.StartLineNumber),col=$($e.Extent.StartColumnNumber)::$($e.Message)" }
+          if (@($errors).Count) { exit 1 }
+
+      - name: Set up Rust (stable, x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+
+      - name: Restore Rust dependencies (nothing is saved)
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: service
+          save-if: false
+
+      - name: Build the app
+        shell: pwsh
+        working-directory: service
+        env:
+          # The check's made panic (service/src/main.rs) exists only in a
+          # build with debug assertions. Otherwise the release profile is
+          # the one Setup ships (panic = "abort": a panic ends the program as
+          # it does there).
+          CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "true"
+        run: |
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+
+      # Hosted machines have no graphics driver, and the app's windows need
+      # more OpenGL than Windows has without one: Mesa from the image's MSYS2
+      # draws it in software, from the program's own folder (as in
+      # panel-click.yml, which says what to do when this step fails).
+      - name: Put the app next to Mesa's OpenGL
+        shell: pwsh
+        run: |
+          $msys = "C:\msys64"
+          if (-not (Test-Path "$msys\usr\bin\bash.exe")) { throw "this image has no MSYS2 at $msys" }
+          & "$msys\usr\bin\bash.exe" -lc "pacman -Sy --noconfirm --needed mingw-w64-x86_64-mesa"
+          if ($LASTEXITCODE -ne 0) { throw "pacman couldn't install Mesa" }
+          $bin = "$msys\mingw64\bin"
+          if (-not (Test-Path "$bin\opengl32.dll")) { throw "MSYS2's Mesa brought no opengl32.dll" }
+          Copy-Item "service\target\release\stream-to-speaker.exe" $bin
+          "APP_EXE=$bin\stream-to-speaker.exe" >> $env:GITHUB_ENV
+
+      # Windows PowerShell: it has UI Automation, with which the check reads
+      # the watcher's window and presses its buttons.
+      - name: Make the app panic, kill it, and see what its watcher does
+        shell: powershell
+        run: .github/scripts/Test-Watcher.ps1 -Exe $env:APP_EXE -Out (Join-Path $env:RUNNER_TEMP "watcher")
+
+      - name: Keep the pictures and logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: watcher-check
+          path: ${{ runner.temp }}/watcher
+          if-no-files-found: warn
+          retention-days: 14

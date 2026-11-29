@@ -33,7 +33,7 @@ use super::mdns;
 use super::noise::{x25519_public, Suite};
 use super::pairing::{self, PairOutcome, PairingCtx};
 use super::proto::{self, Activation, AudioFormat, Dialect, PairMethod};
-use super::pump::{spawn_pump, Event};
+use super::pump::{spawn_pump, Event, Events};
 use super::store::{SendspinConfig, ServerPairing};
 use super::time_filter::TimeFilter;
 use super::{instant_to_us, now_us, unix_now, SendspinStore};
@@ -48,6 +48,17 @@ const SIGNAL_THRESHOLD: i16 = 32;
 const SIGNAL_ABSENT_AFTER: Duration = Duration::from_secs(8);
 /// Dynamic pairing code length we accept/offer.
 const MIN_CODE_DIGITS: u32 = 6;
+/// How often the connection looks for a message from the server.
+const POLL: Duration = Duration::from_millis(200);
+/// Polls without a word from a server that was asked for its time, after
+/// which it counts as gone: ten seconds. A server answers a time request
+/// at once and one goes out at least every three seconds. Without this a
+/// server that vanished (this PC moved to another network, the server lost
+/// power) stays "connected" for as long as Windows keeps the connection.
+/// Polls are counted, not time: a PC that slept didn't wait for anything.
+/// Only a server that has answered a time request on this connection is
+/// held to it: one that never answers them isn't judged by its silence.
+const SILENT_POLLS: u32 = if cfg!(test) { 15 } else { 50 };
 /// Wrong pairing codes (across connections and restarts) after which
 /// code pairing is paused until the user allows it again.
 pub const PAIRING_FAILURE_LIMIT: u32 = 10;
@@ -90,6 +101,9 @@ pub struct SourceOptions {
     /// while it is non-zero does the input report itself available and
     /// send audio.
     pub output_selected: Arc<AtomicUsize>,
+    /// The level sent, 0–100: the samples are scaled on the way out (100
+    /// leaves them as they are).
+    pub level: Arc<std::sync::atomic::AtomicU8>,
 }
 
 struct Admitted {
@@ -104,15 +118,21 @@ struct Admitted {
 
 struct Shared {
     opts: SourceOptions,
+    /// The listening socket, until `stop` takes it: dropping it there gives
+    /// the port back before `stop` returns.
+    listener: Mutex<Option<TcpListener>>,
     hub: Arc<StreamHub>,
     store: Arc<dyn SendspinStore>,
     stop: AtomicBool,
     next_conn: AtomicU64,
+    /// How many times a paired server has connected.
+    arrivals: AtomicU64,
     /// Open connections on the listener.
     slots: Arc<ConnectionSlots>,
     state: Mutex<SourceState>,
-    /// Code on display for an in-progress dynamic pairing: (code, server).
-    code: Mutex<Option<(u64, String, String)>>,
+    /// Code on display for an in-progress dynamic pairing: its connection,
+    /// the code, the server, and when the attempt ends at the latest.
+    code: Mutex<Option<(u64, String, String, Instant)>>,
     admitted: Mutex<Option<Admitted>>,
     last_event: Mutex<Option<(String, Instant)>>,
 }
@@ -122,6 +142,97 @@ pub struct SourceService {
     shared: Arc<Shared>,
     mdns_fullname: Option<String>,
     port: u16,
+    /// Why it doesn't listen on the port it was asked for, if it doesn't.
+    refused: Option<PortRefusal>,
+}
+
+/// How long after this app gave a port back it counts as its own: Windows
+/// can take a moment to be done with a connection that was just closed.
+const OWN_PORT_GRACE: Duration = Duration::from_secs(2);
+
+/// How long a start waits for a port this app gave back within
+/// [`OWN_PORT_GRACE`] while it is still in use.
+const OWN_PORT_WAIT: Duration = Duration::from_millis(250);
+
+/// Ports this process stopped listening on lately, and when.
+static GIVEN_BACK: Mutex<Vec<(u16, Instant)>> = Mutex::new(Vec::new());
+
+/// Note that this process stopped listening on `port`.
+fn note_given_back(port: u16) {
+    let now = Instant::now();
+    let mut given = GIVEN_BACK.lock().unwrap_or_else(|e| e.into_inner());
+    given.retain(|(p, at)| *p != port && now.saturating_duration_since(*at) < OWN_PORT_GRACE);
+    given.push((port, now));
+}
+
+/// Whether this process gave `port` back less than [`OWN_PORT_GRACE`]
+/// before `now`.
+fn given_back_lately(port: u16, now: Instant) -> bool {
+    let given = GIVEN_BACK.lock().unwrap_or_else(|e| e.into_inner());
+    given.iter().any(|(p, at)| *p == port && now.saturating_duration_since(*at) < OWN_PORT_GRACE)
+}
+
+/// A listener on `port`; when that port can't be bound, one on a port the
+/// system picks, so the input keeps working for a Music Assistant that
+/// finds it through mDNS, and why `port` couldn't be had. A port in use is
+/// waited for only when this app itself gave it back a moment ago (see
+/// [`OWN_PORT_GRACE`]); `stop` gives the port back before it returns, so
+/// otherwise a port that is taken is another program's.
+fn bind_listener(port: u16) -> std::io::Result<(TcpListener, Option<PortRefusal>)> {
+    let ours = given_back_lately(port, Instant::now());
+    bind_listener_with(port, &|p| TcpListener::bind(("0.0.0.0", p)), ours)
+}
+
+/// [`bind_listener`] with `bind`; `ours`: this app gave `port` back a
+/// moment ago.
+fn bind_listener_with(
+    port: u16,
+    bind: &dyn Fn(u16) -> std::io::Result<TcpListener>,
+    ours: bool,
+) -> std::io::Result<(TcpListener, Option<PortRefusal>)> {
+    let in_use = |e: &std::io::Error| e.kind() == std::io::ErrorKind::AddrInUse;
+    let mut error = match bind(port) {
+        Ok(listener) => return Ok((listener, None)),
+        Err(e) if port == 0 => return Err(e),
+        Err(e) => e,
+    };
+    let mut still_closing = false;
+    if in_use(&error) && ours {
+        let deadline = Instant::now() + OWN_PORT_WAIT;
+        while in_use(&error) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+            match bind(port) {
+                Ok(listener) => return Ok((listener, None)),
+                Err(e) => error = e,
+            }
+        }
+        still_closing = in_use(&error);
+    }
+    warn!(
+        "Sendspin source: port {port} isn't available ({error}); listening on another port, which \
+         Music Assistant finds on this network but can't be given by address"
+    );
+    let why = if still_closing {
+        PortRefusal::StillClosing
+    } else if in_use(&error) {
+        PortRefusal::InUse
+    } else {
+        PortRefusal::Unavailable(error.to_string())
+    };
+    Ok((bind(0)?, Some(why)))
+}
+
+/// Why the input doesn't listen on the port it was asked for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PortRefusal {
+    /// Another program listens on it.
+    InUse,
+    /// This input listened on it a moment ago, and Windows wasn't done with
+    /// it yet.
+    StillClosing,
+    /// Binding it failed otherwise (Windows reserves port ranges for
+    /// Hyper-V and the like, say); the system's words.
+    Unavailable(String),
 }
 
 impl SourceService {
@@ -133,17 +244,17 @@ impl SourceService {
             let (_, b) = c.ensure_pairing_psk();
             a || b
         });
-        let listener = TcpListener::bind(("0.0.0.0", opts.port))
-            .or_else(|_| TcpListener::bind(("0.0.0.0", 0)))
-            .context("binding the Sendspin source listener")?;
+        let (listener, refused) = bind_listener(opts.port).context("binding the Sendspin source listener")?;
         let port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;
         let shared = Arc::new(Shared {
             opts: opts.clone(),
+            listener: Mutex::new(Some(listener)),
             hub,
             store,
             stop: AtomicBool::new(false),
             next_conn: AtomicU64::new(1),
+            arrivals: AtomicU64::new(0),
             slots: Arc::new(ConnectionSlots::default()),
             state: Mutex::new(SourceState::Waiting),
             code: Mutex::new(None),
@@ -153,7 +264,7 @@ impl SourceService {
         let sh = shared.clone();
         std::thread::Builder::new()
             .name("sendspin-source-accept".into())
-            .spawn(move || accept_loop(sh, listener))?;
+            .spawn(move || accept_loop(sh))?;
         let mdns_fullname = match opts.advertise.then(|| mdns::register_client(&opts.name, &opts.name, port)) {
             None => None,
             Some(Ok(f)) => Some(f),
@@ -168,20 +279,57 @@ impl SourceService {
             shared,
             mdns_fullname,
             port,
+            refused,
         })
     }
 
+    /// The port it listens on: the one asked for, unless another program
+    /// held that one.
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// The port it was asked to listen on.
+    pub fn wanted_port(&self) -> u16 {
+        self.shared.opts.port
+    }
+
+    /// Why it doesn't listen on [`wanted_port`](Self::wanted_port), if it
+    /// doesn't.
+    pub fn port_refusal(&self) -> Option<PortRefusal> {
+        self.refused.clone()
     }
 
     pub fn state(&self) -> SourceState {
         self.shared.state.lock().unwrap().clone()
     }
 
-    /// The 6-digit code to show while a server is pairing with us.
-    pub fn pairing_code(&self) -> Option<(String, String)> {
-        self.shared.code.lock().unwrap().as_ref().map(|(_, c, s)| (c.clone(), s.clone()))
+    /// How many times a paired server has connected. A new number while
+    /// the state stays connected says the server connected again.
+    pub fn arrivals(&self) -> u64 {
+        self.shared.arrivals.load(Ordering::SeqCst)
+    }
+
+    /// Tests that need no server say what the input's state is. Saying it
+    /// is connected counts as a server connecting.
+    #[cfg(test)]
+    pub(crate) fn set_state(&self, state: SourceState) {
+        if matches!(state, SourceState::Connected { .. }) {
+            self.shared.arrivals.fetch_add(1, Ordering::SeqCst);
+        }
+        *self.shared.state.lock().unwrap() = state;
+    }
+
+    /// The 6-digit code to show while a server is pairing with us: the
+    /// code, the server, and when the attempt ends at the latest.
+    pub fn pairing_code(&self) -> Option<(String, String, Instant)> {
+        self.shared.code.lock().unwrap().as_ref().map(|(_, c, s, until)| (c.clone(), s.clone(), *until))
+    }
+
+    /// Puts a code on display as a pairing attempt does.
+    #[cfg(test)]
+    pub(crate) fn set_pairing_code(&self, code: Option<(String, String, Instant)>) {
+        *self.shared.code.lock().unwrap() = code.map(|(c, s, until)| (0, c, s, until));
     }
 
     /// A short status note (pairing results etc.), with its time.
@@ -205,9 +353,14 @@ impl SourceService {
         pairing_token(&*self.shared.store)
     }
 
+    /// Stop accepting and advertising, and end the connection. The port
+    /// is free again when this returns.
     pub fn stop(&self) {
         if self.shared.stop.swap(true, Ordering::SeqCst) {
             return;
+        }
+        if self.shared.listener.lock().unwrap_or_else(|e| e.into_inner()).take().is_some() {
+            note_given_back(self.port);
         }
         if let Some(f) = &self.mdns_fullname {
             mdns::unregister(f);
@@ -343,9 +496,14 @@ impl Drop for Slot {
     }
 }
 
-fn accept_loop(sh: Arc<Shared>, listener: TcpListener) {
+fn accept_loop(sh: Arc<Shared>) {
     while !sh.stop.load(Ordering::SeqCst) {
-        match listener.accept() {
+        // The lock is held only for the accept, which doesn't block.
+        let accepted = match sh.listener.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            Some(listener) => listener.accept(),
+            None => break,
+        };
+        match accepted {
             Ok((stream, peer)) => {
                 // Handed out in accept order, so they also order connections by age.
                 let conn_id = sh.next_conn.fetch_add(1, Ordering::SeqCst);
@@ -421,7 +579,7 @@ fn handle_socket(sh: &Arc<Shared>, conn_id: u64, stream: TcpStream, peer: Socket
     }
     {
         let mut code = sh.code.lock().unwrap();
-        if code.as_ref().map(|(id, _, _)| *id) == Some(conn_id) {
+        if code.as_ref().map(|(id, ..)| *id) == Some(conn_id) {
             *code = None;
         }
     }
@@ -485,6 +643,8 @@ struct Conn {
     alive: AtomicBool,
     /// Suppress time-sync sends (pairing exchange in progress).
     quiet: AtomicBool,
+    /// A time request went out and nothing has come from the server since.
+    asked: AtomicBool,
     dialect: Dialect,
     /// Source role active on this connection.
     source_active: AtomicBool,
@@ -562,7 +722,7 @@ fn run_connection(sh: &Arc<Shared>, conn_id: u64, r: super::ws::WsReader, w: Arc
     let suite = hs.suite;
     info!(
         "Sendspin source: server {} connected from {} (key: {:?}, dialect {:?})",
-        &server_id[..8.min(server_id.len())],
+        server_id.chars().take(8).collect::<String>(),
         peer,
         hs.psk.category,
         dialect
@@ -607,6 +767,7 @@ fn run_connection(sh: &Arc<Shared>, conn_id: u64, r: super::ws::WsReader, w: Arc
         filter: Mutex::new(TimeFilter::default()),
         alive: AtomicBool::new(true),
         quiet: AtomicBool::new(false),
+        asked: AtomicBool::new(false),
         dialect,
         source_active: AtomicBool::new(false),
         state_sent: AtomicBool::new(false),
@@ -628,15 +789,30 @@ fn run_connection(sh: &Arc<Shared>, conn_id: u64, r: super::ws::WsReader, w: Arc
     let mut pairing_index: u32 = 0;
     let mut helpers_started = false;
     let mut start_pending = false;
+    let mut silent = 0;
+    // Whether the server has answered a time request on this connection.
+    let mut answers = false;
     loop {
         if sh.stop.load(Ordering::SeqCst) {
             let _ = writer.send_json(&proto::client_goodbye("shutdown"));
             writer.close();
             return Ok(());
         }
-        let ev = match events.recv_timeout(Duration::from_millis(200)) {
-            Ok(ev) => ev,
-            Err(RecvTimeoutError::Timeout) => continue,
+        let ev = match events.recv_timeout(POLL) {
+            Ok(ev) => {
+                silent = 0;
+                conn.asked.store(false, Ordering::SeqCst);
+                ev
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                silent = if answers && conn.asked.load(Ordering::SeqCst) { silent + 1 } else { 0 };
+                if silent >= SILENT_POLLS {
+                    info!("Sendspin source: {} stopped answering; closing the connection", server_name);
+                    writer.close();
+                    return Ok(());
+                }
+                continue;
+            }
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
         };
         match ev {
@@ -734,6 +910,7 @@ fn run_connection(sh: &Arc<Shared>, conn_id: u64, r: super::ws::WsReader, w: Arc
                     }
                 }
                 "server/time" => {
+                    answers = true;
                     let p = payload(&value);
                     let (Some(t1), Some(t2), Some(t3)) = (
                         p.get("client_transmitted").and_then(Value::as_i64),
@@ -755,7 +932,7 @@ fn run_connection(sh: &Arc<Shared>, conn_id: u64, r: super::ws::WsReader, w: Arc
                     if became_synced && start_pending && conn.source_active.load(Ordering::SeqCst) && conn.is_selected() {
                         start_pending = false;
                         conn.start_stream()?;
-                        set_state(sh, conn_id, SourceState::Connected { server: server_name.clone(), streaming: true });
+                        stream_started(sh, conn_id, &server_name);
                     }
                 }
                 "server/command" => {
@@ -770,7 +947,7 @@ fn run_connection(sh: &Arc<Shared>, conn_id: u64, r: super::ws::WsReader, w: Arc
                                 if conn.source_active.load(Ordering::SeqCst) && conn.synced() {
                                     conn.start_stream()?;
                                     note(sh, format!("{} started playing this PC's audio", server_name));
-                                    set_state(sh, conn_id, SourceState::Connected { server: server_name.clone(), streaming: true });
+                                    stream_started(sh, conn_id, &server_name);
                                 } else if conn.source_active.load(Ordering::SeqCst) {
                                     // Start as soon as the clock has synced.
                                     start_pending = true;
@@ -840,7 +1017,7 @@ fn send_hello(sh: &Shared, conn: &Conn, paired: bool) -> Result<()> {
     conn.writer.send_json(&proto::client_hello_source(conn.dialect, &params))
 }
 
-fn expect(events: &Receiver<Event>, ty: &str, timeout: Duration) -> Result<Value> {
+fn expect(events: &Events, ty: &str, timeout: Duration) -> Result<Value> {
     let deadline = Instant::now() + timeout;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -950,6 +1127,7 @@ fn admit(sh: &Shared, conn_id: u64, act: &Activation, category: PskCategory, ser
             cur.writer.close();
         }
     }
+    let arrived = category == PskCategory::LongTerm && adm.as_ref().map(|a| a.conn_id) != Some(conn_id);
     *adm = Some(Admitted {
         conn_id,
         rank: new_rank,
@@ -959,6 +1137,9 @@ fn admit(sh: &Shared, conn_id: u64, act: &Activation, category: PskCategory, ser
         writer: writer.clone(),
         peer,
     });
+    if arrived {
+        sh.arrivals.fetch_add(1, Ordering::SeqCst);
+    }
     true
 }
 
@@ -988,6 +1169,13 @@ fn set_state(sh: &Shared, conn_id: u64, st: SourceState) {
     }
 }
 
+/// A server started playing this PC's sound: the state says so, and the
+/// time is remembered for the Music Assistant page.
+fn stream_started(sh: &Shared, conn_id: u64, server_name: &str) {
+    sh.store.update(&mut |c: &mut SendspinConfig| c.note_played(unix_now()));
+    set_state(sh, conn_id, SourceState::Connected { server: server_name.to_string(), streaming: true });
+}
+
 /// Run one pairing attempt. Returns a follow-up `server/activate` to
 /// process (when the server left pairing without finalizing).
 #[allow(clippy::too_many_arguments)]
@@ -995,7 +1183,7 @@ fn run_pairing(
     sh: &Shared,
     conn_id: u64,
     conn: &Conn,
-    events: &Receiver<Event>,
+    events: &Events,
     act: &Activation,
     category: PskCategory,
     pairing_index: u32,
@@ -1034,13 +1222,13 @@ fn run_pairing(
         Some(PairMethod::PairingPsk) => pairing::client_pairing_psk(&ctx),
         _ => {
             let digits = act.pin_length.unwrap_or(MIN_CODE_DIGITS).max(MIN_CODE_DIGITS);
-            let show = |code: Option<String>| {
-                if let Some(c) = &code {
+            let show = |code: Option<(String, Instant)>| {
+                if let Some((c, _)) = &code {
                     // Single-use and only valid for this attempt; logged so
                     // a headless install can still be paired.
                     info!("Sendspin source: pairing code for {} is {}", server_name, c);
                 }
-                *sh.code.lock().unwrap() = code.map(|c| (conn_id, c, server_name.to_string()));
+                *sh.code.lock().unwrap() = code.map(|(c, until)| (conn_id, c, server_name.to_string(), until));
             };
             pairing::client_dynamic_code(&ctx, digits, &show)
         }
@@ -1087,8 +1275,17 @@ fn run_pairing(
 fn spawn_time_sync(conn: Arc<Conn>) {
     let _ = std::thread::Builder::new().name("sendspin-source-time".into()).spawn(move || {
         while conn.alive.load(Ordering::SeqCst) {
-            if !conn.quiet.load(Ordering::SeqCst) && conn.writer.send_json(&proto::client_time(now_us())).is_err() {
-                return;
+            // Nothing is sent, so nothing is owed, during a pairing exchange
+            // or a change of keys.
+            if !conn.quiet.load(Ordering::SeqCst) && !conn.writer.is_rekeying() {
+                // Marked before the request goes out, so that its answer
+                // can't be counted before the request is.
+                conn.asked.store(true, Ordering::SeqCst);
+                if conn.writer.send_json(&proto::client_time(now_us())).is_err() {
+                    // A connection that can't carry a message is over.
+                    conn.writer.close();
+                    return;
+                }
             }
             let wait = conn.filter.lock().unwrap().next_interval_ms();
             let until = Instant::now() + Duration::from_millis(wait);
@@ -1173,6 +1370,24 @@ impl CaptureClock {
     }
 }
 
+/// Scale 16-bit little-endian samples to `level` (0–100) on the same
+/// curve as Windows' slider for this app's output; 100 leaves them as they
+/// are.
+pub(crate) fn scale_to_level(bytes: &mut [u8], level: u8) {
+    if level >= 100 {
+        return;
+    }
+    let gain = if level == 0 {
+        0.0
+    } else {
+        10f32.powf(crate::volume_sync::sonos_to_millibels(level as u32) as f32 / 2000.0)
+    };
+    for s in bytes.chunks_exact_mut(2) {
+        let v = i16::from_le_bytes([s[0], s[1]]) as f32 * gain;
+        s.copy_from_slice(&(v.round() as i16).to_le_bytes());
+    }
+}
+
 fn spawn_audio(sh: Arc<Shared>, conn: Arc<Conn>) {
     let _ = std::thread::Builder::new().name("sendspin-source-audio".into()).spawn(move || {
         let rx: Receiver<PcmFrame> = sh.hub.subscribe();
@@ -1240,7 +1455,8 @@ fn spawn_audio(sh: Arc<Shared>, conn: Arc<Conn>) {
                 clock.skip(drop / BYTES_PER_FRAME);
             }
             while pending.len() >= CHUNK_FRAMES * BYTES_PER_FRAME {
-                let chunk: Vec<u8> = pending.drain(..CHUNK_FRAMES * BYTES_PER_FRAME).collect();
+                let mut chunk: Vec<u8> = pending.drain(..CHUNK_FRAMES * BYTES_PER_FRAME).collect();
+                scale_to_level(&mut chunk, sh.opts.level.load(Ordering::Relaxed));
                 let local_ts = clock.next(start_us, CHUNK_FRAMES);
                 start_us += CHUNK_FRAMES as i64 * 1_000_000 / WIRE_SAMPLE_RATE as i64;
                 let server_ts = conn.filter.lock().unwrap().compute_server_time(local_ts);
@@ -1256,6 +1472,113 @@ fn spawn_audio(sh: Arc<Shared>, conn: Arc<Conn>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn start_on(port: u16) -> SourceService {
+        let opts = SourceOptions {
+            name: "PC".into(),
+            port,
+            software_version: "test".into(),
+            advertise: false,
+            output_selected: Arc::new(AtomicUsize::new(0)),
+            level: Arc::new(std::sync::atomic::AtomicU8::new(100)),
+        };
+        SourceService::start(opts, StreamHub::new(), Arc::new(super::super::MemoryStore::default()))
+            .unwrap()
+    }
+
+    fn free_port() -> u16 {
+        TcpListener::bind(("0.0.0.0", 0)).unwrap().local_addr().unwrap().port()
+    }
+
+    #[test]
+    fn a_port_another_program_holds_is_left_to_it() {
+        let held = TcpListener::bind(("0.0.0.0", 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        let svc = start_on(port);
+        assert_eq!(svc.wanted_port(), port);
+        assert_ne!(svc.port(), port, "listens elsewhere");
+        // And works there.
+        TcpStream::connect(("127.0.0.1", svc.port())).unwrap();
+        assert_eq!(svc.port_refusal(), Some(PortRefusal::InUse));
+        svc.stop();
+    }
+
+    #[test]
+    fn a_port_that_cannot_be_bound_for_another_reason_is_told_as_such() {
+        // Windows refuses a port inside a range it reserved (os error 10013).
+        let refuse = |p: u16| {
+            if p == 8928 {
+                Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "reserved"))
+            } else {
+                TcpListener::bind(("127.0.0.1", p))
+            }
+        };
+        let (listener, why) = bind_listener_with(8928, &refuse, true).unwrap();
+        assert_ne!(listener.local_addr().unwrap().port(), 8928);
+        assert_eq!(why, Some(PortRefusal::Unavailable("reserved".into())));
+        // A port that binds: no reason.
+        let (_, why) = bind_listener_with(0, &refuse, false).unwrap();
+        assert_eq!(why, None);
+    }
+
+    /// A bind that refuses the wanted port as in use `refusals` times,
+    /// and counts its calls.
+    fn in_use(refusals: usize) -> (std::cell::Cell<usize>, impl Fn(&std::cell::Cell<usize>, u16) -> std::io::Result<TcpListener>) {
+        let bind = move |calls: &std::cell::Cell<usize>, p: u16| {
+            calls.set(calls.get() + 1);
+            if p == 8928 && calls.get() <= refusals {
+                Err(std::io::Error::from(std::io::ErrorKind::AddrInUse))
+            } else {
+                TcpListener::bind(("127.0.0.1", if p == 8928 { 0 } else { p }))
+            }
+        };
+        (std::cell::Cell::new(0), bind)
+    }
+
+    #[test]
+    fn a_port_this_app_just_gave_back_is_waited_for_briefly() {
+        // Windows may not be done with it yet (a connection that was just
+        // closed): tried again, and taken.
+        let (calls, bind) = in_use(2);
+        let (_, why) = bind_listener_with(8928, &|p| bind(&calls, p), true).unwrap();
+        assert_eq!((why, calls.get()), (None, 3));
+        // Still not free after the wait: another port for now, and not
+        // blamed on another program.
+        let (calls, bind) = in_use(usize::MAX);
+        let started = Instant::now();
+        let (_, why) = bind_listener_with(8928, &|p| bind(&calls, p), true).unwrap();
+        assert_eq!(why, Some(PortRefusal::StillClosing));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // A port this app didn't hold a moment ago: one try, then another
+        // port at once.
+        let (calls, bind) = in_use(usize::MAX);
+        let (_, why) = bind_listener_with(8928, &|p| bind(&calls, p), false).unwrap();
+        assert_eq!((why, calls.get()), (Some(PortRefusal::InUse), 2));
+    }
+
+    #[test]
+    fn stopping_notes_the_port_it_gave_back() {
+        let port = free_port();
+        let svc = start_on(port);
+        svc.stop();
+        let now = Instant::now();
+        assert!(given_back_lately(port, now));
+        assert!(!given_back_lately(port, now + Duration::from_secs(3)));
+        assert!(!given_back_lately(port.wrapping_add(1), now));
+    }
+
+    #[test]
+    fn stopping_gives_the_port_back_before_it_returns() {
+        let port = free_port();
+        for i in 0..100 {
+            let svc = start_on(port);
+            assert_eq!(svc.port(), port, "start {i}");
+            svc.stop();
+            // Free the moment `stop` returns: turning the input off and on
+            // lands on the same port.
+            drop(TcpListener::bind(("0.0.0.0", port)).unwrap_or_else(|e| panic!("after stop {i}: {e}")));
+        }
+    }
 
     fn act(playback: bool, pairing: bool, roles: Option<Vec<&str>>) -> Activation {
         Activation {
@@ -1492,11 +1815,14 @@ mod tests {
                 software_version: "test".into(),
                 advertise: false,
                 output_selected: Arc::new(AtomicUsize::new(0)),
+                level: Arc::new(std::sync::atomic::AtomicU8::new(100)),
             },
+            listener: Mutex::new(None),
             hub: StreamHub::new(),
             store: Arc::new(super::super::MemoryStore::default()),
             stop: AtomicBool::new(false),
             next_conn: AtomicU64::new(1),
+            arrivals: AtomicU64::new(0),
             slots: Arc::new(ConnectionSlots::default()),
             state: Mutex::new(SourceState::Waiting),
             code: Mutex::new(None),
@@ -1540,6 +1866,152 @@ mod tests {
         assert!(sh.slots.holds(2));
         drop((held, ninth, tenth));
         assert!(holders(&sh.slots).is_empty());
+    }
+
+    /// A paired Music Assistant on a loopback connection. It greets the
+    /// source, activates the source role and answers the time requests it
+    /// gets while `answering` is set. It keeps its end of the connection
+    /// open until `done`, so only the source can end the connection.
+    fn paired_server(
+        port: u16,
+        server_key: [u8; 32],
+        psk: [u8; 32],
+        answering: Arc<AtomicBool>,
+        done: Arc<AtomicBool>,
+    ) -> std::thread::JoinHandle<()> {
+        use super::super::channel::{envelope, Incoming};
+        use super::super::handshake::{read_first_frame, server_handshake, FirstFrame};
+        use serde_json::json;
+        std::thread::spawn(move || {
+            let wait = Duration::from_secs(5);
+            let addr = SocketAddr::from(([127, 0, 0, 1], port));
+            let (mut r, w) = super::super::ws::connect(addr, "127.0.0.1", mdns::DEFAULT_PATH, wait).unwrap();
+            let FirstFrame::Noise { raw, client_id, suite } = read_first_frame(&mut r, &w, wait).unwrap() else {
+                panic!("the source starts with the Noise handshake")
+            };
+            let key = ResolvedPsk::new(psk, PskCategory::LongTerm);
+            let mut hs = server_handshake(r, w, &raw, &client_id, suite, &server_key, key, wait).unwrap();
+            hs.writer.send_json(&envelope("server/hello", json!({ "name": "Test server" }))).unwrap();
+            while let Ok(Incoming::Json { value, .. }) = hs.reader.recv() {
+                let reply = match msg_type(&value) {
+                    "client/hello" => {
+                        envelope("server/activate", json!({ "activities": ["playback"], "active_roles": ["source@v1"] }))
+                    }
+                    "client/time" if answering.load(Ordering::SeqCst) => envelope(
+                        "server/time",
+                        json!({
+                            "client_transmitted": payload(&value)["client_transmitted"],
+                            "server_received": now_us(),
+                            "server_transmitted": now_us(),
+                        }),
+                    ),
+                    _ => continue,
+                };
+                if hs.writer.send_json(&reply).is_err() {
+                    break;
+                }
+            }
+            while !done.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        })
+    }
+
+    fn wait_for(what: &str, limit: Duration, mut ok: impl FnMut() -> bool) {
+        let until = Instant::now() + limit;
+        while !ok() {
+            assert!(Instant::now() < until, "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A source with a paired stand-in server connected to it.
+    struct Paired {
+        svc: SourceService,
+        server_key: [u8; 32],
+        psk: [u8; 32],
+        answering: Arc<AtomicBool>,
+        done: Arc<AtomicBool>,
+        servers: Vec<std::thread::JoinHandle<()>>,
+    }
+
+    impl Paired {
+        /// `answering`: whether the server answers time requests.
+        fn new(answering: bool) -> Self {
+            let server_key = super::super::noise::generate_private_key();
+            let psk = [0x42; 32];
+            let store = super::super::MemoryStore::default();
+            store.0.lock().unwrap().server_pairings.push(ServerPairing {
+                server_id: b64url(&x25519_public(&server_key)),
+                psk: b64url(&psk),
+                server_name: None,
+                last_used_unix: 0,
+            });
+            let opts = SourceOptions {
+                name: "PC".into(),
+                port: free_port(),
+                software_version: "test".into(),
+                advertise: false,
+                output_selected: Arc::new(AtomicUsize::new(0)),
+                level: Arc::new(std::sync::atomic::AtomicU8::new(100)),
+            };
+            let svc = SourceService::start(opts, StreamHub::new(), Arc::new(store)).unwrap();
+            let (answering, done) = (Arc::new(AtomicBool::new(answering)), Arc::new(AtomicBool::new(false)));
+            let mut p = Paired { svc, server_key, psk, answering, done, servers: Vec::new() };
+            p.connect();
+            wait_for("the server connects", Duration::from_secs(10), || p.connected());
+            p
+        }
+
+        /// The server connects (again).
+        fn connect(&mut self) {
+            self.servers.push(paired_server(self.svc.port(), self.server_key, self.psk, self.answering.clone(), self.done.clone()));
+        }
+
+        fn connected(&self) -> bool {
+            matches!(self.svc.state(), SourceState::Connected { .. })
+        }
+
+        fn finish(self) {
+            self.done.store(true, Ordering::SeqCst);
+            self.svc.stop();
+            for server in self.servers {
+                server.join().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_server_that_stops_answering_is_no_longer_connected() {
+        let p = Paired::new(true);
+        // A server that answers stays connected for longer than the silence
+        // the source puts up with.
+        std::thread::sleep(POLL * (SILENT_POLLS + 4));
+        assert!(p.connected(), "{:?}", p.svc.state());
+
+        // It goes quiet with the connection still open: the source ends it.
+        p.answering.store(false, Ordering::SeqCst);
+        wait_for("the silent server is given up", Duration::from_secs(20), || p.svc.state() == SourceState::Waiting);
+        p.finish();
+    }
+
+    #[test]
+    fn a_server_that_never_answers_a_time_request_keeps_its_connection() {
+        let p = Paired::new(false);
+        std::thread::sleep(POLL * (SILENT_POLLS + 4));
+        assert!(p.connected(), "{:?}", p.svc.state());
+        p.finish();
+    }
+
+    #[test]
+    fn a_paired_server_connecting_again_is_a_new_arrival() {
+        let mut p = Paired::new(true);
+        assert_eq!(p.svc.arrivals(), 1);
+        // The earlier connection is still open when the next one comes.
+        p.connect();
+        wait_for("the second connection is admitted", Duration::from_secs(10), || p.svc.arrivals() == 2);
+        assert!(p.connected(), "{:?}", p.svc.state());
+        p.finish();
     }
 
     #[test]

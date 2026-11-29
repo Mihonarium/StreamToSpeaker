@@ -1,4 +1,4 @@
-//! Embeds the application icon into the executable on Windows.
+//! Embeds the application's icon and name into the executable on Windows.
 //!
 //! Without this the exe carries no icon resource, so Explorer, the Start
 //! Menu and any shortcut fall back to the generic default. The window and
@@ -9,7 +9,14 @@ fn main() {
     // (option_env! in lib.rs). Declare it so a cached target/ from a
     // non-tag build is never reused with the old (empty) value.
     println!("cargo:rerun-if-env-changed=STS_RELEASE_VERSION");
+    // The commit a CI build is made from goes into crash records (lib.rs
+    // build_commit).
+    println!("cargo:rerun-if-env-changed=GITHUB_SHA");
 
+    // In a build script `cfg(windows)` is the machine doing the build, not
+    // the target: only a build on Windows embeds the icon. A Windows exe
+    // cross-built elsewhere (the checks run on Linux do that) gets none;
+    // releases are built on Windows.
     #[cfg(windows)]
     {
         const ICON: &str = "../assets/StreamToSpeaker.ico";
@@ -22,6 +29,11 @@ fn main() {
         // with no icon.
         let mut res = winresource::WindowsResource::new();
         res.set_icon(ICON);
+        // The name Windows shows wherever it names the program itself:
+        // Task Manager, the firewall's question and its list of allowed
+        // apps. Left alone, both are the package's name.
+        res.set("FileDescription", "Stream To Speaker");
+        res.set("ProductName", "Stream To Speaker");
         res.compile().unwrap_or_else(|e| {
             panic!(
                 "failed to embed {ICON} into the executable: {e}\n\

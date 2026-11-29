@@ -10,8 +10,8 @@ use anyhow::{anyhow, Context, Result};
 use log::{debug, info, warn};
 use crate::discovery_net::{shown, LanTargets, Reach, Reported, ADD_BY_ADDRESS};
 use socket2::{Domain, Protocol, Socket, Type};
-use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
+use crate::device_http::{self, Limits, Version};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -34,6 +34,9 @@ pub struct Renderer {
     pub rendering_control_event_url: String,
     /// Event subscription URL for AVTransport (handy for transport state).
     pub av_transport_event_url: Option<String>,
+    /// GetProtocolInfo endpoint: the ConnectionManager of the device that
+    /// holds the AVTransport (a Sonos has another under its MediaServer).
+    pub connection_manager_control_url: Option<String>,
     /// Cached UDN if available.
     pub udn: Option<String>,
     /// Sonos only: ZoneGroupTopology control URL (GetZoneGroupState).
@@ -44,18 +47,31 @@ pub struct Renderer {
     pub group_rendering_control_control_url: Option<String>,
     /// Sonos only: GroupRenderingControl event URL (GroupVolume NOTIFYs).
     pub group_rendering_control_event_url: Option<String>,
-    /// Room name from zone topology ("Living Room") — cleaner than the
-    /// device-description friendlyName for group display. Sonos only.
+    /// Sonos only: the room's name ("Living Room"), as the Sonos app shows
+    /// it: the description's `roomName`, then the zone topology's name
+    /// once one is read. A Sonos description's friendlyName is the
+    /// device's address and model ("192.168.1.30 - Sonos One - RINCON_…").
     pub zone_name: Option<String>,
+    /// Sonos only: the room is a stereo pair, two speakers that play as
+    /// one (from the zone topology).
+    pub stereo_pair: bool,
     /// Zone names of the OTHER visible members of the group this
     /// renderer coordinates. Empty ⇒ standalone (or non-Sonos). Filled
     /// by `sonos::apply_topology`.
     pub group_members: Vec<String>,
-    /// Sonos only: addresses of the OTHER members of the group this
-    /// renderer coordinates (from their topology `Location` hosts), so
-    /// privacy mode admits the whole group — any member may end up
-    /// fetching the stream. Filled by `sonos::resolve_group_coordinator`.
+    /// Addresses reported by the coordinator and independently confirmed by those members.
     pub group_member_addrs: Vec<IpAddr>,
+    /// Sonos only: the ids (`uuid:RINCON_…`) of the OTHER rooms of the
+    /// group this renderer coordinates, from the zone topology. A room
+    /// that plays as part of a group has no row of its own.
+    pub group_member_ids: Vec<String>,
+    /// Devices discovery folded into this group on their own reports,
+    /// each with its address and its own name. This identifies a device
+    /// asking for the sound and suppresses its separate AirPlay row.
+    /// Stream admission uses `group_member_addrs`.
+    pub hidden_devices: Vec<(IpAddr, String)>,
+    /// Member address and id corroborated by that member's discovery answer.
+    pub confirmed_members: Vec<(IpAddr, String)>,
     /// Every address the LOCATION host resolves to (just `ip` when the
     /// LOCATION carries a literal address). Privacy mode admits all of
     /// them, so a hostname resolving AAAA-first can't get the speaker
@@ -86,12 +102,29 @@ pub struct ScanMemory {
     pub(crate) self_reports: crate::sonos::SelfReports,
     /// The targets and devices whose refusal is already in the log.
     pub(crate) reported: Reported,
+    /// The Sonos systems the last scan read, each with the unit its zone
+    /// topology came from.
+    pub(crate) topology_sources: Mutex<Vec<crate::sonos::TopologySource>>,
+    /// Where a unit sends this PC its events, for reading a topology the
+    /// unit won't give when asked; the app sets it.
+    topology_events: Mutex<Option<crate::sonos::EventsTo>>,
 }
 
 impl ScanMemory {
     fn clear(&self) {
         self.self_reports.clear();
         self.reported.clear();
+        self.topology_sources.lock().unwrap().clear();
+    }
+
+    /// From now on, a unit that won't give its topology when asked is read
+    /// from the event it sends to `to`.
+    pub fn send_topology_events_to(&self, to: crate::sonos::EventsTo) {
+        *self.topology_events.lock().unwrap() = Some(to);
+    }
+
+    pub(crate) fn topology_events(&self) -> Option<crate::sonos::EventsTo> {
+        self.topology_events.lock().unwrap().clone()
     }
 }
 
@@ -329,10 +362,6 @@ impl DiscoveryState {
         self.memory.clear();
     }
 
-    pub fn first(&self) -> Option<Renderer> {
-        self.inner.lock().unwrap().first().cloned()
-    }
-
     /// Match by stable id (UDN if available, otherwise IP literal).
     /// Used by the `/api/select` HTTP endpoint.
     /// A UDN claimed by several different devices (see
@@ -353,8 +382,6 @@ impl DiscoveryState {
 }
 
 impl Renderer {
-    /// Stable identifier suitable for `find_by_id`. UDN if the device
-    /// advertises one, IP literal as fallback.
     /// Every address this renderer is known to use, for the privacy
     /// gate: the control-plane IP and all addresses its LOCATION host
     /// resolves to.
@@ -367,6 +394,14 @@ impl Renderer {
         v
     }
 
+    /// A Sonos (IKEA SYMFONISK included): its description has the
+    /// ZoneGroupTopology service.
+    pub fn is_sonos(&self) -> bool {
+        self.zone_group_topology_control_url.is_some()
+    }
+
+    /// Stable identifier suitable for `find_by_id`. UDN if the device
+    /// advertises one, IP literal as fallback.
     pub fn stable_id(&self) -> String {
         match &self.udn {
             Some(udn) if !self.udn_conflict => udn.clone(),
@@ -380,20 +415,20 @@ impl Renderer {
         !self.group_members.is_empty()
     }
 
-    /// Name to show the user. Standalone speakers keep their device
-    /// friendlyName; group coordinators use the Sonos convention —
-    /// "Living Room + Kitchen" for a pair, "Living Room + 2" beyond.
+    /// This room's own name, even while it leads other rooms.
+    pub(crate) fn room_name(&self) -> &str {
+        self.zone_name.as_deref().filter(|n| !n.trim().is_empty()).unwrap_or(&self.friendly_name)
+    }
+
+    /// Name to show the user: a Sonos zone by its room ("Kitchen", also a
+    /// stereo pair or a home-theatre set), a Sonos group by every room
+    /// that plays ("Living Room + Kitchen + Patio"), any other speaker by
+    /// its device friendlyName.
     pub fn display_name(&self) -> String {
-        let name = if !self.is_group() {
-            self.friendly_name.clone()
-        } else {
-            let base = self.zone_name.as_deref().unwrap_or(&self.friendly_name);
-            if self.group_members.len() == 1 {
-                format!("{} + {}", base, self.group_members[0])
-            } else {
-                format!("{} + {}", base, self.group_members.len())
-            }
-        };
+        let name = std::iter::once(self.room_name())
+            .chain(self.group_members.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(" + ");
         if self.udn_conflict {
             // Another device claims the same identity: tell them apart.
             format!("{} ({})", name, self.ip)
@@ -446,6 +481,40 @@ impl Renderer {
     }
 }
 
+#[cfg(test)]
+impl Renderer {
+    /// A Sonos room at `ip`, every service on that address, for tests
+    /// elsewhere in the crate.
+    pub(crate) fn sonos_for_tests(udn: &str, room: &str, ip: &str) -> Renderer {
+        let ip: IpAddr = ip.parse().unwrap();
+        let base = format!("http://{ip}:1400");
+        Renderer {
+            friendly_name: format!("{ip} - Sonos One - {}", udn.trim_start_matches("uuid:")),
+            ip,
+            av_transport_control_url: format!("{base}/MediaRenderer/AVTransport/Control"),
+            rendering_control_control_url: format!("{base}/MediaRenderer/RenderingControl/Control"),
+            rendering_control_event_url: format!("{base}/MediaRenderer/RenderingControl/Event"),
+            av_transport_event_url: Some(format!("{base}/MediaRenderer/AVTransport/Event")),
+            connection_manager_control_url: None,
+            udn: Some(udn.into()),
+            zone_group_topology_control_url: Some(format!("{base}/ZoneGroupTopology/Control")),
+            group_rendering_control_control_url: Some(format!("{base}/MediaRenderer/GroupRenderingControl/Control")),
+            group_rendering_control_event_url: Some(format!("{base}/MediaRenderer/GroupRenderingControl/Event")),
+            zone_name: Some(room.into()),
+            stereo_pair: false,
+            group_members: Vec::new(),
+            group_member_addrs: Vec::new(),
+            group_member_ids: Vec::new(),
+            confirmed_members: Vec::new(),
+            hidden_devices: Vec::new(),
+            host_addrs: vec![ip],
+            model_name: Some("Sonos One".into()),
+            udn_conflict: false,
+            base_url: base,
+        }
+    }
+}
+
 /// Search Targets we hunt for. Sonos answers to both.
 const SEARCH_TARGETS: &[&str] = &[
     "urn:schemas-upnp-org:device:MediaRenderer:1",
@@ -484,9 +553,20 @@ pub type ScopeFn = Arc<dyn Fn() -> SearchScope + Send + Sync>;
 /// immediately and then every `interval` afterwards, each sweep from
 /// wherever `scope` says at that moment (see [`discover_once`]). A sweep
 /// whose scope changed while it ran is discarded — its results belong to
-/// the old network.
-pub fn spawn_discovery(state: Arc<DiscoveryState>, interval: Duration, scope: ScopeFn) {
-    thread::Builder::new()
+/// the old network. `after` runs once a sweep's list is in place.
+pub fn spawn_discovery(state: Arc<DiscoveryState>, interval: Duration, scope: ScopeFn, after: Box<dyn Fn() + Send>) {
+    spawn_discovery_on(thread::Builder::new(), state, interval, scope, after);
+}
+
+/// If the search thread can't start, the window can still search again.
+fn spawn_discovery_on(
+    builder: thread::Builder,
+    state: Arc<DiscoveryState>,
+    interval: Duration,
+    scope: ScopeFn,
+    after: Box<dyn Fn() + Send>,
+) {
+    let spawned = builder
         .name("stream-to-speaker-ssdp".to_string())
         .spawn(move || loop {
             let used = scope();
@@ -496,14 +576,17 @@ pub fn spawn_discovery(state: Arc<DiscoveryState>, interval: Duration, scope: Sc
                     Ok(found) if scope() == used => {
                         info!("SSDP discovery: {} renderer(s) found", found.len());
                         state.replace(found);
+                        after();
                     }
                     Ok(_) => debug!("SSDP sweep discarded: discovery scope changed meanwhile"),
                     Err(e) => warn!("SSDP discovery failed: {}", e),
                 },
             }
             thread::sleep(interval);
-        })
-        .expect("spawning SSDP thread");
+        });
+    if let Err(e) = spawned {
+        warn!("SSDP discovery couldn't start ({}); speakers are found when the window searches again", e);
+    }
 }
 
 /// One-shot discovery. Returns a deduped list of renderers.
@@ -572,7 +655,7 @@ fn collect_renderers(sockets: Vec<UdpSocket>, timeout: Duration, memory: &ScanMe
 
     // Sonos: fold zone-group topology in — hides bonded/grouped members,
     // annotates group coordinators. No-op without Sonos devices.
-    crate::sonos::annotate_with_topology(&mut renderers, reach, &memory.self_reports);
+    crate::sonos::annotate_with_topology(&mut renderers, reach, memory);
 
     Ok(renderers)
 }
@@ -743,6 +826,15 @@ fn parse_device_description(xml: &str, base_url: &str, ip: IpAddr, urls: Service
         .and_then(|n| n.text())
         .map(|s| s.trim().to_string());
 
+    // A Sonos names its room on the root device (used below only when the
+    // device has Sonos zone grouping).
+    let room_name = device
+        .children()
+        .find(|n| n.tag_name().name() == "roomName")
+        .and_then(|n| n.text())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     let udn = device
         .descendants()
         .find(|n| n.tag_name().name() == "UDN")
@@ -759,6 +851,8 @@ fn parse_device_description(xml: &str, base_url: &str, ip: IpAddr, urls: Service
     let mut zgt_ctrl: Option<String> = None;
     let mut grc_ctrl: Option<String> = None;
     let mut grc_event: Option<String> = None;
+    // The <device> holding the AVTransport used.
+    let mut av_device = None;
 
     for svc in device.descendants().filter(|n| n.tag_name().name() == "service") {
         let st = svc
@@ -777,6 +871,7 @@ fn parse_device_description(xml: &str, base_url: &str, ip: IpAddr, urls: Service
         if st.contains(":AVTransport:") {
             av_ctrl = control.map(|s| s.to_string());
             av_event = event.map(|s| s.to_string());
+            av_device = svc.ancestors().find(|n| n.tag_name().name() == "device");
         } else if st.contains(":RenderingControl:") {
             rc_ctrl = control.map(|s| s.to_string());
             rc_event = event.map(|s| s.to_string());
@@ -789,6 +884,22 @@ fn parse_device_description(xml: &str, base_url: &str, ip: IpAddr, urls: Service
             grc_event = event.map(|s| s.to_string());
         }
     }
+
+    // Its ConnectionManager is the one in the same <device>.
+    let cm_ctrl = av_device.and_then(|d| {
+        d.children()
+            .filter(|n| n.tag_name().name() == "serviceList")
+            .flat_map(|list| list.children().filter(|n| n.tag_name().name() == "service"))
+            .find(|svc| {
+                svc.children()
+                    .find(|n| n.tag_name().name() == "serviceType")
+                    .and_then(|n| n.text())
+                    .is_some_and(|t| t.contains(":ConnectionManager:"))
+            })
+            .and_then(|svc| svc.children().find(|n| n.tag_name().name() == "controlURL"))
+            .and_then(|n| n.text())
+            .map(str::to_string)
+    });
 
     // Every request we later make to this device (SOAP control, GENA
     // subscriptions, Sonos topology) goes to these URLs, so for a device
@@ -810,6 +921,16 @@ fn parse_device_description(xml: &str, base_url: &str, ip: IpAddr, urls: Service
     let zgt_ctrl = resolve("ZoneGroupTopology control", zgt_ctrl);
     let grc_ctrl = resolve("GroupRenderingControl control", grc_ctrl);
     let grc_event = resolve("GroupRenderingControl events", grc_event);
+    // Its ConnectionManager only helps choose a stream profile; the
+    // renderer plays without it, so one on another host is dropped
+    // without advice.
+    let cm_ctrl = cm_ctrl.and_then(|raw| {
+        let url = service_url(base_url, &raw, urls);
+        if url.is_none() {
+            debug!("{}: ConnectionManager {} is on another host; not used", shown(&friendly_name), shown(&raw));
+        }
+        url
+    });
     if !elsewhere.is_empty() {
         let line = || {
             format!(
@@ -832,6 +953,7 @@ fn parse_device_description(xml: &str, base_url: &str, ip: IpAddr, urls: Service
     let av_ctrl = av_ctrl.ok_or_else(|| anyhow!("no usable AVTransport controlURL in {:?}", friendly_name))?;
     let rc_ctrl = rc_ctrl.ok_or_else(|| anyhow!("no usable RenderingControl controlURL in {:?}", friendly_name))?;
     let rc_event = rc_event.ok_or_else(|| anyhow!("no usable RenderingControl eventSubURL in {:?}", friendly_name))?;
+    let room_name = room_name.filter(|_| zgt_ctrl.is_some());
 
     Ok(Renderer {
         friendly_name,
@@ -841,13 +963,18 @@ fn parse_device_description(xml: &str, base_url: &str, ip: IpAddr, urls: Service
         rendering_control_control_url: rc_ctrl,
         rendering_control_event_url: rc_event,
         av_transport_event_url: av_event,
+        connection_manager_control_url: cm_ctrl,
         udn,
         zone_group_topology_control_url: zgt_ctrl,
         group_rendering_control_control_url: grc_ctrl,
         group_rendering_control_event_url: grc_event,
-        zone_name: None,
+        zone_name: room_name,
+        stereo_pair: false,
         group_members: Vec::new(),
         group_member_addrs: Vec::new(),
+        group_member_ids: Vec::new(),
+        confirmed_members: Vec::new(),
+        hidden_devices: Vec::new(),
         host_addrs: vec![ip],
         model_name,
         udn_conflict: false,
@@ -882,196 +1009,50 @@ fn service_url(base: &str, raw: &str, urls: ServiceUrls<'_>) -> Option<String> {
 /// KB; anything near this is not one (a stream URL, say).
 const MAX_HTTP_GET_BYTES: usize = 256 * 1024;
 
-/// Tiny blocking HTTP GET. We don't have hyper/reqwest; this is fine for
-/// the few KB of XML SSDP responders return.
+/// Fetch a device description: `timeout` to connect, twice that for the
+/// whole answer, which must be `200`.
 pub fn http_get(url_str: &str, timeout: Duration) -> Result<String> {
-    let url = url::Url::parse(url_str)?;
-    if url.scheme() != "http" {
-        // Sonos device descriptions are HTTP, not HTTPS.
-        return Err(anyhow!("only http:// supported, got {}", url.scheme()));
+    // HTTP/1.0, as devices have always been asked here.
+    let request = device_http::Request {
+        method: "GET",
+        url: url_str,
+        version: Version::Http10,
+        headers: &[
+            ("User-Agent", device_http::USER_AGENT),
+            ("Connection", "close"),
+            ("Accept", "text/xml, application/xml, */*"),
+        ],
+        body: b"",
+    };
+    let limits = Limits { connect: timeout, deadline: timeout * 2, max_bytes: MAX_HTTP_GET_BYTES };
+    let resp = device_http::exchange(&request, &limits)?;
+    if resp.status != 200 {
+        return Err(anyhow!("the device answered {}", resp.status_text()));
     }
-    let host = url.host_str().ok_or_else(|| anyhow!("no host"))?;
-    let port = url.port().unwrap_or(80);
-    let mut path = if url.path().is_empty() { "/".to_string() } else { url.path().to_string() };
-    if let Some(q) = url.query() {
-        path.push('?');
-        path.push_str(q);
-    }
-    // Whole-request deadline: per-read timeouts alone let a server that
-    // trickles bytes hold us indefinitely.
-    let deadline = Instant::now() + timeout * 2;
-
-    let mut stream = TcpStream::connect_timeout(
-        &(host, port).to_socket_addrs_first()?,
-        timeout,
-    )?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
-
-    // HTTP/1.0 explicitly — avoids the chunked Transfer-Encoding Sonos
-    // uses for HTTP/1.1 responses, which our minimal client doesn't
-    // parse. With HTTP/1.0 + Connection: close the server sends a
-    // plain Content-Length body and closes the socket.
-    let req = format!(
-        "GET {} HTTP/1.0\r\nHost: {}:{}\r\nUser-Agent: stream-to-speaker/0.1\r\nConnection: close\r\nAccept: text/xml, application/xml, */*\r\n\r\n",
-        path, host, port
-    );
-    stream.write_all(req.as_bytes())?;
-
-    let mut buf = Vec::with_capacity(16384);
-    let mut chunk = [0u8; 8192];
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(anyhow!("GET {} took too long", url_str));
-        }
-        stream.set_read_timeout(Some(left.min(timeout)))?;
-        let n = stream.read(&mut chunk)?;
-        if n == 0 {
-            break;
-        }
-        if buf.len() + n > MAX_HTTP_GET_BYTES {
-            return Err(anyhow!(
-                "GET {}: response larger than {} KB",
-                url_str,
-                MAX_HTTP_GET_BYTES / 1024
-            ));
-        }
-        buf.extend_from_slice(&chunk[..n]);
-    }
-
-    // Find headers/body split. Robust to header lines being CRLF or LF only.
-    let split_pos = find_header_body_split(&buf)
-        .ok_or_else(|| anyhow!("response missing header/body separator ({} bytes)", buf.len()))?;
-    let body_bytes = &buf[split_pos..];
-
-    // Strip a UTF-8 BOM if Sonos sends one (it usually doesn't, but be
-    // tolerant — roxmltree rejects BOMs).
-    let body_bytes = body_bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(body_bytes);
-
-    // If chunked encoding was used despite our HTTP/1.0 request (some
-    // proxies upgrade), peel the chunks. Otherwise this is a no-op.
-    let body = decode_maybe_chunked(body_bytes);
+    crate::engine::cancel::speaker_answered();
+    // Strip a UTF-8 BOM if the device sends one; roxmltree rejects BOMs.
+    let body = resp.body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&resp.body);
 
     debug!("http_get {} → {} body bytes", url_str, body.len());
     if body.len() < 200 {
-        debug!("  body: {:?}", String::from_utf8_lossy(&body));
+        debug!("  body: {:?}", String::from_utf8_lossy(body));
     }
 
-    Ok(String::from_utf8_lossy(&body).into_owned())
-}
-
-/// Overall time allowed for reading one HTTP response from a LAN device,
-/// however slowly it trickles in. Each read is also bounded by the
-/// socket's read timeout.
-pub(crate) const RESPONSE_DEADLINE: Duration = Duration::from_secs(15);
-
-/// Read until EOF, failing once more than `limit` bytes have arrived or
-/// `deadline` has passed.
-pub(crate) fn read_to_end_bounded<R: Read>(r: &mut R, limit: usize, deadline: Instant) -> Result<Vec<u8>> {
-    let mut buf = Vec::with_capacity(limit.min(16384));
-    let mut tmp = [0u8; 8192];
-    loop {
-        if Instant::now() >= deadline {
-            return Err(anyhow!("response not complete within {:?}", RESPONSE_DEADLINE));
-        }
-        let n = match r.read(&mut tmp) {
-            Ok(0) => return Ok(buf),
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e.into()),
-        };
-        if buf.len() + n > limit {
-            return Err(anyhow!("response exceeds {} bytes", limit));
-        }
-        buf.extend_from_slice(&tmp[..n]);
-    }
-}
-
-/// Find the byte offset where the HTTP body starts (after headers' blank line).
-/// Returns None if no separator is found.
-fn find_header_body_split(buf: &[u8]) -> Option<usize> {
-    // Try \r\n\r\n first (RFC), then \n\n (some servers).
-    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-        return Some(pos + 4);
-    }
-    if let Some(pos) = buf.windows(2).position(|w| w == b"\n\n") {
-        return Some(pos + 2);
-    }
-    None
-}
-
-/// If the body starts with a hex chunk-size line (Transfer-Encoding:
-/// chunked), decode the chunks. Otherwise returns the body unchanged.
-/// Shared with upnp.rs's SOAP client — Sonos chunks its HTTP/1.1
-/// responses, and a large GetZoneGroupState body straddles multiple
-/// chunks whose size lines would otherwise corrupt the XML mid-payload.
-pub(crate) fn decode_maybe_chunked(body: &[u8]) -> Vec<u8> {
-    // Heuristic: a hex chunk-size line is short, ends with \r\n, and is
-    // followed by binary data. If the first \r\n we see is preceded by
-    // pure hex digits, treat as chunked.
-    let first_crlf = match body.windows(2).position(|w| w == b"\r\n") {
-        Some(p) => p,
-        None => return body.to_vec(),
-    };
-    if first_crlf == 0 || first_crlf > 8 {
-        return body.to_vec();
-    }
-    let possibly_hex = &body[..first_crlf];
-    if !possibly_hex.iter().all(|&b| b.is_ascii_hexdigit() || b == b';') {
-        return body.to_vec();
-    }
-
-    // It's chunked. Decode.
-    let mut out = Vec::with_capacity(body.len());
-    let mut p = 0;
-    while p < body.len() {
-        let crlf = match body[p..].windows(2).position(|w| w == b"\r\n") {
-            Some(i) => p + i,
-            None => break,
-        };
-        let size_str = std::str::from_utf8(&body[p..crlf]).unwrap_or("0");
-        let size_str = size_str.split(';').next().unwrap_or("0");
-        let size = usize::from_str_radix(size_str.trim(), 16).unwrap_or(0);
-        p = crlf + 2;
-        if size == 0 {
-            break;
-        }
-        let Some(chunk_end) = p.checked_add(size) else {
-            break;
-        };
-        if chunk_end > body.len() {
-            break;
-        }
-        out.extend_from_slice(&body[p..chunk_end]);
-        let Some(next_chunk) = chunk_end.checked_add(2) else {
-            break;
-        };
-        if body.get(chunk_end..next_chunk) != Some(b"\r\n") {
-            break;
-        }
-        p = next_chunk; // skip chunk + trailing \r\n
-    }
-    out
-}
-
-trait ToSocketAddrFirst {
-    fn to_socket_addrs_first(&self) -> std::io::Result<SocketAddr>;
-}
-
-impl ToSocketAddrFirst for (&str, u16) {
-    fn to_socket_addrs_first(&self) -> std::io::Result<SocketAddr> {
-        use std::net::ToSocketAddrs;
-        let mut addrs = (self.0, self.1).to_socket_addrs()?;
-        addrs
-            .next()
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "no addrs"))
-    }
+    Ok(String::from_utf8_lossy(body).into_owned())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_search_thread_that_cant_start_leaves_the_app_going() {
+        // A stack of 128 TiB can't be reserved: Windows and Linux refuse
+        // the thread, as when either runs short of memory or threads.
+        assert!(thread::Builder::new().stack_size(1 << 47).spawn(|| ()).is_err(), "this host makes such a thread");
+        let builder = thread::Builder::new().stack_size(1 << 47);
+        spawn_discovery_on(builder, DiscoveryState::new(), Duration::from_secs(60), Arc::new(|| SearchScope::Paused), Box::new(|| ()));
+    }
 
     fn r(name: &str, udn: &str, ip: &str) -> Renderer {
         let ip: IpAddr = ip.parse().unwrap();
@@ -1084,13 +1065,18 @@ mod tests {
             rendering_control_event_url: format!("{}/RenderingControl/Event", base),
             base_url: base,
             av_transport_event_url: None,
+            connection_manager_control_url: None,
             udn: Some(udn.into()),
             zone_group_topology_control_url: None,
             group_rendering_control_control_url: None,
             group_rendering_control_event_url: None,
             zone_name: None,
+            stereo_pair: false,
             group_members: Vec::new(),
             group_member_addrs: Vec::new(),
+            group_member_ids: Vec::new(),
+            confirmed_members: Vec::new(),
+            hidden_devices: Vec::new(),
             host_addrs: vec![ip],
             model_name: Some("Model".into()),
             udn_conflict: false,
@@ -1217,10 +1203,40 @@ mod tests {
         g.group_members = vec!["Küche".into(), "Детская".into()];
         state.replace(vec![g, r("Bad Ems", "uuid:B", "192.168.1.11")]);
         for q in ["Küche", "küche", "KÜCHE", "salón", "SALÓN", "детская", "ДЕТСКАЯ"] {
-            assert_eq!(state.find(q).map(|x| x.display_name()).as_deref(), Some("Salón + 2"), "{q}");
+            assert_eq!(state.find(q).map(|x| x.display_name()).as_deref(), Some("Salón + Küche + Детская"), "{q}");
         }
         assert_eq!(state.find("BAD").map(|x| x.friendly_name).as_deref(), Some("Bad Ems"));
         assert!(state.find("Köln").is_none());
+    }
+
+    /// A Sonos is listed by its room, as the Sonos app shows it: its
+    /// description's friendlyName is its address, model and identity.
+    #[test]
+    fn a_sonos_is_named_by_its_room() {
+        let xml = r#"<?xml version="1.0"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0"><device>
+<friendlyName>192.168.1.30 - Sonos Play:1 - RINCON_B8E9372C898401400</friendlyName><modelName>Sonos Play:1</modelName>
+<UDN>uuid:RINCON_B8E9372C898401400</UDN><roomName>Kitchen</roomName><displayName>Play:1</displayName>
+<serviceList>
+<service><serviceType>urn:schemas-upnp-org:service:ZoneGroupTopology:1</serviceType><controlURL>/ZoneGroupTopology/Control</controlURL><eventSubURL>/ZoneGroupTopology/Event</eventSubURL></service>
+</serviceList>
+<deviceList><device><friendlyName>Kitchen - Sonos Play:1 Media Renderer - RINCON_B8E9372C898401400</friendlyName><serviceList>
+<service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType><controlURL>/MediaRenderer/AVTransport/Control</controlURL><eventSubURL>/MediaRenderer/AVTransport/Event</eventSubURL></service>
+<service><serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType><controlURL>/MediaRenderer/RenderingControl/Control</controlURL><eventSubURL>/MediaRenderer/RenderingControl/Event</eventSubURL></service>
+</serviceList></device></deviceList>
+</device></root>"#;
+        let ip: IpAddr = "192.168.1.30".parse().unwrap();
+        let base = "http://192.168.1.30:1400";
+        let sonos = parse_device_description(xml, base, ip, ServiceUrls::OnItsHost(None)).unwrap();
+        assert_eq!(sonos.display_name(), "Kitchen");
+        // A stereo pair or a home-theatre set is one zone, named the same.
+        let mut zone = sonos.clone();
+        zone.zone_name = Some("Living Room".into());
+        assert_eq!(zone.display_name(), "Living Room");
+        // A device without Sonos grouping keeps its friendlyName.
+        let other = xml.replace("service:ZoneGroupTopology:1", "service:Other:1");
+        let other = parse_device_description(&other, base, ip, ServiceUrls::OnItsHost(None)).unwrap();
+        assert_eq!(other.display_name(), "192.168.1.30 - Sonos Play:1 - RINCON_B8E9372C898401400");
     }
 
     #[test]
@@ -1457,34 +1473,97 @@ mod tests {
     }
 
     #[test]
-    fn read_to_end_bounded_enforces_limit_and_deadline() {
-        use std::io::Cursor;
-        let far = Instant::now() + Duration::from_secs(60);
-        let data = vec![7u8; 20_000];
-        assert_eq!(read_to_end_bounded(&mut Cursor::new(data.clone()), 20_000, far).unwrap(), data);
-        assert!(read_to_end_bounded(&mut Cursor::new(data), 19_999, far).is_err());
-        let past = Instant::now() - Duration::from_millis(1);
-        assert!(read_to_end_bounded(&mut Cursor::new(vec![1u8; 10]), 100, past).is_err());
+    fn the_connection_manager_is_the_one_beside_the_av_transport() {
+        // A Sonos-like layout: the root device holds the topology, an
+        // embedded MediaServer has a ConnectionManager of its own, and the
+        // MediaRenderer holds AVTransport, RenderingControl and its own.
+        let xml = r#"<?xml version="1.0"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0"><device>
+<friendlyName>Living Room</friendlyName><UDN>uuid:RINCON_A</UDN>
+<serviceList><service><serviceType>urn:schemas-upnp-org:service:ZoneGroupTopology:1</serviceType><controlURL>/ZoneGroupTopology/Control</controlURL><eventSubURL>/ZoneGroupTopology/Event</eventSubURL></service></serviceList>
+<deviceList>
+<device><serviceList><service><serviceType>urn:schemas-upnp-org:service:ConnectionManager:1</serviceType><controlURL>/MediaServer/ConnectionManager/Control</controlURL><eventSubURL>/MediaServer/ConnectionManager/Event</eventSubURL></service></serviceList></device>
+<device><serviceList>
+<service><serviceType>urn:schemas-upnp-org:service:ConnectionManager:1</serviceType><controlURL>/MediaRenderer/ConnectionManager/Control</controlURL><eventSubURL>/MediaRenderer/ConnectionManager/Event</eventSubURL></service>
+<service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType><controlURL>/MediaRenderer/AVTransport/Control</controlURL><eventSubURL>/MediaRenderer/AVTransport/Event</eventSubURL></service>
+<service><serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType><controlURL>/MediaRenderer/RenderingControl/Control</controlURL><eventSubURL>/MediaRenderer/RenderingControl/Event</eventSubURL></service>
+</serviceList></device>
+</deviceList></device></root>"#;
+        let ip: IpAddr = "192.168.1.10".parse().unwrap();
+        let base = "http://192.168.1.10:1400";
+        let r = parse_device_description(xml, base, ip, ServiceUrls::OnItsHost(None)).unwrap();
+        assert_eq!(r.connection_manager_control_url.as_deref(), Some("http://192.168.1.10:1400/MediaRenderer/ConnectionManager/Control"));
+        assert!(r.is_sonos());
+        // One on another host is left out, as other service URLs are.
+        let elsewhere = xml.replace("/MediaRenderer/ConnectionManager/Control", "http://192.168.1.66/cm");
+        let r = parse_device_description(&elsewhere, base, ip, ServiceUrls::OnItsHost(None)).unwrap();
+        assert_eq!(r.connection_manager_control_url, None);
+        // A renderer without one.
+        let r = parse_device_description(&served_description(), base, ip, ServiceUrls::OnItsHost(None)).unwrap();
+        assert_eq!(r.connection_manager_control_url, None);
+        let plain = crate::fake_renderer::renderer_description("Den Amp", &["ConnectionManager"]);
+        let r = parse_device_description(&plain, base, ip, ServiceUrls::OnItsHost(None)).unwrap();
+        assert_eq!(r.connection_manager_control_url.as_deref(), Some("http://192.168.1.10:1400/ConnectionManager/Control"));
+        assert!(!r.is_sonos());
     }
 
     #[test]
-    fn dechunks_multi_chunk_body() {
-        // Two chunks whose boundary lands mid-payload — the case a big
-        // GetZoneGroupState response hits: interior chunk-size lines
-        // must not leak into the reassembled XML.
-        let body = b"c\r\n<ZoneGroupSt\r\n4\r\nate>\r\n0\r\n\r\n";
-        assert_eq!(decode_maybe_chunked(body), b"<ZoneGroupState>");
+    fn a_connection_manager_on_another_host_is_left_out_without_advice() {
+        // The renderer plays without it, so adding it by address isn't the
+        // answer: no report, and no URL.
+        let xml = crate::fake_renderer::renderer_description("Den Amp", &["ConnectionManager"])
+            .replace("<controlURL>/ConnectionManager/Control</controlURL>", "<controlURL>http://192.168.1.66/cm</controlURL>");
+        let reported = Reported::default();
+        let ip: IpAddr = "192.168.1.10".parse().unwrap();
+        let r = parse_device_description(&xml, "http://192.168.1.10:1400", ip, ServiceUrls::OnItsHost(Some(&reported))).unwrap();
+        assert_eq!(r.connection_manager_control_url, None);
+        assert_eq!(reported.len(), 0);
+    }
+
+    // ---- fetching a description from a device ---------------------------
+
+    use crate::fake_renderer::{FakeRenderer, Reply};
+
+    fn served_description() -> String {
+        description(
+            "/ZoneGroupTopology/Control",
+            "/MediaRenderer/AVTransport/Control",
+            "/MediaRenderer/AVTransport/Event",
+            "/MediaRenderer/RenderingControl/Event",
+        )
     }
 
     #[test]
-    fn plain_body_passes_through() {
-        let body = b"<?xml version=\"1.0\"?><Envelope/>";
-        assert_eq!(decode_maybe_chunked(body), body);
+    fn a_description_is_complete_at_its_length_on_a_connection_left_open() {
+        let xml = served_description();
+        let fake = FakeRenderer::start(move |_| Reply::ok(&xml).then_hold_open());
+        let start = Instant::now();
+        let r = fetch_and_parse_device(&fake.url("/xml/device_description.xml"), Duration::from_secs(3), ServiceUrls::OnItsHost(None))
+            .expect("the whole description arrived");
+        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+        assert_eq!(r.friendly_name, "Living Room");
+        assert_eq!(r.av_transport_control_url, fake.url("/MediaRenderer/AVTransport/Control"));
+        // Still asked for as HTTP/1.0, as devices have always been asked.
+        let req = fake.next_request(Duration::from_secs(5)).unwrap();
+        let port = fake.addr().port();
+        assert_eq!(
+            String::from_utf8_lossy(&req.raw),
+            format!(
+                "GET /xml/device_description.xml HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nUser-Agent: stream-to-speaker/0.1\r\n\
+                 Connection: close\r\nAccept: text/xml, application/xml, */*\r\n\r\n"
+            )
+        );
     }
 
     #[test]
-    fn oversized_later_chunk_does_not_panic() {
-        let body = b"1\r\nX\r\nffffffffffffffff\r\n";
-        assert_eq!(decode_maybe_chunked(body), b"X");
+    fn a_description_answered_with_an_error_status_says_so() {
+        let fake = FakeRenderer::start(|_| {
+            Reply::status(404, "Not Found", &[("Content-Type", "text/html")], "<html><body>no such page</body></html>")
+        });
+        let e = fetch_and_parse_device(&fake.url("/desc.xml"), Duration::from_secs(3), ServiceUrls::OnItsHost(None))
+            .expect_err("a 404 page is no description");
+        let e = format!("{e:#}");
+        assert!(e.contains("404"), "{e}");
+        assert!(!e.contains("parsing device XML"), "{e}");
     }
 }

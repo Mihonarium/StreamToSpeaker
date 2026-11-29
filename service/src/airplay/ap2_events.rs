@@ -21,7 +21,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::airplay::ap2_crypto::{ChannelCipher, HapReader};
-use crate::airplay::ap2_health::{Ap2Fault, FaultChannel, FaultSlot};
+use crate::airplay::ap2_health::{FaultChannel, FaultSlot};
 
 /// Request header block limit.
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -154,19 +154,7 @@ fn run_event_channel(
     while !stop_flag.load(Ordering::Acquire) {
         let n = match stream.read(&mut buf) {
             Ok(0) => {
-                if stop_flag.load(Ordering::Acquire) {
-                    break;
-                }
-                if close_is_fault {
-                    faults.raise(Ap2Fault::new(
-                        "peer_closed",
-                        FaultChannel::Events,
-                        true,
-                        "receiver closed the event channel",
-                    ));
-                } else {
-                    warn!("AirPlay 2 {}: receiver closed the event channel", name);
-                }
+                channel_ended(&faults, close_is_fault, &stop_flag, &name, "receiver closed the event channel".into());
                 break;
             }
             Ok(n) => n,
@@ -174,9 +162,7 @@ fn run_event_channel(
                 continue
             }
             Err(e) => {
-                if !stop_flag.load(Ordering::Acquire) {
-                    warn!("AirPlay 2 {}: event channel read failed: {}", name, e);
-                }
+                channel_ended(&faults, close_is_fault, &stop_flag, &name, format!("event channel read failed: {e}"));
                 break;
             }
         };
@@ -209,7 +195,9 @@ fn run_event_channel(
                     }
                     let reply = tx.encrypt(&build_reply(&req));
                     if let Err(e) = stream.write_all(&reply) {
-                        warn!("AirPlay 2 {}: event reply failed: {}", name, e);
+                        // Our side drops the channel next, which the
+                        // receiver takes as the end of the session.
+                        channel_ended(&faults, close_is_fault, &stop_flag, &name, format!("event reply failed: {e}"));
                         return;
                     }
                 }
@@ -224,6 +212,23 @@ fn run_event_channel(
         }
     }
     debug!("AirPlay 2 {}: event channel closed ({} requests answered)", name, served);
+}
+
+/// The channel ended from the receiver's side (closed, reset, or a reply
+/// that couldn't be written). Where the channel's end is the session's end
+/// (`close_is_fault`: HomePods), the session faults at once: one the
+/// receiver ended while it still answers is final, one it dropped by
+/// going away is retryable ([`FaultSlot::ended_by_peer`]). Nothing is
+/// raised once the app is stopping the session.
+fn channel_ended(faults: &FaultSlot, close_is_fault: bool, stop_flag: &AtomicBool, name: &str, detail: String) {
+    if stop_flag.load(Ordering::Acquire) {
+        return;
+    }
+    if !close_is_fault {
+        warn!("AirPlay 2 {}: {}", name, detail);
+        return;
+    }
+    faults.ended_by_peer(FaultChannel::Events, detail);
 }
 
 #[cfg(test)]
@@ -267,6 +272,74 @@ mod tests {
         assert!(parse_request(&mut b"POST / RTSP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec()).is_err());
         assert!(parse_request(&mut b"POST / RTSP/1.0\r\nContent-Length: 2000000\r\n\r\n".to_vec()).is_err());
         assert!(parse_request(&mut vec![b'a'; MAX_HEADER_BYTES + 1]).is_err());
+    }
+
+    /// A receiver that resets the event channel (a reboot, a Wi-Fi drop)
+    /// has ended the session just as one that closes it: the session is
+    /// marked dead at once. Every such drop is retryable, however soon one
+    /// follows another (the app reconnects after each, as it always has).
+    /// Once the app is stopping the session, the same reset is no fault.
+    #[test]
+    fn a_reset_or_closed_event_channel_ends_the_session_retryably() {
+        let ended_by_peer = |name: &str, reset: bool, stop_first: bool| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let dead = Arc::new(AtomicBool::new(false));
+            let faults = FaultSlot::new(dead.clone(), name.into());
+            faults.arm(std::time::Instant::now());
+            let stop = Arc::new(AtomicBool::new(false));
+            let handle =
+                spawn_event_channel("127.0.0.1".parse().unwrap(), port, None, stop.clone(), faults.clone(), true, name.into())
+                    .unwrap();
+            let (peer, _) = listener.accept().unwrap();
+            if stop_first {
+                stop.store(true, Ordering::Release);
+            }
+            if reset {
+                socket2::SockRef::from(&peer).set_linger(Some(Duration::ZERO)).unwrap();
+            }
+            drop(peer);
+            handle.join().unwrap();
+            (dead.load(Ordering::Acquire), faults.get())
+        };
+        for (round, reset) in [(1, true), (2, true), (3, false), (4, false)] {
+            let (dead, fault) = ended_by_peer("Dropping test HomePod", reset, false);
+            assert!(dead, "round {round}: session not marked dead");
+            let fault = fault.unwrap();
+            assert_eq!((fault.code, fault.retryable), ("peer_closed", true), "round {round}: {fault:?}");
+        }
+        assert_eq!(ended_by_peer("Stopping test HomePod", true, true), (false, None));
+    }
+
+    /// A receiver that closes the event channel while it still answers on
+    /// its control port ended the session itself (another device took it):
+    /// a final fault, so nothing reconnects. One whose control port has
+    /// gone dropped out, and a reconnect may follow.
+    #[test]
+    fn an_airplay_session_ended_while_reachable_is_not_retried() {
+        let end = |control_answers: bool| {
+            let events = TcpListener::bind("127.0.0.1:0").unwrap();
+            let control = TcpListener::bind("127.0.0.1:0").unwrap();
+            let control_addr = control.local_addr().unwrap();
+            if !control_answers {
+                drop(control);
+            }
+            let dead = Arc::new(AtomicBool::new(false));
+            let faults = FaultSlot::new(dead.clone(), "Office".into()).with_control(control_addr);
+            let stop = Arc::new(AtomicBool::new(false));
+            let port = events.local_addr().unwrap().port();
+            let handle =
+                spawn_event_channel("127.0.0.1".parse().unwrap(), port, None, stop, faults.clone(), true, "Office".into())
+                    .unwrap();
+            let (peer, _) = events.accept().unwrap();
+            drop(peer);
+            handle.join().unwrap();
+            assert!(dead.load(Ordering::Acquire));
+            let fault = faults.get().unwrap();
+            (fault.code, fault.retryable)
+        };
+        assert_eq!(end(true), (crate::airplay::ap2_health::ENDED_BY_RECEIVER, false));
+        assert_eq!(end(false), ("peer_closed", true));
     }
 
     /// End to end over loopback: an idle period, then one encrypted
