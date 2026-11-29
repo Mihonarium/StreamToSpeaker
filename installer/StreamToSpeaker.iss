@@ -45,7 +45,7 @@
 ;      prompt), it starts nothing and says to use the Start menu.
 ; An update the app starts itself (its "Update now" runs Setup with
 ; /APPUPDATE and /DIR= naming the folder the app is in) goes straight to
-; installing: it shows none of the pages before that, and asks nothing the
+; installing: it passes the pages before that without a click, and asks nothing the
 ; person answered in the app already (it still asks before it closes a copy
 ; that runs in another account). There is no tasks page, so start at
 ; sign-in stays as the app has it, the driver isn't installed again where
@@ -204,6 +204,8 @@ CloseBoth=Stream To Speaker is running in your account and in another account on
 CloseBothNoStart=Stream To Speaker is running in your account and in another account on this PC. Setup closes both to update it; start yours again from the Start menu when Setup is done. In the other account it starts again only when someone starts it there.
 CloseUnknown=Stream To Speaker is running on this PC. Setup closes it to update it; the speakers it plays on are silent until it is started again.
 CloseButton=Close Stream To Speaker and install
+ClosePermission=Another copy of Stream To Speaker started before Setup could install the update. Go back and click Install to choose whether to close it.
+CheckCopiesFailed=Setup couldn't check which copies of Stream To Speaker are running. Close Setup and try the update again. If your app has closed, open it from the Start menu.
 CloseFailedMine=Setup couldn't close Stream To Speaker, so it installed nothing.%n%nQuit Stream To Speaker (right-click its icon in the notification area, then choose Quit), then run Setup again.
 CloseFailedOther=Setup couldn't close Stream To Speaker, which runs in another account on this PC, so it installed nothing.%n%nAsk the person who uses that account to quit it, or restart the PC, then run Setup again.
 CloseFailedUnknown=Setup couldn't close Stream To Speaker, so it installed nothing.%n%nQuit Stream To Speaker wherever it runs on this PC (right-click its icon in the notification area, then choose Quit), or restart the PC, then run Setup again.
@@ -243,6 +245,7 @@ TestSigningOff=Stream To Speaker is installed, but its sound driver wasn't: this
 FirewallFailed=Setup couldn't add the Windows Firewall rules for Stream To Speaker. If speakers stay silent, allow it in Windows Security, under Firewall & network protection, Allow an app through firewall.
 RestartReplacing=Windows must restart to start Stream To Speaker's new sound driver; until then, the driver it replaces keeps running.
 RestartStarting=Windows must restart before Stream To Speaker's sound driver starts.
+RestartWindows=Windows must restart to finish installing Stream To Speaker.
 RestartAppAgain=Stream To Speaker starts again after the restart, or when Setup closes if you restart later.
 RestartStartYourself=Start Stream To Speaker again from the Start menu, now or after the restart.
 StartYourself=Start Stream To Speaker from the Start menu. Setup was started as administrator, so it doesn't start the app itself: the app would run as administrator too.
@@ -250,6 +253,8 @@ StartYourselfUnknown=Start Stream To Speaker from the Start menu. Setup couldn't
 SignInNotSet=Setup didn't set Stream To Speaker to start when you sign in, because it runs in another Windows account than yours. Turn that on in the app instead.
 SignInNotSetUnknown=Setup didn't set Stream To Speaker to start when you sign in, because it couldn't tell which Windows account started it. Turn that on in the app instead.
 UpdateStartsAgain=Stream To Speaker starts again when Setup closes.
+StartFailed=Setup couldn't start Stream To Speaker again. Start it from the Start menu.
+StartAfterRestartFailed=Setup couldn't set Stream To Speaker to start after the restart. When you sign in, start it from the Start menu.
 RestartNow=Restart now?
 UninstallLeft=The uninstall couldn't remove everything Stream To Speaker put on this PC. Still there:%n%n%1
 UninstallSkipped=The uninstall couldn't check some of the app's files. It left this work unfinished.%n%n%1
@@ -334,7 +339,7 @@ Source: "{#SourcePath}\..\LICENSE-BINARIES.md"; DestDir: "{app}"; Flags: ignorev
 Source: "{#SourcePath}\LICENSE-INSTALLER.txt";  DestDir: "{app}"; Flags: ignoreversion; Check: OwnsDoc('LICENSE-INSTALLER.txt')
 
 [Registry]
-Root: HKLM64; Subkey: "SOFTWARE\StreamToSpeaker\Setup"; ValueType: string; ValueName: "FileHashes"; ValueData: "{code:InstalledFileHashes}"
+Root: HKLM64; Subkey: "SOFTWARE\StreamToSpeaker\Setup"; ValueType: string; ValueName: "FileHashes"; ValueData: "{code:InstalledFileHashes}"; AfterInstall: InstallCheckedDriver
 
 [Icons]
 ; The Start-menu entry is always made: people find the app there, and it
@@ -345,7 +350,7 @@ Name: "{commondesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; AppUser
 
 [Run]
 ; The driver, the firewall rules and start-at-sign-in are set up in [Code]
-; (CurStepChanged, ssPostInstall), which reads back whether each step
+; (InstallCheckedDriver and CurStepChanged), which reads back whether each step
 ; worked; [Run] entries can't.
 ; An update the app started has no box for it: Setup starts the app again
 ; itself then (CurStepChanged, ssDone).
@@ -404,11 +409,12 @@ var
   // The person chose another folder than the earlier install's (set once
   // the folder is known, in PrepareToInstall).
   Moving: Boolean;
-  // The files are in place (Setup can no longer roll back).
-  Installed: Boolean;
+  // The close succeeded; the files are in place; Setup reached ssDone.
+  Prepared, Installed, Finished: Boolean;
   // The app started this Setup to update itself (/APPUPDATE): the person
   // chose the update there. ReadyPassed: Setup has clicked Install for them.
-  UpdatingFromApp, ReadyPassed: Boolean;
+  UpdatingFromApp, ReadyPassed, OtherCloseAgreed: Boolean;
+  CheckedStartBox: Boolean;
   // Setup's documents that are the person's files in the install folder
   // ('|name|...|', in lower case), the same for the earlier install's
   // folder as recorded, the documents decided so far, and the folder they
@@ -515,6 +521,9 @@ end;
 // The box on the last page that starts the app ([Run]).
 function StartBoxOffered(): Boolean;
 begin
+  // Inno builds the list only when no restart is due. With /NORESTART
+  // this distinguishes a pending restart even though both radios are hidden.
+  CheckedStartBox := True;
   Result := not UpdatingFromApp;
 end;
 
@@ -741,7 +750,11 @@ end;
 function RunPowerShell(const ScriptPath, Params: String; var ResultCode: Integer): Boolean;
 begin
   try
+#if Ver >= EncodeVer(7, 0, 0)
+    Result := ExecAndLogOutputWithNativeSysDir(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+#else
     Result := ExecAndLogOutput(ExpandConstant('{sysnative}\WindowsPowerShell\v1.0\powershell.exe'),
+#endif
       '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ScriptPath + '"' + Params,
       ExtractFileDir(ScriptPath), SW_HIDE, ewWaitUntilTerminated, ResultCode, @ScriptOutput);
   except
@@ -998,8 +1011,11 @@ begin
     ScriptsExtracted := True;
   end;
   Params := ' -Folders ' + Quoted(CopyFolders()) + ' -SetupProcessId ' + IntToStr(GetCurrentProcessId());
-  if Close then
+  if Close then begin
     Params := Params + ' -Close';
+    if UpdatingFromApp and not WizardSilent and not OtherCloseAgreed then
+      Params := Params + ' -OnlyMine';
+  end;
   CopiesLine := '';
   RunPowerShell(ExpandConstant('{tmp}\Find-RunningCopies.ps1'), Params, Code);
   CopiesMine := StrToIntDef(ResultField(CopiesLine, 'mine'), 0);
@@ -1012,6 +1028,12 @@ begin
   CanActAsPerson := ResultField(CopiesLine, 'settings') = 'yes';
   SignInTurnedOff := ResultField(CopiesLine, 'signin') = 'off';
   if (CopiesLine = '') or (CopiesClosed = 'error') then begin
+    if UpdatingFromApp and not WizardSilent then begin
+      CopiesClosed := 'error';
+      Log('Could not check running copies for the update.');
+      Result := False;
+      Exit;
+    end;
     // The script couldn't run (a policy may block PowerShell): Setup goes
     // on as Inno Setup does by itself, and Windows' Restart Manager closes a
     // copy that holds a file Setup replaces. It starts no app: it can't
@@ -1033,7 +1055,7 @@ begin
     ClosedMine := True;
   if CopiesOtherClosed > 0 then
     ClosedOther := True;
-  Result := CopiesClosed <> 'failed';
+  Result := (CopiesClosed <> 'failed') and not (Close and (CopiesOther > 0) and (CopiesClosed = 'none'));
 end;
 
 // Records the thumbprint of a test certificate an earlier build left (its
@@ -1185,12 +1207,18 @@ begin
   Result := Result + ExtraLines();
 end;
 
+function RestartOnFinishedPage(): Boolean;
+begin
+  Result := DriverRestart or WizardForm.YesRadio.Visible or
+    (UpdatingFromApp and not WizardSilent and not CheckedStartBox);
+end;
+
 // An update the app started ended with nothing to say: the app is updated
 // and starts again, the driver step worked without installing the driver
 // again, Windows plays where it played, and no restart is due.
 function QuietEnd(): Boolean;
 begin
-  Result := UpdatingFromApp and Upgrading and StartsAgain() and not DriverRestart and
+  Result := UpdatingFromApp and Upgrading and StartsAgain() and not RestartOnFinishedPage() and
     (DriverOutcome = 'ok') and not DriverReinstalled and
     not (DriverWasDefault and not DriverIsDefault) and (ExtraLines() = '');
 end;
@@ -1204,7 +1232,7 @@ begin
   if not UpdatingFromApp then
     Exit;
   case PageID of
-    wpWelcome, wpLicense, wpSelectDir, wpSelectProgramGroup, wpSelectTasks, wpReady:
+    wpWelcome, wpLicense, wpSelectDir, wpSelectProgramGroup, wpSelectTasks:
       Result := True;
     wpFinished:
       Result := QuietEnd();
@@ -1233,7 +1261,7 @@ begin
       // person's own copy: it starts no copy for someone who ran none.
       WizardForm.RunList.Checked[0] := False;
   end;
-  if DriverRestart then begin
+  if RestartOnFinishedPage() then begin
     // What happened comes first, then why Windows must restart, then what
     // to do about the app.
     if (DriverOutcome = 'ok') and DriverReinstalled then
@@ -1242,17 +1270,25 @@ begin
       Text := CustomMessage('DoneUpdated') + ExtraLines()
     else
       Text := OutcomeText();
-    if DriverReplaced then
+    if not DriverRestart then
+      Text := Text + #13#10#13#10 + CustomMessage('RestartWindows')
+    else if DriverReplaced then
       Text := Text + #13#10#13#10 + CustomMessage('RestartReplacing')
     else
       Text := Text + #13#10#13#10 + CustomMessage('RestartStarting');
-    if StartsAgain() then
-      Text := Text + ' ' + CustomMessage('RestartAppAgain')
-    else if ClosedMine then
+    if StartsAgain() then begin
+      if WizardForm.YesRadio.Visible then
+        Text := Text + ' ' + CustomMessage('RestartAppAgain')
+      else
+        Text := Text + ' ' + CustomMessage('UpdateStartsAgain');
+    end else if ClosedMine then
       Text := Text + ' ' + CustomMessage('RestartStartYourself')
     else if (DriverOutcome = 'ok') and not Upgrading then
       Text := Text + #13#10#13#10 + CustomMessage('NextAfterRestart');
-    Text := Text + #13#10#13#10 + CustomMessage('RestartNow');
+    if WizardForm.YesRadio.Visible then
+      Text := Text + #13#10#13#10 + CustomMessage('RestartNow')
+    else
+      Text := Text + #13#10#13#10 + SetupMessage(msgClickFinish);
   end else begin
     Text := OutcomeText();
     if not OffersStart then begin
@@ -1270,6 +1306,8 @@ begin
   WizardForm.RunList.Top := WizardForm.RunList.Top + Grow;
   WizardForm.YesRadio.Top := WizardForm.YesRadio.Top + Grow;
   WizardForm.NoRadio.Top := WizardForm.NoRadio.Top + Grow;
+  Log('Showing the last page of Setup (process ' + IntToStr(GetCurrentProcessId()) + '). Programs offered: ' +
+      IntToStr(WizardForm.RunList.Items.Count) + '.');
 end;
 
 // On an update the "start at sign-in" box shows what is set now for the
@@ -1289,12 +1327,12 @@ begin
       else
         WizardSelectTasks('!autostart');
     end;
-  end else if (CurPageID = wpReady) and UpdatingFromApp and not ReadyPassed then begin
-    // Inno Setup shows this page all the same where it would be the first
-    // one shown: Setup clicks Install for the person, once. If they then
-    // say no to closing another account's copy, the page stays for them.
+  end else if (CurPageID = wpReady) and UpdatingFromApp and not WizardSilent and not ReadyPassed then begin
+    // Use the ordinary Install button, which asks about other accounts.
+    // Post the click so the wizard can finish showing the page first.
+    // After Cancel or Back the person decides whether to click it again.
     ReadyPassed := True;
-    PostMessage(WizardForm.Handle, $0111, 0, WizardForm.NextButton.Handle); // WM_COMMAND, BN_CLICKED
+    PostMessage(WizardForm.NextButton.Handle, $00F5, 0, 0); // BM_CLICK
   end else if CurPageID = wpFinished then
     UpdateFinishedPage();
 end;
@@ -1310,6 +1348,7 @@ begin
   Result := True;
   if (CurPageID <> wpReady) or WizardSilent then
     Exit;
+  OtherCloseAgreed := False;
   FindCopies(False);
   if CopiesMine + CopiesOther = 0 then
     Exit;
@@ -1333,6 +1372,7 @@ begin
     Body := CustomMessage('CloseMineNoStart');
   Result := SuppressibleTaskDialogMsgBox(CustomMessage('CloseInstruction'), Body, mbConfirmation,
     MB_OKCANCEL, [CustomMessage('CloseButton')], 0, IDOK) = IDOK;
+  OtherCloseAgreed := Result and (CopiesOther > 0);
 end;
 
 // Runs once the person has clicked Install (or right away when silent),
@@ -1343,6 +1383,7 @@ var
   Version: TWindowsVersion;
 begin
   Result := '';
+  Prepared := False;
   Moving := IsMoving();
   if Moving then
     Log('The earlier install is in ' + EarlierDir + '; Stream To Speaker goes to ' + AppDir());
@@ -1362,7 +1403,11 @@ begin
   // nothing can stop Setup between the two.
   if not FindCopies(True) then begin
     // By what still runs: a copy of the person's, or only another account's.
-    if CopiesMine > CopiesMineClosed then
+    if CopiesClosed = 'error' then
+      Result := CustomMessage('CheckCopiesFailed')
+    else if CopiesClosed = 'none' then
+      Result := CustomMessage('ClosePermission')
+    else if CopiesMine > CopiesMineClosed then
       Result := CustomMessage('CloseFailedMine')
     else if PersonKnown and (CopiesOther > CopiesOtherClosed) then
       Result := CustomMessage('CloseFailedOther')
@@ -1384,9 +1429,10 @@ begin
   // update, so it starts again afterwards also when it had ended by itself
   // before Setup looked.
   if UpdatingFromApp and not ClosedMine then begin
-    Log('No copy of the person''s ran any more; Stream To Speaker starts again after the update all the same.');
+    Log('The app requested this update before its copy ended.');
     ClosedMine := True;
   end;
+  Prepared := True;
   // Before anything can lose it, the earlier build's test certificate.
   RecordCertificate(AddBackslash(EarlierAppDir()) + 'driver\StreamToSpeaker.cer');
 end;
@@ -1471,11 +1517,20 @@ begin
   DriverReinstalled := ResultField(DriverResultLine, 'reinstalled') = '1';
   Log('Driver step: ' + DriverOutcome + ', restart ' + IntToStr(Ord(DriverRestart)) +
       ', problem ' + DriverProblem);
-  // The earlier build's .cer goes only once the driver step ran (and so
-  // dealt with its certificate): until then it is one more way for the
-  // uninstaller to find that certificate.
-  if (DriverOutcome <> 'script-failed') and (not IsTestBuild()) and FileExists(ExpandConstant('{app}\driver\StreamToSpeaker.cer')) then
-    DeleteFile(ExpandConstant('{app}\driver\StreamToSpeaker.cer'));
+end;
+
+// Inno asks NeedRestart after writing the registry, before ssPostInstall.
+// The driver result must be known then. Hold the checked files throughout.
+procedure InstallCheckedDriver();
+var
+  Locks: TFileLocks;
+begin
+  try
+    PayloadHashes(Locks);
+    InstallDriver();
+  finally
+    UnlockFiles(Locks);
+  end;
 end;
 
 procedure AddFirewallRule();
@@ -1558,13 +1613,18 @@ end;
 // sign-in is on, that already does it (an entry the person turned off in
 // Task Manager or Settings doesn't).
 procedure ScheduleAfterRestart();
+var
+  Code: Integer;
 begin
-  if not DriverRestart or not StartsAgain() then
+  if SignInEntryExists() and not SignInTurnedOff then begin
+    Log('Start at sign-in will start Stream To Speaker after the restart.');
     Exit;
-  if SignInEntryExists() and not SignInTurnedOff then
-    Exit;
-  Log('Starting Stream To Speaker once after the restart: reg.exe exit code ' + IntToStr(RegAsOriginalUser(
-    'add "' + RunOnceKey + '" /v "{#MyAppName}" /t REG_SZ /d "\"' + ExpandConstant('{app}\{#MyAppExeName}') + '\" --startup" /f')));
+  end;
+  Code := RegAsOriginalUser('add "' + RunOnceKey + '" /v "{#MyAppName}" /t REG_SZ /d "\"' +
+    ExpandConstant('{app}\{#MyAppExeName}') + '\" --startup" /f');
+  Log('Starting Stream To Speaker once after the restart: reg.exe exit code ' + IntToStr(Code));
+  if (Code <> 0) and UpdatingFromApp and not WizardSilent then
+    MsgBox(CustomMessage('StartAfterRestartFailed'), mbInformation, MB_OK);
 end;
 
 // Starts the person's copy of the app in Dir again, as the person:
@@ -1581,18 +1641,22 @@ begin
     Params := '';
   try
     if ExecAsOriginalUser(AddBackslash(Dir) + '{#MyAppExeName}', Params, Dir,
-                          SW_SHOWNORMAL, ewNoWait, Code) then
-      Log('Started Stream To Speaker again.')
-    else
-      Log('Starting Stream To Speaker again failed: ' + SysErrorMessage(Code));
+                          SW_SHOWNORMAL, ewNoWait, Code) then begin
+      Log('Started Stream To Speaker again.');
+      Exit;
+    end;
+    Log('Starting Stream To Speaker again failed: ' + SysErrorMessage(Code));
   except
     Log('Starting Stream To Speaker again failed: ' + GetExceptionMessage);
   end;
+  if UpdatingFromApp and not WizardSilent then
+    MsgBox(CustomMessage('StartFailed'), mbError, MB_OK);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Locks: TFileLocks;
+  RestartNow: Boolean;
 begin
   if CurStep = ssInstall then
     SavePreviousCertificate()
@@ -1600,40 +1664,50 @@ begin
     Installed := True;
     try
       PayloadHashes(Locks);
+      // Keep the earlier certificate until the install can no longer roll back.
+      if (DriverOutcome <> '') and (DriverOutcome <> 'script-failed') and (not IsTestBuild()) and FileExists(ExpandConstant('{app}\driver\StreamToSpeaker.cer')) then
+        DeleteFile(ExpandConstant('{app}\driver\StreamToSpeaker.cer'));
       WriteDocsRecord();
-      InstallDriver();
       AddFirewallRule();
       ApplySignIn();
       RemoveEarlierInstall();
     finally
       UnlockFiles(Locks);
     end;
-    ScheduleAfterRestart();
   end else if CurStep = ssDone then begin
+    Finished := True;
     // The person's copy that Setup closed starts again: after a silent
     // install, after an update the app started, and after an interactive
     // install that needs a restart (which has no box for it on its last
     // page) unless the person restarts now; an interactive one without a
     // restart offers the box.
     if StartsAgain() then begin
-      if WizardSilent or (UpdatingFromApp and not DriverRestart) then
-        StartAppAgain(AppDir())
-      else if DriverRestart and not WizardForm.YesRadio.Checked then
+      RestartNow := not WizardSilent and WizardForm.YesRadio.Visible and WizardForm.YesRadio.Checked;
+      if RestartNow or (DriverRestart and not UpdatingFromApp) then
+        ScheduleAfterRestart();
+      if not RestartNow and (WizardSilent or UpdatingFromApp or DriverRestart or WizardForm.YesRadio.Visible) then
         StartAppAgain(AppDir());
     end;
   end;
 end;
 
-// Setup closed the app and then stopped before the new files were in
-// place (cancelled, or failed and rolled back): the earlier version is
-// still installed, so start it again rather than leave the PC without it.
-// When the person was moving the app to another folder, that is the copy
-// in the folder it was in, which the move left as it was.
+// If Setup stopped after closing the app, start the copy that survived
+// rollback. After the files are committed, an interrupted app update
+// starts the installed version from its new folder.
 procedure DeinitializeSetup();
 begin
   if Payloads <> nil then Payloads.Free;
-  if not Installed and StartsAgain() then
-    StartAppAgain(EarlierAppDir());
+  if not Finished and StartsAgain() then begin
+    if not Installed then
+      StartAppAgain(EarlierAppDir())
+    else if UpdatingFromApp then
+      StartAppAgain(AppDir());
+  end else if not Finished and Prepared and UpdatingFromApp and ClosedMine and not WizardSilent then begin
+    if PersonKnown then
+      MsgBox(CustomMessage('StartYourself'), mbInformation, MB_OK)
+    else
+      MsgBox(CustomMessage('StartYourselfUnknown'), mbInformation, MB_OK);
+  end;
 end;
 
 // Only an interactive install restarts the PC: a silent one returns 3010

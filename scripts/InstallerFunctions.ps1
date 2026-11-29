@@ -323,20 +323,22 @@ function Select-OrphanedEndpoints([object[]]$Endpoints = @()) {
 # left there, which only a fresh endpoint clears.
 function Test-LegacyEndpointCache($Endpoint) {
     if ($Endpoint.Association -and ($StsLegacyAssociations -contains ([string]$Endpoint.Association).Trim())) { return $true }
-    foreach ($name in @($Endpoint.FriendlyName, $Endpoint.DeviceDesc)) {
-        if ($name -and ([string]$name).IndexOf('Internal AUX Jack', [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
-    }
-    $false
+    if (([string]$Endpoint.DeviceDesc).IndexOf('Internal AUX Jack', [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+    ([string]$Endpoint.FriendlyName).Trim() -in 'Internal AUX Jack', "Internal AUX Jack ($StsProductName)"
 }
 
-# Whether an endpoint's name is one Windows made up ("Speakers (Stream To
-# Speaker)", the old "Internal AUX Jack" one, or none), as opposed to ours
-# ("Stream To Speaker", or the app's "Stream To Speaker -> Kitchen") or one
-# the person chose.
+# Whether an endpoint's name is one Setup replaces with ours: none, the old
+# "Internal AUX Jack" one, or "<something> (Stream To Speaker)". Windows
+# makes up that last form with its own word for speakers in its language
+# ("Speakers", "Lautsprecher"); the app's name while it plays on a speaker
+# ("Kitchen (Stream To Speaker)") has the same form, and the app sets it
+# again when it plays. Not ours ("Stream To Speaker", "Stream To Speaker
+# (not running)", an earlier version's "Stream To Speaker -> Kitchen") and
+# not one the person chose.
 function Test-ComposedEndpointName([string]$Name) {
     if (-not $Name -or -not $Name.Trim()) { return $true }
     if ($Name.IndexOf('Internal AUX Jack', [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
-    $Name.Trim().EndsWith("($StsProductName)", [StringComparison]::OrdinalIgnoreCase)
+    $Name.Trim().EndsWith(" ($StsProductName)", [StringComparison]::OrdinalIgnoreCase)
 }
 
 # What has to be written to an endpoint, in the order it is written:
@@ -1135,13 +1137,14 @@ function Get-CopyPlan {
 # app again after an end it wasn't told of. It is closed with its app, first,
 # and doesn't count as a copy of its own.
 function Test-WatcherCommandLine([string]$CommandLine) {
-    [bool]($CommandLine -like '* --watch *')
+    # The app puts --watch first, immediately after the executable path.
+    $CommandLine -cmatch '^\s*(?:"[^"]+"|[^\s"]+)\s+--watch\s'
 }
 
 # Every running copy of the app: process ID, the file it was started from,
 # the account it runs as, and whether it is a watcher.
 function Get-AppCopies {
-    @(Get-CimInstance -ClassName Win32_Process -Filter "Name='$StsExeName'" -ErrorAction SilentlyContinue | ForEach-Object {
+    @(Get-CimInstance -ClassName Win32_Process -Filter "Name='$StsExeName'" -ErrorAction Stop | ForEach-Object {
         $sid = $null
         try { $sid = (Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid -ErrorAction Stop).Sid } catch { }
         [pscustomobject]@{ ProcessId = [int]$_.ProcessId; Path = [string]$_.ExecutablePath; OwnerSid = [string]$sid
@@ -1250,7 +1253,11 @@ function Stop-AppCopies([object[]]$Copies = @()) {
         Write-Step "Closing Stream To Speaker's watcher (process $($c.ProcessId), $($c.Path))."
         Stop-Process -Id $c.ProcessId -Force -ErrorAction SilentlyContinue
         $p = Get-Process -Id $c.ProcessId -ErrorAction SilentlyContinue
-        if ($p) { $null = $p.WaitForExit(5000) }
+        if ($p -and -not $p.WaitForExit(5000)) {
+            # A live watcher could replace an app we end. Leave the apps
+            # running and report exactly which processes are still there.
+            return @($Copies | Where-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue })
+        }
     }
     foreach ($c in @($Copies | Where-Object { -not $_.Watcher })) {
         Write-Step "Closing Stream To Speaker (process $($c.ProcessId), $($c.Path))."
@@ -1261,6 +1268,19 @@ function Stop-AppCopies([object[]]$Copies = @()) {
         if ($p) { $null = $p.WaitForExit(10000) }
         [bool](Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue)
     })
+}
+
+# Decide against the same list we are about to close. Another account's
+# copy may have started since the person clicked Install.
+function Invoke-CopyClose {
+    param([object[]]$Copies, $Person, [string]$SignIn, [switch]$Close, [switch]$OnlyMine)
+    $tried = $Close -and -not ($OnlyMine -and ($Copies | Where-Object { -not $_.Watcher -and -not $_.Mine }))
+    $still = @()
+    if ($tried -and $Copies.Count) {
+        $still = @(Stop-AppCopies $Copies)
+        foreach ($c in $still) { Write-Step "Process $($c.ProcessId) is still running." }
+    }
+    Format-CopiesResult -Closing $Copies -Tried $tried -Still $still -Person $Person -SignIn $SignIn
 }
 
 # ---------------------------------------------------------------------------
@@ -1762,13 +1782,21 @@ function Invoke-DriverRemoval([hashtable]$Tools = (New-DriverTools)) {
     $lines
 }
 
-# How a sound output's name is written to the log: ours, the app's and the
-# ones Windows makes up as they are; a name the person chose is left out of
-# the log, which people post with bug reports.
+# How a sound output's name is written to the log, which people post with
+# bug reports: ours and the ones Windows makes up in English as they are;
+# the app's name while it plays without the speaker's name, which is the
+# person's; a name the person chose not at all.
 function Format-EndpointName([string]$Name) {
-    if (-not $Name) { return '(no name)' }
-    if ($Name -eq $StsProductName -or $Name.StartsWith("$StsProductName $([char]0x2192) ") -or (Test-ComposedEndpointName $Name)) {
+    if ([string]::IsNullOrWhiteSpace($Name)) { return '(no name)' }
+    if ($Name.Trim() -in $StsProductName, "$StsProductName (not running)", 'Internal AUX Jack',
+                         "Internal AUX Jack ($StsProductName)", "Speakers ($StsProductName)") {
         return "'$Name'"
+    }
+    if ($Name.TrimEnd().EndsWith(" ($StsProductName)", [StringComparison]::OrdinalIgnoreCase)) {
+        return "'($StsProductName)'"
+    }
+    if ($Name.StartsWith("$StsProductName $([char]0x2192) ")) {
+        return "'$StsProductName $([char]0x2192) (speaker name omitted)'"
     }
     '(a name chosen in Sound settings)'
 }

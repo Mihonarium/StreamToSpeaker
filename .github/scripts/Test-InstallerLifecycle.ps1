@@ -3,7 +3,7 @@
     One phase of the installer lifecycle test (installer-lifecycle.yml).
 
 .DESCRIPTION
-    Runs an installer or the uninstaller silently and checks the machine
+    Runs Setup (with its window for app-update) or the uninstaller and checks the machine
     state it should leave behind, failing on anything the installer itself
     controls: installed files (driver files byte-equal to the build's driver
     record), the Apps & Features entry, shortcuts, start-at-sign-in, the
@@ -28,7 +28,7 @@
     What each run of this build's Setup must report is worked out here and
     not taken from Setup (Assert-SetupOutcome): the result in the
     "driver-step-result:" line of its log, whether a restart is due, and
-    the exit code (0; 3010 with a restart due; 20 when the sound driver
+    the exit code (0; 3010 for a silent run with a restart due; 20 when the sound driver
     isn't set up). A restart is due when a Stream To Speaker driver was
     loaded before the run and is not this installer's: Windows keeps a
     loaded driver until it restarts, also through an uninstall, so the
@@ -76,10 +76,14 @@
                     device restarts under it, and the app goes on by itself
     file-hashes     verify the installed hashes, both helpers and uninstall
                     with changed files, then run -Installer to finish cleanup
-    running-app     re-run -Installer while the app runs in this account
+    running-app     run silent Setup over this account's app and its watcher
     other-account   re-run -Installer while the app runs in another account
+    app-update      run /APPUPDATE over the watched app and read its last
+                    page before clicking Finish. Setup starts with administrator
+                    rights here. The quiet end and the app starting again as
+                    the person can only be seen when Setup asks for those rights.
     tasks           start-at-sign-in through /TASKS (install, then two re-runs)
-    uninstall       run the registered uninstaller
+    uninstall       run the registered uninstaller (over a watched app with -Watched)
     no-audio        stop the sound services, run -Installer on a clean
                     machine and once more: Setup must say that there is no
                     sound output, and keep the device it made
@@ -99,7 +103,7 @@
 param(
     [Parameter(Mandatory)]
     [ValidateSet("units", "env", "refuse-server", "refuse-test-build", "start-audio", "install", "repair-output",
-                 "repair-healthy", "repair", "file-hashes", "reinstall", "reinstall-in-app", "running-app", "other-account", "tasks",
+                 "repair-healthy", "repair", "file-hashes", "reinstall", "reinstall-in-app", "running-app", "other-account", "app-update", "tasks",
                  "uninstall", "no-audio", "previous", "person-file", "plant", "upgrade")]
     [string]$Phase,
     # Installer to run.
@@ -123,6 +127,7 @@ param(
     # uninstall: delete the installed test certificate file first, as an
     # interrupted earlier update could have.
     [switch]$DeleteCertificateFile,
+    [switch]$Watched,
     [string]$WorkDir = (Join-Path $env:RUNNER_TEMP "lifecycle")
 )
 
@@ -426,36 +431,112 @@ function Assert-Sentinel {
 # Ends a process and everything it started (Setup's loader starts Setup
 # itself), by process ID.
 function Stop-ProcessTree([int]$ProcessId) {
-    foreach ($child in @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$ProcessId" -ErrorAction SilentlyContinue)) {
+    foreach ($child in @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$ProcessId" -OperationTimeoutSec 3 -ErrorAction SilentlyContinue)) {
         Stop-ProcessTree $child.ProcessId
     }
     Stop-Process -Id $ProcessId -Force -ErrorAction SilentlyContinue
 }
 
-# Runs an installer silently; returns its exit code ($null when it didn't
+# Runs an installer; returns its exit code ($null when it didn't
 # finish in time, after ending it).
 function Invoke-Setup {
-    param([string]$exe, [string]$label, [string[]]$Extra = @(), [int]$TimeoutMinutes = 15, [string[]]$Omit = @())
+    param([string]$exe, [string]$label, [string[]]$Extra = @(), [int]$TimeoutMinutes = 15, [string[]]$Omit = @(), [switch]$AppUpdate)
     if (-not (Test-Path -LiteralPath $exe)) { throw "installer not found: $exe" }
     $log = Join-Path $LogDir "$label-setup.log"
-    $setupArgs = @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-", "/LOG=`"$log`"")
+    $setupArgs = @("/NORESTART", "/SP-", "/LOG=`"$log`"")
+    if ($AppUpdate) {
+        if (Test-Path -LiteralPath $log) { Remove-Item -LiteralPath $log }
+        $setupArgs += "/APPUPDATE", "/DIR=`"$(Get-AppDir)`""
+    } else {
+        $setupArgs += "/VERYSILENT", "/SUPPRESSMSGBOXES"
+    }
     # The runner is Windows Server, which Setup refuses unless told that
     # this is a test.
     if ($Omit -notcontains "ALLOWSERVER") { $setupArgs += "/ALLOWSERVER" }
-    if ($InstallDir -and -not $NoDir) { $setupArgs += "/DIR=`"$InstallDir`"" }
+    if (-not $AppUpdate -and $InstallDir -and -not $NoDir) { $setupArgs += "/DIR=`"$InstallDir`"" }
     $setupArgs += $Extra
     Write-Host "Running $(Split-Path $exe -Leaf) $($setupArgs -join ' ')"
     $p = Start-Process -FilePath $exe -PassThru -ArgumentList $setupArgs
     # Touching the handle keeps it open, so ExitCode is still readable after
     # the process exits (otherwise it can come back $null).
     $null = $p.Handle
-    if (-not $p.WaitForExit($TimeoutMinutes * 60 * 1000)) {
+    if ($AppUpdate) {
+        if (-not (Wait-AppUpdate $p $log)) { return $null }
+    } elseif (-not $p.WaitForExit($TimeoutMinutes * 60 * 1000)) {
         Stop-ProcessTree $p.Id
         Fail "setup did not finish within $TimeoutMinutes minutes (a question waiting for an answer nobody can give?)"
         return $null
     }
     Write-Host "  setup exit code $($p.ExitCode)"
     $p.ExitCode
+}
+
+function Save-DesktopPicture([string]$path) {
+    try {
+        Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+        $bounds = [Windows.Forms.SystemInformation]::VirtualScreen
+        $bitmap = [Drawing.Bitmap]::new($bounds.Width, $bounds.Height)
+        try {
+            $graphics = [Drawing.Graphics]::FromImage($bitmap)
+            try { $graphics.CopyFromScreen($bounds.Location, [Drawing.Point]::Empty, $bounds.Size) }
+            finally { $graphics.Dispose() }
+            $bitmap.Save($path, [Drawing.Imaging.ImageFormat]::Png)
+        } finally { $bitmap.Dispose() }
+    } catch { Warn "Could not save a picture of the desktop: $_" }
+}
+
+function Wait-AppUpdate($process, [string]$log) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $limit = [int][TimeSpan]::FromMinutes(8).TotalMilliseconds
+    $clicked = $false
+    try {
+        while ($timer.ElapsedMilliseconds -lt $limit -and -not $process.HasExited) {
+            $text = Read-Text $log
+            if ($text -match 'Showing the last page of Setup \(process (\d+)\)\.') {
+                $setupId = [uint32]$Matches[1]
+                $left = $limit - $timer.ElapsedMilliseconds
+                $page = [InstallerFinishedPage]::Read($setupId, [Math]::Min(1000L, $left))
+                if ($page.HasFinish) {
+                    Check ($text.Contains('Started by Stream To Speaker to update it (/APPUPDATE).')) "Setup recognized the update the app starts"
+                    Check ($text.Contains("Showing the last page of Setup (process $setupId). Programs offered: 0.")) "Setup offered no program to start on the last page"
+                    $copy = "Dest filename: $(Join-Path $ExpectedAppDir $ExeName)"
+                    $at = $text.IndexOf($copy, [StringComparison]::OrdinalIgnoreCase)
+                    $installed = $text.IndexOf('Installation process succeeded.')
+                    Check ($at -ge 0 -and $installed -gt $at -and $installed -lt $text.IndexOf('Showing the last page of Setup')) "Setup installed $ExeName before the first click from the test"
+                    $captions = $page.Captions -join "`n"
+                    Write-Host "  Last page of Setup:`n$captions"
+                    $sentence = if ($text.Contains('Need to restart Windows? Yes')) {
+                        "Start Stream To Speaker again from the Start menu, now or after the restart."
+                    } else {
+                        "Start Stream To Speaker from the Start menu. Setup was started as administrator, so it doesn't start the app itself: the app would run as administrator too."
+                    }
+                    Check ($captions.Contains($sentence)) "the last page says how to start the app from the Start menu"
+                    if (-not $page.ClickFinish()) { throw "could not click Finish" }
+                    $clicked = $true
+                    break
+                }
+            }
+            $null = $process.WaitForExit([int][Math]::Clamp($limit - $timer.ElapsedMilliseconds, 0L, 250L))
+        }
+        if (-not $clicked -and $process.HasExited) { throw "Setup exited before its Finish button was found (exit $($process.ExitCode))" }
+        if ($clicked -and $process.WaitForExit([int][Math]::Max(0L, $limit - $timer.ElapsedMilliseconds))) { return $true }
+        throw "Setup did not finish in eight minutes (Finish clicked: $clicked)"
+    } catch {
+        $reason = $_.Exception.Message
+        try {
+            Save-DesktopPicture (Join-Path $LogDir "app-update-desktop.png")
+            if (Test-Path -LiteralPath $log) {
+                Copy-Item -LiteralPath $log -Destination (Join-Path $LogDir "app-update-at-failure.log") -Force
+            }
+        } catch {
+            Warn "Could not copy the open Setup log: $_"
+        } finally {
+            if (-not $process.HasExited) { Stop-ProcessTree $process.Id }
+        }
+        $tail = Get-Content -LiteralPath $log -Tail 20 -ErrorAction SilentlyContinue
+        Fail "$reason. End of Setup's log:`n$($tail -join "`n")"
+        return $false
+    }
 }
 
 # A file's text; "" when it is missing or empty.
@@ -552,7 +633,7 @@ function Save-InstallLog([string]$label) {
 #   exit code  0; 3010 with a restart due; 20 for any result but "ok".
 # And Windows must have what the result says: one device that works, with
 # one sound output that is on for "ok", and none for "endpoint-missing".
-function Assert-SetupOutcome($code, [string]$label, [string]$Expect, $Before) {
+function Assert-SetupOutcome($code, [string]$label, [string]$Expect, $Before, [switch]$AppUpdate) {
     $log = Read-Text (Join-Path $LogDir "$label-setup.log")
     $m = [regex]::Match($log, 'driver-step-result: (\S+) restart=(\d) .*?problem=(\d+)')
     $devs = @(Get-OurDevices)
@@ -563,6 +644,7 @@ function Assert-SetupOutcome($code, [string]$label, [string]$Expect, $Before) {
         return $null
     }
     $result = $m.Groups[1].Value
+    Check ($log.IndexOf('Installation process succeeded.') -gt $m.Index) "Setup had the driver result before Inno finished installing the files and registry entries"
     $restart = $m.Groups[2].Value -eq "1"
     Write-Host "  driver step: $result, restart $restart, problem $($m.Groups[3].Value); Windows has: $state"
     Write-Host "  before the run: $($Before.text)"
@@ -581,7 +663,12 @@ function Assert-SetupOutcome($code, [string]$label, [string]$Expect, $Before) {
     Check ($restart -eq $wantRestart) "Setup says a restart is $(if ($restart) { 'due' } else { 'not due' }) (expected: $(if ($wantRestart) { 'due' } else { 'not due' }); $($Before.text))"
     $wantResult = if ($wantRestart) { "ok" } else { $Expect }
     Check ($result -eq $wantResult) "Setup's result is '$result' (expected '$wantResult')"
-    $wantCode = if ($wantResult -ne "ok") { $NotWorkingExitCode } elseif ($wantRestart) { $RestartExitCode } else { 0 }
+    if ($AppUpdate) {
+        $nativeRestart = $log.Contains('Need to restart Windows? Yes')
+        Check ($nativeRestart -or $log.Contains('Need to restart Windows? No')) "Inno reported whether a restart is due"
+        Check (-not $restart -or $nativeRestart) "Inno included the driver's restart request in its decision"
+    }
+    $wantCode = if ($wantResult -ne "ok") { $NotWorkingExitCode } elseif ($wantRestart -and -not $AppUpdate) { $RestartExitCode } else { 0 }
     Check ($code -eq $wantCode) "setup exit code $code (expected $wantCode)"
     Check $working "Windows has exactly one $HardwareId device, and it works ($state)"
     $on = @($outputs | Where-Object { $_.state -eq 1 })
@@ -597,7 +684,7 @@ function Assert-SetupOutcome($code, [string]$label, [string]$Expect, $Before) {
 }
 
 # Runs this build's installer with the checks every such run gets.
-function Invoke-CurrentSetup([string]$label, [string[]]$Extra = @(), [int]$TimeoutMinutes = 15, [string]$Expect = "ok") {
+function Invoke-CurrentSetup([string]$label, [string[]]$Extra = @(), [int]$TimeoutMinutes = 15, [string]$Expect = "ok", [switch]$AppUpdate) {
     $restartBefore = Get-RestartExpectation
     # Counted in the folder this run is to install in, before and after: an
     # update that moves the app starts a transcript of its own there.
@@ -608,7 +695,7 @@ function Invoke-CurrentSetup([string]$label, [string[]]$Extra = @(), [int]$Timeo
     $compiledInProfile = $null
     $code = $null
     try {
-        $code = Invoke-Setup $Installer $label -Extra $Extra -TimeoutMinutes $TimeoutMinutes
+        $code = Invoke-Setup $Installer $label -Extra $Extra -TimeoutMinutes $TimeoutMinutes -AppUpdate:$AppUpdate
     } finally {
         $compiledInProfile = Stop-CompileWatch $watch
     }
@@ -625,7 +712,7 @@ function Invoke-CurrentSetup([string]$label, [string[]]$Extra = @(), [int]$Timeo
     } else {
         Check ($compiledInProfile.Count -eq 0) "nothing was compiled in $ProfileTemp during setup (compiler inputs seen: $($compiledInProfile -join ', '))"
     }
-    Assert-SetupOutcome $code $label $Expect $restartBefore
+    Assert-SetupOutcome $code $label $Expect $restartBefore -AppUpdate:$AppUpdate
 }
 
 # Runs Diagnose.ps1 as people do: from the install directory, as a copy in
@@ -890,13 +977,13 @@ function Assert-Installed {
         $target = Get-ShortcutTarget $StartMenuLink
         Check ($target -ieq (Join-Path $app $ExeName)) "the Start-menu shortcut starts $app\$ExeName (starts: '$target')"
     }
-    Check (-not (Test-Path -LiteralPath $DesktopLink)) "no desktop shortcut (task off by default)"
+    Check (-not (Test-Path -LiteralPath $DesktopLink)) "no desktop shortcut"
     $run = (Get-ItemProperty -Path $RunKey -Name $AppName -ErrorAction SilentlyContinue).$AppName
     if ($SignInOn) {
         $command = Split-CommandLine "$run"
         Check ($command.program -ieq (Join-Path $app $ExeName) -and $command.arguments -eq "--startup") "start-at-sign-in entry starts $app\$ExeName --startup (entry: $run)"
     } else {
-        Check (-not $run) "no start-at-sign-in entry (task off by default)"
+        Check (-not $run) "start at sign-in is off (no Run entry)"
     }
 
     # Driver store and device: exactly one device after this build's Setup.
@@ -1077,50 +1164,102 @@ function Assert-Removed([string]$app, [string]$uninstallLog, [switch]$FirewallSk
     Assert-Sentinel
 }
 
-# Starts the installed app with no window, no speakers and a sine source,
-# optionally as another account; returns the process.
-function Start-HeadlessApp([string]$app, [int]$port, [pscredential]$Credential = $null) {
+# The sign-in launch starts the app's own watcher. The other account
+# runs headless, which needs no desktop in that account.
+function Start-TestApp([string]$app, [pscredential]$Credential = $null) {
     $exe = Join-Path $app $ExeName
-    $argList = @("--headless", "--source", "sine", "--no-discovery", "--no-airplay", "--no-sendspin", "--no-interactive", "--port", "$port")
-    $p = if ($Credential) {
-        Start-Process -FilePath $exe -ArgumentList $argList -Credential $Credential -LoadUserProfile -PassThru -WorkingDirectory $app
-    } else {
-        Start-Process -FilePath $exe -ArgumentList $argList -PassThru -WindowStyle Hidden
+    $argsForApp = @("--source", "sine", "--bind", "127.0.0.1", "--no-discovery", "--no-airplay", "--no-sendspin", "--no-interactive")
+    $run = @{ folder = $app; since = Get-Date; app = $null; watcher = $null; events = "lifecycle-app-start" }
+    $glLink = $null
+    # A process-start event also records a replacement that exited before
+    # Setup did. Allow only the original app and its own watcher.
+    $null = Register-CimIndicationEvent -Query "SELECT * FROM Win32_ProcessStartTrace WHERE ProcessName='$ExeName'" -SourceIdentifier $run.events
+    try {
+        if ($Credential) {
+            $run.app = Start-Process $exe -ArgumentList ($argsForApp + "--headless", "--port", "59012") -Credential $Credential -LoadUserProfile -PassThru -WorkingDirectory $app
+        } else {
+            $mesa = "C:\msys64\mingw64\bin"
+            $gl = Join-Path $mesa "opengl32.dll"
+            if (-not (Test-Path -LiteralPath $gl)) { throw "Mesa's OpenGL library is missing at $gl" }
+            # Windows resolves the app's OpenGL imports beside the executable
+            # before searching PATH. Remove the link once the app has loaded
+            # Mesa so the install folder has only its own files during Setup.
+            $glLink = New-Item -ItemType SymbolicLink -Path (Join-Path $app "opengl32.dll") -Target $gl
+            $graphics = @{ GALLIUM_DRIVER = "llvmpipe"; PATH = "$mesa;$env:PATH" }
+            $run.app = Start-Process $exe -ArgumentList ($argsForApp + "--startup", "--port", "59011") -Environment $graphics -WorkingDirectory $app -PassThru
+        }
+        $null = $run.app.Handle
+        if (-not $Credential) {
+            $until = [DateTime]::UtcNow.AddSeconds(30)
+            do {
+                $child = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($run.app.Id) AND Name='$ExeName'" -OperationTimeoutSec 3 |
+                    Where-Object { $_.ExecutablePath -ieq $exe -and $_.CommandLine -match " --watch $($run.app.Id) " } | Select-Object -First 1
+                if ($child) {
+                    $run.watcher = Get-Process -Id $child.ProcessId
+                    $null = $run.watcher.Handle
+                    break
+                }
+                Start-Sleep -Milliseconds 200
+            } while (-not $run.app.HasExited -and [DateTime]::UtcNow -lt $until)
+            if (-not $run.watcher) { throw "the installed app did not start its watcher within 30 seconds" }
+            Write-Host "  watcher $($run.watcher.Id) watches app $($run.app.Id)"
+        }
+        Start-Sleep -Seconds 5
+        if ($run.app.HasExited -or ($run.watcher -and $run.watcher.HasExited)) { throw "the app or its watcher exited during startup" }
+        if ($glLink) { Remove-Item -LiteralPath $glLink.FullName }
+        Write-Host "  app running as process $($run.app.Id)"
+        return $run
+    } catch {
+        Stop-TestApp $run
+        if ($glLink -and (Test-Path -LiteralPath $glLink.FullName)) { Remove-Item -LiteralPath $glLink.FullName }
+        throw
     }
-    $null = $p.Handle
-    Start-Sleep -Seconds 5
-    if ($p.HasExited) { throw "the app exited at once (exit code $($p.ExitCode)); the case can't be set up" }
-    Write-Host "  app running as process $($p.Id)"
-    $p
 }
 
-# Every copy of the app started from $app after $since (Setup starts it
-# again after a silent update); returns their process IDs.
-function Get-AppStartedSince([string]$app, [datetime]$since) {
-    $exe = Join-Path $app $ExeName
-    @(Get-CimInstance Win32_Process -Filter "Name='$ExeName'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.ExecutablePath -ieq $exe -and $_.CreationDate -gt $since } | ForEach-Object { $_.ProcessId })
+function Get-AppStartedSince($run) {
+    $exe = Join-Path $run.folder $ExeName
+    Get-CimInstance Win32_Process -Filter "Name='$ExeName'" -OperationTimeoutSec 3 |
+        Where-Object { $_.ExecutablePath -ieq $exe -and $_.CreationDate -ge $run.since }
 }
 
-# Re-runs this build's installer while a copy of the app runs: Setup must
-# close it without asking (silent) and finish. Setup runs with administrator
+function Stop-TestApp($run) {
+    Unregister-Event -SourceIdentifier $run.events
+    Remove-Event -SourceIdentifier $run.events -ErrorAction SilentlyContinue
+    foreach ($p in @(Get-AppStartedSince $run | Sort-Object { $_.CommandLine -notlike '* --watch *' })) {
+        Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Assert-AppClosed($run, [string]$log) {
+    Check $run.app.HasExited "Setup closed the running app (process $($run.app.Id))"
+    if ($run.watcher) {
+        Check $run.watcher.HasExited "Setup closed its watcher (process $($run.watcher.Id))"
+        $first = $log.IndexOf("Closing Stream To Speaker's watcher (process $($run.watcher.Id),")
+        $second = $log.IndexOf("Closing Stream To Speaker (process $($run.app.Id),")
+        Check ($first -ge 0 -and $second -gt $first) "Setup closed watcher $($run.watcher.Id) before app $($run.app.Id)"
+    }
+    $original = @($run.app.Id, $run.watcher.Id)
+    $starts = @(Get-Event -SourceIdentifier $run.events -ErrorAction SilentlyContinue | ForEach-Object { [int]$_.SourceEventArgs.NewEvent.ProcessID })
+    Check ($starts -contains $run.app.Id) "the process-start trace recorded the original app"
+    $new = @($starts | Where-Object { $original -notcontains $_ })
+    $left = @(Get-AppStartedSince $run)
+    Check (-not $log.Contains("Started Stream To Speaker again.") -and -not $left.Count -and -not $new.Count) "no copy remained or started again (new processes: $($new -join ', '))"
+}
+
+# Re-runs this build's installer while a copy of the app runs. Setup runs with administrator
 # rights here, started by a process that has them, so it can't start the app
 # without those rights: it must start no copy, whoever's copy it closed, and
 # say why. (Starting the app again for the person, which Setup does when
 # Windows asked for administrator rights at its start, can't be seen here.)
 # Nothing here depends on what the app writes when it starts.
-function Invoke-SetupOverRunningApp([string]$label, [pscredential]$Credential = $null) {
+function Invoke-SetupOverRunningApp([string]$label, [pscredential]$Credential = $null, [switch]$AppUpdate) {
     $app = Get-AppDir
-    $port = if ($Credential) { 59012 } else { 59011 }
-    $p = Start-HeadlessApp $app $port $Credential
-    $since = Get-Date
+    $run = Start-TestApp $app $Credential
     try {
-        $outcome = Invoke-CurrentSetup $label -TimeoutMinutes 5
+        $outcome = Invoke-CurrentSetup $label -TimeoutMinutes 5 -AppUpdate:$AppUpdate
         if ($null -eq $outcome) { return }
-        Check $p.HasExited "Setup closed the running app (process $($p.Id))"
         $log = "$($outcome.log)"
-        $started = @(Get-AppStartedSince $app $since)
-        Check (-not $log.Contains("Started Stream To Speaker again.") -and -not $started.Count) "Setup started no copy of the app (started: $($started -join ', '))"
+        Assert-AppClosed $run $log
         if ($Credential) {
             Check ($log.Contains("running-copies: mine=0 other=1 closed=ok closed-mine=0 closed-other=1 person=known start=no settings=yes signin=none")) "Setup saw the copy as another account's and closed it"
             Check ($log.Contains("Not starting Stream To Speaker again: the copy Setup closed ran in another account.")) "Setup's log says why it started none"
@@ -1130,11 +1269,7 @@ function Invoke-SetupOverRunningApp([string]$label, [pscredential]$Credential = 
         }
         Assert-Installed -Full -Outcome $outcome
     } finally {
-        if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
-        foreach ($id in @(Get-AppStartedSince $app $since)) {
-            Write-Host "  ending a copy that was started during the run (process $id)"
-            Stop-Process -Id $id -Force -ErrorAction SilentlyContinue
-        }
+        Stop-TestApp $run
     }
 }
 
@@ -1710,6 +1845,36 @@ switch ($Phase) {
         }
         Assert-Sentinel
     }
+    "app-update" {
+        # Leave Setup's remembered choices different from what the person
+        # has now. The app's update has no tasks page to change them on.
+        $prior = Invoke-CurrentSetup "app-update-tasks" -Extra @("/TASKS=autostart,desktopicon,reinstalldriver") -TimeoutMinutes 5
+        if (-not $prior -or $prior.log -notmatch 'action=Update .*reinstalled=1') { throw "Setup did not install the driver again when asked" }
+        $entry = (Get-ItemProperty -LiteralPath $RunKey -Name $AppName).$AppName
+        Check ($entry -eq "`"$(Join-Path (Get-AppDir) $ExeName)`" --startup") "the preceding Setup turned on start at sign-in"
+        Remove-ItemProperty -LiteralPath $RunKey -Name $AppName
+        Remove-Item -LiteralPath $DesktopLink
+        $before = @(Get-DeviceIdentity)
+        $device = @(Get-OurDevices)
+        if ($device.Count -ne 1) { throw "expected one installed sound device before the update" }
+        $id = $device[0].PNPDeviceID
+        $installedAt = Get-DeviceProperty $id "DEVPKEY_Device_InstallDate"
+        if (-not $installedAt) { throw "Windows did not give the device's last install date" }
+        Write-Host "  Before the app update: $id last installed at $installedAt"
+        $tempBefore = $env:TEMP, $env:TMP
+        try {
+            $env:TEMP = $env:TMP = $WindowsTemp
+            Add-Type -Path (Join-Path $PSScriptRoot "InstallerFinishedPage.cs")
+        } finally { $env:TEMP, $env:TMP = $tempBefore }
+        Invoke-SetupOverRunningApp "app-update" -AppUpdate
+        Check (((Get-DeviceIdentity) -join ';') -eq ($before -join ';') -and
+            (Get-DeviceProperty $id "DEVPKEY_Device_InstallDate") -eq $installedAt) "the device and its last install date stayed the same"
+        $transcript = Read-Text (Get-InstallLog)
+        $start = $transcript.LastIndexOf("==== Install-Driver started at ")
+        $latest = if ($start -ge 0) { $transcript.Substring($start) } else { "" }
+        Check ($latest -match 'driver-step-result: ok .*action=Keep .*reinstalled=0' -and $latest -notmatch 'reinstalled=1') "this update's install.log says the driver was kept"
+        Assert-Sentinel
+    }
     "tasks" {
         Assert-CleanStart
         $tasks = "/TASKS=autostart"
@@ -1753,7 +1918,23 @@ switch ($Phase) {
                 Write-Host "Deleted ${cer}; the uninstaller must still remove the certificate it stands for."
             }
         }
-        $log = Invoke-Uninstall "uninstall-$((Get-Date).ToString('HHmmss'))"
+        $run = $null
+        if ($Watched) {
+            try { $run = Start-TestApp $app }
+            catch { Fail "Could not start the watched app for uninstall: $_" }
+        }
+        try {
+            $label = if ($Watched) { "watched" } else { "uninstall-$((Get-Date).ToString('HHmmss'))" }
+            $log = Invoke-Uninstall $label
+            if ($run) {
+                $text = Read-Text $log
+                Assert-AppClosed $run $text
+                # Uninstall asks for no Setup person, so the one app counts as other.
+                Check ($text.Contains("running-copies: mine=0 other=1 closed=ok closed-mine=0 closed-other=1 person=unknown")) "uninstall counted and closed one copy"
+            }
+        } finally {
+            if ($run) { Stop-TestApp $run }
+        }
         Assert-Removed $app $log
     }
     "no-audio" {

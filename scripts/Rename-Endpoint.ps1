@@ -64,13 +64,13 @@ try {
         } else {
             foreach ($ep in $outputs) {
                 $changes = @(Get-EndpointChanges -Endpoint $ep -MakeVisible $true -Name $Name)
-                Write-Host "Sound output $($ep.Guid) ('$($ep.FriendlyName)'): $(if ($changes.Count) { 'setting ' + ($changes -join ', ') } else { 'nothing to change' })"
+                Write-Host "Sound output $($ep.Guid) ($(Format-EndpointName $ep.FriendlyName)): $(if ($changes.Count) { 'setting ' + ($changes -join ', ') } else { 'nothing to change' })"
                 if ($changes.Count) { Set-EndpointState -Endpoint $ep -Changes $changes -Name $Name }
             }
             $after = @(Select-PresentEndpoints @(Get-OurEndpoints))
             foreach ($ep in $after) {
                 $state = if ($ep.State -eq $StsEndpointActive) { 'on' } else { 'off' }
-                Write-Host "Now: '$($ep.FriendlyName)', $state."
+                Write-Host "Now: $(Format-EndpointName $ep.FriendlyName), $state."
             }
             $exitCode = if (@($after | Where-Object { $_.State -eq $StsEndpointActive -and $_.FriendlyName -eq $Name }).Count) { 0 } else { 3 }
             if ($exitCode -ne 0) {

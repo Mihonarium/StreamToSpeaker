@@ -11,7 +11,8 @@ name: Installer lifecycle
 #   → fresh install → repair output → repair → the sound driver installed
 #     again on purpose (Setup's task, by hand, the app)
 #   → update while the app runs, here and in another account
-#   → uninstall (with the test certificate's file gone)
+#   → the update the app starts → uninstall over the app and its watcher
+#     (with the test certificate's file gone)
 #   → install and a second run with Windows' sound services stopped
 #     → uninstall
 #   → start at sign-in through /TASKS → uninstall
@@ -360,7 +361,20 @@ jobs:
         shell: pwsh
         run: .github/scripts/Test-InstallerLifecycle.ps1 -Phase reinstall-in-app
 
-      - name: Silent update while the app runs
+      # The installed app's windows use OpenGL. Mesa draws them in software
+      # on this machine, which has no display driver.
+      - name: Install software OpenGL for the watched app
+        id: mesa
+        timeout-minutes: 5
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          if (-not (Test-Path 'C:\msys64\mingw64\bin\opengl32.dll')) {
+              & C:\msys64\usr\bin\bash.exe -lc "pacman -Sy --noconfirm --needed mingw-w64-x86_64-mesa"
+              if ($LASTEXITCODE -ne 0) { throw "Could not install Mesa" }
+          }
+
+      - name: Silent update while the app and its watcher run
         id: running_app
         continue-on-error: true
         shell: pwsh
@@ -378,11 +392,20 @@ jobs:
           -Installer $env:STS_DEV_EXE -DriverRecord $env:STS_DEV_RECORD
           -ExpectVersion $env:STS_VERSION -ExpectExe $env:STS_SERVICE_EXE
 
-      - name: Uninstall (after the certificate file went missing)
+      - name: Run the update the app starts and read its last page
+        id: app_update
+        continue-on-error: true
+        shell: pwsh
+        run: >
+          .github/scripts/Test-InstallerLifecycle.ps1 -Phase app-update
+          -Installer $env:STS_DEV_EXE -DriverRecord $env:STS_DEV_RECORD
+          -ExpectVersion $env:STS_VERSION -ExpectExe $env:STS_SERVICE_EXE
+
+      - name: Uninstall the watched app after the certificate file went missing
         id: uninstall
         continue-on-error: true
         shell: pwsh
-        run: .github/scripts/Test-InstallerLifecycle.ps1 -Phase uninstall -DeleteCertificateFile
+        run: .github/scripts/Test-InstallerLifecycle.ps1 -Phase uninstall -DeleteCertificateFile -Watched
 
       - name: Install and run Setup again with Windows' sound services stopped
         id: no_audio
