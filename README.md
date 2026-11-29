@@ -215,7 +215,9 @@ in Settings and follow the three steps on the page that opens:
 
 Music Assistant then appears in your speaker list. Pick it there to send this
 PC's sound; it gets nothing otherwise. Music Assistant sets each of its
-speakers' volume and delay.
+speakers' volume and delay. While Music Assistant isn't connected to this PC,
+it can't be picked, and if its connection ends while it plays, the sound
+goes on from this PC and a note says so.
 
 If Music Assistant runs on another network (another VLAN or subnet), it
 can't find the PC by itself: add the PC's address under **Manual IP

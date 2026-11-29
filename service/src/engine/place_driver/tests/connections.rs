@@ -569,6 +569,8 @@ fn cancelling_after_the_place_was_released_restores_it_unless_a_new_switch_wins(
         speakers.push(crate::ssdp::fetch_and_parse_device(&office.url("/description.xml"), WAIT, ServiceUrls::AsGiven).unwrap());
         found.replace(speakers);
         r.app.set_sendspin_source_enabled(true).unwrap();
+        // Its server is connected: a switch to it can get ready.
+        r.app.set_sendspin_source_state(crate::sendspin::source::SourceState::Connected { server: "Server".into(), streaming: false });
         r.playing();
         let first = r.driver.bound().unwrap();
         r.send(Command::Switch { place: Place::MusicAssistant, way: None });
@@ -791,6 +793,8 @@ fn a_cancelled_delay_change_leaves_recovery_to_the_switch_that_took_the_session(
     });
     let mut r = airplay_rig(&receiver, UserConfig::in_memory(), None);
     r.app.set_sendspin_source_enabled(true).unwrap();
+    // Its server is connected: a switch to it can get ready.
+    r.app.set_sendspin_source_state(crate::sendspin::source::SourceState::Connected { server: "Server".into(), streaming: false });
     let speaker = SpeakerId::new("airplay:0A1B2C3D4E5F");
     r.send(Command::Switch { place: Place::Speaker(speaker.clone()), way: Some(WayChoice::AirPlaySteady) });
     r.settle();

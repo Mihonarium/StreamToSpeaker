@@ -178,13 +178,14 @@ fn enabled_music_assistant_has_its_own_row() {
     assert_eq!(scene.search.phase, SearchPhase::Off);
     let ma = SpeakerId::music_assistant();
     assert!(!scene.situation.speaker(&ma).unwrap().can_chime);
+    use crate::sendspin::source::SourceState;
+    r.app.set_sendspin_source_state(SourceState::Connected { server: "Server".into(), streaming: false });
+    r.driver.look();
     r.send(Command::Switch { place: Place::MusicAssistant, way: None });
     r.settle();
+    assert_eq!(r.driver.situation().place_speaker(), Some(&ma));
     // A chime is mixed into what the app sends: Music Assistant can play
     // one only while it plays this PC's sound.
-    use crate::sendspin::source::SourceState;
-    assert!(!r.driver.scene().situation.speaker(&ma).unwrap().can_chime);
-    r.app.set_sendspin_source_state(SourceState::Connected { server: "Server".into(), streaming: false });
     assert!(!r.driver.scene().situation.speaker(&ma).unwrap().can_chime);
     r.app.set_sendspin_source_state(SourceState::Connected { server: "Server".into(), streaming: true });
     assert!(r.driver.scene().situation.speaker(&ma).unwrap().can_chime);
@@ -258,22 +259,31 @@ fn music_assistant_follows_the_network_it_connected_on() {
     r.advance(place::numbers::AFTER_WAKE_MS + 1);
     assert_eq!(r.driver.scene().situation.speaker(&ma).unwrap().state, RowState::NotFound);
 
-    // Picked at the cafe, it keeps its row there: it is the place, and
-    // after that the speaker the app's device in Windows is named after.
-    // That doesn't make the cafe its network.
+    // At the cafe it isn't a choice, and a switch asked for some other way
+    // doesn't get ready without its server: nothing changes.
     join(&mut r, "cafe");
     assert!(!listed(&mut r));
     r.send(Command::Switch { place: Place::MusicAssistant, way: None });
     r.settle();
+    assert_eq!(r.driver.situation().place_speaker(), None);
+    assert!(!listed(&mut r));
+    assert_eq!(network(&r), Some(NetId(HOME_NET.into())));
+
+    // A Music Assistant that connects at the cafe belongs there from then
+    // on. Picked there, it keeps its row after its server has left: it is
+    // the place, and after that the speaker the app's device in Windows is
+    // named after.
+    connected(&mut r, true);
+    assert_eq!(network(&r), Some(NetId("cafe".into())));
+    r.send(Command::Switch { place: Place::MusicAssistant, way: None });
+    r.settle();
+    assert_eq!(r.driver.situation().place_speaker(), Some(&ma));
+    connected(&mut r, false);
     assert!(listed(&mut r));
     r.send(Command::StayOnThisPc);
     r.settle();
     assert!(listed(&mut r));
-    assert_eq!(network(&r), Some(NetId(HOME_NET.into())));
-
-    // A Music Assistant that connects at the cafe belongs there from then on.
     connected(&mut r, true);
-    assert_eq!(network(&r), Some(NetId("cafe".into())));
 
     // The same server connecting again before its earlier connection has
     // ended arrives on the network this PC is on by then.
@@ -287,10 +297,69 @@ fn music_assistant_follows_the_network_it_connected_on() {
 }
 
 #[test]
-fn music_assistant_chosen_with_no_server_connected_says_so() {
+fn music_assistant_without_its_server_is_not_switched_to_and_gives_the_sound_back() {
+    use crate::model::situation::{Cause, PickWhy, Standing};
+    use crate::sendspin::source::SourceState;
+    let mut r = Rig::on(App::for_tests());
+    r.app.set_sendspin_source_enabled(true).unwrap();
+    let ma = SpeakerId::music_assistant();
+    // Past the minute after the start, in which a switch waits for a server
+    // that may be about to connect.
+    r.advance(place::numbers::AFTER_WAKE_MS + 1);
+    r.send(Command::Switch { place: Place::MusicAssistant, way: None });
+    r.settle();
+    let sit = r.driver.situation();
+    assert_eq!(sit.place_speaker(), None, "nothing changed");
+    assert_eq!(sit.pick_failed.map(|p| (p.speaker, p.why)), Some((ma.clone(), PickWhy::NotFound)));
+    assert_eq!(r.app.session.lock().unwrap().as_ref().map(|s| s.stable_id()), None, "nothing was bound");
+
+    // Its server connects: the switch gets ready, and it says that Music
+    // Assistant hasn't started this PC's sound.
+    r.app.set_sendspin_source_state(SourceState::Connected { server: "Server".into(), streaming: false });
+    r.driver.look();
+    r.send(Command::Switch { place: Place::MusicAssistant, way: None });
+    r.settle();
+    r.windows.app_plays("Music", OURS, Some(0.5));
+    r.driver.look();
+    let sit = r.driver.situation();
+    assert_eq!(sit.place_speaker(), Some(&ma));
+    assert!(sit.standing.contains(&Standing::MusicAssistantNotStarted), "{:?}", sit.standing);
+
+    // Its server leaves while sound plays: the tries wait for it, then the
+    // sound goes on from this PC, with the note that says so.
+    r.app.set_sendspin_source_state(SourceState::Waiting);
+    r.driver.look();
+    for _ in 0..12 {
+        r.advance(1_000);
+        while let Ok(input) = r.rx.try_recv() {
+            r.driver.input(input);
+        }
+    }
+    r.settle();
+    let sit = r.driver.situation();
+    assert_eq!(sit.place_speaker(), None, "{sit:?}");
+    assert!(matches!(sit.note.as_ref().map(|n| &n.cause), Some(Cause::StoppedResponding { speaker, .. }) if *speaker == ma), "{:?}", sit.note);
+    assert!(!sit.standing.contains(&Standing::MusicAssistantNotConnected));
+
+    // Its server is back: the note offers the switch, and nothing moves by itself.
+    r.app.set_sendspin_source_state(SourceState::Connected { server: "Server".into(), streaming: false });
+    r.driver.look();
+    for _ in 0..3 {
+        r.advance(1_000);
+        r.settle();
+    }
+    let sit = r.driver.situation();
+    assert!(sit.note.as_ref().is_some_and(|n| n.available_again), "{:?}", sit.note);
+    assert_eq!(sit.place_speaker(), None);
+    r.app.set_sendspin_source_enabled(false).unwrap();
+}
+
+#[test]
+fn the_other_choice_sends_the_sound_to_music_assistant_before_its_server_connects() {
     use crate::model::situation::Standing;
     use crate::sendspin::source::SourceState;
     let mut r = Rig::on(App::for_tests());
+    r.driver.core.without_server(place::numbers::WithoutServer::Waits);
     r.app.set_sendspin_source_enabled(true).unwrap();
     r.send(Command::Switch { place: Place::MusicAssistant, way: None });
     r.settle();
@@ -319,6 +388,7 @@ fn music_assistant_chosen_with_no_server_connected_says_so() {
 #[test]
 fn music_assistant_picked_before_a_server_connects_has_no_network() {
     let mut r = Rig::on(App::for_tests());
+    r.driver.core.without_server(place::numbers::WithoutServer::Waits);
     r.app.set_sendspin_source_enabled(true).unwrap();
     r.send(Command::Switch { place: Place::MusicAssistant, way: None });
     r.settle();

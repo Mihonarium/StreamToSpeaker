@@ -9,6 +9,7 @@ mod rig;
 mod edges;
 mod headphones;
 mod moments;
+mod music_assistant;
 mod never_by_itself;
 mod popups;
 mod start;

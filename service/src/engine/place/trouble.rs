@@ -91,6 +91,11 @@ impl Core {
         if w.connections.is_empty() && !self.just_changed_network(now) {
             return Some(Away::NoNetwork);
         }
+        // Music Assistant is there while its server is connected: nothing
+        // has to fail first.
+        if k.is_music_assistant() && self.needs_server() && !self.speaker_world(k, w).is_some_and(|s| s.found) {
+            return Some(Away::NotFound);
+        }
         self.recs.get(k).and_then(|r| r.away)
     }
 
@@ -468,8 +473,11 @@ impl Core {
                 }
             }
             SpeakerSignal::Announced => {
+                // Music Assistant's server connecting is its answer: there
+                // is nothing else to ask it.
+                let answers = id.is_music_assistant() && self.needs_server();
                 let rec = self.rec(&id);
-                if rec.away == Some(Away::NotFound) {
+                if rec.away == Some(Away::NotFound) || answers {
                     rec.away = None;
                 }
                 // A room listed on its own is in no other room's group:

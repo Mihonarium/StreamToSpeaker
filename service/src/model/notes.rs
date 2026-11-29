@@ -5,7 +5,7 @@ use super::facts::OutputKind;
 use super::panel::{switch, Act, Mark, NoteView, QuestionView};
 use super::scene::{RepairNow, Scene};
 use super::situation::{
-    Ahead, Away, Cause, Confirm, ConnKind, Note, NoteButton, PickWhy, RoutingQuestion, Standing,
+    Ahead, Away, Cause, Confirm, ConnKind, Note, NoteButton, PickWhy, RoutingQuestion, RowState, Standing,
 };
 use super::state::{Place, Secret, SpeakerId};
 use super::text::{t, Lang};
@@ -21,11 +21,14 @@ fn busy_title(lang: Lang, speaker: &str, who: Option<&str>) -> String {
     }
 }
 
-fn away_title(lang: Lang, name: &str, why: Away) -> String {
+/// `ma`: the speaker is Music Assistant, which the app doesn't look for or
+/// ask: its server connects to this PC, or isn't connected.
+fn away_title(lang: Lang, name: &str, why: Away, ma: bool) -> String {
     match why {
+        Away::NoNetwork => t!(lang, PcNotConnected),
+        _ if ma => t!(lang, MaNotConnected),
         Away::NotResponding => t!(lang, DidntRespond, speaker = name),
         Away::NotFound => t!(lang, SpeakerNotFound, speaker = name),
-        Away::NoNetwork => t!(lang, PcNotConnected),
     }
 }
 
@@ -34,17 +37,17 @@ pub(crate) fn didnt_get_ready(
     speaker: &SpeakerId,
     why: PickWhy,
 ) -> (String, String) {
-    let title = failure_title(scene.lang, &scene.speaker_name(speaker), why);
+    let title = failure_title(scene.lang, &scene.speaker_name(speaker), why, speaker.is_music_assistant());
     let sentence = if scene.situation.only_some_apps { t!(scene.lang, ChosenAppsOn, place = &scene.place_name()) }
         else { t!(scene.lang, SoundStillOn, place = &scene.place_name()) };
     (title, sentence)
 }
 
-fn failure_title(lang: Lang, name: &str, why: PickWhy) -> String {
+fn failure_title(lang: Lang, name: &str, why: PickWhy, ma: bool) -> String {
     match why {
-        PickWhy::NotResponding => away_title(lang, name, Away::NotResponding),
-        PickWhy::NotFound => away_title(lang, name, Away::NotFound),
-        PickWhy::NoNetwork => away_title(lang, name, Away::NoNetwork),
+        PickWhy::NotResponding => away_title(lang, name, Away::NotResponding, ma),
+        PickWhy::NotFound => away_title(lang, name, Away::NotFound, ma),
+        PickWhy::NoNetwork => away_title(lang, name, Away::NoNetwork, ma),
         PickWhy::NeedsSecret(Secret::Code) => t!(lang, NeedsCode, speaker = name),
         PickWhy::NeedsSecret(Secret::Password) => t!(lang, NeedsPassword, speaker = name),
         PickWhy::WrongSecret(Secret::Code) => t!(lang, CodeDidntWork),
@@ -63,15 +66,17 @@ fn lost_network(lang: Lang, kind: ConnKind) -> String {
 }
 
 fn ahead_title(lang: Lang, name: &str, cause: &Cause) -> String {
+    let ma = cause.speaker().is_music_assistant();
     match cause {
         Cause::NetworkLost { kind, .. } => lost_network(lang, *kind),
         Cause::NotRespondingAtStart {
             why: why @ (Away::NotFound | Away::NoNetwork),
             ..
-        } => away_title(lang, name, *why),
+        } => away_title(lang, name, *why, ma),
         Cause::PlayingElse { who, .. } => busy_title(lang, name, who.as_deref()),
         Cause::GroupedInto { with, .. } => t!(lang, GroupedWith, speaker = name, room = with),
         Cause::Disconnected { .. } => t!(lang, StoppedPlayingPc, speaker = name),
+        _ if ma => t!(lang, MaNotConnected),
         _ => t!(lang, NotRespondingTitle, speaker = name),
     }
 }
@@ -104,6 +109,7 @@ fn words(scene: &Scene, n: &Note, name: &str) -> (String, String) {
             .unwrap_or_default();
     let moved = || if scene.situation.only_some_apps { t!(lang, ChosenAppsMoved, when = &when) }
         else { t!(lang, MovedToPc, when = &when) };
+    let ma = n.cause.speaker().is_music_assistant();
     match &n.cause {
         Cause::StoppedResponding { vpn, .. } => {
             let sentence = match vpn {
@@ -113,10 +119,10 @@ fn words(scene: &Scene, n: &Note, name: &str) -> (String, String) {
                     None => t!(lang, MovedAfterConnection, when = &when),
                 },
             };
-            (t!(lang, NotifyStoppedTitle, speaker = name), sentence)
+            (if ma { t!(lang, MaNotConnected) } else { t!(lang, NotifyStoppedTitle, speaker = name) }, sentence)
         }
         Cause::NetworkLost { kind, .. } => (lost_network(lang, *kind), moved()),
-        Cause::NotRespondingAtStart { why, .. } => (away_title(lang, name, *why), moved()),
+        Cause::NotRespondingAtStart { why, .. } => (away_title(lang, name, *why, ma), moved()),
         Cause::NeedsSecret { secret, .. } => (
             match secret {
                 Secret::Code => t!(lang, AsksForCode, speaker = name),
@@ -169,7 +175,7 @@ fn words(scene: &Scene, n: &Note, name: &str) -> (String, String) {
             t!(lang, QuietForThirty),
             t!(lang, MovedFromSpeaker, speaker = name, when = &when),
         ),
-        Cause::WayFailed { why, .. } => (failure_title(lang, name, *why), moved()),
+        Cause::WayFailed { why, .. } => (failure_title(lang, name, *why, ma), moved()),
         Cause::DidntGetReady { speaker, why } => didnt_get_ready(scene, speaker, *why),
     }
 }
@@ -179,6 +185,13 @@ pub fn note(scene: &Scene, n: &Note) -> NoteView {
     let name = scene.speaker_name(n.cause.speaker());
     let (title, sentence) = words(scene, n, &name);
     let button = n.button().map(|b| match b {
+        // Trying can't connect Music Assistant: its server connects to this
+        // PC. While it isn't connected, its page says what that takes.
+        NoteButton::TryAgain(id)
+            if id.is_music_assistant() && scene.situation.speaker(&id).is_some_and(|s| s.state == RowState::NotFound) =>
+        {
+            Act::open(t!(lang, HowToConnect), Open::MusicAssistantSettings)
+        }
         NoteButton::TryAgain(id) => Act::new(
             t!(lang, TrySpeakerAgain, speaker = &name),
             Command::TryAgain(id),

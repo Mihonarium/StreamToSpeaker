@@ -124,8 +124,15 @@ impl PlaceDriver {
                 Do::Look(speaker) => {
                     let id = self.command_id(&speaker);
                     let (app, tx) = (self.app.clone(), self.tx.clone());
+                    // Music Assistant answers through its server's
+                    // connection to this PC.
+                    let needs_server = speaker.is_music_assistant() && self.core.needs_server();
                     match std::thread::Builder::new().name("stream-to-speaker-look".into()).spawn(move || {
-                        let signal = app.look_at_speaker(&id);
+                        let signal = if needs_server && !super::connect::server_connected(&app) {
+                            SpeakerSignal::Unannounced
+                        } else {
+                            app.look_at_speaker(&id)
+                        };
                         let say = |signal| {
                             let _ = tx.send(PlaceInput::Event(Event::Speaker { id: speaker.clone(), signal }));
                         };

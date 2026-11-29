@@ -35,6 +35,11 @@ impl Core {
                 self.known_away(k, w, now)
             }
             (Spot::Speaker(k), Stream::OnPc) => self.known_away(k, w, now),
+            // Music Assistant's server left and the rules haven't heard of
+            // it yet.
+            (Spot::Speaker(k), Stream::On { .. }) if doing == Doing::NothingPlaying && k.is_music_assistant() => {
+                self.known_away(k, w, now)
+            }
             _ => None,
         };
         let note = self.note_now(w, now).map(|(note, _)| note);
@@ -205,10 +210,12 @@ impl Core {
             if k.is_music_assistant() && matches!(self.stream, Stream::On { .. }) {
                 // Its server connects to the app, so the app can be sending
                 // with no server there. Outside the minute after a wake or
-                // a start that is said, as on its row.
-                if !self.in_grace(now) && !self.speaker_world(k, w).is_some_and(|s| s.found) {
+                // a start that is said, as on its row. Where a missing
+                // server makes it a speaker that is away, `away` says it.
+                let connected = self.speaker_world(k, w).is_some_and(|s| s.found);
+                if !connected && !self.needs_server() && !self.in_grace(now) {
                     standing.push(Standing::MusicAssistantNotConnected);
-                } else if !w.music_assistant_playing {
+                } else if (connected || !self.needs_server()) && !w.music_assistant_playing {
                     standing.push(Standing::MusicAssistantNotStarted);
                 }
             }
