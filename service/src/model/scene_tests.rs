@@ -575,12 +575,12 @@ fn pc_without_an_output() {
 }
 
 #[test]
-fn pc_whose_output_windows_cant_play_on_names_the_output_and_keeps_its_list() {
+fn pc_whose_output_windows_cant_play_on_says_so_under_the_outputs_name_and_keeps_its_list() {
     let mut s = pc();
     s.situation.doing = Doing::OutputWontPlay;
-    let label = s.output_label(&s.outputs[0]);
-    moment(&s, "This PC", &format!("Windows can’t play on {label} right now. Still trying."), Sign::Warn);
-    // An output that left the list meanwhile is not named.
+    moment(&s, "This PC", "Windows can’t play on this output. Still trying.", Sign::Warn);
+    assert_eq!(view(&s).place.output, Some(s.output_label(&s.outputs[0])));
+    // An output that left the list meanwhile is nothing to play on.
     s.outputs.clear();
     assert_eq!(view(&s).place.state.text, "This PC has nothing to play on right now.");
 }
