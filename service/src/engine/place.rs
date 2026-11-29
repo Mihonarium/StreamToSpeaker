@@ -276,6 +276,7 @@ pub struct Core {
     last_default: Option<OutputRef>,
     pc_before_ours: Option<(PcOutputId, u64)>,
     pass: Option<PcOutputId>,
+    pass_failure: Option<windows::PassFailure>,
     /// Windows' names of the outputs seen, for an output that has gone.
     names: BTreeMap<PcOutputId, String>,
     /// The place before a switch whose Windows change is still to be
@@ -372,6 +373,7 @@ impl Core {
             last_default: None,
             pc_before_ours: None,
             pass: None,
+            pass_failure: None,
             names: BTreeMap::new(),
             revert: None,
             was_real: false,
@@ -497,6 +499,12 @@ impl Core {
                 }
                 self.recovery.exited(run, exit, now.mono_ms);
             }
+            Event::PassOpened { output, opened } => self.pass_opened(&output, opened, now),
+            Event::OutputsChanged => {
+                if let Some(at) = self.pass_failure.as_mut().and_then(|f| f.retry_at.as_mut()) {
+                    *at = now.mono_ms;
+                }
+            }
             Event::TurnOnFailed => self.recovery = Recovery::TurnOnFailed,
             Event::PlaceReleased(id) => {
                 if self.connected_speaker() == Some(&id) {
@@ -607,6 +615,10 @@ impl Core {
             if c.by_clock {
                 due.push(c.since_ms + CONFIRMATION_POPUP_MS);
             }
+        }
+        if let Some(failure) = &self.pass_failure {
+            due.extend(failure.retry_at);
+            due.push(failure.visible_at);
         }
         due.extend(self.recovery.due());
         due.extend(self.repair_playback.due());

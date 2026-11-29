@@ -455,6 +455,10 @@ pub fn named(name: &str) -> Scene {
             on_pc(&mut s);
             s.situation.doing = Doing::NothingToPlayOn;
         }
+        "pc-output-wont-play" => {
+            on_pc(&mut s);
+            s.situation.doing = Doing::OutputWontPlay;
+        }
         "twelve-speakers" | "first-speakers" | "many-speakers" | "many-speakers-far" | "many-speakers-notice"
         | "six-speakers" | "six-speakers-on-office" | "twelve-speakers-on-office" | "thirty-speakers"
         | "thirty-speakers-notice" | "thirty-speakers-on-room-15" | "thirty-speakers-on-room-15-notice"
@@ -724,6 +728,7 @@ macro_rules! with_sample_names {
             "repair-worked",
             "pc-outputs-open",
             "pc-no-output",
+            "pc-output-wont-play",
             "twelve-speakers",
             "first-speakers",
             "many-speakers",

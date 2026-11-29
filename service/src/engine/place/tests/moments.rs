@@ -769,3 +769,38 @@ fn the_app_quits() {
     assert_eq!(rig.status(SPOTIFY), PlayerStatus::Playing);
     assert_eq!((rig.sit().note, popup(&rig), rig.core.kept().note), (None, None, None), "and nothing is said");
 }
+
+#[test]
+fn pc_output_retries_back_off_while_wanted_and_report_only_a_lasting_failure() {
+    let mut r = Rig::new();
+    let output = out("speakers");
+    let open = Do::PassThrough(Some(output.clone()));
+    let failed = Event::PassOpened { output: output.clone(), opened: false };
+    r.take();
+    let start = r.now.mono_ms;
+    for delay in [1000, 2000, 4000, 8000, 16000, 30000, 30000] {
+        r.event(failed.clone());
+        r.wait(delay - 1);
+        assert!(!r.take().contains(&open));
+        assert_eq!(r.sit().doing == Doing::OutputWontPlay, r.now.mono_ms >= start + 5000);
+        assert!(r.sit().note.is_none());
+        r.wait(1);
+        assert!(r.take().contains(&open));
+        r.tick();
+        assert!(!r.take().contains(&open));
+    }
+    r.event(failed.clone());
+    r.event(Event::OutputsChanged);
+    assert!(r.take().contains(&open));
+    r.event(Event::PassOpened { output, opened: true });
+    assert_ne!(r.sit().doing, Doing::OutputWontPlay);
+    r.wait(31000);
+    assert!(!r.take().contains(&open));
+
+    r.event(failed);
+    r.w.outputs.clear();
+    r.tick();
+    assert!(r.take().contains(&Do::PassThrough(None)));
+    r.wait(31000);
+    assert!(!r.take().contains(&open));
+}

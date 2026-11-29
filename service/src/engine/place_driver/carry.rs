@@ -147,8 +147,13 @@ impl PlaceDriver {
                 }
                 Do::PassThrough(output) => {
                     self.passing = output.clone();
-                    if let Some(worker) = &mut self.pass {
-                        worker.send(pass::Message::PassTo(output));
+                    if self.pass.is_none() && output.is_some() {
+                        self.pass = pass::Worker::start(self.app.capture_tap.get().unwrap().clone(), self.platform.pass.clone());
+                    }
+                    self.pass_result = self.pass.as_mut().map(|worker| worker.send(pass::Message::PassTo(output)));
+                    if self.pass.is_none() && self.passing.is_some() {
+                        // A disconnected result is also a failed open.
+                        self.pass_result = Some(crossbeam_channel::bounded(0).1);
                     }
                 }
                 Do::ReplayShort { on, ms } => {
@@ -156,7 +161,7 @@ impl PlaceDriver {
                         let samples = self.app.capture_tap.get().expect("capture tap").take(ms, &on);
                         // A sound of which nothing was captured opens no output.
                         if !samples.is_empty() {
-                            worker.send(pass::Message::Replay { on, samples, resume: self.passing.clone() });
+                            self.pass_result = Some(worker.send(pass::Message::Replay { on, samples, resume: self.passing.clone() }));
                         }
                     }
                 }

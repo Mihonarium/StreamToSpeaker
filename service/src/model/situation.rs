@@ -98,6 +98,10 @@ pub enum Doing {
     Trying,
     /// This PC is the place and has no output of its own.
     NothingToPlayOn,
+    /// This PC is the place and Windows can't play on its output right
+    /// now (another program has it to itself, or it stopped answering).
+    /// The app keeps trying to open it.
+    OutputWontPlay,
 }
 
 /// Why the place's speaker can't play, while the app knows it and nothing

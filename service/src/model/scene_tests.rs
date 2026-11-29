@@ -575,6 +575,17 @@ fn pc_without_an_output() {
 }
 
 #[test]
+fn pc_whose_output_windows_cant_play_on_names_the_output_and_keeps_its_list() {
+    let mut s = pc();
+    s.situation.doing = Doing::OutputWontPlay;
+    let label = s.output_label(&s.outputs[0]);
+    moment(&s, "This PC", &format!("Windows can’t play on {label} right now. Still trying."), Sign::Warn);
+    // An output that left the list meanwhile is not named.
+    s.outputs.clear();
+    assert_eq!(view(&s).place.state.text, "This PC has nothing to play on right now.");
+}
+
+#[test]
 fn every_cause_and_form_has_the_rules_button_mark_and_close() {
     use Cause::*;
     let k = kitchen();

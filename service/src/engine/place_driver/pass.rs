@@ -27,6 +27,7 @@ pub(super) enum Message {
 
 struct Request {
     message: Message,
+    opened: Sender<bool>,
     // Dropped after the worker handles or supersedes this request.
     #[cfg(test)]
     _done: Sender<()>,
@@ -59,9 +60,11 @@ impl Worker {
         }
     }
 
-    pub(super) fn send(&mut self, message: Message) {
+    pub(super) fn send(&mut self, message: Message) -> Receiver<bool> {
+        let (opened, result) = crossbeam_channel::bounded(1);
         let _ = self.tx.send(Request {
             message,
+            opened,
             #[cfg(test)]
             _done: {
                 let (tx, rx) = crossbeam_channel::bounded(0);
@@ -69,6 +72,7 @@ impl Worker {
                 tx
             },
         });
+        result
     }
 
     #[cfg(test)]
@@ -91,7 +95,9 @@ fn run(tap: &Tap, pass: &Arc<dyn PassThrough>, rx: Receiver<Request>) {
     let mut pending = None;
     'requests: while let Some(request) = pending.take().or_else(|| rx.recv().ok()) {
         match request.message {
-            Message::PassTo(output) => pass_to(tap, pass, output.as_ref()),
+            Message::PassTo(output) => {
+                let _ = request.opened.send(pass_to(tap, pass, output.as_ref()));
+            }
             Message::Stop => break,
             Message::Replay {
                 on,
@@ -126,7 +132,7 @@ fn run(tap: &Tap, pass: &Arc<dyn PassThrough>, rx: Receiver<Request>) {
                     match rx.try_recv() {
                         Ok(newer) => pending = Some(newer),
                         Err(TryRecvError::Disconnected) => break,
-                        Err(TryRecvError::Empty) => pass_to(tap, pass, Some(&output)),
+                        Err(TryRecvError::Empty) => { let _ = request.opened.send(pass_to(tap, pass, Some(&output))); }
                     }
                 }
             }
@@ -135,17 +141,22 @@ fn run(tap: &Tap, pass: &Arc<dyn PassThrough>, rx: Receiver<Request>) {
     pass_to(tap, pass, None);
 }
 
-fn pass_to(tap: &Tap, pass: &Arc<dyn PassThrough>, output: Option<&PcOutputId>) {
+fn pass_to(tap: &Tap, pass: &Arc<dyn PassThrough>, output: Option<&PcOutputId>) -> bool {
     tap.pass(None);
     if let Some(id) = output {
         match pass.open(id) {
-            Ok(()) => tap.pass(Some((id.clone(), pass.clone()))),
+            Ok(()) => {
+                tap.pass(Some((id.clone(), pass.clone())));
+                true
+            }
             Err(e) => {
                 pass.close();
                 debug!("couldn't play through this PC: {e}");
+                false
             }
         }
     } else {
         pass.close();
+        true
     }
 }
