@@ -265,7 +265,7 @@ impl GenaManager {
             *state = Some(SubscriptionState {
                 sid: sid.clone(), timeout_secs: timeout, event_url: event_url.to_owned(), last_renew: requested,
             });
-            reg.finish_subscribe(token, Some((&sid, requested + Duration::from_secs(timeout))));
+            reg.finish_subscribe(token, Some((&sid, requested + admitted_for(timeout))));
         }
         info!("GENA subscribed: sid={} timeout={}s", sid, timeout);
         Ok(sid)
@@ -298,7 +298,7 @@ impl GenaManager {
                     let mut st = self.state.lock().unwrap();
                     // Renew at three quarters of what the speaker granted.
                     let until = st.as_ref().map_or_else(|| Instant::now() + Duration::from_secs(60), |s| {
-                        s.last_renew + Duration::from_secs(s.timeout_secs * 3 / 4)
+                        s.last_renew + renew_after(s.timeout_secs)
                     });
                     while !self.closed.load(Ordering::Acquire) {
                         let left = until.saturating_duration_since(Instant::now());
@@ -321,7 +321,7 @@ impl GenaManager {
                         Ok(timeout) => {
                             let mut st = self.state.lock().unwrap();
                             if let Some(s) = st.as_mut().filter(|current| current.sid == s.sid && current.last_renew == s.last_renew) {
-                                registry().renew(&s.sid, requested + Duration::from_secs(timeout));
+                                registry().renew(&s.sid, requested + admitted_for(timeout));
                                 s.timeout_secs = timeout;
                                 s.last_renew = requested;
                             }
@@ -502,21 +502,44 @@ fn didl_title(didl: &str) -> Option<String> {
 // HTTP-level helpers
 // -----------------------------------------------------------------------------
 
+/// How long a SUBSCRIBE may take, from the request to its whole answer.
+pub(crate) const SUBSCRIBE_DEADLINE: Duration = Duration::from_secs(10);
+
 /// SUBSCRIBE and its renewals, answered with headers only. A renderer
 /// that has just been told to play may take a few seconds over it.
 const SUBSCRIBE_LIMITS: Limits = Limits {
     connect: Duration::from_secs(5),
-    deadline: Duration::from_secs(10),
+    deadline: SUBSCRIBE_DEADLINE,
     max_bytes: 64 * 1024,
 };
 
 /// UNSUBSCRIBE, sent when moving on from a speaker: best-effort.
 const UNSUBSCRIBE_LIMITS: Limits = Limits { deadline: Duration::from_secs(5), ..SUBSCRIBE_LIMITS };
 
-/// The shortest time a subscription is taken to last when the speaker
-/// names less (never more than was asked for): the app then renews it
-/// after 45 s at the soonest.
-const LEAST_LEASE_SECS: u64 = 60;
+/// The soonest a subscription is renewed after it was made or renewed,
+/// however short a time the speaker grants it for: a speaker that grants
+/// a second isn't asked many times a second.
+const LEAST_RENEW_SECS: u64 = 5;
+
+/// How long after a subscription was made or renewed the app renews it:
+/// at three quarters of the `granted` seconds.
+fn renew_after(granted: u64) -> Duration {
+    Duration::from_millis(granted.saturating_mul(750).max(LEAST_RENEW_SECS * 1000))
+}
+
+/// For how long events of a subscription granted for `granted` seconds are
+/// taken: that long, and until the soonest renewal at least.
+fn admitted_for(granted: u64) -> Duration {
+    Duration::from_secs(granted.max(LEAST_RENEW_SECS))
+}
+
+/// The seconds a speaker granted, from its answer's TIMEOUT header
+/// ("Second-1800"; "Second-infinite" and a missing header count as what
+/// was `asked` for): never more than was asked for, a second at least.
+fn granted(header: Option<&str>, asked: u64) -> u64 {
+    header.and_then(|t| t.trim().strip_prefix("Second-").and_then(|s| s.parse::<u64>().ok()))
+        .unwrap_or(asked).min(asked).max(1)
+}
 
 fn http_subscribe(event_url: &str, callback_url: &str, timeout_secs: u64) -> Result<(String, u64)> {
     let resp = do_request(
@@ -530,15 +553,7 @@ fn http_subscribe(event_url: &str, callback_url: &str, timeout_secs: u64) -> Res
         &SUBSCRIBE_LIMITS,
     )?;
     let sid = resp.header("SID").ok_or_else(|| anyhow!("SID missing in subscribe response"))?.to_string();
-    let to = resp
-        .header("TIMEOUT")
-        .and_then(|t| {
-            // Format: "Second-1800" or "Second-infinite".
-            t.strip_prefix("Second-")
-                .and_then(|s| s.parse::<u64>().ok())
-        })
-        .unwrap_or(timeout_secs).max(LEAST_LEASE_SECS).min(timeout_secs);
-    Ok((sid, to))
+    Ok((sid, granted(resp.header("TIMEOUT"), timeout_secs)))
 }
 
 fn http_renew(event_url: &str, sid: &str, timeout_secs: u64) -> Result<u64> {
@@ -556,11 +571,7 @@ fn http_renew(event_url: &str, sid: &str, timeout_secs: u64) -> Result<u64> {
     if resp.header("SID").map(str::trim).is_some_and(|named| named != sid) {
         return Err(anyhow!("the speaker answered the renewal with another subscription's ID"));
     }
-    let to = resp
-        .header("TIMEOUT")
-        .and_then(|t| t.strip_prefix("Second-").and_then(|s| s.parse::<u64>().ok()))
-        .unwrap_or(timeout_secs).max(LEAST_LEASE_SECS).min(timeout_secs);
-    Ok(to)
+    Ok(granted(resp.header("TIMEOUT"), timeout_secs))
 }
 
 fn http_unsubscribe(event_url: &str, sid: &str) -> Result<()> {
@@ -725,10 +736,28 @@ mod tests {
         let event_url = fake.url("/RenderingControl/Event");
         assert!(http_renew(&event_url, "uuid:first", 90).is_err());
         assert_eq!(http_renew(&event_url, "uuid:other", 90).unwrap(), 90);
-        // An answer without the ID renews, and a lease is never shorter
-        // than a minute or longer than what was asked for.
-        let bare = FakeRenderer::start(|_| Reply::raw("HTTP/1.1 200 OK\r\nTIMEOUT: Second-1\r\nContent-Length: 0\r\n\r\n"));
-        assert_eq!(http_renew(&bare.url("/RenderingControl/Event"), "uuid:first", 1800).unwrap(), LEAST_LEASE_SECS);
+        // An answer without the ID renews, for as long as the speaker says.
+        let bare = FakeRenderer::start(|_| Reply::raw("HTTP/1.1 200 OK\r\nTIMEOUT: Second-20\r\nContent-Length: 0\r\n\r\n"));
+        assert_eq!(http_renew(&bare.url("/RenderingControl/Event"), "uuid:first", 1800).unwrap(), 20);
+    }
+
+    #[test]
+    fn a_short_grant_is_renewed_before_it_ends_and_never_in_a_tight_loop() {
+        assert_eq!(granted(Some("Second-20"), 1800), 20);
+        assert_eq!(granted(Some("Second-7200"), 1800), 1800, "never more than was asked for");
+        assert_eq!(granted(Some("Second-infinite"), 1800), 1800);
+        assert_eq!(granted(Some("Second-0"), 1800), 1);
+        assert_eq!(granted(None, 1800), 1800);
+        // Renewed at three quarters of the grant: before a speaker that
+        // keeps to its 20 s stops sending.
+        assert_eq!(renew_after(20), Duration::from_secs(15));
+        assert_eq!(renew_after(1800), Duration::from_secs(1350));
+        // A speaker that grants a second is asked every 5 s, and its events
+        // are taken until then.
+        assert_eq!(renew_after(1), Duration::from_secs(LEAST_RENEW_SECS));
+        assert_eq!(admitted_for(1), Duration::from_secs(LEAST_RENEW_SECS));
+        assert_eq!(admitted_for(20), Duration::from_secs(20));
+        assert_eq!(renew_after(u64::MAX), Duration::from_millis(u64::MAX));
     }
 
     #[test]
