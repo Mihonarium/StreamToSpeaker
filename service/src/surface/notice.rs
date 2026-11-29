@@ -32,18 +32,21 @@ impl<'a> Layout<'a> {
         let end = if n.close.is_some() { END } else { RIGHT };
         let words = wrapped(ui, job(&n.text, t.font(SMALL), t.c.text_secondary), end - TEXT, SMALL_LINE, false);
         let lines = words.rows.len().max(1) as f32;
-        let last = words.rows.last().map_or(0.0, |r| r.rect.width().ceil());
-        let w = width(ui, &n.link.label, t.font(SMALL)).min(end - TEXT);
-        let (x, line) = if TEXT + last + SPACE + w <= end {
-            (TEXT + last + SPACE, lines - 1.0)
+        let last = words.rows.last().map(|r| r.rect);
+        let last_end = last.map_or(0.0, |r| r.right().ceil());
+        let w = n.link.as_ref().map_or(0.0, |a| width(ui, &a.label, t.font(SMALL)).min(end - TEXT));
+        // At fractional scales the measured rows can drift from the nominal
+        // line grid over a paragraph. Align the link to the last painted row.
+        let (x, center, height) = if n.link.is_none() || TEXT + last_end + SPACE + w <= end {
+            (TEXT + last_end + SPACE, last.map_or(SMALL_LINE / 2.0, |r| r.center().y), lines * SMALL_LINE)
         } else {
-            (TEXT, lines)
+            (TEXT, words.size().y + SMALL_LINE / 2.0, (lines + 1.0) * SMALL_LINE)
         };
         Self {
             n,
             words,
-            link: (x, NOTE_PAD + line * SMALL_LINE + SMALL_LINE / 2.0, w),
-            h: 2.0 * NOTE_PAD + (line + 1.0) * SMALL_LINE,
+            link: (x, NOTE_PAD + center, w),
+            h: 2.0 * NOTE_PAD + height,
         }
     }
 
@@ -64,7 +67,9 @@ impl<'a> Layout<'a> {
             .widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, &self.n.text));
         paint(ui, words, self.words.clone());
         let (x, line_y, w) = self.link;
-        link(ui, line(o, x, x + w, line_y, LINK_HIT), 0.0, &self.n.link, SMALL, t, out);
+        if let Some(a) = &self.n.link {
+            link(ui, line(o, x, x + w, line_y, LINK_HIT), 0.0, a, SMALL, t, out);
+        }
         if let Some(a) = &self.n.close {
             let close = hit(ui, square(o + vec2(ACTION, cy), HIT), true);
             out.icon(ui, close, a, Icon::Close, MARK, t.c.text_secondary, t);

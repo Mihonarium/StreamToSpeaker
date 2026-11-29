@@ -772,6 +772,19 @@ impl crate::update_install::Host for UpdateHost {
         self.0.set_closed_for_update(on);
     }
 
+    fn in_front(&self) -> bool {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+            let mut pid = 0;
+            // SAFETY: the foreground window is borrowed, and pid is writable.
+            unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut pid); pid == GetCurrentProcessId() }
+        }
+        #[cfg(not(windows))]
+        { false }
+    }
+
     fn quitting(&self) -> bool {
         self.0.is_shutting_down()
     }
@@ -1719,7 +1732,7 @@ impl App {
             Some((UpdateOutcome::Available(r), _)) => Some(r.tag.clone()),
             _ => None,
         };
-        checked.or_else(|| self.update_banner().map(|r| r.tag)).map(|t| t.trim_start_matches('v').to_string())
+        checked.or_else(|| self.update_banner().map(|r| r.tag)).map(|t| update_check::shown_version(&t))
     }
 
     /// Whether *Update now* installs here (see `update_install`).
@@ -1797,8 +1810,10 @@ impl App {
             let uc = self.user_config.lock().unwrap();
             update_line_hidden(uc.update_banner_hidden_until, uc.update_banner_hidden_tag.as_deref(), &release.tag, now_unix())
         };
+        let (progress, stopped) = self.update_install.view();
         (!hidden).then(|| crate::model::facts::UpdateOffer {
-            version: release.tag.trim_start_matches('v').to_string(),
+            progress, stopped,
+            version: update_check::shown_version(&release.tag),
             installs_here: self.installs_here(),
         })
     }
@@ -1852,6 +1867,7 @@ impl App {
             self.update.lock().unwrap().checking = false;
             return;
         }
+        self.update_install.clear_stop();
         self.update.lock().unwrap().checking = true;
         let result = update_check::fetch_latest_release();
         let now = now_unix();
@@ -1897,7 +1913,6 @@ impl App {
             .spawn(move || {
                 // Downloads of earlier runs go; whether updates install in
                 // place is looked at once (it reads the app's signature).
-                app.update_install.clean_up();
                 app.update_install.look(&UpdateHost(app.clone()));
                 if !app.sleep_unless_shutdown(update_check::STARTUP_DELAY) {
                     return;
@@ -5563,7 +5578,7 @@ impl App {
     }
 
     pub fn request_shutdown_from(&self, from: crate::model::Surface) {
-        if !self.shutdown.swap(true, Ordering::SeqCst) {
+        if self.update_install.begin_quit(&self.shutdown) {
             if let Some(hook) = self.on_quit.get() {
                 hook(from);
             }

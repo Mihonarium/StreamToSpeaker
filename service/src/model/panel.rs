@@ -40,7 +40,7 @@ pub struct NoticeLine {
     pub mark: Option<Mark>,
     pub text: String,
     /// What to do about it.
-    pub link: Act,
+    pub link: Option<Act>,
     /// The ×, named by what it does.
     pub close: Option<Act>,
 }
@@ -602,7 +602,7 @@ fn notice(scene: &Scene, place: &PlacePart, list: &ListPart, about: &About) -> O
         kind,
         mark,
         text,
-        link,
+        link: Some(link),
         close,
     };
     let close = |label: String, kind| Some(Act::new(label, Command::DismissNotice(kind)));
@@ -627,19 +627,27 @@ fn notice(scene: &Scene, place: &PlacePart, list: &ListPart, about: &About) -> O
         ));
     }
     if let Some(offer) = &facts.update {
-        // The link does what About's button does for this version.
-        let link = if offer.installs_here {
-            Act::open(t!(lang, SetUpdateNow), Open::Update)
-        } else {
-            Act::open(t!(lang, SetOpenDownloadPage), Open::DownloadPage)
-        };
-        return Some(line(
-            NoticeKind::UpdateReady,
-            Some(Mark::Info),
-            t!(lang, SetUpdateAvailable, version = &offer.version),
-            link,
-            close(t!(lang, HideForAWeek), NoticeKind::UpdateReady),
-        ));
+        use crate::settings::port::{Act as Setting, UpdateState, Updates};
+        let available = UpdateState::Available { version: offer.version.clone(), at: None };
+        let (state, stopped) = crate::settings::real::update_view(available, offer.progress.clone(), offer.stopped.clone());
+        let speaker = scene.situation.place_speaker().map(|id| scene.speaker_name(id));
+        let u = Updates { state, stopped, speaker, installs_here: offer.installs_here, daily: None };
+        let words = crate::settings::views::update_words(lang, &u);
+        let link = words.buttons.first().and_then(|(label, act)| {
+            let open = match act {
+                Setting::UpdateNow => Open::Update,
+                Setting::Install => Open::InstallUpdate,
+                Setting::CancelInstall => Open::CancelUpdate,
+                Setting::CheckNow => Open::CheckForUpdates,
+                Setting::WhatsNew => Open::DownloadPage,
+                _ => return None,
+            };
+            Some(Act::open(label.clone(), open))
+        });
+        let text = std::iter::once(words.title).chain(words.lines).collect::<Vec<_>>().join(" ");
+        let hide = matches!(offer.progress, crate::update_install::Progress::Idle)
+            .then(|| Act::new(t!(lang, HideForAWeek), Command::DismissNotice(NoticeKind::UpdateReady)));
+        return Some(NoticeLine { kind: NoticeKind::UpdateReady, mark: Some(Mark::Info), text, link, close: hide });
     }
     if let Some(version) = &facts.updated_to {
         return Some(line(

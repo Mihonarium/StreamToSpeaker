@@ -50,11 +50,14 @@ pub fn pair_from_outside(open: &Open, snap: &Snapshot, from_window: bool) -> Opt
     }
 }
 
-/// Whether `open` starts something that the view it opens then shows:
-/// the shell does both. *Update now* starts the update, and About shows
-/// the download and asks before Setup runs.
-pub fn starts_with_its_view(open: &Open) -> bool {
-    matches!(open, Open::Update)
+/// Resolve a view and perform the action that opens it. Both the panel and
+/// ordinary window use this route.
+#[cfg(any(windows, test))]
+pub(super) fn open_view(views: &dyn super::Views, contents: &dyn Contents, open: &Open, snap: &Snapshot,
+    from_window: bool) -> Option<Box<dyn super::ViewContent>> {
+    let view = views.view(open, snap)?;
+    if matches!(open, Open::Update | Open::InstallUpdate) { contents.open(open, snap, from_window); }
+    Some(view)
 }
 
 /// The dialogs on `port`, and what opens outside the app.
@@ -120,6 +123,9 @@ impl Contents for SettingsContents {
                 self.port.act(Act::UpdateNow);
                 None
             }
+            Open::InstallUpdate => { self.port.act(Act::Install); None }
+            Open::CancelUpdate => { self.port.act(Act::CancelInstall); None }
+            Open::CheckForUpdates => { self.port.act(Act::CheckNow); None }
             Open::ReportProblem => self.dialog(Dialog::Report(Default::default())),
             Open::SoundSettings => {
                 (self.open_windows_page)(WindowsPage::Sound);
@@ -274,7 +280,6 @@ mod tests {
             let view = views.view(&open, &playing).unwrap_or_else(|| panic!("{open:?}: no view"));
             assert_eq!(view.bar(&playing).title, title, "{open:?}");
             assert!(c.open(&open, &playing, true).is_none(), "{open:?}: no window");
-            assert!(!starts_with_its_view(&open), "{open:?}");
         }
         for open in [Open::Donate, Open::WhatsNew, Open::DownloadPage] {
             assert!(views.view(&open, &playing).is_none(), "{open:?}");
@@ -283,18 +288,21 @@ mod tests {
 
     #[test]
     fn update_now_in_the_panel_starts_the_update_and_opens_about() {
-        use crate::shell::Views;
         let (c, s) = contents();
         let views = crate::settings::views::SettingsViews::new(s.clone());
-        let snap = snap("notice-update");
-        // The view that shows the download and asks before Setup runs.
-        let view = views.view(&Open::Update, &snap).expect("a view");
+        let snap = snap("notice-update-here");
+        let line = crate::model::panel::panel(&snap.scene).notice.unwrap();
+        let crate::model::Command::Open(open) = line.link.unwrap().command else { panic!("update link") };
+        let view = open_view(&views, &c, &open, &snap, true).expect("a view");
         assert_eq!(view.bar(&snap).title, "About");
-        // The shell asks for both, and building the view started nothing.
-        assert!(starts_with_its_view(&Open::Update));
-        assert!(s.take_acts().is_empty());
-        assert!(c.open(&Open::Update, &snap, true).is_none(), "no window of its own");
         assert_eq!(s.take_acts(), vec![Act::UpdateNow]);
+        let mut snap = (*snap).clone();
+        snap.scene.notices.update.as_mut().unwrap().progress = crate::update_install::Progress::Ready { version: "0.2.1".into() };
+        let link = crate::model::panel::panel(&snap.scene).notice.unwrap().link.unwrap();
+        assert_eq!(link.label, "Install");
+        let crate::model::Command::Open(open) = link.command else { panic!("Install link") };
+        assert_eq!(open_view(&views, &c, &open, &snap, true).unwrap().bar(&snap).title, "About");
+        assert_eq!(s.take_acts(), vec![Act::Install]);
     }
 
     #[test]

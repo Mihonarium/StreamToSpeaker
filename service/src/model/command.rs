@@ -208,6 +208,9 @@ pub enum Open {
     /// The newer version, downloaded and installed here, as About's
     /// *Update now* does it.
     Update,
+    InstallUpdate,
+    CancelUpdate,
+    CheckForUpdates,
     /// The page that takes donations.
     Donate,
     /// Windows: Sound settings.

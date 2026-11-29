@@ -180,6 +180,42 @@ const REPOSITORY: &str = "https://github.com/Mihonarium/StreamToSpeaker";
 const DONATE: &str = "https://buymeacoffee.com/ms00";
 
 impl AppSettings {
+    pub(super) fn about_as(&self, dev: bool) -> AboutView {
+        let app = &self.app;
+        let st = app.update_state();
+        let checked = if dev {
+            UpdateState::DevBuild
+        } else if st.checking {
+            UpdateState::Checking
+        } else {
+            match st.last {
+                Some((UpdateOutcome::UpToDate, at)) => UpdateState::UpToDate { at: self.seen(at) },
+                Some((UpdateOutcome::Available(r), at)) => {
+                    UpdateState::Available { version: crate::update_check::shown_version(&r.tag), at: Some(self.seen(at)) }
+                }
+                Some((UpdateOutcome::Failed(why), _)) => UpdateState::Failed { why },
+                Some((UpdateOutcome::DevBuild, _)) => UpdateState::DevBuild,
+                None => match app.update_banner() {
+                    Some(r) => UpdateState::Available { version: crate::update_check::shown_version(&r.tag), at: None },
+                    None => UpdateState::NeverChecked,
+                },
+            }
+        };
+        let (progress, stop) = app.update_install.view();
+        let speaker = || {
+            let view = app.engine_view()?;
+            let id = view.scene.situation.place_speaker()?;
+            Some(view.scene.speaker_name(id))
+        };
+        let (state, stopped) = update_view(checked, progress, stop);
+        let show_lab = app.user_config.lock().unwrap().show_lab;
+        AboutView {
+            version: crate::display_version().to_string(),
+            show_lab,
+            updates: Updates { speaker: speaker(), daily: (!dev).then(|| app.is_check_for_updates()), state, installs_here: app.installs_here(), stopped },
+        }
+    }
+
     pub fn new(app: Arc<App>) -> Self {
         Self::with_desktop(app, Arc::new(SystemDesktop))
     }
@@ -1253,28 +1289,37 @@ impl SettingsPort for AppSettings {
 /// What About says about updates: a download or a Setup under way stands
 /// before what the last check found; a download Windows doesn't accept as
 /// this project's is a state of its own; any other reason a try stopped is
-/// said with the state it left. `speaker`: where the sound plays now, when
-/// a speaker is the place.
+/// said with the state it left.
 pub(crate) fn update_view(
     checked: UpdateState,
     progress: crate::update_install::Progress,
     stop: Option<crate::update_install::Stop>,
-    speaker: impl FnOnce() -> Option<String>,
 ) -> (UpdateState, Option<UpdateStopped>) {
     use crate::update_install::{Progress, Stop};
+    let stop = if matches!(checked, UpdateState::Checking) && progress == Progress::Idle { None } else { stop };
     let state = match progress {
-        Progress::Downloading => UpdateState::Downloading,
-        Progress::Ready { version } => UpdateState::ReadyToInstall { version, speaker: speaker() },
+        Progress::Downloading { version, received, size } => UpdateState::Downloading { version, received, size },
+        Progress::Checking { version } => UpdateState::CheckingSignature { version },
+        Progress::Starting { version } => UpdateState::Starting { version },
+        Progress::Ready { version } => UpdateState::ReadyToInstall { version },
         Progress::SetupOpen { version } => UpdateState::SetupOpen { version },
-        Progress::Idle if stop == Some(Stop::NotSigned) => UpdateState::NotSigned,
-        Progress::Idle => checked,
+        Progress::Idle => match &stop {
+            Some(Stop::NotSigned(version)) => UpdateState::NotSigned { version: version.clone() },
+            _ => checked,
+        },
     };
     let stopped = stop.and_then(|s| {
         Some(match s {
-            Stop::Unreachable(why) => UpdateStopped::Unreachable { why },
-            Stop::OtherHost(host) => UpdateStopped::OtherHost { host },
+            Stop::CantReach(why) => UpdateStopped::CantReach { why },
+            Stop::RateLimited => UpdateStopped::RateLimited,
+            Stop::CantRead => UpdateStopped::CantRead,
+            Stop::CantDownload(version) => UpdateStopped::CantDownload { version },
+            Stop::OtherPublisher(version) => UpdateStopped::OtherPublisher { version },
+            Stop::NoThread => UpdateStopped::NoThread,
+            Stop::SetupStoppedEarly(code) => UpdateStopped::SetupStoppedEarly { code },
+            Stop::OtherHost(address) => UpdateStopped::OtherHost { address },
             Stop::BrokeOff => UpdateStopped::BrokeOff,
-            Stop::DiskFull { drive, needed } => UpdateStopped::DiskFull { drive, mb: needed.div_ceil(1024 * 1024) },
+            Stop::DiskFull { drive, needed } => UpdateStopped::DiskFull { drive, mb: needed.div_ceil(1_000_000) },
             Stop::CantSave(why) => UpdateStopped::CantSave { why },
             Stop::Withdrawn(version) => UpdateStopped::Withdrawn { version },
             Stop::NoSetup(version) => UpdateStopped::NoSetup { version },
@@ -1284,7 +1329,7 @@ pub(crate) fn update_view(
             Stop::SetupDidntStart(why) => UpdateStopped::SetupDidntStart { why },
             Stop::SetupCancelled => UpdateStopped::SetupCancelled,
             Stop::SetupFailed(code) => UpdateStopped::SetupFailed { code },
-            Stop::NotSigned | Stop::Cancelled => return None,
+            Stop::NotSigned(_) | Stop::Cancelled => return None,
         })
     });
     (state, stopped)
@@ -1303,50 +1348,6 @@ pub(crate) fn volume_found(level: u8, muted: bool) -> Result<Volume, Volume> {
 }
 
 impl AppSettings {
-    /// What About shows. `dev`: this is a development build, which doesn't
-    /// check for updates by itself (a release build is one built for a tag).
-    pub(super) fn about_as(&self, dev: bool) -> AboutView {
-        let app = &self.app;
-        let st = app.update_state();
-        let checked = if dev {
-            UpdateState::DevBuild
-        } else if st.checking {
-            UpdateState::Checking
-        } else {
-            match st.last {
-                Some((UpdateOutcome::UpToDate, at)) => UpdateState::UpToDate { at: self.seen(at) },
-                Some((UpdateOutcome::Available(r), at)) => {
-                    UpdateState::Available { version: r.tag.trim_start_matches('v').to_string(), at: Some(self.seen(at)) }
-                }
-                Some((UpdateOutcome::Failed(why), _)) => UpdateState::Failed { why },
-                Some((UpdateOutcome::DevBuild, _)) => UpdateState::DevBuild,
-                None => match app.update_banner() {
-                    Some(r) => UpdateState::Available { version: r.tag.trim_start_matches('v').to_string(), at: None },
-                    None => UpdateState::NeverChecked,
-                },
-            }
-        };
-        let (progress, stop) = app.update_install.view();
-        let speaker = || {
-            let view = app.engine_view()?;
-            let id = view.scene.situation.place_speaker()?;
-            Some(view.scene.speaker_name(id))
-        };
-        let (state, stopped) = update_view(checked, progress, stop, speaker);
-        // Both settings in one look, released before anything else is asked:
-        // a second look at the settings while the first is held never
-        // returns.
-        let (show_lab, daily) = {
-            let settings = app.user_config.lock().unwrap();
-            (settings.show_lab, settings.check_for_updates)
-        };
-        AboutView {
-            version: crate::display_version().to_string(),
-            show_lab,
-            updates: Updates { daily: (!dev).then_some(daily), state, installs_here: app.installs_here(), stopped },
-        }
-    }
-
     pub(super) fn save_report_in(&self, dir: Option<&std::path::Path>, text: &str) -> ReportSave {
         let Some(dir) = dir else { return ReportSave::Failed };
         let path = dir.join(format!("report-{}.txt", now_unix()));

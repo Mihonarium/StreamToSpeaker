@@ -521,13 +521,7 @@ impl Shell {
         }
         let redirected = super::content::pair_from_outside(open, snap, from_window);
         let open = redirected.as_ref().unwrap_or(open);
-        if let Some(view) = self.views.view(open, snap) {
-            // *Update now* in the panel's line does what the button in
-            // Settings does: it starts the update, and the view that opens
-            // shows it as it goes.
-            if super::content::starts_with_its_view(open) {
-                let _ = self.contents.open(open, snap, from_window);
-            }
+        if let Some(view) = super::content::open_view(&*self.views, &*self.contents, open, snap, from_window) {
             self.show_view(ctx, view, push);
             return;
         }

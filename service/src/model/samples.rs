@@ -193,6 +193,8 @@ fn home() -> Scene {
 /// A newer version on offer, as the samples have it.
 pub fn offer(installs_here: bool) -> UpdateOffer {
     UpdateOffer {
+        progress: Default::default(),
+        stopped: None,
         version: "0.2.1".into(),
         installs_here,
     }

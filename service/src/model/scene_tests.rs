@@ -134,7 +134,7 @@ fn view(s: &Scene) -> Panel {
     }
     if let Some(n) = &p.notice {
         check(&n.text);
-        check_act(&n.link, &check);
+        action(&n.link);
         action(&n.close);
     }
     for act in &p.links {
@@ -1335,7 +1335,7 @@ fn the_notice_line_says_one_thing_in_order() {
         // One line at a time: the first that applies.
         let n = view(&s).notice.unwrap();
         assert_eq!((n.kind, n.text.as_str()), (kind, text));
-        assert_button(Some(&n.link), Some(link));
+        assert_button(n.link.as_ref(), Some(link));
         assert_button(n.close.as_ref(), close.map(|label| (label, Command::DismissNotice(kind))));
         match kind {
             K::AdapterOff => s.notices.adapter_off = None,
@@ -1349,7 +1349,18 @@ fn the_notice_line_says_one_thing_in_order() {
     // Where the app installs the update itself, the link does that, as
     // About's button does.
     s.notices.update = Some(offer(true));
-    assert_button(Some(&view(&s).notice.unwrap().link), Some(("Update now", Command::Open(Open::Update))));
+    assert_button(view(&s).notice.unwrap().link.as_ref(), Some(("Update now", Command::Open(Open::Update))));
+    let notice = view(&s).notice.unwrap();
+    assert!(notice.text.starts_with("Version 0.2.1 is available. Update now downloads Setup"));
+    s.notices.update.as_mut().unwrap().progress = crate::update_install::Progress::Starting { version: "0.2.1".into() };
+    let notice = view(&s).notice.unwrap();
+    assert_eq!(notice.text, "Starting Setup for version 0.2.1…");
+    assert_button(notice.link.as_ref(), Some(("Cancel", Command::Open(Open::CancelUpdate))));
+    s.notices.update.as_mut().unwrap().progress = crate::update_install::Progress::SetupOpen { version: "0.2.1".into() };
+    let notice = view(&s).notice.unwrap();
+    assert!(notice.text.starts_with("Setup for version 0.2.1 is running."));
+    assert!(notice.link.is_none() && notice.close.is_none());
+
 }
 
 #[test]

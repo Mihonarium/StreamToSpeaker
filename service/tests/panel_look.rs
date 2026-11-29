@@ -182,10 +182,16 @@ fn part_heights_and_dividers() {
         } else {
             assert_eq!(about.height(), 192.0, "{name} at {}", h.scale);
         }
-        // One line, or two where its words need them.
+        // A notice reserves one line per row of text and, if needed, one for its link.
         assert_eq!(notice.is_positive(), h.view.notice.is_some(), "{name}");
-        if notice.is_positive() {
-            assert!([44.0, 62.0, 80.0].contains(&notice.height()), "{name}: {}", notice.height());
+        if let Some(n) = &h.view.notice {
+            let words = f.texts.iter().find(|t| t.words == n.text).unwrap();
+            let rows = words.rows.len() as f32;
+            let extra = n.link.as_ref().is_some_and(|a| {
+                let link = get(&f, spoken(a));
+                link.rect.center().y > words.row_rects.last().unwrap().bottom()
+            });
+            assert_eq!(notice.height(), 26.0 + 18.0 * (rows + f32::from(extra)), "{name}");
         }
         let parts = parts(&f);
         for pair in parts.windows(2) {
@@ -312,7 +318,7 @@ fn expected(p: &Panel, tab: bool) -> Vec<(String, bool, Option<Command>)> {
         _ => {}
     }
     if let Some(n) = &p.notice {
-        v.push(action(&n.link, true));
+        if let Some(a) = &n.link { v.push(action(a, true)); }
         if let Some(a) = &n.close {
             v.push(action(a, true));
         }
@@ -418,13 +424,13 @@ fn control_columns_and_amount_rows() {
         if let Some(n) = &p.notice {
             // The link on the text column or after the words; the × on the
             // action column, on the first line's axis.
-            let link = get(&f, spoken(&n.link)).rect;
+            let link = n.link.as_ref().map(|a| get(&f, spoken(a)).rect);
             let line = f.out.parts[3];
-            assert!(link.left() >= 45.5 && link.right() <= line.left() + 366.5, "{name} {link:?}");
+            assert!(link.is_none_or(|r| r.left() >= 45.5 && r.right() <= line.left() + 366.5), "{name} {link:?}");
             if let Some(a) = &n.close {
                 let close = get(&f, spoken(a)).rect;
                 side(close);
-                assert!(link.right() <= close.left(), "{name}: the link runs under the ×");
+                assert!(link.is_none_or(|r| r.right() <= close.left()), "{name}: the link runs under the ×");
                 assert!((close.center().y - (line.top() + 22.0)).abs() <= 1.0, "{name}");
             }
         }
@@ -496,7 +502,7 @@ fn text_runs_share_the_grid() {
                     // The notice line's link follows its words, on their
                     // last line where it fits.
                     && !(f.out.parts[3].contains(t.rect.center())
-                        && h.view.notice.as_ref().is_some_and(|n| t.words == n.link.label))
+                        && h.view.notice.as_ref().and_then(|n| n.link.as_ref()).is_some_and(|a| t.words == a.label))
             })
             .collect();
         fragments.sort_by(|a, b| a.rect.left().total_cmp(&b.rect.left()));
@@ -700,7 +706,7 @@ fn lengthen(p: &mut Panel) {
     }
     if let Some(n) = &mut p.notice {
         longer(&mut n.text);
-        longer_act(&mut n.link);
+        if let Some(a) = &mut n.link { longer_act(a); }
         if let Some(a) = &mut n.close {
             longer_act(a);
         }
@@ -1349,7 +1355,7 @@ fn a_notice_that_comes_while_the_pointer_is_on_the_panel_waits_until_it_leaves()
         let shown = f.out.parts[3];
         assert!(shown.is_positive());
         assert_eq!(f.out.natural_height, before.out.natural_height + shown.height() + 1.0);
-        assert!(f.out.controls.iter().any(|c| c.name == spoken(&line.as_ref().unwrap().link)));
+        assert!(f.out.controls.iter().any(|c| c.name == spoken(line.as_ref().unwrap().link.as_ref().unwrap())));
         // A panel that opens takes the line as it is, wherever the pointer is.
         let mut h = named("kitchen-playing", scale);
         h.view.notice = line.clone();
@@ -1371,7 +1377,7 @@ fn a_closed_notice_leaves_its_place_empty_until_the_pointer_leaves() {
         h.view.notice = None;
         let f = h.settle();
         assert_eq!(f.out.parts[3], before.out.parts[3]);
-        assert!(f.out.controls.iter().all(|c| c.name != spoken(&n.link)));
+        assert!(f.out.controls.iter().all(|c| c.name != spoken(n.link.as_ref().unwrap())));
         for c in before.out.controls.iter().filter(|c| f.out.parts[3].intersect(c.rect).area() <= 0.0) {
             assert_eq!(get(&f, &c.name).rect, c.rect, "{} moved", c.name);
         }

@@ -454,8 +454,8 @@ jobs:
         run: |
           cargo test --release
           if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
-          cargo test --release -- --ignored live_github_fetch
-          if ($LASTEXITCODE -ne 0) { throw "live update-check fetch failed" }
+          cargo test --release -- --ignored live_github_fetch live_update_download
+          if ($LASTEXITCODE -ne 0) { throw "live update fetch or download failed" }
 
       - name: Stage artifacts for installer
         shell: pwsh

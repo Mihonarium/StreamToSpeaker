@@ -344,6 +344,7 @@ pub struct AboutView {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Updates {
+    pub speaker: Option<String>,
     /// *Check for updates once a day*; `None` on a development build.
     pub daily: Option<bool>,
     pub state: UpdateState,
@@ -358,11 +359,14 @@ pub struct Updates {
 /// Why *Update now* or *Install* didn't get further.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UpdateStopped {
-    /// GitHub couldn't be reached, or answered with an error (Windows'
-    /// words for it, or the HTTP status).
-    Unreachable { why: String },
+    CantReach { why: String },
+    RateLimited,
+    CantRead,
+    CantDownload { version: String },
+    OtherPublisher { version: String },
+    NoThread,
     /// GitHub sent the download from a host this app doesn't download from.
-    OtherHost { host: String },
+    OtherHost { address: String },
     /// The download broke off before it was complete; nothing of it is kept.
     BrokeOff,
     /// Too little free space on the drive the download goes to.
@@ -385,7 +389,8 @@ pub enum UpdateStopped {
     /// given, or Setup was cancelled.
     SetupCancelled,
     /// Setup ended with this exit code, and the app wasn't updated.
-    SetupFailed { code: u32 },
+    SetupStoppedEarly { code: u32 },
+    SetupFailed { code: Option<u32> },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -403,15 +408,11 @@ pub enum UpdateState {
     Failed {
         why: String,
     },
-    /// *Update now* is downloading or checking the installer.
-    Downloading,
-    /// The download is checked: ready to close and install.
-    ReadyToInstall {
-        version: String,
-        speaker: Option<String>,
-    },
-    /// The download isn't signed by this project.
-    NotSigned,
+    Downloading { version: Option<String>, received: u64, size: Option<u64> },
+    CheckingSignature { version: String },
+    ReadyToInstall { version: String },
+    Starting { version: String },
+    NotSigned { version: String },
     /// *Install* started Setup and it hasn't ended: Windows asks for
     /// approval, or Setup shows its pages. Setup closes the app to install.
     SetupOpen {

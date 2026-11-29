@@ -108,6 +108,8 @@ struct Github {
     file: Vec<u8>,
     /// Wait this long before sending the file's body.
     pause: Duration,
+    api_pause: Duration,
+    api_captured: Option<crossbeam_channel::Sender<()>>,
 }
 
 /// The whole answer for a file: `200` with its length, then its bytes.
@@ -140,15 +142,21 @@ fn publisher(name: &str) -> Publisher {
 struct FakeTrust {
     own: Option<Publisher>,
     verdict: Mutex<Verdict>,
+    verify_gate: Mutex<Option<Receiver<()>>>,
+    own_gate: Mutex<Option<Receiver<()>>>,
     /// What each check read through the handle it was given.
     read: Mutex<Vec<Vec<u8>>>,
 }
 
 impl Trust for FakeTrust {
     fn own_publisher(&self) -> Option<Publisher> {
+        let gate = self.own_gate.lock().unwrap().take();
+        if let Some(g) = gate { g.recv().unwrap(); }
         self.own.clone()
     }
     fn verify(&self, _: &Path, file: &File) -> Verdict {
+        let gate = self.verify_gate.lock().unwrap().take();
+        if let Some(g) = gate { g.recv().unwrap(); }
         let mut f = file;
         let mut bytes = Vec::new();
         f.seek(SeekFrom::Start(0)).unwrap();
@@ -164,12 +172,14 @@ struct FakeSystem {
     folder: PathBuf,
     install: Option<PathBuf>,
     free: Mutex<Option<u64>>,
+    free_gate: Mutex<Option<Receiver<()>>>,
     start_fails: Mutex<Option<String>>,
+    creating: Mutex<Option<Receiver<()>>>,
     exit: Mutex<Result<u32, String>>,
     /// While set, Setup runs until something is sent.
     gate: Mutex<Option<Receiver<()>>>,
     /// Each start: the file, the switches, and the bytes at that path then.
-    started: Mutex<Vec<(PathBuf, Vec<String>, Vec<u8>)>>,
+    started: Mutex<Vec<(PathBuf, Vec<OsString>, Vec<u8>)>>,
     events: Events,
 }
 
@@ -195,13 +205,16 @@ impl System for FakeSystem {
         fs::create_dir_all(dir).map_err(|e| e.to_string())
     }
     fn free_bytes(&self, _: &Path) -> Option<u64> {
+        let gate = self.free_gate.lock().unwrap().take();
+        if let Some(g) = gate { g.recv().unwrap(); }
         *self.free.lock().unwrap()
     }
     fn install_dir(&self) -> Option<PathBuf> {
         self.install.clone()
     }
-    fn start_setup(&self, setup: &Path, switches: &[String]) -> Result<Box<dyn RunningSetup>, String> {
+    fn start_setup(&self, setup: &Path, switches: &[OsString]) -> Result<Box<dyn RunningSetup>, String> {
         self.events.lock().unwrap().push("Setup starts".into());
+        if let Some(g) = self.creating.lock().unwrap().take() { g.recv().unwrap(); }
         if let Some(why) = self.start_fails.lock().unwrap().clone() {
             return Err(why);
         }
@@ -212,6 +225,8 @@ impl System for FakeSystem {
 }
 
 struct FakeHost {
+    app: Option<Arc<crate::app::App>>,
+    in_front: AtomicBool,
     current: Option<semver::Version>,
     quitting: AtomicBool,
     seen: Mutex<Vec<String>>,
@@ -228,8 +243,9 @@ impl Host for FakeHost {
     fn closing_for_update(&self, on: bool) {
         self.events.lock().unwrap().push(if on { "closing for the update" } else { "not closing" }.into());
     }
+    fn in_front(&self) -> bool { self.in_front.load(Ordering::Acquire) }
     fn quitting(&self) -> bool {
-        self.quitting.load(Ordering::SeqCst)
+        self.app.as_ref().is_some_and(|a| a.is_shutting_down()) || self.quitting.load(Ordering::SeqCst)
     }
 }
 
@@ -266,22 +282,30 @@ struct World {
 
 impl World {
     /// GitHub offers 0.2.1 to an app at 0.2.0, signed by its publisher.
-    fn new() -> World {
+    fn new() -> World { Self::with_limits(Limits::default()) }
+
+    fn with_limits(limits: Limits) -> World {
         let setup = setup_bytes();
         let github = Arc::new(Mutex::new(Github {
             api: (200, release_json(TAG, &setup, setup.len() as u64)),
             redirect: CDN.into(),
             file: file_answer(&setup),
             pause: Duration::ZERO,
+            api_pause: Duration::ZERO,
+            api_captured: None,
         }));
         let g = github.clone();
         let server = FakeRenderer::start(move |req| {
             let g = g.lock().unwrap().clone();
             match req.header("host").unwrap_or("") {
-                "api.github.com" if req.target == crate::update_check::API_PATH => Answer::status(g.api.0, "Answer", &[], &g.api.1),
+                "api.github.com" if req.target == crate::update_check::API_PATH => {
+                    if let Some(captured) = g.api_captured { let _ = captured.try_send(()); }
+                    Answer::raw(Vec::new()).then(g.api_pause, format!("HTTP/1.1 {} Answer\r\nContent-Length: {}\r\n\r\n{}", g.api.0, g.api.1.len(), g.api.1).into_bytes())
+                }
                 "github.com" => Answer::status(302, "Found", &[("Location", g.redirect.as_str())], ""),
                 "release-assets.githubusercontent.com" | "objects.githubusercontent.com" => {
                     let split = g.file.windows(4).position(|w| w == b"\r\n\r\n").map_or(g.file.len(), |p| p + 4);
+                    let split = (split + 32).min(g.file.len());
                     Answer::raw(g.file[..split].to_vec()).then(g.pause, g.file[split..].to_vec())
                 }
                 _ => Answer::status(404, "Not Found", &[], ""),
@@ -291,6 +315,7 @@ impl World {
         let events: Events = Arc::default();
         let net = Arc::new(Loopback { addr: server.addr(), down: AtomicBool::new(false), asked: Mutex::default() });
         let trust = Arc::new(FakeTrust {
+            verify_gate: Mutex::default(), own_gate: Mutex::default(),
             own: Some(publisher("Stream To Speaker")),
             verdict: Mutex::new(Verdict::Signed { publisher: publisher("Stream To Speaker"), version: Some([0, 2, 1, 0]) }),
             read: Mutex::default(),
@@ -298,15 +323,17 @@ impl World {
         let system = Arc::new(FakeSystem {
             folder: tmp.0.join("local").join(FOLDER),
             install: Some(tmp.0.join("Program Files").join("Stream To Speaker")),
+            free_gate: Mutex::default(),
             free: Mutex::new(Some(10 * 1024 * 1024 * 1024)),
             start_fails: Mutex::new(None),
-            exit: Mutex::new(Ok(SETUP_CANCELLED)),
+            creating: Mutex::default(),
+            exit: Mutex::new(Ok(2)),
             gate: Mutex::new(None),
             started: Mutex::default(),
             events: events.clone(),
         });
-        let host = Arc::new(FakeHost { current: Some(semver::Version::new(0, 2, 0)), quitting: AtomicBool::new(false), seen: Mutex::default(), events });
-        let pipeline = Pipeline::new(Parts { net: net.clone(), trust: trust.clone(), system: system.clone() });
+        let host = Arc::new(FakeHost { app: None, in_front: AtomicBool::new(false), current: Some(semver::Version::new(0, 2, 0)), quitting: AtomicBool::new(false), seen: Mutex::default(), events });
+        let pipeline = Pipeline::with_limits(Parts { net: net.clone(), trust: trust.clone(), system: system.clone() }, limits);
         assert!(pipeline.look(&*host), "a signed release build, installed where it runs");
         World { github, net, trust, system, host, pipeline, setup, _server: server, tmp }
     }
@@ -328,7 +355,7 @@ impl World {
         let until = Instant::now() + Duration::from_secs(20);
         loop {
             let v = self.pipeline.view();
-            if !matches!(v.0, Progress::Downloading | Progress::SetupOpen { .. }) {
+            if !matches!(v.0, Progress::Downloading { .. } | Progress::Checking { .. } | Progress::Starting { .. } | Progress::SetupOpen { .. }) {
                 return v;
             }
             assert!(Instant::now() < until, "still {v:?}");
@@ -400,14 +427,14 @@ fn a_checked_setup_is_held_then_started_for_the_folder_the_app_is_in() {
     assert_eq!(w.events(), ["closing for the update", "Setup starts", "not closing"]);
     let started = w.system.started.lock().unwrap().clone();
     let install = w.system.install.clone().unwrap();
-    assert_eq!(started, [(files[0].clone(), vec![format!("/DIR=\"{}\"", install.display())], w.setup.clone())]);
+    assert_eq!(started, [(files[0].clone(), vec![OsString::from("/APPUPDATE"), OsString::from(format!("/DIR=\"{}\"", install.display()))], w.setup.clone())]);
     // GitHub was asked once more before Setup started.
     assert_eq!(w.asked().len(), 4);
 
     // Setup refused: its exit code is kept, Setup stays ready again.
     *w.system.exit.lock().unwrap() = Ok(7);
     assert!(w.install());
-    assert_eq!(w.settled(), (ready("0.2.1"), Some(Stop::SetupFailed(7))));
+    assert_eq!(w.settled(), (ready("0.2.1"), Some(Stop::SetupStoppedEarly(7))));
     *w.system.start_fails.lock().unwrap() = Some("Access is denied".into());
     assert!(w.install());
     assert_eq!(w.settled(), (ready("0.2.1"), Some(Stop::SetupDidntStart("Access is denied".into()))));
@@ -421,11 +448,12 @@ fn a_checked_setup_is_held_then_started_for_the_folder_the_app_is_in() {
 }
 
 #[test]
-fn setup_is_started_with_the_folder_and_nothing_else() {
+fn setup_uses_app_update_and_the_recorded_folder() {
     assert_eq!(
-        setup_switches(Path::new("C:\\Program Files\\Stream To Speaker")),
-        ["/DIR=\"C:\\Program Files\\Stream To Speaker\""]
+        setup_switches(Path::new("C:\\Program Files\\Stream To Speaker\\")),
+        ["/APPUPDATE", "/DIR=\"C:\\Program Files\\Stream To Speaker\""]
     );
+    assert_eq!(setup_switches(Path::new("D:\\")), ["/APPUPDATE", "/DIR=\"D:\\\""]);
 }
 
 #[test]
@@ -442,7 +470,7 @@ fn a_second_click_does_nothing() {
     *w.system.gate.lock().unwrap() = Some(setup_ends);
     assert!(w.install());
     let until = Instant::now() + Duration::from_secs(10);
-    while w.system.started.lock().unwrap().is_empty() {
+    while !matches!(w.pipeline.view().0, Progress::SetupOpen { .. }) {
         assert!(Instant::now() < until);
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -468,17 +496,20 @@ fn only_https_addresses_on_the_listed_hosts_are_followed() {
     assert_eq!(ok("https://RELEASE-ASSETS.githubusercontent.com:443/a").unwrap(), "https://release-assets.githubusercontent.com/a");
     assert_eq!(ok("/Mihonarium/StreamToSpeaker/releases/download/v0.2.1/y.exe").unwrap(), "https://github.com/Mihonarium/StreamToSpeaker/releases/download/v0.2.1/y.exe");
     for (bad, named) in [
-        ("http://release-assets.githubusercontent.com/a", "release-assets.githubusercontent.com"),
-        ("https://evil.example/a", "evil.example"),
-        ("https://release-assets.githubusercontent.com.evil.example/a", "release-assets.githubusercontent.com.evil.example"),
-        ("https://user:pw@github.com/a", "github.com"),
-        ("https://github.com:8443/a", "github.com"),
-        ("https://api.github.com/a", "api.github.com"),
-        ("file:///C:/Windows/System32/calc.exe", "file:"),
-        ("//evil.example/a", "evil.example"),
+        ("http://release-assets.githubusercontent.com/a", "http://release-assets.githubusercontent.com"),
+        ("https://evil.example/a", "https://evil.example"),
+        ("https://release-assets.githubusercontent.com.evil.example/a", "https://release-assets.githubusercontent.com.evil.example"),
+        ("https://user:pw@github.com/a", "https://user@github.com"),
+        ("https://github.com:8443/a", "https://github.com:8443"),
+        ("https://api.github.com/a", "https://api.github.com"),
+        ("file:///C:/x", "file:"),
+        ("//evil.example/a", "https://evil.example"),
     ] {
-        assert_eq!(ok(bad), Err(named.to_string()), "{bad}");
+        assert_eq!(ok(bad), Err(Stop::OtherHost(named.into())), "{bad}");
     }
+    let long = format!("https://{}.{}.com", "a".repeat(60), "b".repeat(60));
+    assert_eq!(ok(&long), Err(Stop::OtherHost(long[..80].to_string())));
+    assert_eq!(ok("https://["), Err(Stop::CantRead));
     assert!(allowed(None, "https://api.github.com/repos/x", API_HOSTS).is_ok());
     assert!(allowed(None, "https://github.com/repos/x", API_HOSTS).is_err());
 }
@@ -488,7 +519,7 @@ fn a_redirect_elsewhere_stops_before_anything_is_asked_there() {
     let w = World::new();
     w.set(|g| g.redirect = "https://evil.example/StreamToSpeakerSetup-0.2.1.exe".into());
     assert!(w.update_now());
-    assert_eq!(w.settled(), (Progress::Idle, Some(Stop::OtherHost("evil.example".into()))));
+    assert_eq!(w.settled(), (Progress::Idle, Some(Stop::OtherHost("https://evil.example".into()))));
     assert!(!w.asked().iter().any(|u| u.contains("evil")), "{:?}", w.asked());
     assert!(w.files().is_empty());
 
@@ -496,7 +527,7 @@ fn a_redirect_elsewhere_stops_before_anything_is_asked_there() {
     let before = w.asked().len();
     w.set(|g| g.redirect = "https://github.com/again".into());
     assert!(w.update_now());
-    assert!(matches!(w.settled(), (Progress::Idle, Some(Stop::Unreachable(_)))));
+    assert_eq!(w.settled(), (Progress::Idle, Some(Stop::CantDownload("0.2.1".into()))));
     let hops = w.asked()[before..].iter().filter(|u| u.starts_with("https://github.com/")).count();
     assert_eq!(hops, MAX_HOPS + 1, "{:?}", w.asked());
 }
@@ -506,7 +537,7 @@ fn no_network_is_said_and_update_now_tries_again() {
     let w = World::new();
     w.net.down.store(true, Ordering::SeqCst);
     assert!(w.update_now());
-    assert_eq!(w.settled(), (Progress::Idle, Some(Stop::Unreachable("The server name or address could not be resolved".into()))));
+    assert_eq!(w.settled(), (Progress::Idle, Some(Stop::CantReach("The server name or address could not be resolved".into()))));
     assert!(w.files().is_empty());
     w.net.down.store(false, Ordering::SeqCst);
     assert!(w.update_now());
@@ -515,7 +546,7 @@ fn no_network_is_said_and_update_now_tries_again() {
     let w = World::new();
     w.set(|g| g.api = (503, String::new()));
     assert!(w.update_now());
-    assert_eq!(w.settled(), (Progress::Idle, Some(Stop::Unreachable("HTTP 503".into()))));
+    assert_eq!(w.settled(), (Progress::Idle, Some(Stop::CantRead)));
 }
 
 // -------------------------------------------------------------------------
@@ -619,16 +650,19 @@ fn a_withdrawn_release_isnt_downloaded_or_installed() {
     assert!(w.update_now());
     assert_eq!(w.settled(), (Progress::Idle, Some(Stop::Withdrawn("0.2.1".into()))));
     assert_eq!(*w.host.seen.lock().unwrap(), ["v0.2.0"], "the app learns what is newest now");
-    // No release published at all.
-    w.set(|g| g.api = (404, r#"{"message":"Not Found"}"#.into()));
-    assert!(w.update_now());
-    assert_eq!(w.settled(), (Progress::Idle, Some(Stop::Withdrawn("0.2.1".into()))));
-    // Its file removed while it was being downloaded.
-    let w = World::new();
-    w.set(|g| g.file = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec());
-    assert!(w.update_now());
-    assert_eq!(w.settled(), (Progress::Idle, Some(Stop::Withdrawn("0.2.1".into()))));
-    assert!(w.files().is_empty());
+    for (status, body, stop) in [(404, "", Stop::CantRead), (403, "", Stop::RateLimited),
+        (429, "", Stop::RateLimited), (200, "garbage", Stop::CantRead)] {
+        w.set(|g| g.api = (status, body.into()));
+        assert!(w.update_now());
+        assert_eq!(w.settled(), (Progress::Idle, Some(stop)));
+    }
+    for code in [404, 410] {
+        let w = World::new();
+        w.set(|g| g.file = format!("HTTP/1.1 {code} Missing\r\nContent-Length: 0\r\n\r\n").into_bytes());
+        assert!(w.update_now());
+        assert_eq!(w.settled(), (Progress::Idle, Some(Stop::CantDownload("0.2.1".into()))));
+        assert!(w.files().is_empty());
+    }
     // Withdrawn after it was checked, before Install: Setup isn't started,
     // the checked file goes.
     let w = World::new();
@@ -654,9 +688,9 @@ fn a_withdrawn_release_isnt_downloaded_or_installed() {
 #[test]
 fn only_a_newer_setup_signed_by_this_projects_publisher_is_kept() {
     for (verdict, stop) in [
-        (Verdict::NotSigned("No signature was present in the subject (0x800B0100)".into()), Stop::NotSigned),
-        (Verdict::Signed { publisher: publisher("Someone Else"), version: Some([0, 2, 1, 0]) }, Stop::NotSigned),
-        (Verdict::CouldntCheck("The revocation server was offline (0x80092013)".into()), Stop::CouldntCheck("The revocation server was offline (0x80092013)".into())),
+        (Verdict::NotSigned("No signature was present in the subject (0x800B0100)".into()), Stop::NotSigned("0.2.1".into())),
+        (Verdict::Signed { publisher: publisher("Someone Else"), version: Some([0, 2, 1, 0]) }, Stop::OtherPublisher("0.2.1".into())),
+        (Verdict::CouldntCheck("The file could not be read (0x80092003)".into()), Stop::CouldntCheck("The file could not be read (0x80092003)".into())),
         // An older Setup, genuinely signed, put up as the newest release.
         (Verdict::Signed { publisher: publisher("Stream To Speaker"), version: Some([0, 1, 9, 0]) }, Stop::WrongVersion("0.2.1".into())),
         (Verdict::Signed { publisher: publisher("Stream To Speaker"), version: None }, Stop::WrongVersion("0.2.1".into())),
@@ -699,7 +733,7 @@ fn a_file_changed_after_its_download_is_refused() {
     fs::write(&path, b"something else").unwrap();
     let release = crate::update_check::parse_latest_release(&release_json(TAG, &w.setup, w.setup.len() as u64)).unwrap();
     let downloaded = Downloaded { file: Doomed(Some(path.clone())), len: w.setup.len() as u64, sha256 };
-    let got = hold_and_check(&*w.trust, downloaded, RunDir(Some(dir.clone())), &publisher("Stream To Speaker"), &release, &semver::Version::new(0, 2, 0));
+    let got = hold_and_check(&*w.trust, downloaded, RunDir(Some(dir.clone())), &publisher("Stream To Speaker"), &release, &semver::Version::new(0, 2, 0), Limits::default());
     assert!(matches!(got, Err(Stop::Damaged)));
     assert!(w.trust.read.lock().unwrap().is_empty(), "the signature isn't even looked at");
     assert!(!path.exists() && !dir.exists());
@@ -752,18 +786,15 @@ fn earlier_downloads_are_cleaned_up() {
     fs::create_dir_all(&old).unwrap();
     fs::write(old.join("StreamToSpeakerSetup-0.1.9.exe"), b"old").unwrap();
     fs::write(w.system.folder.join("StreamToSpeakerSetup-0.2.0.exe.partial"), b"half").unwrap();
-    w.pipeline.clean_up();
-    assert!(w.files().is_empty() && fs::read_dir(&w.system.folder).unwrap().count() == 0);
-    // A try clears what earlier ones left too.
-    fs::create_dir_all(&old).unwrap();
-    fs::write(old.join("StreamToSpeakerSetup-0.1.9.exe"), b"old").unwrap();
-    assert!(w.update_now());
-    assert_eq!(w.settled().0, ready("0.2.1"));
+    let p = Pipeline::new(w.pipeline.parts.clone());
+    assert!(p.look(&*w.host));
+    assert_eq!(fs::read_dir(&w.system.folder).unwrap().count(), 0);
+    assert!(p.update_now(w.host.clone(), None));
+    wait_until(|| matches!(p.view().0, Progress::Ready { .. }));
     let files = w.files();
     assert_eq!(files.len(), 1);
-    assert!(files[0].ends_with("StreamToSpeakerSetup-0.2.1.exe"));
     // Not while a Setup is checked and held.
-    w.pipeline.clean_up();
+    assert!(p.look(&*w.host));
     assert_eq!(w.files(), files);
 }
 
@@ -775,17 +806,19 @@ fn only_a_signed_release_installed_where_it_runs_updates_in_place() {
     assert!(!fresh.installs_here(), "not looked at yet");
     assert!(!fresh.update_now(w.host.clone(), None));
     // A development build.
-    let dev = FakeHost { current: None, quitting: AtomicBool::new(false), seen: Mutex::default(), events: Events::default() };
+    let dev = FakeHost { app: None, in_front: AtomicBool::new(false), current: None, quitting: AtomicBool::new(false), seen: Mutex::default(), events: Events::default() };
     assert!(!Pipeline::new(parts()).look(&dev));
     // Not signed itself.
-    let unsigned = Arc::new(FakeTrust { own: None, verdict: Mutex::new(Verdict::NotSigned(String::new())), read: Mutex::default() });
+    let unsigned = Arc::new(FakeTrust { verify_gate: Mutex::default(), own_gate: Mutex::default(), own: None, verdict: Mutex::new(Verdict::NotSigned(String::new())), read: Mutex::default() });
     assert!(!Pipeline::new(Parts { net: w.net.clone(), trust: unsigned, system: w.system.clone() }).look(&*w.host));
     // Running from elsewhere than its install.
     let elsewhere = Arc::new(FakeSystem {
         folder: w.system.folder.clone(),
         install: None,
+        free_gate: Mutex::default(),
         free: Mutex::new(None),
         start_fails: Mutex::new(None),
+            creating: Mutex::default(),
         exit: Mutex::new(Ok(0)),
         gate: Mutex::new(None),
         started: Mutex::default(),
@@ -811,4 +844,307 @@ fn a_held_setup_cant_be_changed_while_it_waits() {
         assert!(fs::remove_file(&path).is_err());
     }
     assert_eq!(fs::read(&path).unwrap(), w.setup, "readers may read it");
+}
+
+fn wait_until(f: impl Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(10);
+    while !f() {
+        assert!(Instant::now() < end, "timed out");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn setup_exit_codes_distinguish_cancellation_early_stop_and_failure() {
+    for code in [2, 5] {
+        assert_eq!(setup_ended(Ok(code)), Stop::SetupCancelled);
+    }
+    for code in [1, 3, 7, 8] {
+        assert_eq!(setup_ended(Ok(code)), Stop::SetupStoppedEarly(code));
+    }
+    for code in [0, 4, 6, 99] {
+        assert_eq!(setup_ended(Ok(code)), Stop::SetupFailed(Some(code)));
+    }
+    assert_eq!(setup_ended(Err("lost handle".into())), Stop::SetupFailed(None));
+}
+
+#[test]
+fn only_a_quick_foreground_download_starts_setup() {
+    for (front, limit, starts) in
+        [(true, Duration::from_secs(60), true), (false, Duration::from_secs(60), false), (true, Duration::ZERO, false)]
+    {
+        let w = World::with_limits(Limits { auto_start: limit, ..Limits::default() });
+        w.host.in_front.store(front, Ordering::Release);
+        assert!(w.update_now());
+        let (state, stop) = w.settled();
+        assert_eq!(state, ready("0.2.1"));
+        assert_eq!(stop, starts.then_some(Stop::SetupCancelled));
+        assert_eq!(w.system.started.lock().unwrap().len(), usize::from(starts));
+        assert_eq!(w.asked().len(), 3, "no recheck on auto-start");
+    }
+}
+
+#[test]
+fn install_keeps_the_checked_setup_on_unreadable_or_late_release() {
+    for (status, body) in [(404, ""), (403, ""), (200, "garbage")] {
+        let w = World::new();
+        assert!(w.update_now());
+        assert_eq!(w.settled().0, ready("0.2.1"));
+        w.set(|g| g.api = (status, body.into()));
+        assert!(w.install());
+        assert_eq!(w.settled().1, Some(Stop::SetupCancelled));
+    }
+    let w = World::with_limits(Limits { recheck: Duration::from_millis(100), ..Limits::default() });
+    assert!(w.update_now());
+    assert_eq!(w.settled().0, ready("0.2.1"));
+    w.set(|g| {
+        g.api.1 = release_json("v0.3.0", &w.setup, w.setup.len() as u64);
+        g.api_pause = Duration::from_millis(500);
+    });
+    assert!(w.install());
+    assert!(matches!(w.pipeline.view().0, Progress::Starting { .. }));
+    assert_eq!(w.settled().1, Some(Stop::SetupCancelled));
+    std::thread::sleep(Duration::from_millis(550));
+    assert_eq!(*w.host.seen.lock().unwrap(), [TAG]);
+}
+
+#[test]
+fn cancel_or_quit_while_starting_never_launches_setup() {
+    for quit in [false, true] {
+        let w = World::new();
+        assert!(w.update_now());
+        assert_eq!(w.settled().0, ready("0.2.1"));
+        w.set(|g| g.api_pause = Duration::from_millis(300));
+        assert!(w.install());
+        wait_until(|| w.asked().len() == 4);
+        assert!(matches!(w.pipeline.view().0, Progress::Starting { .. }));
+        if quit {
+            w.pipeline.begin_quit(&w.host.quitting);
+        } else {
+            w.pipeline.cancel();
+            assert!(w.files().is_empty());
+        }
+        assert_eq!(w.settled(), (Progress::Idle, None));
+        std::thread::sleep(Duration::from_millis(350));
+        assert!(w.system.started.lock().unwrap().is_empty());
+        assert!(w.files().is_empty());
+        assert_eq!(*w.host.seen.lock().unwrap(), [TAG]);
+    }
+}
+
+#[test]
+fn install_rechecks_the_held_signature() {
+    for (verdict, stop) in [
+        (Verdict::NotSigned("revoked".into()), Some(Stop::NotSigned("0.2.1".into()))),
+        (Verdict::Signed { publisher: publisher("Other"), version: Some([0, 2, 1, 0]) }, Some(Stop::OtherPublisher("0.2.1".into()))),
+        (Verdict::CouldntCheck("read failed".into()), None),
+    ] {
+        let w = World::new();
+        assert!(w.update_now());
+        assert_eq!(w.settled().0, ready("0.2.1"));
+        *w.trust.verdict.lock().unwrap() = verdict;
+        assert!(w.install());
+        if let Some(stop) = stop {
+            assert_eq!(w.settled(), (Progress::Idle, Some(stop)));
+            assert!(w.system.started.lock().unwrap().is_empty());
+            assert!(w.files().is_empty());
+        } else {
+            assert_eq!(w.settled().1, Some(Stop::SetupCancelled));
+        }
+        assert_eq!(w.trust.read.lock().unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn bytes_arrive_before_windows_checks_the_signature() {
+    let w = World::new();
+    let (send, recv) = crossbeam_channel::bounded(1);
+    *w.trust.verify_gate.lock().unwrap() = Some(recv);
+    w.set(|g| g.pause = Duration::from_millis(300));
+    assert!(w.update_now());
+    wait_until(|| {
+        matches!(w.pipeline.view().0, Progress::Downloading { version: Some(v), received, size: Some(n) }
+        if v == "0.2.1" && received > 0 && received < n && n == w.setup.len() as u64)
+    });
+    let files = w.files();
+    assert_eq!(files.len(), 1);
+    assert!(files[0].ends_with("StreamToSpeakerSetup-0.2.1.exe"));
+    wait_until(|| matches!(w.pipeline.view().0, Progress::Checking { version } if version == "0.2.1"));
+    send.send(()).unwrap();
+    assert_eq!(w.settled().0, ready("0.2.1"));
+}
+
+#[test]
+fn a_cancelled_worker_neither_removes_the_replacement_nor_publishes_its_old_release() {
+    for before_lookup in [true, false] {
+        let w = World::new();
+        let (send, recv) = crossbeam_channel::bounded(1);
+        let (got_api, captured) = crossbeam_channel::bounded(1);
+        if before_lookup {
+            *w.trust.own_gate.lock().unwrap() = Some(recv);
+        } else {
+            w.set(|g| {
+                g.api_captured = Some(got_api);
+                g.api_pause = Duration::from_millis(600);
+                g.api.1 = release_json("v0.2.0", &w.setup, w.setup.len() as u64);
+            });
+        }
+        assert!(w.update_now());
+        if before_lookup {
+            wait_until(|| w.trust.own_gate.lock().unwrap().is_none());
+        } else {
+            captured.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        let old = {
+            let st = w.pipeline.state.lock().unwrap();
+            let Stage::Downloading(meter) = &st.stage else { panic!("old download") };
+            Arc::downgrade(meter)
+        };
+        w.pipeline.cancel();
+        w.set(|g| {
+            g.api_captured = None;
+            g.api_pause = Duration::ZERO;
+            g.api.1 = release_json(TAG, &w.setup, w.setup.len() as u64);
+        });
+        let (resume, empty_folder) = crossbeam_channel::bounded(1);
+        *w.system.free_gate.lock().unwrap() = Some(empty_folder);
+        assert!(w.update_now());
+        wait_until(|| w.system.free_gate.lock().unwrap().is_none());
+        // The replacement has an empty directory but no file yet. The
+        // cancelled worker must leave that directory and the offer alone.
+        if before_lookup { send.send(()).unwrap(); }
+        wait_until(|| old.upgrade().is_none());
+        resume.send(()).unwrap();
+        assert_eq!(w.settled().0, ready("0.2.1"));
+        assert_eq!(*w.host.seen.lock().unwrap(), [TAG]);
+        assert_eq!(w.files().len(), 1);
+        assert_eq!(w.pipeline.view().0, ready("0.2.1"));
+    }
+}
+
+#[test]
+fn only_windows_sharing_and_access_errors_are_retried() {
+    for (windows, code, expected) in [(true, 5, 2), (true, 32, 2), (false, 32, 1), (true, 2, 1)] {
+        let mut calls = 0;
+        let result = open_with_retry(
+            || {
+                calls += 1;
+                if calls == 1 {
+                    Err(std::io::Error::from_raw_os_error(code))
+                } else {
+                    Ok(())
+                }
+            },
+            windows,
+            Duration::from_secs(1),
+            Duration::ZERO,
+        );
+        assert_eq!(calls, expected);
+        assert_eq!(result.is_ok(), expected == 2);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn quitting_the_process_during_a_blocked_read_removes_partial_setup() {
+    const CHILD: &str = "STS_TEST_QUIT_DOWNLOAD_DIR";
+    if let Some(marker) = std::env::var_os(CHILD) {
+        let mut w = World::new();
+        let app = crate::app::App::for_tests();
+        Arc::get_mut(&mut w.host).unwrap().app = Some(app.clone());
+        w.set(|g| g.pause = Duration::from_secs(60));
+        assert!(w.update_now());
+        wait_until(|| matches!(w.pipeline.view().0, Progress::Downloading { received, .. } if received > 0));
+        fs::write(marker, w.tmp.0.to_str().unwrap()).unwrap();
+        app.request_shutdown();
+        app.shut_down();
+        // The worker still owns its file and socket when Quit ends the process.
+        assert!(matches!(w.pipeline.view().0, Progress::Downloading { .. }));
+        std::process::exit(0);
+    }
+    let parent = TempDir::new();
+    let marker = parent.0.join("child-dir");
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "update_install::tests::quitting_the_process_during_a_blocked_read_removes_partial_setup"])
+        .env(CHILD, &marker)
+        .status()
+        .unwrap();
+    assert!(result.success());
+    let child = TempDir(PathBuf::from(fs::read_to_string(marker).unwrap()));
+    for run in fs::read_dir(child.0.join("local").join(FOLDER)).unwrap() {
+        assert_eq!(fs::read_dir(run.unwrap().path()).unwrap().count(), 0, "Quit left an incomplete Setup");
+    }
+}
+
+#[test]
+fn failure_to_start_a_worker_preserves_the_retry_and_ignores_a_superseded_try() {
+    let w = World::new();
+    {
+        let mut st = w.pipeline.state.lock().unwrap();
+        st.run = 1;
+        st.stage = Stage::Downloading(Arc::default());
+    }
+    w.pipeline.no_thread(0);
+    assert!(matches!(w.pipeline.view(), (Progress::Downloading { .. }, None)));
+    w.pipeline.no_thread(1);
+    assert_eq!(w.pipeline.view(), (Progress::Idle, Some(Stop::NoThread)));
+    assert!(w.update_now());
+    assert_eq!(w.settled().0, ready("0.2.1"));
+    let run = {
+        let mut st = w.pipeline.state.lock().unwrap();
+        let Stage::Ready(p) = &st.stage else { panic!("expected checked Setup") };
+        st.stage = Stage::Starting(p.clone());
+        st.run
+    };
+    w.pipeline.no_thread(run);
+    assert_eq!(w.pipeline.view(), (ready("0.2.1"), Some(Stop::NoThread)));
+    assert_eq!(w.files().len(), 1);
+}
+
+#[test]
+fn cancel_during_process_creation_keeps_the_executable_and_starting_title() {
+    let w = World::new();
+    assert!(w.update_now());
+    assert_eq!(w.settled().0, ready("0.2.1"));
+    let (created, start) = crossbeam_channel::bounded(1);
+    let (finish, wait) = crossbeam_channel::bounded(1);
+    *w.system.creating.lock().unwrap() = Some(start);
+    *w.system.gate.lock().unwrap() = Some(wait);
+    assert!(w.install());
+    wait_until(|| w.events().iter().any(|event| event == "Setup starts"));
+    w.pipeline.cancel();
+    assert_eq!(w.files().len(), 1);
+    assert!(matches!(w.pipeline.view().0, Progress::Starting { .. }));
+    created.send(()).unwrap();
+    wait_until(|| matches!(w.pipeline.view().0, Progress::SetupOpen { .. }));
+    finish.send(()).unwrap();
+    assert_eq!(w.settled(), (ready("0.2.1"), Some(Stop::SetupCancelled)));
+}
+
+#[test]
+fn setup_that_ends_restores_crash_restarts() {
+    // The real announcement belongs to the process. Give it its own watcher
+    // state even when the rest of the test suite runs concurrently.
+    const CHILD: &str = "STS_TEST_SETUP_ANNOUNCEMENT";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "update_install::tests::setup_that_ends_restores_crash_restarts"])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let w = World::new();
+    assert!(w.update_now());
+    assert_eq!(w.settled().0, ready("0.2.1"));
+    assert!(!crate::watcher::end_is_announced());
+    let (finish, wait) = crossbeam_channel::bounded(1);
+    *w.system.gate.lock().unwrap() = Some(wait);
+    assert!(w.install());
+    wait_until(|| matches!(w.pipeline.view().0, Progress::SetupOpen { .. }));
+    assert!(crate::watcher::end_is_announced());
+    finish.send(()).unwrap();
+    assert_eq!(w.settled().1, Some(Stop::SetupCancelled));
+    assert!(!crate::watcher::end_is_announced());
 }

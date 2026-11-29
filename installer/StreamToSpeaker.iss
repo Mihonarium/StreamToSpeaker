@@ -285,6 +285,7 @@ Type: filesandordirs; Name: "{app}\logs"
 // ('' when there was none), captured before anything is replaced.
 var
   PriorDriverHash: String;
+  UpdatingFromApp, ClosedApp, Installed, ReadyPassed: Boolean;
 
 // The file the driver's service loads, from its ImagePath. The INF
 // installs with DIRID 13, so this is the package's DriverStore copy
@@ -327,6 +328,22 @@ begin
   Result := CompareText(NewHash, PriorDriverHash) <> 0;
   if Result then
     Log('Driver binary changed (' + PriorDriverHash + ' -> ' + NewHash + '); a restart is needed to load it.');
+end;
+
+function HasSwitch(const Name: String): Boolean;
+var I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+    if CompareText(ParamStr(I), Name) = 0 then begin Result := True; Exit; end;
+end;
+
+procedure StartAppAgain(const Params: String);
+var ResultCode: Integer;
+begin
+  if not ExecAsOriginalUser(ExpandConstant('{app}\{#MyAppExeName}'), Params, ExpandConstant('{app}'),
+                            SW_SHOWNORMAL, ewNoWait, ResultCode) then
+    Log('Starting Stream To Speaker again failed: ' + SysErrorMessage(ResultCode));
 end;
 
 // Detects a running Stream To Speaker process via its named
@@ -372,6 +389,21 @@ begin
   end;
 end;
 
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var ResultCode, Attempts: Integer;
+begin
+  Result := '';
+  if not UpdatingFromApp then Exit;
+  if CheckForMutexes('Global\StreamToSpeaker.Singleton') then begin
+    ClosedApp := True;
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM stream-to-speaker.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Attempts := 0;
+    while CheckForMutexes('Global\StreamToSpeaker.Singleton') and (Attempts < 10) do begin
+      Sleep(500); Attempts := Attempts + 1;
+    end;
+  end;
+end;
+
 // Upgrade: an earlier test-signed build left its certificate in
 // LocalMachine Root + TrustedPublisher and its .cer in {app}\driver.
 // Move that .cer aside before the new files go in (otherwise a build
@@ -392,12 +424,19 @@ begin
         DeleteFile(OldCer);
     end;
   end else if CurStep = ssPostInstall then begin
+    Installed := True;
     if FileExists(SavedCer) then
       Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
            '-NoProfile -ExecutionPolicy Bypass -File "' +
            ExpandConstant('{app}\scripts\Remove-TestCertificate.ps1') + '"' +
            ' -CerPath "' + SavedCer + '" -KeepCerPath "' + OldCer + '"',
            '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end else if (CurStep = ssDone) and UpdatingFromApp and ClosedApp and WizardForm.YesRadio.Visible then begin
+    if WizardForm.YesRadio.Checked then
+      RegWriteStringValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\RunOnce',
+        '{#MyAppName}', '"' + ExpandConstant('{app}\{#MyAppExeName}') + '" --startup')
+    else
+      StartAppAgain('');
   end;
 end;
 
@@ -419,7 +458,8 @@ begin
     Result := False;
     Exit;
   end;
-  if not ClosePriorInstance() then begin
+  UpdatingFromApp := HasSwitch('/APPUPDATE');
+  if not UpdatingFromApp and not ClosePriorInstance() then begin
     Result := False;
     Exit;
   end;
@@ -434,6 +474,29 @@ begin
     end;
   end else
     Log('No installed driver binary found (' + DriverFile + ')');
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := False;
+  if UpdatingFromApp then
+    case PageID of
+      wpWelcome, wpLicense, wpSelectDir, wpSelectProgramGroup, wpSelectTasks, wpReady: Result := True;
+      wpFinished: Result := not WizardForm.YesRadio.Visible;
+    end;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if UpdatingFromApp and (CurPageID = wpReady) and not ReadyPassed then begin
+    ReadyPassed := True;
+    PostMessage(WizardForm.Handle, $0111, 0, WizardForm.NextButton.Handle); // WM_COMMAND, BN_CLICKED
+  end;
+end;
+
+procedure DeinitializeSetup();
+begin
+  if UpdatingFromApp and ClosedApp and not Installed then StartAppAgain('');
 end;
 
 // Setup re-ticks tasks chosen at the previous install. If that install

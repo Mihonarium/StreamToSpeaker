@@ -2,7 +2,7 @@
 //! WinVerifyTrust for the signature, a folder only this account can
 //! change, and CreateProcess for Setup.
 
-use std::ffi::{c_void, OsStr};
+use std::ffi::{c_void, OsStr, OsString};
 use std::fs::File;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
@@ -23,7 +23,7 @@ fn wide_str(s: &str) -> Vec<u16> {
 }
 
 fn last_os_error() -> String {
-    io::Error::last_os_error().to_string()
+    message_words(&io::Error::last_os_error().to_string())
 }
 
 /// Windows' words for a WinHTTP error (they are in winhttp.dll, not in
@@ -50,12 +50,17 @@ fn winhttp_words(code: u32) -> String {
         )
     };
     let text = String::from_utf16_lossy(&buf[..(n as usize).min(buf.len())]);
-    let text = text.trim().trim_end_matches('.').trim();
+    let text = message_words(&text);
     if text.is_empty() {
         format!("error {code}")
     } else {
-        text.to_string()
+        text
     }
+}
+
+fn message_words(message: &str) -> String {
+    let joined = message.split_whitespace().collect::<Vec<_>>().join(" ");
+    joined.trim_end_matches('.').trim_end().chars().take(200).collect()
 }
 
 /// A failed WinHTTP call, in Windows' words.
@@ -76,7 +81,23 @@ fn last_http_error() -> String {
 
 /// Requests through WinHTTP, the system's HTTPS stack: Windows' trusted
 /// certificates, proxy settings and TLS policy apply.
-pub(super) struct WinHttp;
+#[derive(Default)]
+pub(super) struct WinHttp {
+    token: Option<String>,
+}
+
+impl WinHttp {
+    fn headers(&self, host: &str, accept: &str) -> Vec<u16> {
+        let mut headers = format!("Accept: {accept}\r\n");
+        if host == crate::update_check::API_HOST {
+            if let Some(token) = &self.token {
+                headers.push_str(&format!("Authorization: Bearer {token}\r\n"));
+            }
+            headers.push_str("X-GitHub-Api-Version: 2022-11-28\r\n");
+        }
+        headers.encode_utf16().collect()
+    }
+}
 
 /// A WinHTTP handle, closed on drop.
 struct Handle(*mut c_void);
@@ -115,11 +136,7 @@ impl Transport for WinHttp {
         let host_w = wide_str(host);
         let verb = wide_str("GET");
         let object_w = wide_str(&object);
-        let mut headers = format!("Accept: {accept}\r\n");
-        if host == crate::update_check::API_HOST {
-            headers.push_str("X-GitHub-Api-Version: 2022-11-28\r\n");
-        }
-        let headers: Vec<u16> = headers.encode_utf16().collect();
+        let headers = self.headers(host, accept);
         // SAFETY: plain WinHTTP calls. Every handle is owned by a `Handle`
         // and closed once; the strings are NUL-terminated and outlive the
         // calls that read them; the status is written into a u32 of the
@@ -230,9 +247,9 @@ impl Trust for Authenticode {
 }
 
 /// Windows' verdict on the file at `path`, read through `file`. `online`:
-/// revocation is checked for every certificate below the root (a revoked
-/// one refuses the file); off for the app's own exe, which is only read for
-/// its publisher.
+/// Windows checks revocation below the root when its servers answer. Its
+/// policy decides the verdict if they don't. Reading the app's own publisher
+/// uses only the local cache, without a revocation check.
 fn check(path: &Path, file: &File, online: bool) -> Verdict {
     use windows_sys::Win32::Foundation::{HWND, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Security::WinTrust::*;
@@ -252,7 +269,7 @@ fn check(path: &Path, file: &File, online: bool) -> Verdict {
     data.dwUnionChoice = WTD_CHOICE_FILE;
     data.Anonymous.pFile = &mut info;
     data.dwStateAction = WTD_STATEACTION_VERIFY;
-    data.dwProvFlags = WTD_DISABLE_MD2_MD4 | if online { WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT } else { WTD_CACHE_ONLY_URL_RETRIEVAL };
+    data.dwProvFlags = WTD_DISABLE_MD2_MD4 | if online { WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT } else { WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NONE };
     let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
     // No window: Windows shows nothing and asks nobody.
     let no_window = INVALID_HANDLE_VALUE as HWND;
@@ -311,16 +328,15 @@ unsafe fn signer(state: HANDLE) -> Option<Publisher> {
     Some(Publisher { subject: encoded, name })
 }
 
-/// What a refusal means: revocation servers that didn't answer and a file
-/// that couldn't be read leave the check unfinished; anything else is a
-/// signature Windows doesn't accept.
+/// If Windows reports an unfinished check, keep its reason. Its own policy
+/// decides whether a signature is accepted with revocation servers offline.
 fn refused(status: i32) -> Verdict {
     const CRYPT_E_FILE_ERROR: u32 = 0x8009_2003;
     const CRYPT_E_NO_REVOCATION_CHECK: u32 = 0x8009_2012;
     const CRYPT_E_REVOCATION_OFFLINE: u32 = 0x8009_2013;
     const CERT_E_REVOCATION_FAILURE: u32 = 0x800B_010E;
     let words = windows::core::Error::from_hresult(windows::core::HRESULT(status)).message();
-    let why = format!("{}, 0x{:08X}", words.trim().trim_end_matches('.'), status as u32);
+    let why = format!("{}, 0x{:08X}", message_words(&words), status as u32);
     match status as u32 {
         CRYPT_E_FILE_ERROR | CRYPT_E_NO_REVOCATION_CHECK | CRYPT_E_REVOCATION_OFFLINE | CERT_E_REVOCATION_FAILURE => Verdict::CouldntCheck(why),
         _ => Verdict::NotSigned(why),
@@ -397,7 +413,7 @@ impl System for ThisPc {
         }
     }
 
-    fn start_setup(&self, setup: &Path, switches: &[String]) -> Result<Box<dyn RunningSetup>, String> {
+    fn start_setup(&self, setup: &Path, switches: &[OsString]) -> Result<Box<dyn RunningSetup>, String> {
         start(setup, switches)
     }
 }
@@ -533,6 +549,17 @@ fn private_folder(dir: &Path) -> Result<(), String> {
     }
 }
 
+/// Arm deletion while the exclusive writer is open. Process exit closes
+/// this handle even if the worker is still blocked in WinHTTP.
+pub(super) fn delete_on_close(file: &File, delete: bool) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO};
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: u8::from(delete) };
+    // SAFETY: the writer owns this handle with DELETE access and the structure lives through the call.
+    let ok = unsafe { SetFileInformationByHandle(file.as_raw_handle() as HANDLE, FileDispositionInfo,
+        (&disposition as *const FILE_DISPOSITION_INFO).cast(), size_of::<FILE_DISPOSITION_INFO>() as u32) };
+    if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
 /// Windows' own folder, where Setup is started (only administrators can
 /// change it).
 fn system_dir() -> Option<Vec<u16>> {
@@ -553,12 +580,12 @@ fn system_dir() -> Option<Vec<u16>> {
 /// outside a job the app may run in, where the job allows that: Setup
 /// closes the app, and a job that ends its processes when it closes must
 /// not take Setup with it.
-fn start(setup: &Path, switches: &[String]) -> Result<Box<dyn RunningSetup>, String> {
+fn start(setup: &Path, switches: &[OsString]) -> Result<Box<dyn RunningSetup>, String> {
     use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
     use windows_sys::Win32::System::Threading::{CreateProcessW, CREATE_BREAKAWAY_FROM_JOB, PROCESS_INFORMATION, STARTUPINFOW};
     use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
     let program = wide(setup.as_os_str());
-    // "<Setup>" /DIR="<folder>": the program's own path first, as Windows
+    // "<Setup>" /APPUPDATE /DIR="<folder>": the program's own path first, as Windows
     // passes it to a program.
     let mut line: Vec<u16> = Vec::new();
     line.push(u16::from(b'"'));
@@ -566,7 +593,7 @@ fn start(setup: &Path, switches: &[String]) -> Result<Box<dyn RunningSetup>, Str
     line.push(u16::from(b'"'));
     for s in switches {
         line.push(u16::from(b' '));
-        line.extend(s.encode_utf16());
+        line.extend(s.encode_wide());
     }
     line.push(0);
     let dir = system_dir();
@@ -577,8 +604,7 @@ fn start(setup: &Path, switches: &[String]) -> Result<Box<dyn RunningSetup>, Str
         let mut si: STARTUPINFOW = std::mem::zeroed();
         si.cb = size_of::<STARTUPINFOW>() as u32;
         let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
-        // The person just clicked Install here: Setup's window may come to
-        // the front.
+        // Let the Setup window come to the front after approval.
         AllowSetForegroundWindow(ASFW_ANY);
         let mut made = 0;
         // Outside the app's job first; a job that doesn't allow that refuses
@@ -621,7 +647,9 @@ impl RunningSetup for Process {
         use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
         // SAFETY: a process handle this value owns.
         unsafe {
-            WaitForSingleObject(self.0, INFINITE);
+            if WaitForSingleObject(self.0, INFINITE) == windows_sys::Win32::Foundation::WAIT_FAILED {
+                return Err(last_os_error());
+            }
             let mut code = 0u32;
             if GetExitCodeProcess(self.0, &mut code) == 0 {
                 return Err(last_os_error());
@@ -635,5 +663,131 @@ impl Drop for Process {
     fn drop(&mut self) {
         // SAFETY: closed once.
         unsafe { CloseHandle(self.0) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::update_install::{self as update, Meter, Parts, RunDir, Stop};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    fn temp() -> RunDir {
+        RunDir(Some(std::env::temp_dir().join(format!("sts-update-{:016x}", rand::random::<u64>()))))
+    }
+
+    #[test]
+    fn only_the_release_api_receives_the_token() {
+        let token = "test-token";
+        let http = WinHttp { token: Some(token.into()) };
+        let headers = |http: &WinHttp, host: &str| String::from_utf16(&http.headers(host, "application/json")).unwrap();
+        assert!(headers(&http, crate::update_check::API_HOST).contains("Authorization: Bearer test-token\r\n"));
+        for host in update::DOWNLOAD_HOSTS {
+            assert!(!headers(&http, host).contains(token));
+        }
+        assert!(!headers(&WinHttp::default(), crate::update_check::API_HOST).contains("Authorization"));
+    }
+
+    #[test]
+    fn private_folder_is_protected_on_creation_and_reuse() {
+        use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+        use windows_sys::Win32::Security::{GetSecurityDescriptorControl, DACL_SECURITY_INFORMATION, SE_DACL_PROTECTED};
+        let dir = temp();
+        for _ in 0..2 {
+            private_folder(dir.path()).unwrap();
+            let path = wide(dir.path().as_os_str());
+            let mut sd = null_mut();
+            let (mut control, mut revision) = (0, 0);
+            // SAFETY: Local frees the allocated descriptor after reading its control.
+            unsafe {
+                assert_eq!(
+                    GetNamedSecurityInfoW(
+                        path.as_ptr(),
+                        SE_FILE_OBJECT,
+                        DACL_SECURITY_INFORMATION,
+                        null_mut(),
+                        null_mut(),
+                        null_mut(),
+                        null_mut(),
+                        &mut sd
+                    ),
+                    0
+                );
+                let sd = Local(sd);
+                assert_ne!(GetSecurityDescriptorControl(sd.0, &mut control, &mut revision), 0);
+            }
+            assert_ne!(control & SE_DACL_PROTECTED, 0);
+        }
+    }
+
+    #[test]
+    fn windows_reads_the_version_and_refuses_an_unsigned_file() {
+        let dir = temp();
+        private_folder(dir.path()).unwrap();
+        let path = dir.path().join("unsigned.exe");
+        std::fs::write(&path, b"unsigned file").unwrap();
+        assert!(matches!(check(&path, &update::hold(&path, update::Limits::default()).unwrap(), true), Verdict::NotSigned(_)));
+        assert!(file_version(&PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/kernel32.dll")).is_some());
+        assert!(matches!(refused(0x80092003u32 as i32), Verdict::CouldntCheck(_)));
+        assert_eq!(message_words("  first \r\n second.  "), "first second");
+        assert_eq!(message_words(&"é".repeat(240)).chars().count(), 200);
+    }
+
+    #[test]
+    fn holding_setup_waits_for_an_exclusive_writer() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = temp();
+        private_folder(dir.path()).unwrap();
+        let path = dir.path().join("setup.exe");
+        let writer = std::fs::OpenOptions::new().create_new(true).write(true).share_mode(0).open(&path).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(writer);
+        });
+        let _held = update::hold(&path, update::Limits::default()).unwrap();
+        release.join().unwrap();
+    }
+
+    struct Recording {
+        http: WinHttp,
+        last: Mutex<Option<String>>,
+    }
+
+    impl Transport for Recording {
+        fn get(&self, url: &url::Url, accept: &str) -> Result<Box<dyn Reply>, String> {
+            *self.last.lock().unwrap() = url.host_str().map(str::to_owned);
+            self.http.get(url, accept)
+        }
+    }
+
+    #[test]
+    #[ignore = "uses GitHub and Windows signature verification"]
+    fn live_update_download() {
+        let net = Arc::new(Recording { http: WinHttp { token: std::env::var("GITHUB_TOKEN").ok() }, last: Mutex::default() });
+        let release = match update::latest(&*net) {
+            Err(Stop::RateLimited) => {
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "GitHub's rate limit was reached. Skipping the live download.");
+                return;
+            }
+            result => result.unwrap(),
+        };
+        let asset = release.installer.as_ref().expect("release has Setup");
+        let parts = Parts { net: net.clone(), trust: Arc::new(Authenticode), system: Arc::new(ThisPc) };
+        let reply = update::fetch(&*net, &asset.url, update::DOWNLOAD_HOSTS, "application/octet-stream").unwrap();
+        let last = net.last.lock().unwrap().clone().unwrap();
+        assert!(update::DOWNLOAD_HOSTS.contains(&last.as_str()) && last != "github.com", "{last}");
+        assert_eq!(reply.status(), 200);
+        assert_eq!(reply.header("content-length").and_then(|h| h.parse::<u64>().ok()), Some(asset.size));
+        drop(reply);
+        let dir = temp();
+        ThisPc.make_private(dir.path()).unwrap();
+        let download = update::download(&parts, asset, &release.version.to_string(), dir.path(), &Meter::default(), &|| false).unwrap();
+        let path = download.file.0.as_deref().unwrap();
+        let held = update::hold(path, update::Limits::default()).unwrap();
+        let verdict = Authenticode.verify(path, &held);
+        let Verdict::Signed { version, .. } = verdict else { panic!("{verdict:?}") };
+        assert!(update::version_fits(version, &release.version, &semver::Version::new(0, 0, 0)));
     }
 }

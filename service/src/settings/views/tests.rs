@@ -1236,73 +1236,109 @@ fn about_takes_an_update_from_the_download_to_setup() {
         });
         H::new(port.clone(), Box::new(super::AboutView::new(port)), snap("kitchen-playing"))
     };
-    // Offered: the line says what Update now does, and that nothing is
-    // installed before Install.
+    // The offered release explains when Setup starts before the click.
     let mut h = about(|_| ());
-    assert!(h.has("Version 0.2.1 is ready to install."));
-    assert!(h.shows("Update now downloads Setup and has Windows check that Stream To Speaker signed it. Nothing is installed until you click Install."));
+    assert!(h.has("Version 0.2.1 is available."));
+    assert!(h.shows("Update now downloads Setup and has Windows check its signature."));
     h.click("Update now");
     h.click("What’s new");
     h.click("Skip this version");
     assert_eq!(h.acts(), vec![Act::UpdateNow, Act::WhatsNew, Act::SkipVersion]);
 
     // Downloading: it can be cancelled, nothing else.
-    let mut h = about(|s| s.about.updates.state = UpdateState::Downloading);
-    assert!(h.has("Downloading the update and checking its signature…"));
+    let mut h = about(|s| s.about.updates.state = UpdateState::Downloading { version: None, received: 0, size: None });
+    assert!(h.has("Downloading the update…"));
     assert!(!h.has("Check now") && !h.has("Update now"));
     h.click("Cancel");
     assert_eq!(h.acts(), vec![Act::CancelInstall]);
 
     // Ready, with a speaker the place: what happens to the sound stands
     // above Install.
-    let mut h = about(|s| s.about.updates.state = UpdateState::ReadyToInstall { version: "0.2.1".into(), speaker: Some("Kitchen".into()) });
-    let line = "Setup closes Stream To Speaker to install the update and starts it again when it’s done. The sound stops for a moment during the update and then goes on at Kitchen.";
+    let mut h = about(|s| { s.about.updates.speaker = Some("Kitchen".into());
+            s.about.updates.state = UpdateState::ReadyToInstall { version: "0.2.1".into() }; });
+    let line = "Kitchen plays nothing from this PC while Setup installs the update.";
     assert!(h.has("Version 0.2.1 is ready to install.") && h.has(line));
     assert!(h.find(line).unwrap().bottom() <= h.find("Install").unwrap().top());
     h.click("Install");
     h.click("Cancel");
     assert_eq!(h.acts(), vec![Act::Install, Act::CancelInstall]);
-    // This PC the place: nothing happens to the sound, and nothing says so.
-    let h = about(|s| s.about.updates.state = UpdateState::ReadyToInstall { version: "0.2.1".into(), speaker: None });
-    assert!(h.has("Setup closes Stream To Speaker to install the update and starts it again when it’s done."));
-    assert!(!h.shows("The sound stops"));
+    // Setup briefly interrupts sound on this PC.
+    let h = about(|s| s.about.updates.state = UpdateState::ReadyToInstall { version: "0.2.1".into() });
+    assert!(h.has("The sound on this PC stops for a moment while Setup installs the update."));
 
     // Setup open: its own window has the buttons.
     let h = about(|s| s.about.updates.state = UpdateState::SetupOpen { version: "0.2.1".into() });
-    assert!(h.has("Setup for version 0.2.1 is open."));
+    assert!(h.has("Setup for version 0.2.1 is running."));
     for b in ["Install", "Cancel", "Check now", "Update now"] {
         assert!(!h.has(b), "{b}");
     }
 
     // Approval declined: said first, and the Setup is still ready.
     let h = about(|s| {
-        s.about.updates.state = UpdateState::ReadyToInstall { version: "0.2.1".into(), speaker: Some("Kitchen".into()) };
+        s.about.updates.speaker = Some("Kitchen".into());
+            s.about.updates.state = UpdateState::ReadyToInstall { version: "0.2.1".into() };
         s.about.updates.stopped = Some(UpdateStopped::SetupCancelled);
     });
-    assert!(h.find("Setup was cancelled, so nothing changed.").unwrap().bottom() <= h.find(line).unwrap().top());
+    assert!(h.has("Setup was cancelled, so nothing was installed."));
     assert!(h.has("Install"));
 
     // A download that stopped: why, and Update now tries again.
     let mut h = about(|s| s.about.updates.stopped = Some(UpdateStopped::BrokeOff));
-    assert!(h.has("Version 0.2.1 is available.") && h.has("The download stopped before it was complete."));
-    assert!(!h.shows("Nothing is installed until"), "what Update now does was said before");
+    assert!(h.has("Version 0.2.1 is available.") && h.has("The download stopped before it was complete. Click Update now to download it again."));
+    assert!(!h.shows("Update now downloads Setup"));
     h.click("Update now");
     assert_eq!(h.acts(), vec![Act::UpdateNow]);
 
     // Refused: the file isn't run; a new check is offered.
-    let mut h = about(|s| s.about.updates.state = UpdateState::NotSigned);
-    assert!(h.has("This download isn’t signed by Stream To Speaker, so it won’t be run."));
+    let mut h = about(|s| s.about.updates.state = UpdateState::NotSigned { version: "0.2.1".into() });
+    assert!(h.has("Windows doesn’t accept the signature on Setup for version 0.2.1, so it wasn’t run."));
     h.click("Check now");
     assert_eq!(h.acts(), vec![Act::CheckNow]);
+}
+
+#[test]
+fn each_update_stop_offers_the_actions_its_sentence_names() {
+    use UpdateStopped::*;
+    let lang = crate::model::text::Lang::English;
+    let port = scripted(|s| s.about.updates.installs_here = true);
+    let mut u = port.about().updates;
+    let retry = vec!["Update now", "Open the download page"];
+    for (stop, expected) in [
+        (CantReach { why: "offline".into() }, retry.clone()),
+        (RateLimited, retry.clone()), (CantRead, retry.clone()), (CantDownload { version: "1".into() }, retry.clone()),
+        (CantSave { why: "access denied".into() }, retry.clone()), (CouldntCheck { why: "read error".into() }, retry),
+        (OtherHost { address: "http://example.org".into() }, vec!["Open the download page"]),
+        (BrokeOff, vec!["Update now"]), (DiskFull { drive: "C:".into(), mb: 40 }, vec!["Update now"]),
+        (Damaged, vec!["Update now"]), (NoSetup { version: "1".into() }, vec!["Open the download page"]),
+        (OtherPublisher { version: "1".into() }, vec!["Open the download page", "Skip this version"]),
+        (WrongVersion { version: "1".into() }, vec!["Check now"]),
+        (SetupFailed { code: Some(4) }, vec!["Install", "Cancel", "Open the download page"]),
+        (SetupFailed { code: None }, vec!["Install", "Cancel"]),
+        (SetupStoppedEarly { code: 7 }, vec!["Install", "Cancel"]),
+        (SetupCancelled, vec!["Install", "Cancel"]), (SetupDidntStart { why: "access denied".into() }, vec!["Install", "Cancel"]),
+    ] {
+        u.stopped = Some(stop);
+        let words = super::about::update_words(lang, &u);
+        assert_eq!(words.lines.len(), 1);
+        assert_eq!(words.buttons.into_iter().map(|(label, _)| label).collect::<Vec<_>>(), expected, "{:?}", u.stopped);
+    }
 }
 
 #[test]
 fn settings_update_now_opens_about_where_the_download_shows() {
     let port = scripted(|s| s.about.updates.installs_here = true);
     let mut h = H::new(port.clone(), Box::new(SettingsView::new(port)), snap("kitchen-playing"));
-    assert!(h.has("Version 0.2.1 is ready to install."));
+    assert!(h.has("Version 0.2.1 is available."));
     h.click("Update now");
     assert_eq!(h.acts(), vec![Act::UpdateNow]);
+    assert_eq!(h.asks(), vec![Asked::View("About".into())]);
+    let port = scripted(|s| {
+        s.about.updates.installs_here = true;
+        s.about.updates.state = UpdateState::ReadyToInstall { version: "0.2.1".into() };
+    });
+    let mut h = H::new(port.clone(), Box::new(SettingsView::new(port)), snap("kitchen-playing"));
+    h.click("Install");
+    assert_eq!(h.acts(), vec![Act::Install]);
     assert_eq!(h.asks(), vec![Asked::View("About".into())]);
     // An app that opens the download page stays where it is.
     let port = scripted(|_| ());
@@ -1573,31 +1609,35 @@ pub(in crate::settings) fn say_everything() -> Vec<String> {
             s.playback.speaker = None;
             s.playback.windows = Some(Err(WindowsSends::InputLost));
             s.playback.connected = Some(Err(()));
-            s.about.updates.state = UpdateState::Downloading;
+            s.about.updates.state = UpdateState::Downloading { version: None, received: 0, size: None };
             s.ma.found_by = Some(("Music Assistant (Home)".into(), None));
         },
         |s| {
             s.playback.taking = Some(Ok(Taking::CantTell));
-            s.about.updates.state = UpdateState::ReadyToInstall { version: "0.2.1".into(), speaker: Some("Kitchen".into()) };
+            s.about.updates.speaker = Some("Kitchen".into());
+            s.about.updates.state = UpdateState::ReadyToInstall { version: "0.2.1".into() };
             s.ma.code = None;
             s.ma.paired_with = vec!["x".into()];
             s.ma.played = None;
         },
         |s| {
             s.playback.volume = Some(Err(Volume::Muted));
-            s.about.updates.state = UpdateState::ReadyToInstall { version: "0.2.1".into(), speaker: None };
+            s.about.updates.state = UpdateState::ReadyToInstall { version: "0.2.1".into() };
             s.ma.code = None;
             s.ma.paired_with = vec!["x".into()];
             s.ma.played = Some(None);
         },
         |s| {
-            s.about.updates.state = UpdateState::NotSigned;
+            s.about.updates.state = UpdateState::NotSigned { version: "0.2.1".into() };
             s.general.shortcuts.as_mut().unwrap().on = false;
             s.ma.found_by = None;
             s.ma.code = None;
             s.ma.paired_with = vec!["x".into()];
             s.ma.public_network = Some("HomeNet".into());
         },
+        |s| s.about.updates.state = UpdateState::Downloading { version: Some("0.2.1".into()), received: 120_000, size: Some(500_000) },
+        |s| s.about.updates.state = UpdateState::CheckingSignature { version: "0.2.1".into() },
+        |s| s.about.updates.state = UpdateState::Starting { version: "0.2.1".into() },
         |s| s.about.updates.state = UpdateState::DevBuild,
         |s| {
             s.about.updates.state = UpdateState::UpToDate { at: Seen::On(Date { day: 3, month: 1 }) };
@@ -1643,8 +1683,10 @@ pub(in crate::settings) fn say_everything() -> Vec<String> {
     // About after each reason a try of Update now or Install stopped, and
     // while Setup is open.
     for stop in [
-        UpdateStopped::Unreachable { why: "HTTP 503".into() },
-        UpdateStopped::OtherHost { host: "cdn.example".into() },
+        UpdateStopped::CantReach { why: "No connection".into() },
+        UpdateStopped::RateLimited, UpdateStopped::CantRead, UpdateStopped::NoThread,
+        UpdateStopped::CantDownload { version: "0.2.1".into() }, UpdateStopped::OtherPublisher { version: "0.2.1".into() },
+        UpdateStopped::OtherHost { address: "cdn.example".into() },
         UpdateStopped::BrokeOff,
         UpdateStopped::DiskFull { drive: "C:".into(), mb: 42 },
         UpdateStopped::CantSave { why: "Access is denied".into() },
@@ -1655,7 +1697,8 @@ pub(in crate::settings) fn say_everything() -> Vec<String> {
         UpdateStopped::WrongVersion { version: "0.2.1".into() },
         UpdateStopped::SetupDidntStart { why: "Access is denied".into() },
         UpdateStopped::SetupCancelled,
-        UpdateStopped::SetupFailed { code: 7 },
+        UpdateStopped::SetupStoppedEarly { code: 7 },
+        UpdateStopped::SetupFailed { code: Some(4) }, UpdateStopped::SetupFailed { code: None },
     ] {
         let port = scripted(|s| {
             s.about.updates.installs_here = true;

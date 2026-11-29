@@ -188,7 +188,7 @@ impl Target {
                     .unwrap(),
                 )
             }
-            Self::NoticeLink => name(&p.notice.as_ref().unwrap().link),
+            Self::NoticeLink => name(p.notice.as_ref().unwrap().link.as_ref().unwrap()),
             Self::NoticeClose => &p.notice.as_ref().unwrap().close.as_ref().unwrap().label,
         }
     }

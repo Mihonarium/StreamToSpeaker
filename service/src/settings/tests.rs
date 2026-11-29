@@ -449,7 +449,7 @@ fn every_sentence_of_the_settings_block_is_said_and_none_is_left_unfilled() {
     }
     for expected in ["Set", "Use the default: 150 ms", "Try Kitchen again", "Switch to Kitchen by AirPlay", "Use “Steadier”",
         "Ask for a new code",
-        "Setup closes Stream To Speaker to install the update and starts it again when it’s done. The sound stops for a moment during the update and then goes on at Kitchen."] {
+        "Kitchen plays nothing from this PC while Setup installs the update."] {
         assert!(drawn.iter().any(|t| t == expected), "missing {expected:?}");
     }
     for t in &drawn {
@@ -658,49 +658,21 @@ fn about_shows_a_download_or_setup_under_way_before_what_the_check_found() {
     use super::real::update_view;
     use crate::update_install::{Progress, Stop};
     let checked = || UpdateState::Available { version: "0.2.1".into(), at: None };
-    let kitchen = || Some("Kitchen".to_string());
-    let ready = || Progress::Ready { version: "0.2.1".into() };
-    assert_eq!(update_view(checked(), Progress::Idle, None, kitchen), (checked(), None));
-    assert_eq!(update_view(checked(), Progress::Downloading, None, kitchen), (UpdateState::Downloading, None));
-    assert_eq!(
-        update_view(checked(), ready(), Some(Stop::SetupCancelled), kitchen),
-        (UpdateState::ReadyToInstall { version: "0.2.1".into(), speaker: kitchen() }, Some(UpdateStopped::SetupCancelled))
-    );
-    assert_eq!(update_view(checked(), ready(), None, || None).0, UpdateState::ReadyToInstall { version: "0.2.1".into(), speaker: None });
-    assert_eq!(
-        update_view(checked(), Progress::SetupOpen { version: "0.2.1".into() }, None, kitchen).0,
-        UpdateState::SetupOpen { version: "0.2.1".into() }
-    );
-    // A signature Windows refuses is a state of its own; a cancelled try
-    // says nothing.
-    assert_eq!(update_view(checked(), Progress::Idle, Some(Stop::NotSigned), kitchen), (UpdateState::NotSigned, None));
-    assert_eq!(update_view(checked(), Progress::Idle, Some(Stop::Cancelled), kitchen), (checked(), None));
-    // The space needed, in MB rounded up.
-    assert_eq!(
-        update_view(checked(), Progress::Idle, Some(Stop::DiskFull { drive: "C:".into(), needed: 40 * 1024 * 1024 + 1 }), kitchen).1,
-        Some(UpdateStopped::DiskFull { drive: "C:".into(), mb: 41 })
-    );
+    let ready = Progress::Ready { version: "0.2.1".into() };
+    assert_eq!(update_view(checked(), Progress::Idle, None), (checked(), None));
+    assert_eq!(update_view(checked(), ready, Some(Stop::SetupCancelled)),
+        (UpdateState::ReadyToInstall { version: "0.2.1".into() }, Some(UpdateStopped::SetupCancelled)));
+    assert_eq!(update_view(checked(), Progress::Idle, Some(Stop::NotSigned("0.2.1".into()))),
+        (UpdateState::NotSigned { version: "0.2.1".into() }, None));
+    assert_eq!(update_view(UpdateState::Checking, Progress::Idle, Some(Stop::CantRead)), (UpdateState::Checking, None));
+    assert_eq!(update_view(checked(), Progress::Idle, Some(Stop::DiskFull { drive: "C:".into(), needed: 40_000_001 })).1,
+        Some(UpdateStopped::DiskFull { drive: "C:".into(), mb: 41 }));
     // This app, a development build, doesn't update in place: its Update
     // now opens the download page.
     let (_, port, desk) = real();
     assert!(!port.about().updates.installs_here);
     port.act(Act::UpdateNow);
     assert_eq!(desk.opened.lock().unwrap().len(), 1);
-}
-
-/// Only a release build reads "check for updates" for About, and the tests
-/// are a development build, so this asks as a release build does. The answer
-/// has to come: About once held the settings while it asked for them again,
-/// which froze the window on Settings and on About.
-#[test]
-fn about_answers_in_a_release_build() {
-    let (_keep, port, _desk) = real();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(port.about_as(false).updates.daily);
-    });
-    let daily = rx.recv_timeout(std::time::Duration::from_secs(10));
-    assert!(matches!(daily, Ok(Some(_))), "About didn't answer as a release build: {daily:?}");
 }
 
 #[test]
@@ -1200,4 +1172,12 @@ fn diagnostics_follows_the_report_versions_checkbox() {
     assert_eq!(without.lines().next().unwrap(), format!("{} diagnostics", crate::PRODUCT_NAME));
     assert!(!without.contains(crate::display_version()));
     assert!(without.contains("[now]"));
+}
+
+#[test]
+fn release_about_reads_the_daily_switch_without_waiting_on_itself() {
+    let (_, port, _) = real();
+    let (send, recv) = std::sync::mpsc::channel();
+    std::thread::spawn(move || send.send(port.about_as(false).updates.daily).unwrap());
+    assert_eq!(recv.recv_timeout(std::time::Duration::from_secs(2)).unwrap(), Some(true));
 }

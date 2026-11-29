@@ -10,7 +10,7 @@ use crate::shell::{Ask, ViewBar, ViewContent};
 use crate::ui::icon::Icon;
 use crate::ui::text::{Mark, Tone};
 
-use super::parts::{page_button, page_link, control_line, gap, marked, sentence, switch_line, thin};
+use super::parts::{page_button, page_link, control_line, gap, marked, plain, sentence, switch_line, thin};
 use super::AboutView;
 use crate::settings::port::*;
 use crate::settings::words::{self, w};
@@ -76,22 +76,23 @@ impl ViewContent for SettingsView {
         let p = self.port.privacy();
         let ma = self.port.music_assistant();
         let about = self.port.about();
-        if let UpdateState::Available { version, .. } = &about.updates.state {
-            // The line and its button say what happens: the app installs
-            // the update, or opens the page that has it.
-            let (line, label, act) = if about.updates.installs_here {
-                (w!(lang, NoticeUpdate, version = version), w!(lang, SetUpdateNow), Act::UpdateNow)
-            } else {
-                (w!(lang, SetUpdateAvailable, version = version), w!(lang, SetOpenDownloadPage), Act::WhatsNew)
-            };
-            if control_line(ui, &line, None, |ui| page_button(&label).show(ui).clicked()) {
-                let here = act == Act::UpdateNow;
-                self.port.act(act);
-                // About shows the download as it goes, and asks before Setup
-                // runs.
-                if here {
-                    ask(Ask::View(Box::new(AboutView::new(self.port.clone()))));
+        let u = &about.updates;
+        if u.stopped.is_some() || matches!(u.state, UpdateState::Available { .. } | UpdateState::Downloading { .. } |
+            UpdateState::CheckingSignature { .. } | UpdateState::ReadyToInstall { .. } | UpdateState::Starting { .. } |
+            UpdateState::SetupOpen { .. } | UpdateState::NotSigned { .. } | UpdateState::Checking) {
+            let words = super::about::update_words(lang, u);
+            super::about::repaint_update(ui, &u.state);
+            let under = words.lines.join(" ");
+            let under = (!under.is_empty()).then_some(under.as_str());
+            if let Some((label, act)) = words.buttons.into_iter().next() {
+                if control_line(ui, &words.title, under, |ui| page_button(&label).show(ui).clicked()) {
+                    let open = matches!(act, Act::UpdateNow | Act::Install);
+                    self.port.act(act);
+                    if open { ask(Ask::View(Box::new(AboutView::new(self.port.clone())))); }
                 }
+            } else {
+                plain(ui, &words.title);
+                if let Some(line) = under { sentence(ui, line); }
             }
             gap(ui);
         }

@@ -175,10 +175,14 @@ impl EndNotice {
 
 static NOTICE: EndNotice = EndNotice::new();
 
+#[cfg(test)]
+pub(crate) fn end_is_announced() -> bool {
+    NOTICE.announced()
+}
+
 /// The end that comes next is the update's: Setup is about to close the app.
 /// The watcher then doesn't start the old program again while Setup replaces
-/// it (Setup ends the watcher before the app, so this matters only where an
-/// end comes first), and a crash of this copy from now on gives the sound
+/// it (Setup ends both processes by name, in either order), and a crash of this copy from now on gives the sound
 /// back itself. If the update doesn't happen after all (the approval
 /// declined, Setup cancelled or failed), call [`withdraw_announced_end`]:
 /// until then nothing starts the app again after a crash.

@@ -159,6 +159,8 @@ pub struct NoticeFacts {
 /// A newer version than the one that runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpdateOffer {
+    pub progress: crate::update_install::Progress,
+    pub stopped: Option<crate::update_install::Stop>,
     pub version: String,
     /// *Update now* installs it here; otherwise its download page opens.
     pub installs_here: bool,

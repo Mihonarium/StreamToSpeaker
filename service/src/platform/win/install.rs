@@ -36,7 +36,7 @@ fn resolved(path: &Path) -> Result<PathBuf> {
     Ok(dos)
 }
 
-fn machine_path(key: &str, value: &str) -> Result<PathBuf> {
+fn recorded_path(key: &str, value: &str) -> Result<PathBuf> {
     let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
     let mut buf = vec![0u16; 32_768];
     let mut bytes = (buf.len() * 2) as u32;
@@ -60,7 +60,11 @@ fn machine_path(key: &str, value: &str) -> Result<PathBuf> {
             .context("Unterminated install path")?,
     ));
     ensure!(path.is_absolute(), "Expected an absolute machine path");
-    resolved(&path)
+    Ok(path)
+}
+
+fn machine_path(key: &str, value: &str) -> Result<PathBuf> {
+    resolved(&recorded_path(key, value)?)
 }
 
 /// Read the owner and discretionary ACL from the same security descriptor.
@@ -131,9 +135,9 @@ pub(super) fn protected_app() -> Result<PathBuf> {
 /// uninstall entry), when the running exe is the one installed there: the
 /// folder an update in place goes to.
 pub(crate) fn running_install_dir() -> Result<PathBuf> {
-    let app = machine_path(UNINSTALL, "InstallLocation")?;
+    let app = recorded_path(UNINSTALL, "InstallLocation")?;
     ensure!(
-        resolved(&std::env::current_exe()?)? == app.join(EXE),
+        resolved(&std::env::current_exe()?)? == resolved(&app)?.join(EXE),
         "This executable is outside the registered install"
     );
     Ok(app)

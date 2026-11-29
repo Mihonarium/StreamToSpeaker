@@ -30,6 +30,7 @@ use crate::model::command::Open;
 use crate::model::Snapshot;
 use crate::shell::{Ask, ViewContent, Views};
 
+pub(crate) use about::update_words;
 pub use about::{AboutView, LabView};
 pub use cant_hear::CantHearView;
 pub use missing::{CheckView, MissingView};
@@ -60,8 +61,8 @@ impl Views for SettingsViews {
             Open::AddByAddress => Box::new(MissingView::new(port).to_add()),
             Open::CantHear(target) => Box::new(CantHearView::for_speaker(port, target.clone())),
             Open::MusicAssistantSettings | Open::MusicAssistantHowTo => Box::new(MusicAssistantView::new(port)),
-            // About shows an update as it goes, and asks before Setup runs.
-            Open::Update => Box::new(AboutView::new(port)),
+            // About follows the download, checks and Setup.
+            Open::Update | Open::InstallUpdate => Box::new(AboutView::new(port)),
             _ => return None,
         })
     }
