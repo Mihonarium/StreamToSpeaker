@@ -346,6 +346,9 @@ pub struct Phone {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Api {
+    /// Where scripts reach the app: this PC's address and the port the app
+    /// listens on now.
+    pub address: String,
     pub on: bool,
     pub key: Option<String>,
     /// The key is new because this app listens on another port now: why.

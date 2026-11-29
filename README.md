@@ -239,15 +239,17 @@ answering the app's questions, pairing and Settings, it says what to choose
 there.
 
 **From scripts and home automation**: turn on **Let scripts and home
-automation control this app** in Settings and choose **Copy key**. The key
-goes in each request's `Authorization` header; this lists the speakers:
+automation control this app** in Settings. It shows the **API address** and
+has **Copy key**. The key goes in each request's `Authorization` header;
+this lists the speakers:
 
 ```
-curl.exe -H "Authorization: Bearer PASTE-THE-KEY-HERE" http://localhost:5901/api/speakers
+curl.exe -H "Authorization: Bearer PASTE-THE-KEY-HERE" http://192.168.1.23:5901/api/speakers
 ```
 
-From another device, use this PC's address instead of `localhost`; the phone
-link shows it. `GET /api/status` gives what the panel shows: where the sound
+Put the API address from Settings in place of `http://192.168.1.23:5901/api`:
+it is this PC's address and the port the app listens on, which is 5901
+unless another program had that port. `GET /api/status` gives what the panel shows: where the sound
 plays and its volume, This PC and the speakers with their `id`s, and the
 delay. `POST /api/select` with an `id` switches to that speaker, or with
 `this-pc` back to This PC; `POST /api/volume` sets the volume;
