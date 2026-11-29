@@ -269,8 +269,10 @@ pub(crate) fn repair(scene: &Scene) -> NoteView {
             Some(Act::open(t!(lang, SetReportProblem), Open::ReportProblem)),
         ),
         // Both are put right by running Setup, which the download page has.
-        RepairNow::FilesChanged => (Mark::Warn, t!(lang, RepairDidntWork), t!(lang, SetupFilesChanged), Some(Act::open(t!(lang, SetOpenDownloadPage), Open::DownloadPage))),
-        RepairNow::NoRecord => (Mark::Warn, t!(lang, RepairDidntWork), t!(lang, SetupNoRecord), Some(Act::open(t!(lang, SetOpenDownloadPage), Open::DownloadPage))),
+        // The note says why and what to do in the room the panel gives a
+        // note with a button; "Can't hear it?" has the full sentences.
+        RepairNow::FilesChanged => (Mark::Warn, t!(lang, RepairDidntWork), t!(lang, RepairFilesChanged), Some(Act::open(t!(lang, SetOpenDownloadPage), Open::DownloadPage))),
+        RepairNow::NoRecord => (Mark::Warn, t!(lang, RepairDidntWork), t!(lang, RepairNoRecord), Some(Act::open(t!(lang, SetOpenDownloadPage), Open::DownloadPage))),
         RepairNow::NotApproved => (
             Mark::Warn,
             t!(lang, RepairNeedsApproval),

@@ -625,6 +625,10 @@ keys! {
     StaysMeanwhile,
     RepairDidntWork,
     RestartForOutput,
+    // Repair didn't run: the panel's short notes (its button opens the
+    // download page; "Can't hear it?" has the full sentences).
+    RepairFilesChanged,
+    RepairNoRecord,
     RepairNeedsApproval,
     ApprovalNotGiven,
     OutputIsBack,
@@ -1701,6 +1705,8 @@ pub fn english(key: Key) -> Template {
         SetDriverAgainTryAgain => text("Restarting Windows and trying again may help."),
         SetupFilesChanged => text("Some of the app’s files have changed since Setup installed them. The app didn’t run them with administrator rights. Run Setup again to put them back."),
         SetupNoRecord => text("This copy of the app was installed without Setup or with an older Setup. Run the current Setup to make this available."),
+        RepairFilesChanged => text("Some of the app’s files have changed since Setup installed them. Run Setup again."),
+        RepairNoRecord => text("This copy was installed without Setup, or by an older one. Run the current Setup."),
         SetDriverAgainFiles => text("Some of the app’s files are missing from its folder, so nothing was run. Install the app again."),
         SetDriverAgainNotAccepted => text("Windows didn’t accept the driver, so this PC keeps the one it had."),
         SetDriverAgainTestSigning => text("This test build’s driver runs only in Windows’ test-signing mode."),
