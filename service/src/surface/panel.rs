@@ -77,8 +77,11 @@ impl PanelUi {
 /// click, and shows at once in the line's place ("Allow Kitchen Sub", then
 /// that it is allowed, with Undo): the same kind of line follows the model
 /// from then on. What comes under the pointer there doesn't take a click
-/// until the pointer moves, as with the part about the place: the second
-/// click of a double-click would land on Undo.
+/// of the pointer until it moves, as with the part about the place: the
+/// second click of a double-click would land on Undo. (A key press is
+/// taken: it is never the second half of a double-click.) A click on the
+/// line's × ends that: what the model has next would come under the
+/// pointer on the ×, so it waits until the pointer leaves, like any line.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Held {
     line: Option<NoticeLine>,
@@ -119,9 +122,15 @@ impl Held {
         }
     }
 
-    /// A link of the line was clicked with the pointer at `at`.
+    /// A link of the line was used: clicked with the pointer at `at`, or
+    /// with a key (`None`).
     fn clicked(&mut self, at: Option<Pos2>) {
         (self.answering, self.clicked_at) = (true, at);
+    }
+
+    /// The line's × was used.
+    fn closed(&mut self) {
+        (self.answering, self.clicked_at) = (false, None);
     }
 }
 
@@ -413,6 +422,9 @@ pub fn show(ui: &mut Ui, panel: &Panel, state: &mut PanelUi, max_height: f32) ->
     }
     let still = state.zone.clicked.as_ref().is_some_and(|c| c.at.is_some());
     let pressing = ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released());
+    // Whether what is used in this frame is used with the pointer, and not
+    // with a key or through Windows' accessibility interface.
+    let by_pointer = ui.input(|i| i.pointer.any_click());
     let keep_press = aimed_at && pressing && state.notice.line.as_ref().is_some_and(|n|
         n.kind != crate::model::command::NoticeKind::Donation || Some(n) == panel.notice.as_ref());
     state.notice.pointer(pointer, aimed_at);
@@ -485,7 +497,7 @@ pub fn show(ui: &mut Ui, panel: &Panel, state: &mut PanelUi, max_height: f32) ->
             2 => {
                 let before = out.commands.len();
                 detail.draw(&mut part, r, &t, &mut out);
-                if still {
+                if still && by_pointer {
                     out.commands.truncate(before);
                 }
             }
@@ -493,19 +505,22 @@ pub fn show(ui: &mut Ui, panel: &Panel, state: &mut PanelUi, max_height: f32) ->
                 if let Some(n) = notice.as_ref().filter(|_| !state.notice.blank) {
                     let before = out.commands.len();
                     n.draw(&mut part, r, &t, &mut out);
-                    if state.notice.clicked_at.is_some() {
+                    if state.notice.clicked_at.is_some() && by_pointer {
                         out.commands.truncate(before);
                     }
                     if line.as_ref() != panel.notice.as_ref() {
                         // The line shown is no longer the model's (a press
                         // held it): only what names its own target is sent.
                         let mut stale = out.commands.split_off(before);
-                        stale.retain(|c| matches!(c, Command::HideUpdate(_) | Command::Listening { .. }));
+                        stale.retain(|c| matches!(c, Command::HideUpdate(_) | Command::Listening { .. } | Command::Open(_)));
                         out.commands.extend(stale);
                     }
                     let close = line.as_ref().and_then(|l| l.close.as_ref()).map(|a| &a.command);
-                    if out.commands[before..].iter().any(|c| Some(c) != close) {
-                        state.notice.clicked(pointer);
+                    let sent = &out.commands[before..];
+                    if sent.iter().any(|c| Some(c) == close) {
+                        state.notice.closed();
+                    } else if !sent.is_empty() {
+                        state.notice.clicked(pointer.filter(|_| by_pointer));
                     }
                 }
             }
