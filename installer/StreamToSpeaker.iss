@@ -318,7 +318,7 @@ Filename: "{app}\{#MyAppExeName}"; Description: "Start {#MyAppName}"; \
 ; taskkill of every copy by name) never run. Run after [Code], they find
 ; nothing left to do; their output goes to the uninstall log.
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; \
-    Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""{app}\scripts\Find-RunningCopies.ps1"" -Folders ""{app}"" -Close"; \
+    Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""{app}\scripts\Find-RunningCopies.ps1"" -Folders {code:QuotedApp} -Close"; \
     Flags: runhidden waituntilterminated logoutput; RunOnceId: "KillService"
 Filename: "{app}\driver\devcon.exe"; Parameters: "remove Root\StreamToSpeaker"; \
     Flags: runhidden waituntilterminated logoutput; RunOnceId: "RemoveDevice"
@@ -463,6 +463,30 @@ end;
 function AppDir(): String;
 begin
   Result := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
+end;
+
+// An argument in double quotes, as Windows reads a command line back:
+// backslashes in front of the closing quote are doubled, so that a folder
+// at a drive's root ("D:\") doesn't take the quote, and the arguments after
+// it, into its name.
+function Quoted(const S: String): String;
+var
+  Tail: String;
+  I: Integer;
+begin
+  Tail := '';
+  I := Length(S);
+  while (I > 0) and (S[I] = '\') do begin
+    Tail := Tail + '\';
+    I := I - 1;
+  end;
+  Result := '"' + S + Tail + '"';
+end;
+
+// For [UninstallRun]: the install folder as one quoted argument.
+function QuotedApp(Param: String): String;
+begin
+  Result := Quoted(AppDir());
 end;
 
 // The person chose another folder than the earlier install's.
@@ -611,7 +635,7 @@ begin
     ExtractTemporaryFile('Find-RunningCopies.ps1');
     ScriptsExtracted := True;
   end;
-  Params := ' -Folders "' + CopyFolders() + '" -SetupProcessId ' + IntToStr(GetCurrentProcessId());
+  Params := ' -Folders ' + Quoted(CopyFolders()) + ' -SetupProcessId ' + IntToStr(GetCurrentProcessId());
   if Close then
     Params := Params + ' -Close';
   CopiesLine := '';
@@ -996,7 +1020,7 @@ begin
   Params := '';
   SavedCer := ExpandConstant('{tmp}\previous-test-cert.cer');
   if FileExists(SavedCer) then
-    Params := ' -PreviousCertificate "' + SavedCer + '"';
+    Params := ' -PreviousCertificate ' + Quoted(SavedCer);
   if HasSwitch('ALLOWTESTBUILD') then
     Params := Params + ' -AllowTestBuild';
   if ReinstallAsked() then begin
@@ -1059,7 +1083,7 @@ begin
     Exit;
   WizardForm.StatusLabel.Caption := CustomMessage('StatusEarlier');
   EarlierLine := '';
-  RunScript('Remove-EarlierInstall.ps1', ' -Folder "' + EarlierDir + '"', Code);
+  RunScript('Remove-EarlierInstall.ps1', ' -Folder ' + Quoted(EarlierDir), Code);
   EarlierResult := ResultWord(EarlierLine, 'earlier-install-result');
   if EarlierResult = '' then
     EarlierResult := 'left-alone';
@@ -1209,9 +1233,9 @@ begin
   if CurUninstallStep = usUninstall then begin
     LeftLines := '';
     RemovedAtRestart := False;
-    RunScript('Find-RunningCopies.ps1', ' -Folders "' + ExpandConstant('{app}') + '" -Close', Code);
+    RunScript('Find-RunningCopies.ps1', ' -Folders ' + Quoted(AppDir()) + ' -Close', Code);
     RunScript('Uninstall-Driver.ps1', '', Code);
-    RunScript('Remove-TestCertificate.ps1', ' -CerPath "' + ExpandConstant('{app}\driver\StreamToSpeaker.cer') + '"', Code);
+    RunScript('Remove-TestCertificate.ps1', ' -CerPath ' + Quoted(ExpandConstant('{app}\driver\StreamToSpeaker.cer')), Code);
     RunScript('Set-FirewallRule.ps1', ' -Remove', Code);
     RunScript('Remove-SignInEntries.ps1', '', Code);
   end else if (CurUninstallStep = usPostUninstall) and (LeftLines <> '') then begin
