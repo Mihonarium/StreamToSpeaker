@@ -81,6 +81,20 @@ impl PanelMode {
     }
 }
 
+/// In the chain of a start's error when this PC's graphics can't draw the
+/// app's windows at all (they offer an OpenGL below 2.0, or pictures
+/// smaller than the text needs): starting again changes nothing.
+#[derive(Debug)]
+pub struct GraphicsCantDraw;
+
+impl std::fmt::Display for GraphicsCantDraw {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("this PC's graphics can't draw the app's windows")
+    }
+}
+
+impl std::error::Error for GraphicsCantDraw {}
+
 /// How the shell starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShellOptions {

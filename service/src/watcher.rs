@@ -309,15 +309,23 @@ pub enum StartFailure {
     Port { port: u16, said: String },
     /// A copy started again didn't say it runs within [`READY_WITHIN`].
     NotReady,
+    /// This PC's graphics can't draw the app's windows
+    /// ([`crate::shell::GraphicsCantDraw`]).
+    Graphics,
     /// Anything else: the details say what.
     Other,
 }
 
 /// `run`'s error, as the window says it: a port the stream server can't
 /// have is its typed error ([`crate::http_server::PortUnavailable`]) in the
-/// error's chain, said in the stream server's own sentence; anything else
-/// is [`StartFailure::Other`], whose window points to the details.
+/// error's chain, said in the stream server's own sentence; graphics that
+/// can't draw the windows are [`crate::shell::GraphicsCantDraw`] in it;
+/// anything else is [`StartFailure::Other`], whose window points to the
+/// details.
 pub fn start_failure(e: &anyhow::Error) -> StartFailure {
+    if e.chain().any(|cause| cause.is::<crate::shell::GraphicsCantDraw>()) {
+        return StartFailure::Graphics;
+    }
     e.chain()
         .find_map(|cause| cause.downcast_ref::<crate::http_server::PortUnavailable>())
         .map_or(StartFailure::Other, |p| StartFailure::Port { port: p.port, said: p.sentence().to_string() })
@@ -660,6 +668,9 @@ pub(crate) fn decide(f: &Facts) -> Step {
         (Ended::Killed, _) => Step::HandBack,
         // A copy started again that never said it runs.
         (Ended::CouldntStart(StartFailure::NotReady), _) => Step::GiveUp(Say::CouldntStart(StartFailure::NotReady)),
+        // A copy started again on graphics that can't draw its windows:
+        // the window says that, where "stopped" would offer to start again.
+        (Ended::CouldntStart(StartFailure::Graphics), Some(_)) => Step::GiveUp(Say::CouldntStart(StartFailure::Graphics)),
         // A copy started again that couldn't start, or stopped again soon.
         (Ended::CouldntStart(_), Some(_)) => Step::GiveUp(Say::Stopped),
         (Ended::Stopped, Some(ran)) if ran < STOPS_AGAIN_WITHIN => Step::GiveUp(Say::Stopped),
@@ -771,6 +782,7 @@ pub(crate) fn window_text(lang: Lang, window: &Window, details: String) -> Windo
             let reason = match why {
                 StartFailure::Port { said, .. } => said.clone(),
                 StartFailure::NotReady => t!(lang, WatchNotReady, seconds = READY_WITHIN.as_secs()),
+                StartFailure::Graphics => t!(lang, WatchGraphics),
                 StartFailure::Other => t!(lang, WatchReasonInDetails),
             };
             // Where the sound is, only where the watcher had to see to it.

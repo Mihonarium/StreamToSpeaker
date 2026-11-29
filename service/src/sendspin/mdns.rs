@@ -48,11 +48,12 @@ pub fn is_own_instance(fullname: &str) -> bool {
     own().lock().map(|s| s.contains(&fullname.to_ascii_lowercase())).unwrap_or(false)
 }
 
-/// mDNS-safe instance label: printable, no dots, ≤ 63 bytes.
+/// mDNS-safe instance label: printable, no dots or backslashes (which
+/// mark a dot inside a label in a name's text), ≤ 63 bytes.
 pub fn instance_label(name: &str) -> String {
     let mut s: String = name
         .chars()
-        .map(|c| if c == '.' || c.is_control() { ' ' } else { c })
+        .map(|c| if matches!(c, '.' | '\\') || c.is_control() { ' ' } else { c })
         .collect();
     s = s.trim().to_string();
     if s.is_empty() {

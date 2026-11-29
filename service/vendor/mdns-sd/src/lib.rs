@@ -163,6 +163,7 @@ mod service_daemon;
 mod service_info;
 
 pub use dns_parser::RRType;
+pub use dns_parser::unescape_name;
 #[doc(hidden)]
 pub use dns_parser::check_datagram;
 pub use error::{Error, Result};

@@ -150,7 +150,7 @@ fn instance_from_fullname(fullname: &str) -> &str {
 }
 
 fn renderer_from_info(info: &ServiceInfo) -> Option<SendspinRenderer> {
-    let instance = instance_from_fullname(info.get_fullname()).to_string();
+    let instance = instance_from_fullname(&mdns_sd::unescape_name(info.get_fullname())).to_string();
     let ip = info
         .get_addresses_v4()
         .into_iter()
@@ -203,7 +203,7 @@ pub fn spawn_discovery_on(state: Arc<SendspinDiscoveryState>, daemon: ServiceDae
                     }
                     Ok(ServiceEvent::ServiceRemoved(_, fullname)) => {
                         debug!("Sendspin player removed: {}", fullname);
-                        state.remove_fullname(&fullname);
+                        state.remove_fullname(&mdns_sd::unescape_name(&fullname));
                     }
                     Ok(ServiceEvent::SearchStopped(_)) => return,
                     Ok(_) => {}

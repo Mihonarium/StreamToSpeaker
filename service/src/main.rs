@@ -951,8 +951,14 @@ fn run_gui_mode(app: Arc<App>, engine: Arc<stream_to_speaker::engine::Engine>, c
         // On record first: the end that follows is then not announced, so
         // the watcher starts the app again, or says what happened.
         let text = format!("its windows ended with an error: {e:#}");
-        stream_to_speaker::watcher::record_error(&text);
-        text
+        let why = stream_to_speaker::watcher::start_failure(&e);
+        if why == stream_to_speaker::watcher::StartFailure::Graphics {
+            // Starting again changes nothing: the window says why.
+            stream_to_speaker::watcher::record_couldnt_start(why.clone(), &text);
+        } else {
+            stream_to_speaker::watcher::record_error(&text);
+        }
+        (why, text)
     });
     if failed.is_some() && stream_to_speaker::watcher::watcher_takes_over() {
         // As a crash does: the sound stays where it is, for the copy the
@@ -966,9 +972,9 @@ fn run_gui_mode(app: Arc<App>, engine: Arc<stream_to_speaker::engine::Engine>, c
     // it, and Windows closes its handle.
     app.request_shutdown();
     app.shut_down();
-    let Some(text) = failed else { return Ok(Ran::Through) };
+    let Some((why, text)) = failed else { return Ok(Ran::Through) };
     // Without a watcher, this copy says it, once the sound is back.
-    stream_to_speaker::watcher::show_couldnt_start(stream_to_speaker::watcher::StartFailure::Other, &text);
+    stream_to_speaker::watcher::show_couldnt_start(why, &text);
     Ok(Ran::IntoAnError)
 }
 

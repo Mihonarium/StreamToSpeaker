@@ -7,7 +7,6 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::anyhow;
 use eframe::egui;
 use egui::{Frame, ViewportBuilder, ViewportCommand, ViewportId};
 use windows_sys::Win32::Foundation::HWND;
@@ -237,7 +236,17 @@ pub fn run(opts: ShellOptions, wiring: Wiring) -> anyhow::Result<()> {
             }))
         }),
     )
-    .map_err(|e| anyhow!("the windows couldn't start: {e}"))
+    .map_err(windows_error)
+}
+
+/// The windows' error as the app's own, keeping what tells a display that
+/// can never draw them from one that can't right now.
+fn windows_error(e: eframe::Error) -> anyhow::Error {
+    let said = format!("the windows couldn't start: {e}");
+    match e {
+        eframe::Error::OpenGL(gl) if gl.unsupported_display() => anyhow::Error::new(super::GraphicsCantDraw).context(said),
+        _ => anyhow::anyhow!(said),
+    }
 }
 
 /// How long a person opening the app waits for an unavailable display.
@@ -874,6 +883,19 @@ mod tests {
             assert_eq!(native_options(personal).startup_patience, Some(PERSONAL_STARTUP_PATIENCE));
             assert_eq!(native_options(sign_in).startup_patience, None);
         }
+    }
+
+    #[test]
+    fn graphics_that_cant_draw_the_windows_are_told_from_other_window_errors() {
+        use crate::watcher::{start_failure, StartFailure};
+        use eframe::egui_glow::PainterError;
+        for unsupported in [PainterError::UnsupportedVersion, PainterError::TextureLimit] {
+            let e = windows_error(eframe::Error::OpenGL(unsupported));
+            assert_eq!(start_failure(&e), StartFailure::Graphics);
+            assert!(format!("{e:#}").starts_with("the windows couldn't start: "), "{e:#}");
+        }
+        let e = windows_error(eframe::Error::OpenGL(PainterError::Driver("the driver said no".into())));
+        assert_eq!(start_failure(&e), StartFailure::Other);
     }
 
     #[test]
