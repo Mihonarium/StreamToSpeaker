@@ -584,6 +584,20 @@ fn clean(f: &Frame, p: &Panel, name: &str, orphans: bool) {
         }
     }
 }
+/// The line under the place says what the sound does there, in one line:
+/// a sentence that doesn't fit it loses its end.
+#[test]
+fn the_line_under_the_place_is_whole_in_every_sample() {
+    let mut cut = Vec::new();
+    each(|name, h| {
+        let f = h.settle();
+        let said = &h.view.place.state.text;
+        if f.texts.iter().any(|t| &t.words == said && t.cut) {
+            cut.push(format!("{name} at {}: {said}", h.scale));
+        }
+    });
+    assert!(cut.is_empty(), "{cut:#?}");
+}
 #[test]
 fn bounds_wrapping_and_truncation() {
     let mut normal = Vec::new();

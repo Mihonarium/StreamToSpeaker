@@ -1388,7 +1388,7 @@ pub fn english(key: Key) -> Template {
         OnlyChosenApps => text("Only chosen apps play here"),
         Playing => text("Playing"),
         NothingToPlayOn => text("This PC has nothing to play on right now."),
-        OutputWontPlay => text("Windows can’t play on {output} right now. Still trying."),
+        OutputWontPlay => text("Windows can’t play on this output. Still trying."),
         NothingPlaying => text("Nothing playing"),
         NoOutputConnected => text("No output connected"),
         SwitchToPc => text("Switch to this PC"),

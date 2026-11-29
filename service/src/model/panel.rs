@@ -395,14 +395,14 @@ fn state_line(scene: &Scene) -> StateLine {
             line(Sign::Warn, t!(lang, NothingToPlayOn))
         }
         Doing::OutputWontPlay if sit.place_speaker().is_none() => {
-            let output = match &sit.spot {
-                Spot::ThisPc(id) => scene.output(id.as_ref()),
-                Spot::Speaker(_) => None,
+            // The line above this one names the output, so this one, which
+            // has to fit one line, doesn't. An output that left the list
+            // meanwhile is nothing to play on.
+            let listed = match &sit.spot {
+                Spot::ThisPc(id) => scene.output(id.as_ref()).is_some(),
+                Spot::Speaker(_) => false,
             };
-            match output {
-                Some(output) => line(Sign::Warn, t!(lang, OutputWontPlay, output = &scene.output_label(output))),
-                None => line(Sign::Warn, t!(lang, NothingToPlayOn)),
-            }
+            line(Sign::Warn, if listed { t!(lang, OutputWontPlay) } else { t!(lang, NothingToPlayOn) })
         }
         _ => line(Sign::Still, t!(lang, NothingPlaying)),
     }
