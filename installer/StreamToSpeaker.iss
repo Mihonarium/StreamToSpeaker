@@ -375,8 +375,9 @@ var
   Installed: Boolean;
   // Setup's documents that are the person's files in the install folder
   // ('|name|...|', in lower case), the same for the earlier install's
-  // folder as recorded, and the documents decided so far (OwnsDoc).
-  DocsTheirs, EarlierTheirs, DocsDecided: String;
+  // folder as recorded, the documents decided so far, and the folder they
+  // were decided for (OwnsDoc).
+  DocsTheirs, EarlierTheirs, DocsDecided, DocsFolder: String;
   DocsRead: Boolean;
   // Copies of the app Setup closes: the person's own, and another account's;
   // and how many of each the last try closed.
@@ -557,7 +558,7 @@ end;
 // (WriteDocsRecord), and later updates leave it alone too. Inno Setup
 // removes at uninstall only the files it wrote, so it never removes one of
 // theirs either. Setup can call this more than once for each document:
-// the first call once the folder is known decides.
+// the first call for the folder decides.
 function OwnsDoc(const Name: String): Boolean;
 var
   Here, Key: String;
@@ -572,6 +573,12 @@ begin
   // The folder isn't known yet: nothing is decided now.
   if Here = '' then
     Exit;
+  // Asked before for another folder (the person chose again): decided anew.
+  if CompareText(Here, DocsFolder) <> 0 then begin
+    DocsFolder := Here;
+    DocsDecided := '';
+    DocsRead := False;
+  end;
   ReadDocsRecord();
   Key := '|' + Lowercase(Name) + '|';
   if Pos(Key, '|' + DocsDecided) = 0 then begin
