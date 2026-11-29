@@ -1075,7 +1075,7 @@ begin
     // starts again when Setup closes (DeinitializeSetup), or the person
     // is told to start it.
     if ClosedMine then begin
-      if StartsAgain() and not Moving then
+      if StartsAgain() then
         Result := Result + #13#10#13#10 + CustomMessage('ClosedYoursStarts')
       else
         Result := Result + #13#10#13#10 + CustomMessage('ClosedYoursStartIt');
@@ -1258,12 +1258,13 @@ begin
     'add "' + RunOnceKey + '" /v "{#MyAppName}" /t REG_SZ /d "\"' + ExpandConstant('{app}\{#MyAppExeName}') + '\" --startup" /f')));
 end;
 
-procedure StartAppAgain();
+// Starts the person's copy of the app in Dir again, as the person.
+procedure StartAppAgain(const Dir: String);
 var
   Code: Integer;
 begin
   try
-    if ExecAsOriginalUser(ExpandConstant('{app}\{#MyAppExeName}'), '--startup', ExpandConstant('{app}'),
+    if ExecAsOriginalUser(AddBackslash(Dir) + '{#MyAppExeName}', '--startup', Dir,
                           SW_SHOWNORMAL, ewNoWait, Code) then
       Log('Started Stream To Speaker again.')
     else
@@ -1292,9 +1293,9 @@ begin
     // offers the box.
     if StartsAgain() then begin
       if WizardSilent then
-        StartAppAgain()
+        StartAppAgain(AppDir())
       else if DriverRestart and not WizardForm.YesRadio.Checked then
-        StartAppAgain();
+        StartAppAgain(AppDir());
     end;
   end;
 end;
@@ -1302,12 +1303,12 @@ end;
 // Setup closed the app and then stopped before the new files were in
 // place (cancelled, or failed and rolled back): the earlier version is
 // still installed, so start it again rather than leave the PC without it.
-// An earlier install in another folder isn't started (Setup runs nothing
-// from there).
+// When the person was moving the app to another folder, that is the copy
+// in the folder it was in, which the move left as it was.
 procedure DeinitializeSetup();
 begin
-  if not Installed and StartsAgain() and not Moving then
-    StartAppAgain();
+  if not Installed and StartsAgain() then
+    StartAppAgain(EarlierAppDir());
 end;
 
 // Only an interactive install restarts the PC: a silent one returns 3010
