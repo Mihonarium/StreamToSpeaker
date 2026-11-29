@@ -1216,11 +1216,11 @@ const SETTING_LABELS: &[(&str, &str, bool)] = &[
     ("closed_for_update", "The speaker used last", false),
     ("sound_place", "Where this PC's sound plays", false),
     ("switch_back_after_quiet", "Switch back to this PC after 30 minutes with nothing playing", true),
-    ("only_some_apps", "Only send some apps to the speaker", true),
+    ("only_some_apps", "Send only selected apps to the speaker", true),
     ("play_calls", "Play calls on the speaker too", true),
     ("delay_shortcuts", "Keyboard shortcuts for the delay", true),
     ("delay_keys", "Keyboard shortcuts for the delay", true),
-    ("notes_by_clock", "Show pop-ups by the clock about where the sound is playing", true),
+    ("notes_by_clock", "Show pop-ups about where the sound is playing", true),
     ("calls_back", "The output calls return to", false),
     ("pc_output", "The output This PC plays on", false),
     ("window_height", "Window height", false),
@@ -1268,7 +1268,7 @@ const SETTING_LABELS: &[(&str, &str, bool)] = &[
     // The speakers are rows of the list; the views name only the way to
     // add one (*Add a speaker by its address*).
     ("manual_speakers", "Speakers added by address", false),
-    ("discovery_adapter", "Look for speakers on", true),
+    ("discovery_adapter", "Search for speakers on", true),
     ("speaker_settings", "Each speaker's settings", false),
     ("allowed_devices", "Devices allowed to get a speaker's sound", false),
     // The tone of every speaker without one of its own, shown only as

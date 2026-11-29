@@ -3801,7 +3801,7 @@ mod tests {
         assert_eq!(doc["version"], 7);
         assert_eq!(doc["place"]["name"], "Kitchen");
         assert_eq!(doc["places"][0]["id"], crate::model::phone::THIS_PC_ID);
-        assert_eq!(doc["delay"]["columns"][0]["buttons"][1]["label"], "Remove 25 ms");
+        assert_eq!(doc["delay"]["columns"][0]["buttons"][1]["label"], "25 ms less delay");
         // Without the app behind it: unavailable, not an empty page.
         let access = WebAccess::with_secret(crate::web_access::WebSecret::parse(KEY).unwrap());
         let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), StreamHub::new());

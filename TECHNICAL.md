@@ -117,18 +117,18 @@ Repair runs from the folder its own program is in. Setup:
    before;
 3. runs `scripts\Install-Driver.ps1`, which installs the driver package and
    reports what happened: an update whose driver is already installed leaves
-   the device, its sound output and Windows' audio services alone; a new
+   the device, its output device and Windows' audio services alone; a new
    driver goes into the driver store first and then onto the existing device,
-   updated in place, so its sound output and Windows' choice of output should
+   updated in place, so its output device and Windows' choice of output should
    stay (not yet confirmed on real hardware); the device is created with
-   `devcon install` only when there is none; an output that still has an
+   `devcon install` only when there is none; an output device that still has an
    early build's cached settings is rebuilt, and so is a working device when
-   Windows has no Stream To Speaker output at all although its two sound
+   Windows has no Stream To Speaker output device at all although its two sound
    services run (a new device first, the old one removed only once the new
-   one works; the new output gets the old one's default-output roles). While
-   those services are stopped no output can appear, so a missing output is
+   one works; the new output device gets the old one's default-output roles). While
+   those services are stopped no output can appear, so a missing output device is
    no reason to rebuild then: the step does only what is due otherwise (the
-   first device, another driver) and reports that the sound output is
+   first device, another driver) and reports that the output device is
    missing (exit code 20), or that a restart is due (3010). After an update or a
    rebuild that failed, it reads the earlier device back before it reports
    that the device was kept, and removes a device it made itself. With more
@@ -142,13 +142,13 @@ Repair runs from the folder its own program is in. Setup:
    `powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\Stream To Speaker\scripts\Install-Driver.ps1"`;
    its last line is `driver-step-result: <result> restart=0|1 ...` and its
    exit code 0 (working), 3010 (working after a restart) or 20-25 (see the
-   script). With `-Reinstall` it installs the driver on the device again
+   script). With `-Reinstall` it reinstalls the driver on the device
    although the device has this one already (the device restarts in place,
-   keeps its sound output, and gets back any default-output role Windows
+   keeps its output device, and gets back any default-output role Windows
    moved elsewhere meanwhile, as after an update). While the app is running,
    the speaker goes quiet for a moment and sound may play on this PC until
    the app reconnects. Setup offers the same on an update as the task
-   "Install the sound driver again", never ticked by itself (`/MERGETASKS=reinstalldriver`
+   "Reinstall the sound driver", never ticked by itself (`/MERGETASKS=reinstalldriver`
    in a silent run; a later silent run that doesn't name it doesn't do it
    again), and so does the app, at the end of *Can't hear it?* (it runs this
    script through `stream-to-speaker.exe --reinstall-driver <run id>`, with
@@ -160,7 +160,7 @@ Repair runs from the folder its own program is in. Setup:
    public, from addresses on this PC's own subnets only (`LocalSubnet`), so
    that a speaker in the same hotel room plays. Everyone else on those
    subnets can reach the app too; which of them gets the sound this PC
-   plays is the app's *Let any device on this network listen* setting: with
+   plays is the app's *Let any device on this network get this PC's sound* setting: with
    it off, only the speaker the sound goes to (and the devices the person
    allows). Windows' own question about the app, answered at home, leaves
    Block rules for public networks, and a Block rule wins over every Allow
@@ -172,7 +172,7 @@ Repair runs from the folder its own program is in. Setup:
 6. when the person chose another folder than the earlier install's, takes
    over its uninstall entry, shortcuts and start-at-sign-in entries and
    removes from that folder, by name, only the files releases put there and
-   the logs of the app's Repair and of installing the driver again (nothing
+   the logs of the app's Repair and of reinstalling the driver (nothing
    in it is run; nothing is deleted through a link or junction); the folder
    goes when it is empty (`scripts\Remove-EarlierInstall.ps1`). A new folder
    inside the earlier one keeps everything in it.
@@ -187,7 +187,7 @@ certificate ignores any loose certificate beside the driver. If a local
 build omits the catalog named in the INF, its driver step returns 20 before
 it submits the package to Windows.
 
-After administrator approval, Repair and *Install the sound driver again*
+After administrator approval, Repair and *Reinstall the sound driver*
 read the record and hash every named file through an open handle that shares
 read access only. They keep the handles until the tools finish. A missing
 file, a different hash or a file they cannot lock stops the helper with exit
@@ -220,22 +220,22 @@ sound driver, 3010 for a silent install that needs a restart (a silent
 install never restarts the PC). The scripts log to `logs\install.log` in the
 install directory, not to `%LOCALAPPDATA%`. That file names the Windows
 account and the PC, so a report should carry the output of
-`scripts\Diagnose.ps1` instead: a report of the driver, the device, the sound
-output and the firewall, with names and addresses replaced (it asks, first
+`scripts\Diagnose.ps1` instead: a report of the driver, the device, the output
+device and the firewall, with names and addresses replaced (it asks, first
 and last, to be read through before it is posted); Setup's last page gives
 that command when Windows refused the driver. `scripts\Reset-Install.ps1`
 clears the driver for a fresh start. Uninstall
-closes the app, moves Windows off the app's sound output where the PC has
+closes the app, moves Windows off the Stream To Speaker output device where the PC has
 another output that works, and removes the device, the driver packages, the
 test certificates a test-signed build made Windows trust (`LocalMachine\Root`
 and `TrustedPublisher`), the firewall rules for the app and the
 start-at-sign-in entries of signed-in accounts; its last message names what it
-could not remove. Windows' cached entry for a sound output whose device is
+could not remove. Windows' cached entry for an output device whose Device Manager entry is
 gone is deleted where Windows allows it; Windows can refuse, and an entry that
 stays does nothing (a new device gets an entry of its own). Run interactively,
 the uninstall asks for a restart when the driver was running, or when Windows
 removes the device only at the restart (after an update that itself waits for
-one); until then the device's sound output stays in Windows' list. The
+one); until then the Stream To Speaker output device stays in Windows' list. The
 uninstall leaves each person's own folders, so a reinstall keeps their
 speakers and pairings:
 `%APPDATA%\StreamToSpeaker` (`config.json`, the settings, and `config.json.bak`,
@@ -253,8 +253,8 @@ Windows caches an endpoint's display name in the registry on first enrolment
 and keeps it across reinstalls, so upgrades over an older install show the
 stale name. The installer replaces a name Windows made up ("Speakers (Stream To
 Speaker)", "Internal AUX Jack") and keeps one the person chose;
-`scripts\Rename-Endpoint.ps1`, run elevated, names the output by hand (`-Name`
-sets a custom one). While the app runs, it names the output after the speaker
+`scripts\Rename-Endpoint.ps1`, run elevated, names the Stream To Speaker output device by hand (`-Name`
+sets a custom one). While the app runs, it names the output device after the speaker
 it plays on ("Kitchen (Stream To Speaker)"), and quitting names it "Stream To
 Speaker (not running)" (`endpoint_name.rs`).
 
@@ -262,24 +262,24 @@ Speaker (not running)" (`endpoint_name.rs`).
 
 | Flag | Behaviour |
 |---|---|
-| *(none)* | The window and the icon by the clock (the panel opens from the icon). Started by the sign-in entry (`--startup`), only the icon. Closing the window leaves the app running; Quit, in Settings or the icon's menu, ends it. |
-| `--no-tray` | No icon by the clock: the window opens at start, and closing it quits. |
+| *(none)* | The window and the icon in the system tray on the taskbar (the panel opens from the icon). Started by the sign-in entry (`--startup`), only the icon. Closing the window leaves the app running; Quit, in Settings or the icon's menu, ends it. |
+| `--no-tray` | No icon in the system tray: the window opens at start, and closing it quits. |
 | `--headless` | No window and no icon; the last place, `--player`, or (in a terminal) a prompt. For service installs and SSH; `--web-link` prints the phone page's link. |
 | `--web` | Turns on *Control from your phone* for this run: the phone page and the HTTP/JSON API, behind a secret link ([HTTP API](#http-api)). Combines with any mode; with `--headless` the link is printed once at start, to a console that a service may not have. |
 | `--web-link` | Prints the phone page's link and exits (making its key if there is none yet). Run it as the account the app runs under, with the app's `--port` and `--advertise-ip`. |
 
-`/stream.raw` is always served — the speaker pulls from it: to this PC, and to
-other devices while the app runs (with *Let any device on this network
-listen* turned off in Settings, only to the speaker being played on and its Sonos
-group). The API is available with either switch in Settings, *Control from
+The speaker gets the sound from `/stream.raw`. With *Let any device on this
+network get this PC's sound* off in Settings, the stream is available during
+speaker setup or playback to this PC, the selected speaker and its allowed
+devices, including confirmed Sonos group members. The API is available with either switch in Settings, *Control from
 your phone* or *Let scripts and home automation control this app*, or with
 `--web` ([HTTP API](#http-api)).
 
 ## Speaker selection
 
 The panel's list and the icon's menu update as discovery runs. `--player` names a
-speaker of any kind. The app starts anyway and decides once discovery has
-had its first look (the first UPnP sweep is published, or 5 s; a speaker
+speaker of any kind. The app starts anyway and decides after the first speaker search
+(the first UPnP sweep is published, or 5 s; a speaker
 added by address is taken at once), then from whatever is listed when
 something first matches, unless someone picks another first. An address
 (with or without a port) matches addresses only. A name: the full name
@@ -341,15 +341,15 @@ prebuffers ~150-200 ms and drifts against the host clock; AirPlay delay is
 mostly a buffer the *sender* asks for (each sync packet tells the speaker
 "the frame written N samples ago is playing now").
 
-The panel says about how far behind the picture a speaker plays, and changes
-it: *Sound behind the picture?* **Remove** 25 or 100 ms, *Sound breaking
-up?* **Add** 25 or 100 ms. A speaker's page also takes an exact value, and
+The panel shows the approximate delay and lets you change it.
+*Sound lags the video?* **Less delay** takes off 25 or 100 ms.
+*Sound cutting out?* **More delay** adds 25 or 100 ms. A speaker's page also takes an exact value, and
 Settings has keyboard shortcuts. What was removed or added is kept for each
 speaker, more exactly for each way of reaching it (a Sonos played over
 AirPlay has its own), and applies every time it plays (`service/src/delay/`).
 How a change reaches the speaker depends on how it is reached:
 
-| Speaker | Its own delay | Range | A change applies |
+| Speaker | Default delay | Range | A change applies |
 |---|---|---|---|
 | Sonos and other UPnP speakers | 200 ms (the speaker's prebuffer, ~150-200 ms) | up to 200 ms removed, 1000 ms added | while it plays: the stream drops or repeats single frames, a few per packet, without a gap (choose *At once* in Advanced settings for a short skip) |
 | AirPlay, **Less delay** | 300 ms | the speaker's own minimum (20 ms at least) to 999 ms | by connecting again: a few seconds of silence |
@@ -373,7 +373,7 @@ Over AirPlay:
 
 Scripts change a speaker's delay with `POST /api/delay`: `{"remove_ms": N}`
 or `{"add_ms": N}` as the panel's buttons do, `{"delay_ms": N}` to set the
-delay itself, `{"use_default": true}` for the speaker's own delay. The older
+delay itself, `{"use_default": true}` for the speaker's default delay. The older
 `POST /api/latency/adjust?ms=N` ([HTTP API](#http-api)) changes the playing
 speaker's: a positive `N` removes that much, a negative one adds it, within
 the speaker's range.
@@ -467,7 +467,7 @@ credential can control the app on this network.
 | `/api/speakers` | GET | The speakers: `{"speakers": [{"id", "name", "ip", "active", "manual"}]}`. | scripts, phone control or `--web` |
 | `/api/select` | POST | `{"id": "<id>"}` with `Content-Type: application/json` — switch to that speaker (an `id` from `/api/speakers` or `/api/status`), or with `"this-pc"` to This PC. Answers `{"ok": true}` once it plays, else an `error`. | scripts, phone control or `--web` |
 | `/api/volume` | POST | `{"level": N}` (0–100) and/or `{"muted": true}` (or `false`) — the place's volume, within its limit. With `"place"` (an `id` from `/api/status`), nothing changes once that isn't the place any more. | scripts, phone control or `--web` |
-| `/api/delay` | POST | One of `{"remove_ms": N}` and `{"add_ms": N}` (1 ≤ `N` ≤ 5000), `{"delay_ms": N}` (the delay itself, 0 ≤ `N` ≤ 60000) and `{"use_default": true}` (the speaker's own delay again) — on the place's speaker, or on `"speaker"` (an `id`), within its range. | scripts, phone control or `--web` |
+| `/api/delay` | POST | One of `{"remove_ms": N}` and `{"add_ms": N}` (1 ≤ `N` ≤ 5000), `{"delay_ms": N}` (the delay itself, 0 ≤ `N` ≤ 60000) and `{"use_default": true}` (the speaker's default delay again) — on the place's speaker, or on `"speaker"` (an `id`), within its range. | scripts, phone control or `--web` |
 | `/api/act` | POST | `{"act": "<act>"}` — do what a button in `/api/status` does (*Cancel*, *Try Kitchen again*, a way to the speaker, *Use the default: 150 ms*), while it is offered. | scripts, phone control or `--web` |
 | `/api/resync` | POST | Reconnect the speaker that plays. | scripts, phone control or `--web` |
 | `/api/latency/adjust?ms=N` | POST | Remove `N` ms of the playing speaker's delay (`N<0` adds), −5000 ≤ `N` ≤ 5000. Answers `{"ok": true, "pending_frames": F}`: what is still to apply, in 44.1 kHz frames. | scripts, phone control or `--web` |
@@ -514,9 +514,10 @@ read the stream through DNS rebinding.
 
 `/stream.raw` and the speakers' event callbacks take no key: speakers can't
 send one. Who may fetch the stream is decided by the app instead
-(`stream_gate.rs`): this PC always; other devices while the app runs, and
-with *Let any device on this network listen* turned off in Settings, only the
-speaker that plays and its Sonos group.
+(`stream_gate.rs`). With *Let any device on this network get this PC's sound*
+off in Settings, this PC, the selected speaker and its allowed devices can get
+the stream during speaker setup or playback. With it on, this PC always has
+access and other devices have access while streaming is enabled.
 
 ## Continuous integration
 
@@ -545,7 +546,7 @@ releases, and checks what each step leaves behind; it also removes and
 disables the
 device and has the app's own Repair restore it. `build.yml` calls it on pull
 requests that touch the installer, its scripts or Repair, and it can be
-started by hand against an earlier build's artifacts. What it cannot see (the name of the sound output, what
+started by hand against an earlier build's artifacts. What it cannot see (the name of the output device, what
 happens after a restart) is covered by the scripts' own tests in
 `scripts\tests`.
 
@@ -578,7 +579,7 @@ StreamToSpeaker/
     ├── audio_source.rs  source abstraction
     ├── ioctl_source.rs  driver IOCTL consumer (audio + events)
     ├── wasapi_source.rs loopback fallback · sine_source.rs  test tone
-    ├── shell/           eframe/egui windows, the panel by the clock,
+    ├── shell/           eframe/egui windows, the system tray panel,
     │                    dialogs · tray.rs  icon + menu
     ├── picker.rs        terminal picker (--headless)
     ├── http_server.rs   /stream.raw + /api/*

@@ -1370,7 +1370,7 @@ fn a_standalone_speakers_notice_stays_with_one_device_through_allow_undo_and_clo
     assert!(r.app.check_stream_client(b).is_err());
     let more = panel(&r.driver.scene()).notice.unwrap();
     assert_eq!(first.link, more.link);
-    assert_eq!(more.other_links[1].label, "1 more waiting");
+    assert_eq!(more.other_links[1].label, "Show 1 more");
     assert!(matches!(more.other_links[1].command, Command::Open(crate::model::Open::SpeakerSettings(_))));
     r.send(first.link.unwrap().command);
     let allowed = panel(&r.driver.scene()).notice.unwrap();
@@ -1533,12 +1533,12 @@ fn the_panel_says_when_the_app_cant_read_this_pcs_sound() {
     r.driver.look();
     let sit = r.driver.situation();
     assert!(sit.standing.contains(&lost) && sit.amber);
-    assert_eq!(line(&mut r), "Can’t read this PC’s sound");
+    assert_eq!(line(&mut r), "Can’t get this PC’s sound");
     r.app.note_sound_input_back();
     r.driver.look();
     let sit = r.driver.situation();
     assert!(!sit.standing.contains(&lost) && !sit.amber);
-    assert_ne!(line(&mut r), "Can’t read this PC’s sound");
+    assert_ne!(line(&mut r), "Can’t get this PC’s sound");
 }
 
 #[test]

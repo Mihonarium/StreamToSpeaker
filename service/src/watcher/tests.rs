@@ -216,7 +216,7 @@ fn the_window_after_a_give_up_says_what_the_design_says() {
     assert_eq!(w.log_folder, "Open the log folder");
     assert_eq!(w.details, "d");
     let w = window_text(en, &Window::Stopped { sound: SoundAfter::MayBeOnApp }, String::new());
-    assert_eq!(w.content, "This PC’s sound may still be going to Stream To Speaker. Start it again, or choose another output in Windows’ sound settings.");
+    assert_eq!(w.content, "This PC’s sound may still be going to the Stream To Speaker output device. Start the app again, or choose another output device in Windows’ sound settings.");
     // A PC with no output at all, not even the app's: the panel's words.
     let w = window_text(en, &Window::Stopped { sound: SoundAfter::NoOutput }, String::new());
     assert_eq!(w.content, "This PC has nothing to play on right now.");
@@ -241,7 +241,7 @@ fn the_window_after_a_failed_start_says_why_and_where_the_sound_is_only_when_it_
     let w = window_text(en, &Window::CouldntStart { why: StartFailure::Other, sound: SoundAfter::MayBeOnApp }, String::new());
     assert_eq!(
         w.content,
-        "The details say what went wrong. This PC’s sound may still be going to Stream To Speaker. Choose another output in Windows’ sound settings."
+        "The details say what went wrong. This PC’s sound may still be going to the Stream To Speaker output device. Choose another output device in Windows’ sound settings."
     );
     assert!(!w.content.contains("Start it again"));
     let w = window_text(en, &Window::CouldntStart { why: port(), sound: SoundAfter::NoOutput }, String::new());
@@ -650,7 +650,7 @@ fn windows_couldnt_be_put_on_the_pcs_own_output_the_window_says_so() {
     let mut w = FakeWindows::with_ends(vec![(300, crash(1)), (5, crash(2))]);
     w.sound = Some(SoundAfter::MayBeOnApp);
     run(&mut w);
-    assert!(w.shown[0].content.starts_with("This PC’s sound may still be going to Stream To Speaker."));
+    assert!(w.shown[0].content.starts_with("This PC’s sound may still be going to the Stream To Speaker output device."));
 }
 
 /// Every word of the watcher's windows, for the check that no sentence is

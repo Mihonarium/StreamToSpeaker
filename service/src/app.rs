@@ -4859,7 +4859,7 @@ impl App {
             if let Resolved::Paused { name } = &*self.discovery_scope.lock().unwrap() {
                 self.record_error(format!(
                     "Speaker search is paused: the network adapter \"{}\" is unavailable. \
-                     It resumes when the adapter is back; \"Look for speakers on\" under \
+                     It resumes when the adapter is back; \"Search for speakers on\" under \
                      \"Speaker missing?\" chooses another.",
                     name
                 ));

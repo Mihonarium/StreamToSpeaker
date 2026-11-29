@@ -249,7 +249,7 @@ mod tests {
     fn clicking_the_first_close_link_quits_from_the_notification() {
         use crate::model::fake::ScriptedEngine;
         use crate::ui::{preview, theme::Mode};
-        for (sample, expected) in [("kitchen-playing", "Quit, and play the sound on this PC"), ("pc-plain", "Quit the app")] {
+        for (sample, expected) in [("kitchen-playing", "Quit (sound returns to this PC)"), ("pc-plain", "Quit the app")] {
             let port = ScriptedEngine::new(sample);
             port.send(Surface::Panel, Command::PanelShown(true));
             port.send(Surface::Panel, Command::PanelShown(false));

@@ -189,9 +189,9 @@ WinVersionTooLowError=Stream To Speaker needs Windows 10 version 1809 or later, 
 OnlyOnTheseArchitectures=Stream To Speaker can't be installed on this PC. Its sound driver needs 64-bit Windows on an Intel or AMD processor; it doesn't run on ARM processors or on 32-bit Windows.
 FinishedRestartMessage=Windows must restart to finish installing Stream To Speaker's sound driver.%n%nRestart now?
 ConfirmUninstall=Remove %1 from this PC?%n%nIt is closed in every account on this PC. Each account's settings and speakers are kept.
-UninstalledAll=%1's uninstall is finished.%n%nEach account's settings and speakers stay in its AppData\Roaming\StreamToSpeaker folder, and its log in AppData\Local\StreamToSpeaker, so installing it again brings them back. To remove them too, delete those folders.
-UninstalledMost=%1's uninstall is finished, but some of its files couldn't be removed: delete them by hand, in the folder it was installed in.%n%nEach account's settings and speakers stay in its AppData\Roaming\StreamToSpeaker folder, and its log in AppData\Local\StreamToSpeaker. To remove them too, delete those folders.
-UninstalledAndNeedsRestart=%1's uninstall is finished. Until Windows restarts, its sound driver stays loaded and its sound output can still show in Windows' list of outputs.%n%nEach account's settings and speakers stay in its AppData\Roaming\StreamToSpeaker folder, and its log in AppData\Local\StreamToSpeaker. To remove them too, delete those folders.%n%nRestart now?
+UninstalledAll=%1 was removed from this PC.%n%nEach account's settings and speakers stay in its AppData\Roaming\StreamToSpeaker folder, and its log in AppData\Local\StreamToSpeaker, so installing it again brings them back. To remove them too, delete those folders.
+UninstalledMost=%1 was removed from this PC, but some of its files couldn't be removed: delete them by hand, in the folder it was installed in.%n%nEach account's settings and speakers stay in its AppData\Roaming\StreamToSpeaker folder, and its log in AppData\Local\StreamToSpeaker. To remove them too, delete those folders.
+UninstalledAndNeedsRestart=%1 was removed from this PC. Until Windows restarts, its sound driver stays loaded and its output device can still show in Windows' sound settings.%n%nEach account's settings and speakers stay in its AppData\Roaming\StreamToSpeaker folder, and its log in AppData\Local\StreamToSpeaker. To remove them too, delete those folders.%n%nRestart now?
 
 [CustomMessages]
 ServerRefused=Stream To Speaker can't be installed on Windows Server: its sound driver runs only on Windows 10 and Windows 11. Nothing was changed.
@@ -206,26 +206,26 @@ CloseUnknown=Stream To Speaker is running on this PC. Setup closes it to update 
 CloseButton=Close Stream To Speaker and install
 ClosePermission=Another copy of Stream To Speaker started before Setup could install the update. Go back and click Install to choose whether to close it.
 CheckCopiesFailed=Setup couldn't check which copies of Stream To Speaker are running. Close Setup and try the update again. If your app has closed, open it from the Start menu.
-CloseFailedMine=Setup couldn't close Stream To Speaker, so it installed nothing.%n%nQuit Stream To Speaker (right-click its icon in the notification area, then choose Quit), then run Setup again.
+CloseFailedMine=Setup couldn't close Stream To Speaker, so it installed nothing.%n%nQuit Stream To Speaker (right-click its icon in the system tray on the taskbar, then choose Quit), then run Setup again.
 CloseFailedOther=Setup couldn't close Stream To Speaker, which runs in another account on this PC, so it installed nothing.%n%nAsk the person who uses that account to quit it, or restart the PC, then run Setup again.
-CloseFailedUnknown=Setup couldn't close Stream To Speaker, so it installed nothing.%n%nQuit Stream To Speaker wherever it runs on this PC (right-click its icon in the notification area, then choose Quit), or restart the PC, then run Setup again.
-ClosedYoursStarts=Setup did close the copy that ran in your account, and starts it again when you close Setup.
-ClosedYoursStartIt=Setup did close the copy that ran in your account: start it again from the Start menu.
+CloseFailedUnknown=Setup couldn't close Stream To Speaker, so it installed nothing.%n%nQuit Stream To Speaker wherever it runs on this PC (right-click its icon in the system tray on the taskbar, then choose Quit), or restart the PC, then run Setup again.
+ClosedYoursStarts=Setup closed the copy that ran in your account, and starts it again when you close Setup.
+ClosedYoursStartIt=Setup closed the copy that ran in your account: start it again from the Start menu.
 StatusDriver=Installing the Stream To Speaker sound driver (sound on this PC may stop for a moment)...
 StatusFirewall=Adding the Windows Firewall rules for Stream To Speaker...
 StatusEarlier=Removing the earlier copy of Stream To Speaker...
-DoneNew=Stream To Speaker is installed.%n%nNext: make Stream To Speaker the sound output in Windows (select the speaker icon on the taskbar and choose it), then pick a speaker in the app.
-NextAfterRestart=After the restart: start Stream To Speaker from the Start menu, make it the sound output in Windows (select the speaker icon on the taskbar and choose it), then pick a speaker in the app.
+DoneNew=Stream To Speaker is installed.%n%nNext: pick a speaker in the app. By default, the app switches Windows' sound output for you.
+NextAfterRestart=After the restart: open Stream To Speaker from the Start menu and pick a speaker.
 DoneUpdated=Stream To Speaker is installed.
-DoneStillDefault=Stream To Speaker is installed, and Windows still plays to it.
-DoneLostDefault=Stream To Speaker is installed, but Windows now plays to another output. To play to Stream To Speaker again, select the speaker icon on the taskbar and choose it.
-DoneReinstalled=Stream To Speaker is installed, and Setup installed its sound driver again.
-DoneReinstalledLost=Stream To Speaker is installed and Setup installed its sound driver again, but Windows now plays to another output. To play to Stream To Speaker again, select the speaker icon on the taskbar and choose it.
+DoneStillDefault=Stream To Speaker is installed, and Windows still plays to the Stream To Speaker output device.
+DoneLostDefault=Stream To Speaker is installed, but Windows now plays sound on another output device. To play on a speaker again, pick it in the app.
+DoneReinstalled=Stream To Speaker is installed, and Setup reinstalled its sound driver.
+DoneReinstalledLost=Stream To Speaker is installed and Setup reinstalled its sound driver, but Windows now plays sound on another output device. To play on a speaker again, pick it in the app.
 ReinstallGroup=Sound driver:
-ReinstallTask=Install the sound driver again, even if it is the one already installed (your sound may play on this PC for a moment)
-ExtrasRemoved=Windows showed more than one Stream To Speaker output; Setup removed the extra ones.
-ExtrasLeft=Windows still shows more than one Stream To Speaker output, and only one of them plays: Setup couldn't remove the others. To fix it, uninstall Stream To Speaker, restart the PC and install it again.
-SoundMoved=Setup closed Stream To Speaker and doesn't start it again, so Windows now plays to the sound output it used before.
+ReinstallTask=Reinstall the sound driver, even if it is the one already installed (your sound may play on this PC for a moment)
+ExtrasRemoved=Windows showed more than one Stream To Speaker output device; Setup removed the extra ones.
+ExtrasLeft=Windows still shows more than one Stream To Speaker output device, and only one of them plays: Setup couldn't remove the others. To fix it, uninstall Stream To Speaker, restart the PC and install it again.
+SoundMoved=Setup closed Stream To Speaker and doesn't start it again, so Windows now plays to the output device it used before.
 EarlierNotEmpty=Stream To Speaker is now in %1. The folder it was in before, %2, still holds other files, so Setup left the folder in place.
 EarlierLeftAlone=Stream To Speaker is now in %1. Setup left the folder it was in before, %2, as it was: it couldn't make sure that deleting there would remove only Stream To Speaker's earlier files. Delete that folder yourself when you no longer need it.
 StageFailedKept=Stream To Speaker is installed, but Windows didn't accept its new sound driver, so this PC keeps the driver it had.%n%nWhy Windows refused it is in %2. To report the problem, don't post that file (it names your Windows account and this PC): run this in PowerShell and post what it prints.%n%n%1
@@ -238,9 +238,9 @@ NotStartedSignature=Stream To Speaker is installed, but Windows didn't accept it
 NotStartedPolicy=Stream To Speaker is installed, but a policy on this PC blocks its sound driver. Ask whoever manages this PC to allow it.%n%nDetails are in %1.
 NotStartedTurnedOff=Stream To Speaker is installed, but its sound device is turned off in Device Manager. Turn on Stream To Speaker there, under Sound, video and game controllers.
 NotStarted=Stream To Speaker is installed, but Windows didn't start its sound driver (Device Manager shows problem code %2).%n%nRestart the PC; if the problem stays, details are in %1.
-EndpointMissing=Stream To Speaker is installed and its driver runs, but Windows doesn't show its sound output.%n%nRestart the PC. If it's still missing, run this in an elevated PowerShell, restart again and run Setup:%n%2
-EndpointOff=Stream To Speaker is installed, but its sound output is turned off in Windows.%n%nOpen Sound settings, choose Stream To Speaker and allow it, then pick a speaker in the app.
-ScriptFailed=Stream To Speaker's files are installed, but its driver step couldn't run to the end (a policy on this PC may block PowerShell scripts), so Setup can't tell whether the sound output works.%n%nDetails are in %1.
+EndpointMissing=Stream To Speaker is installed and its driver runs, but Windows doesn't show its output device.%n%nRestart the PC. If it's still missing, run this in an elevated PowerShell, restart again and run Setup:%n%2
+EndpointOff=Stream To Speaker is installed, but its output device is turned off in Windows.%n%nOpen Sound settings, choose the Stream To Speaker output device and allow it, then pick a speaker in the app.
+ScriptFailed=Stream To Speaker's files are installed, but its driver step couldn't run to the end (a policy on this PC may block PowerShell scripts), so Setup can't tell whether the Stream To Speaker output device works.%n%nDetails are in %1.
 TestSigningOff=Stream To Speaker is installed, but its sound driver wasn't: this is a test build, whose driver runs only in Windows' test-signing mode.%n%nInstall the release instead, from github.com/Mihonarium/StreamToSpeaker/releases.
 FirewallFailed=Setup couldn't add the Windows Firewall rules for Stream To Speaker. If speakers stay silent, allow it in Windows Security, under Firewall & network protection, Allow an app through firewall.
 RestartReplacing=Windows must restart to start Stream To Speaker's new sound driver; until then, the driver it replaces keeps running.
@@ -1486,7 +1486,7 @@ begin
     Params := Params + ' -AllowTestBuild';
   if ReinstallAsked() then begin
     Params := Params + ' -Reinstall';
-    Log('Installing the sound driver again, as asked.');
+    Log('Reinstalling the sound driver, as asked.');
   end;
   if NoAppAfterwards() then begin
     Params := Params + ' -NoAppAfterwards';

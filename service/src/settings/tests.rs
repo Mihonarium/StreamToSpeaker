@@ -164,7 +164,7 @@ fn the_code_goes_in_by_itself_after_the_fourth_digit() {
     let port = ScriptedSettings::new();
     port.set(|s| s.wanted = Some(Wanted::PairingCode(CodeAsk { id: "den".into(), name: "Den TV".into(), stage: CodeStage::Showing, seconds_left: Some(102) })));
     let mut h = Harness::dialog(Dialog::Code(CodeDialog::new("den")), port);
-    assert!(h.shows("1:42 left · it goes in by itself after the fourth digit"));
+    assert!(h.shows("1:42 left · it’s sent when you type the fourth digit"));
     assert!(!h.texts.iter().any(|t| t.text.chars().all(|c| c.is_ascii_digit()) && t.text.len() == 4), "no example code is drawn");
     h.type_text("12");
     assert_eq!(h.acts(), vec![]);
@@ -177,7 +177,7 @@ fn the_code_goes_in_by_itself_after_the_fourth_digit() {
 #[test]
 fn the_password_window_says_whether_the_password_is_saved() {
     let saved = "Saved on this PC for next time.";
-    let once = "Used for this connection only: another speaker answers with the same identity, so it isn’t saved.";
+    let once = "Used for this connection only: another speaker reports the same device ID, so it isn’t saved.";
     // Opened by the person, from the speaker's page or its row.
     let h = Harness::dialog(Dialog::Password(PasswordDialog::to_connect("office", "Office")), ScriptedSettings::new());
     assert!(h.has(saved) && !h.has(once));
@@ -203,7 +203,7 @@ fn asking_for_a_new_code_after_no_answer_requests_one() {
     port.set(|s| s.wanted = Some(Wanted::PairingCode(CodeAsk { id: "den".into(), name: "Den TV".into(), stage: CodeStage::NoAnswer, seconds_left: None })));
     let mut h = Harness::dialog(Dialog::Code(CodeDialog::new("den")), port);
     assert!(h.has("Asking Den TV to show a code didn’t work."));
-    h.click("Ask for a new code");
+    h.click("Show a new code");
     assert_eq!(h.acts(), vec![Act::NewCode("den".into())]);
 }
 
@@ -450,7 +450,7 @@ fn every_sentence_of_the_settings_block_is_said_and_none_is_left_unfilled() {
         }
     }
     for expected in ["Set", "Use the default: 150 ms", "Try Kitchen again", "Switch to Kitchen by AirPlay", "Use “Steadier”",
-        "Ask for a new code",
+        "Show a new code",
         "Kitchen plays nothing from this PC while Setup installs the update."] {
         assert!(drawn.iter().any(|t| t == expected), "missing {expected:?}");
     }

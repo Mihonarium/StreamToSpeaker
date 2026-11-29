@@ -297,7 +297,7 @@ function Test-FailureStatus($code) {
 function Get-SoundSentence([string]$gave) {
     if ($gave -eq "NoOutput") { return "This PC has nothing to play on right now." }
     if ($gave -eq "MayBeOnApp") {
-        return "This PC${Apos}s sound may still be going to Stream To Speaker. Start it again, or choose another output in Windows${Apos} sound settings."
+        return "This PC${Apos}s sound may still be going to the Stream To Speaker output device. Start the app again, or choose another output device in Windows${Apos} sound settings."
     }
     $m = [regex]::Match($gave, '^On \{ output: "(.*)", moved: (true|false) \}$')
     if ($m.Success) { return "This PC${Apos}s sound is on $($m.Groups[1].Value)." }

@@ -126,7 +126,7 @@ fn cases() -> Vec<Case> {
             works: |r, _| assert_eq!(r.sit().first_run, None),
         },
         Case {
-            name: "Show the welcome again",
+            name: "Show the welcome steps again",
             given: Rig::new,
             cmd: || Command::FirstRunAction(FirstRunAction::ShowAgain),
             allowed: WINDOW,

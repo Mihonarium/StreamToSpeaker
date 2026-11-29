@@ -625,8 +625,8 @@ mod tests {
         assert_eq!(
             words,
             [
-                ("Sound behind the picture?", vec!["Remove 100 ms", "Remove 25 ms"]),
-                ("Sound breaking up?", vec!["Add 100 ms", "Add 25 ms"]),
+                ("Sound lags the video?", vec!["100 ms less delay", "25 ms less delay"]),
+                ("Sound cutting out?", vec!["100 ms more delay", "25 ms more delay"]),
             ]
         );
         assert_eq!((d.columns[0].buttons[1].change, d.columns[0].buttons[1].ms), ("remove", 25));
@@ -796,7 +796,7 @@ mod tests {
     fn the_way_in_use_can_be_changed_and_the_delay_typed_in() {
         let v = view_of("kitchen-playing");
         let d = status(&v).delay.unwrap();
-        assert!(d.text.contains("behind"), "{}", d.text);
+        assert!(d.text.contains("about 150 ms delay"), "{}", d.text);
         let ways = d.ways.as_ref().expect("Kitchen's ways");
         assert_eq!(ways.label, "How this PC sends sound to Kitchen");
         let chosen: Vec<_> = ways.options.iter().filter(|o| o.chosen).collect();

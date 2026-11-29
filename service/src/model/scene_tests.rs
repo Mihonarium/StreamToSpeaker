@@ -223,22 +223,22 @@ fn first_delay(doing: Doing, state: &str, sign: Sign, dimmed: bool) {
     assert_eq!(
         d.head,
         DelayHead::One(Figured {
-            before: "Kitchen is ".into(),
+            before: "Kitchen’s delay is ".into(),
             figure: "about 150 ms".into(),
-            after: " behind the picture.".into()
+            after: ".".into()
         })
     );
     for (r, remove) in d.rows.iter().zip([true, false]) {
         assert_eq!(r.enabled, !dimmed);
         let (question, verb) = if remove {
-            ("Sound behind the picture?", "Remove")
+            ("Sound lags the video?", "Less delay")
         } else {
-            ("Sound breaking up?", "Add")
+            ("Sound cutting out?", "More delay")
         };
         assert_eq!((r.question.as_str(), r.verb.as_str()), (question, verb));
         for (button, ms) in [(&r.small, 25), (&r.large, 100)] {
             assert_eq!(button.label, format!("{ms} ms"));
-            assert_eq!(button.spoken.as_ref().unwrap(), &format!("{verb} {ms} ms"));
+            assert_eq!(button.spoken.as_ref().unwrap(), &format!("{ms} ms {}", verb.to_lowercase()));
             let step = if remove {
                 DelayStep::Remove(ms)
             } else {
@@ -806,7 +806,7 @@ fn status_lines_follow_precedence_and_link_to_the_right_page() {
             }],
             None,
             Sign::Bars,
-            "Playing · only chosen apps",
+            "Playing · only selected apps",
             None,
         ),
         (
@@ -814,8 +814,8 @@ fn status_lines_follow_precedence_and_link_to_the_right_page() {
             vec![Standing::OnlySomeApps { none_playing: true }],
             None,
             Sign::Still,
-            "Only chosen apps play here",
-            Some(("Choose apps…", Open::VolumeMixer)),
+            "Selected apps only",
+            Some(("Select apps in Windows…", Open::VolumeMixer)),
         ),
         (
             Doing::Playing,
@@ -825,7 +825,7 @@ fn status_lines_follow_precedence_and_link_to_the_right_page() {
             ],
             None,
             Sign::Warn,
-            "Can’t read this PC’s sound",
+            "Can’t get this PC’s sound",
             None,
         ),
         (
@@ -916,27 +916,27 @@ fn status_lines_follow_precedence_and_link_to_the_right_page() {
 #[test]
 fn lasting_notes_and_repairs() {
     for (state, mark, title, body, button) in [
-        (RepairNow::Unavailable, Mark::Warn, "The app’s sound output is missing", "Turn Stream To Speaker back on in Windows’ sound settings, or install the app again.", Some(("Open Windows’ sound settings", Command::Open(Open::SoundSettings)))),
-        (RepairNow::NotAsked, Mark::Warn, "The app’s sound output is missing", "The sound stays on this PC. Repair puts it back; it needs administrator approval.", Some(("Repair", Command::RepairOutput))),
-        (RepairNow::TurnedOff, Mark::Warn, "Stream To Speaker is turned off in Windows", "Repair turns it back on.", Some(("Repair", Command::TurnOnOutput))),
-        (RepairNow::TurnOnFailed, Mark::Warn, "Stream To Speaker is turned off in Windows", "Windows didn’t turn it back on. Turn it on in Windows’ sound settings.", Some(("Open Windows’ sound settings", Command::Open(Open::SoundSettings)))),
-        (RepairNow::Running, Mark::Busy, "Repairing the app’s sound output…", "The sound stays on this PC meanwhile.", None),
-        (RepairNow::DidntWork, Mark::Warn, "Repair didn’t work: the app’s sound output is still missing", "Restarting Windows may help; if not, report the problem.", Some(("Report a problem", Command::Open(Open::ReportProblem)))),
-        (RepairNow::FilesChanged, Mark::Warn, "Repair didn’t work: the app’s sound output is still missing", "Some of the app’s files have changed since Setup installed them. Run Setup again.", Some(("Open the download page", Command::Open(Open::DownloadPage)))),
-        (RepairNow::NoRecord, Mark::Warn, "Repair didn’t work: the app’s sound output is still missing", "This copy was installed without Setup, or by an older one. Run the current Setup.", Some(("Open the download page", Command::Open(Open::DownloadPage)))),
+        (RepairNow::Unavailable, Mark::Warn, "The Stream To Speaker output device is missing", "Turn it back on in Windows’ sound settings, or reinstall the app.", Some(("Open Windows’ sound settings", Command::Open(Open::SoundSettings)))),
+        (RepairNow::NotAsked, Mark::Warn, "The Stream To Speaker output device is missing", "The sound stays on this PC. Repair puts it back; it needs administrator approval.", Some(("Repair", Command::RepairOutput))),
+        (RepairNow::TurnedOff, Mark::Warn, "The Stream To Speaker output device is turned off in Windows", "Repair turns it back on.", Some(("Repair", Command::TurnOnOutput))),
+        (RepairNow::TurnOnFailed, Mark::Warn, "The Stream To Speaker output device is turned off in Windows", "Windows didn’t turn it back on. Turn it on in Windows’ sound settings.", Some(("Open Windows’ sound settings", Command::Open(Open::SoundSettings)))),
+        (RepairNow::Running, Mark::Busy, "Repairing the Stream To Speaker output device…", "The sound stays on this PC meanwhile.", None),
+        (RepairNow::DidntWork, Mark::Warn, "Repair didn’t work: the Stream To Speaker output device is still missing", "Restarting the PC may help; if not, report the problem.", Some(("Report a problem", Command::Open(Open::ReportProblem)))),
+        (RepairNow::FilesChanged, Mark::Warn, "Repair didn’t work: the Stream To Speaker output device is still missing", "Some of the app’s files have changed since Setup installed them. Run Setup again.", Some(("Open the download page", Command::Open(Open::DownloadPage)))),
+        (RepairNow::NoRecord, Mark::Warn, "Repair didn’t work: the Stream To Speaker output device is still missing", "This copy was installed without Setup, or by an older one. Run the current Setup.", Some(("Open the download page", Command::Open(Open::DownloadPage)))),
         (RepairNow::NotApproved, Mark::Warn, "Repair needs administrator approval, and it wasn’t given", "The sound stays on this PC.", Some(("Repair", Command::RepairOutput))),
-        (RepairNow::Worked, Mark::Info, "The app’s sound output is back", "You can switch to a speaker again.", None),
+        (RepairNow::Worked, Mark::Info, "The Stream To Speaker output device is back", "You can switch to a speaker again.", None),
     ] {
         let mut s = pc(); s.repair = state;
         if state != RepairNow::Worked { s.situation.standing.push(Standing::OutputMissing); }
         assert_note(view(&s).about, mark, title, body, button, false);
     }
     for (condition, mark, title, body, button) in [
-        (Standing::WindowsDidntSwitch { speaker: kitchen() }, Mark::Warn, "Windows didn’t switch to Kitchen", "Try again, or choose the Stream To Speaker output in Windows’ sound settings.", ("Open Windows’ sound settings", Command::Open(Open::SoundSettings))),
-        (Standing::MusicAssistantNotStarted, Mark::Warn, "Music Assistant hasn’t started playing", "Start this PC’s sound in Music Assistant, or set Music Assistant to start it by itself.", ("How to start it", Command::Open(Open::MusicAssistantHowTo))),
+        (Standing::WindowsDidntSwitch { speaker: kitchen() }, Mark::Warn, "Windows didn’t switch its sound output to Kitchen", "Try again, or choose the Stream To Speaker output device in Windows’ sound settings.", ("Open Windows’ sound settings", Command::Open(Open::SoundSettings))),
+        (Standing::MusicAssistantNotStarted, Mark::Warn, "Music Assistant hasn’t started playing", "In Music Assistant, play this PC’s line-in, or set Music Assistant to play it automatically.", ("How to start it", Command::Open(Open::MusicAssistantHowTo))),
         (Standing::MusicAssistantNotConnected, Mark::Warn, "Music Assistant isn’t connected", "This PC’s sound isn’t heard until it connects.", ("How to connect it", Command::Open(Open::MusicAssistantSettings))),
         (Standing::PausedAtSpeaker { speaker: kitchen() }, Mark::Warn, "Kitchen was paused", "It was paused with its own buttons or app, so this PC’s sound isn’t heard.", ("Switch to this PC", to_pc())),
-        (Standing::CantReadSound { speaker: kitchen() }, Mark::Warn, "Stream To Speaker can’t read this PC’s sound", "It keeps trying. Kitchen is silent meanwhile.", ("Switch to this PC", to_pc())),
+        (Standing::CantReadSound { speaker: kitchen() }, Mark::Warn, "Stream To Speaker can’t get this PC’s sound", "It keeps trying. Kitchen is silent meanwhile.", ("Switch to this PC", to_pc())),
         (Standing::CallOn { speaker: kitchen() }, Mark::Info, "A microphone is in use", "If this is a call, you will hear the other person late on Kitchen.", ("Switch to this PC", to_pc())),
     ] {
         let mut s = scene(); s.situation.standing.push(condition); assert_note(view(&s).about, mark, title, body, Some(button), false);
@@ -944,7 +944,7 @@ fn lasting_notes_and_repairs() {
     // The app's own trouble is said before what the speaker does.
     let mut s = scene();
     s.situation.standing = vec![Standing::PausedAtSpeaker { speaker: kitchen() }, Standing::CantReadSound { speaker: kitchen() }];
-    assert_note(view(&s).about, Mark::Warn, "Stream To Speaker can’t read this PC’s sound", "It keeps trying. Kitchen is silent meanwhile.", Some(("Switch to this PC", to_pc())), false);
+    assert_note(view(&s).about, Mark::Warn, "Stream To Speaker can’t get this PC’s sound", "It keeps trying. Kitchen is silent meanwhile.", Some(("Switch to this PC", to_pc())), false);
 }
 
 #[test]
@@ -969,14 +969,14 @@ fn part_three_chooses_one_thing_in_order() {
         About::Note(v) => v.title,
         v => panic!("{v:?}"),
     };
-    assert_eq!(title(&s), "The app’s sound output is missing");
+    assert_eq!(title(&s), "The Stream To Speaker output device is missing");
     s.situation.standing.pop();
     assert_eq!(title(&s), "Kitchen stopped responding");
     s.situation.note = None;
     assert!(matches!(view(&s).about, About::Line { link: Some(_), .. }));
     s.situation.picking = None;
     for expected in [
-        "Windows didn’t switch to Kitchen",
+        "Windows didn’t switch its sound output to Kitchen",
         "Music Assistant hasn’t started playing",
         "Kitchen was paused",
         "A microphone is in use",
@@ -1035,11 +1035,11 @@ fn figures_ways_and_a_press() {
     ];
     let lines = way_lines(&s);
     assert_eq!(lines.len(), 2);
-    assert_eq!(lines[0].spoken, "Sonos · about 150 ms behind the picture");
+    assert_eq!(lines[0].spoken, "Sonos · about 150 ms delay");
     assert!(lines[0].chosen && lines[0].command.is_none());
     assert_eq!(
         lines[1].spoken,
-        "AirPlay · about 2 s behind, but breaks up less"
+        "AirPlay · about 2 s delay, but cuts out less"
     );
     assert_eq!(
         lines[1].command,
@@ -1291,8 +1291,8 @@ fn rows_show_the_state_and_its_actions() {
         ),
         (
             RowState::RepairFirst,
-            Some("Repair first"),
-            "Kitchen, repair first",
+            Some("App needs repair"),
+            "Kitchen, can’t play, app needs repair",
             None,
             false,
             true,
@@ -1391,7 +1391,7 @@ fn every_speaker_has_its_row_in_one_order_and_search() {
     s.search.phase = SearchPhase::Looking;
     let search = view(&s).list.search.unwrap();
     assert!(search.spinner && search.link.is_none());
-    assert_eq!(search.text, "Looking for speakers…");
+    assert_eq!(search.text, "Searching for speakers…");
     s.search.phase = SearchPhase::NoneFound;
     let search = view(&s).list.search.unwrap();
     assert!(!search.spinner);
@@ -1418,7 +1418,7 @@ fn the_notice_line_says_one_thing_in_order() {
     };
     use super::command::NoticeKind as K;
     for (kind, text, link, close) in [
-        (K::AdapterOff, "Not looking for speakers: Wi-Fi isn’t connected.", ("Choose where to look", Command::Open(Open::SpeakerMissing)), None),
+        (K::AdapterOff, "Not searching for speakers: Wi-Fi isn’t connected.", ("Choose where to search", Command::Open(Open::SpeakerMissing)), None),
         (K::UpdateReady, "Version 0.2.1 is available.", ("Open the download page", Command::Open(Open::DownloadPage)), Some("Hide for a week")),
         (K::Updated, "Updated to 0.2.0.", ("What’s new", Command::Open(Open::WhatsNew)), Some("Close")),
         (K::Donation, "Stream To Speaker is free. Donations pay for signing its sound driver.", ("Donate", Command::Open(Open::Donate)), Some("Don’t ask me to donate again")),
@@ -1496,8 +1496,8 @@ fn while_the_app_isnt_looking_the_list_claims_no_search_and_it_is_said_once() {
     let p = view(&s);
     assert_eq!(p.list.search, None);
     let About::Line { text, link } = &p.about else { panic!("{:?}", p.about) };
-    assert_eq!(text, "Not looking for speakers: Wi-Fi isn’t connected.");
-    assert_button(link.as_ref(), Some(("Choose where to look", Command::Open(Open::SpeakerMissing))));
+    assert_eq!(text, "Not searching for speakers: Wi-Fi isn’t connected.");
+    assert_button(link.as_ref(), Some(("Choose where to search", Command::Open(Open::SpeakerMissing))));
     assert_eq!(p.notice, None);
     // With speakers listed (added by address, say), the notice line says it.
     let mut s = named("pc-plain");
@@ -1630,7 +1630,7 @@ fn no_speaker_chosen_names_the_list_in_the_panel_and_the_icon_in_the_popup() {
     let About::Note(note) = view(&scene).about else { panic!("expected the panel note") };
     assert_eq!(note.title, popup.title);
     assert_eq!(note.sentence, "The sound is still on this PC. Choose a speaker in the list.");
-    assert_eq!(popup.sentence.as_deref(), Some("The sound is still on this PC. Click the app’s icon by the clock to choose a speaker."));
+    assert_eq!(popup.sentence.as_deref(), Some("The sound is still on this PC. Click the app’s icon in the system tray to choose a speaker."));
     assert_eq!(note.close.unwrap().command, Command::CloseNote);
 }
 
@@ -1642,7 +1642,7 @@ fn popup_words_and_actions() {
         (Popup::PlayingOn { speaker: kitchen() }, "Playing on Kitchen", None, Some(("Switch to this PC", to_pc()))),
         (Popup::AlsoPlayingIn { room: "Bedroom".into() }, "Now also playing in Bedroom", Some("Bedroom was grouped with Kitchen in the Sonos app."), None),
         (Popup::DidntGetReady { speaker: kitchen(), why: PickWhy::Refused }, "Kitchen refused the connection", Some("The sound is still on Kitchen."), None),
-        (Popup::NoSpeakerChosen, "No speaker chosen", Some("The sound is still on Kitchen. Click the app’s icon by the clock to choose a speaker."), None),
+        (Popup::NoSpeakerChosen, "No speaker chosen", Some("The sound is still on Kitchen. Click the app’s icon in the system tray to choose a speaker."), None),
         (Popup::CallOn { speaker: kitchen() }, "A microphone is in use", Some("If this is a call, you will hear the other person late on Kitchen."), Some(("Switch to this PC", to_pc()))),
     ] {
         s.situation.popups.popup = Some(shown(popup)); view(&s);
@@ -1726,7 +1726,7 @@ fn tray_and_window_words() {
             "Room 8",
             "Room 9",
             "Settings",
-            "Quit, and play the sound on this PC"
+            "Quit (sound returns to this PC)"
         ]
     );
     assert_eq!(tray.menu.iter().filter(|e| e.checked).count(), 1);
@@ -1740,15 +1740,15 @@ fn tray_and_window_words() {
     assert_eq!(tray.menu[12].command, Some(Command::Open(Open::Settings)));
     assert_eq!(tray.menu[13].command, Some(Command::Quit));
     let w = by_clock::window_words(&s);
-    assert_eq!(w.strip, "Closing this window doesn’t stop the sound. This icon by the clock opens the same controls.");
+    assert_eq!(w.strip, "Closing this window doesn’t stop the sound. This icon, in the system tray, opens the same controls.");
     assert_eq!(w.title, "The app is still running");
     assert_eq!(
         w.sentence,
-        "Its icon is by the clock, or under the ^ arrow there."
+        "Its icon is in the system tray on the taskbar, or under its ^ arrow (Show hidden icons)."
     );
     assert_button(
         Some(&w.quit),
-        Some(("Quit, and play the sound on this PC", Command::Quit)),
+        Some(("Quit (sound returns to this PC)", Command::Quit)),
     );
     on_pc(&mut s);
     s.speakers.truncate(1);
@@ -1775,19 +1775,19 @@ fn notes_follow_the_apps_sent_to_the_speaker() {
     assert!(matches!(panel(&connecting).about, About::Line { text, .. } if text == "Connecting to Kitchen…"));
     let mut n = note(stopped());
     for (ahead, words) in [
-        (Some(Ahead::InAFewSeconds), "The sound from your chosen apps moves to this PC in a few seconds."),
-        (Some(Ahead::WhenSoundStarts), "Your chosen apps will play on this PC when they make sound."),
-        (None, "The sound from your chosen apps moved to this PC at 21:14."),
+        (Some(Ahead::InAFewSeconds), "The sound from your selected apps moves to this PC in a few seconds."),
+        (Some(Ahead::WhenSoundStarts), "Your selected apps will play on this PC when they make sound."),
+        (None, "The sound from your selected apps moved to this PC at 21:14."),
     ] {
         n.ahead = ahead;
         assert_eq!(super::notes::note(&s, &n).sentence, words);
     }
     s.situation.popups.popup = Some(shown(Popup::Note(n.clone())));
-    assert_eq!(by_clock::popup(&s).unwrap().what.sentence.as_deref(), Some("Your chosen apps now play on this PC."));
+    assert_eq!(by_clock::popup(&s).unwrap().what.sentence.as_deref(), Some("Your selected apps now play on this PC."));
     s.situation.popups.popup = Some(shown(Popup::DidntGetReady { speaker: kitchen(), why: PickWhy::Refused }));
-    assert_eq!(by_clock::popup(&s).unwrap().what.sentence.as_deref(), Some("The apps you choose play on this PC."));
+    assert_eq!(by_clock::popup(&s).unwrap().what.sentence.as_deref(), Some("Your selected apps play on this PC."));
     n.available_again = true;
-    assert_eq!(super::notes::note(&s, &n).sentence, "The apps you choose play on this PC.");
+    assert_eq!(super::notes::note(&s, &n).sentence, "Your selected apps play on this PC.");
 }
 
 pub(super) fn check_all_scenes() {
@@ -1881,7 +1881,7 @@ fn a_stale_repair_result_and_a_missing_name() {
     assert_note(
         view(&s).about,
         Mark::Warn,
-        "The app’s sound output is missing",
+        "The Stream To Speaker output device is missing",
         "The sound stays on this PC. Repair puts it back; it needs administrator approval.",
         Some(("Repair", Command::RepairOutput)),
         false,

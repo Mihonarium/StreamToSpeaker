@@ -141,7 +141,7 @@ fn at_the_edges() {
             },
         },
         Row {
-            name: "the app's sound output missing: the sound stays on this PC, rows read Repair first",
+            name: "the app's sound output missing: the sound stays on this PC, rows read App needs repair",
             given: Rig::on_kitchen,
             when: |r| {
                 r.w.our_device = false;
