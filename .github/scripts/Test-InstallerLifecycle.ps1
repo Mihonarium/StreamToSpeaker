@@ -71,6 +71,9 @@
     reinstall       install the sound driver again on purpose: through
                     Setup's task, Install-Driver.ps1 -Reinstall run by hand,
                     and the app's --reinstall-driver; the device stays
+    reinstall-in-app  the app's --reinstall-driver while the app runs,
+                    reads its sound from the driver and gets sound: the
+                    device restarts under it, and the app goes on by itself
     running-app     re-run -Installer while the app runs in this account
     other-account   re-run -Installer while the app runs in another account
     tasks           start-at-sign-in through /TASKS (install, then two re-runs)
@@ -94,7 +97,7 @@
 param(
     [Parameter(Mandatory)]
     [ValidateSet("units", "env", "refuse-server", "refuse-test-build", "start-audio", "install", "repair-output",
-                 "repair-healthy", "repair", "reinstall", "running-app", "other-account", "tasks",
+                 "repair-healthy", "repair", "reinstall", "reinstall-in-app", "running-app", "other-account", "tasks",
                  "uninstall", "no-audio", "previous", "person-file", "plant", "upgrade")]
     [string]$Phase,
     # Installer to run.
@@ -1097,6 +1100,103 @@ function Invoke-SetupOverRunningApp([string]$label, [pscredential]$Credential = 
     }
 }
 
+# A tone of $Seconds seconds as a WAV file (48 kHz, 16-bit stereo).
+function Write-ToneWav([string]$path, [int]$Seconds = 1) {
+    $rate = 48000
+    $frames = $rate * $Seconds
+    $dataBytes = $frames * 4
+    $ms = New-Object IO.MemoryStream
+    $w = New-Object IO.BinaryWriter $ms
+    $w.Write([Text.Encoding]::ASCII.GetBytes("RIFF")); $w.Write([int](36 + $dataBytes)); $w.Write([Text.Encoding]::ASCII.GetBytes("WAVE"))
+    $w.Write([Text.Encoding]::ASCII.GetBytes("fmt ")); $w.Write([int]16); $w.Write([int16]1); $w.Write([int16]2)
+    $w.Write([int]$rate); $w.Write([int]($rate * 4)); $w.Write([int16]4); $w.Write([int16]16)
+    $w.Write([Text.Encoding]::ASCII.GetBytes("data")); $w.Write([int]$dataBytes)
+    for ($i = 0; $i -lt $frames; $i++) {
+        $v = [int16][Math]::Round(6000 * [Math]::Sin(2 * [Math]::PI * 440 * $i / $rate))
+        $w.Write($v); $w.Write($v)
+    }
+    $w.Flush()
+    [IO.File]::WriteAllBytes($path, $ms.ToArray())
+}
+
+# A program of its own that plays a tone to Windows' default output over
+# and over, as a person's player would, until it is ended; $null when
+# nothing can play here.
+function Start-TonePlayer {
+    $wav = Join-Path $LogDir "tone.wav"
+    Write-ToneWav $wav
+    $command = "`$p = New-Object System.Media.SoundPlayer '$($wav.Replace("'", "''"))'; `$p.PlayLooping(); Start-Sleep -Seconds 900"
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+    $out = Join-Path $LogDir "tone-player.txt"
+    $player = Start-Process -FilePath $WindowsPowerShell -PassThru -NoNewWindow -RedirectStandardOutput $out -RedirectStandardError "$out.stderr" `
+        -ArgumentList @("-NoProfile", "-NonInteractive", "-EncodedCommand", $encoded)
+    $null = $player.Handle
+    Start-Sleep -Seconds 3
+    if ($player.HasExited) {
+        Warn "nothing could play to Windows' default output here (the player ended: $((Read-Text "$out.stderr").Trim()))"
+        return $null
+    }
+    $player
+}
+
+# The app's own button, as the app runs it: the app runs, reads its sound
+# from the driver and gets sound, and the helper it starts after Windows'
+# approval installs the driver on the device again under it. The device
+# restarts in place, which ends the app's reads for a moment: the helper
+# must finish without a restart, the device stay and work, and the app run
+# on and read its sound again by itself.
+function Invoke-ReinstallUnderRunningApp {
+    $app = Get-AppDir
+    $before = @(Get-DeviceIdentity)
+    $appLog = Join-Path $LogDir "reinstall-in-app.app.log"
+    $p = Start-Process -FilePath (Join-Path $app $ExeName) -PassThru -NoNewWindow -WorkingDirectory $app `
+        -RedirectStandardOutput "$appLog.stdout" -RedirectStandardError $appLog `
+        -ArgumentList @("--headless", "--source", "driver", "--no-discovery", "--no-airplay", "--no-sendspin", "--no-interactive", "--port", "59013")
+    $null = $p.Handle
+    $player = $null
+    try {
+        Start-Sleep -Seconds 5
+        if ($p.HasExited) {
+            Fail "the app, reading its sound from the driver, ended at once (exit code $($p.ExitCode)): $(Read-Text $appLog)"
+            return
+        }
+        Write-Host "  app running as process $($p.Id), reading its sound from the driver"
+        $player = Start-TonePlayer
+        if ($player) { Write-Host "  a tone plays to Windows' default output (process $($player.Id))" }
+        $run = Invoke-AppElevated "--reinstall-driver" "reinstall-driver"
+        Check ($run.code -eq 0) "with the app running, the app's --reinstall-driver exited with $($run.code) (expected 0: working, no restart)"
+        Check ($run.log -match 'driver-step-result: ok .*action=Update .*reinstalled=1') "it installed the driver on the device again under the running app"
+        Check (-not ($run.log -match 'Windows no longer plays to Stream To Speaker for role')) "Windows plays to the app's output for every role it did before"
+        Check (((Get-DeviceIdentity) -join ';') -eq ($before -join ';')) "the device was kept, not made anew"
+        $devs = @(Get-OurDevices)
+        Check ($devs.Count -eq 1 -and [int]$devs[0].ConfigManagerErrorCode -eq 0) "one device, and it works"
+        # Time to open its sound again (after 1, 2, then 4 s) and to count
+        # it as back (3 s after that at most).
+        Start-Sleep -Seconds 25
+        Check (-not $p.HasExited) "the app still runs (exit code: $(if ($p.HasExited) { $p.ExitCode } else { 'none' }))"
+    } finally {
+        if ($player -and -not $player.HasExited) { Stop-ProcessTree $player.Id }
+        if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+        $null = $p.WaitForExit(10000)
+    }
+    $text = Read-Text $appLog
+    $text -split "`r?`n" | Where-Object { $_ -match "sound|source|driver:" } | ForEach-Object { Write-Host "  app: $_" }
+    if ($text.Contains("driver: stream start")) {
+        Ok "sound played to the app's output (the app's log: driver: stream start)"
+    } else {
+        Warn "no sound reached the app's output here (Windows played the tone elsewhere, or nothing could play): the reinstall ran while the app got only silence"
+    }
+    foreach ($pair in @(@("lost this PC's sound", "this PC's sound is back", "its sound"),
+                        @("lost the sound device's events", "the sound device's events are back", "the driver's events"))) {
+        $lost = $text.IndexOf($pair[0])
+        if ($lost -ge 0) {
+            Check ($text.LastIndexOf($pair[1]) -gt $lost) "the app read $($pair[2]) again by itself after the device restarted (its log: $($pair[0]), then $($pair[1]))"
+        } else {
+            Ok "the app's reading of $($pair[2]) went on through the device's restart (its log names no loss)"
+        }
+    }
+}
+
 # A file of the person's in -InstallDir (made when missing): Setup installs
 # beside it, and neither an update nor the uninstall may touch it.
 # With -Documents also a README.md of the person's (one of Setup's own
@@ -1417,6 +1517,10 @@ switch ($Phase) {
         Check (((Get-DeviceIdentity) -join ';') -eq ($before -join ';')) "the device was kept, not made anew (the app)"
         $devs = @(Get-OurDevices)
         Check ($devs.Count -eq 1 -and [int]$devs[0].ConfigManagerErrorCode -eq 0) "one device, and it works"
+        Assert-Sentinel
+    }
+    "reinstall-in-app" {
+        Invoke-ReinstallUnderRunningApp
         Assert-Sentinel
     }
     "running-app" {

@@ -354,6 +354,12 @@ jobs:
           -Installer $env:STS_DEV_EXE -DriverRecord $env:STS_DEV_RECORD
           -ExpectVersion $env:STS_VERSION -ExpectExe $env:STS_SERVICE_EXE
 
+      - name: Install the sound driver again from the running app
+        id: reinstall_in_app
+        continue-on-error: true
+        shell: pwsh
+        run: .github/scripts/Test-InstallerLifecycle.ps1 -Phase reinstall-in-app
+
       - name: Silent update while the app runs
         id: running_app
         continue-on-error: true
