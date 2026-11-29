@@ -250,7 +250,12 @@ codegen-units = 16
 # own crate anyway, so this only helps dev machines.
 incremental = true
 panic = "abort"
-strip = "symbols"
+# Line tables, kept out of the program: the linker writes them to
+# stream_to_speaker.pdb next to it (it writes none while anything is
+# stripped), which turns the stack offsets in a crash's details into
+# places in the code. Builds keep it as an artifact; Setup never has it.
+debug = "line-tables-only"
+strip = "none"
 
 [profile.dev]
 opt-level = 1

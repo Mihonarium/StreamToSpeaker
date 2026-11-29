@@ -250,6 +250,24 @@ class ReleaseBuild(unittest.TestCase):
         self.assertTrue(m, timeout)
         self.assertGreater(int(m.group(1)), int(m.group(2)))
 
+    def test_the_apps_symbols_are_kept_as_an_artifact_and_never_staged_into_setup(self):
+        # The release profile writes the app's line tables to a PDB (only
+        # while nothing is stripped); the build keeps it as an artifact of
+        # its own, a tag's for 90 days, and copies it nowhere else.
+        with open(os.path.join(GITHUB_DIR, "..", "service", "Cargo.toml"), encoding="utf-8") as fh:
+            release = re.search(r"(?ms)^\[profile\.release\]\n(.*?)^\[", fh.read()).group(1)
+        self.assertRegex(release, r'(?m)^debug = "line-tables-only"$')
+        self.assertRegex(release, r'(?m)^strip = "none"$')
+        steps = jobs_steps("build.yml")["build"]
+        kept = [s for s in steps if "stream_to_speaker.pdb" in step_text(s)]
+        self.assertEqual([step_field(s, "name") for s in kept], ["Upload the app's symbols"])
+        self.assertEqual(step_with(kept[0], "path"), "service/target/release/stream_to_speaker.pdb")
+        self.assertEqual(step_with(kept[0], "if-no-files-found"), "error")
+        self.assertEqual(expression(step_with(kept[0], "retention-days")), "startsWith(github.ref,'refs/tags/v')&&90||0")
+        others = [step for steps in jobs_steps("build.yml").values() for step in steps
+                  if "stream_to_speaker.pdb" in step_text(step) and step not in kept]
+        self.assertEqual(others, [])
+
     def test_step_reader(self):
         # The reader the checks in this file rely on sees the jobs, their
         # steps and the steps' inputs.
