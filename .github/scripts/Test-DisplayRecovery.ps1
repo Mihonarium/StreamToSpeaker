@@ -302,7 +302,22 @@ function Start-App([hashtable]$environment) {
     $p
 }
 
+# The app's watchers: the same program, started with --watch. A watcher
+# outlives a kill of the app, hands the sound back, records the end for the
+# next start and goes on writing to the app's log.
+function Get-Watchers {
+    $name = [IO.Path]::GetFileName($Exe)
+    @(Get-CimInstance Win32_Process -Filter "Name='$name'" -ErrorAction SilentlyContinue |
+        Where-Object { "$($_.CommandLine)" -like '* --watch *' })
+}
+
+# Ends the watchers first and waits until they are gone, so that this run's
+# end leaves nothing in the next run's log or start, then ends the app.
 function Stop-App($proc, [string]$keepLogAs) {
+    Get-Watchers | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    $deadline = (Get-Date).AddSeconds(15)
+    while ((Get-Watchers).Count -gt 0 -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
+    if ((Get-Watchers).Count -gt 0) { throw "The app's watcher was still running 15 s after it was ended." }
     if (-not $proc.HasExited) {
         Stop-Process -Id $proc.Id -Force
         $proc.WaitForExit(15000) | Out-Null
