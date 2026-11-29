@@ -460,8 +460,10 @@ function Read-Text([string]$path) {
 
 function Get-InstallLog { Join-Path (Get-AppDir) "logs\install.log" }
 
-function Get-TranscriptStarts {
-    [regex]::Matches((Read-Text (Get-InstallLog)), '==== Install-Driver started at ').Count
+# How many Install-Driver.ps1 runs a transcript holds (by default the
+# installed app's).
+function Get-TranscriptStarts([string]$log = (Get-InstallLog)) {
+    [regex]::Matches((Read-Text $log), '==== Install-Driver started at ').Count
 }
 
 # What the last Install-Driver.ps1 run in the transcript says about its
@@ -591,7 +593,10 @@ function Assert-SetupOutcome($code, [string]$label, [string]$Expect, $Before) {
 # Runs this build's installer with the checks every such run gets.
 function Invoke-CurrentSetup([string]$label, [string[]]$Extra = @(), [int]$TimeoutMinutes = 15, [string]$Expect = "ok") {
     $restartBefore = Get-RestartExpectation
-    $before = Get-TranscriptStarts
+    # Counted in the folder this run is to install in, before and after: an
+    # update that moves the app starts a transcript of its own there.
+    $transcript = Join-Path $ExpectedAppDir "logs\install.log"
+    $before = Get-TranscriptStarts $transcript
     $profileBefore = Get-ProfileLogSnapshot
     $watch = Start-CompileWatch $ProfileTemp
     $compiledInProfile = $null
@@ -603,8 +608,8 @@ function Invoke-CurrentSetup([string]$label, [string[]]$Extra = @(), [int]$Timeo
     }
     Save-InstallLog $label
     if ($null -eq $code) { return $null }
-    $after = Get-TranscriptStarts
-    Check ($after -eq $before + 1) "Install-Driver.ps1 logged to $(Get-InstallLog) (runs recorded: $before before setup, $after after)"
+    $after = Get-TranscriptStarts $transcript
+    Check ($after -eq $before + 1) "Install-Driver.ps1 logged to $transcript (runs recorded: $before before setup, $after after)"
     Check ((Get-ProfileLogSnapshot) -eq $profileBefore) "setup left $ProfileLogDir\install.log alone"
     $compile = Get-WrapperCompile
     Check ($compile.folder.TrimEnd("\") -eq $WindowsTemp) "Install-Driver.ps1 compiled its Windows helpers in $WindowsTemp, outside the user's profile (logged: '$($compile.folder)')"
