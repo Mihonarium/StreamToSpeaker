@@ -309,6 +309,11 @@ impl ServiceDaemon {
     /// To re-announce a service with an updated `service_info`, just call
     /// this `register` function again. No need to call `unregister` first.
     pub fn register(&self, service_info: ServiceInfo) -> Result<()> {
+        if !crate::dns_parser::valid_name(service_info.get_fullname())
+            || !crate::dns_parser::valid_name(service_info.get_hostname())
+            || service_info.get_subtype().as_deref().is_some_and(|s| !crate::dns_parser::valid_name(s)) {
+            return Err(e_fmt!("invalid DNS name"));
+        }
         check_service_name(service_info.get_fullname())?;
         check_hostname(service_info.get_hostname())?;
 
@@ -565,11 +570,12 @@ impl ServiceDaemon {
 
         // Start the run loop.
 
+        let mut refreshed_at = 0;
         let mut events = mio::Events::with_capacity(1024);
         loop {
             let now = current_time_millis();
 
-            let earliest_timer = zc.peek_earliest_timer();
+            let earliest_timer = zc.peek_earliest_timer().into_iter().chain(zc.cache.next_deadline(refreshed_at)).min();
             let timeout = earliest_timer.map(|timer| {
                 // If `timer` already passed, set `timeout` to be 1ms.
                 let millis = if timer > now { timer - now } else { 1 };
@@ -631,6 +637,7 @@ impl ServiceDaemon {
             }
 
             // Refresh cached service records with active queriers
+            refreshed_at = current_time_millis();
             zc.refresh_active_services();
 
             // Refresh cached A/AAAA records with active queriers
@@ -650,8 +657,13 @@ impl ServiceDaemon {
             let now = current_time_millis();
 
             // Notify service listeners about the expired records.
-            let expired_services = zc.cache.evict_expired_services(now);
-            zc.notify_service_removal(expired_services);
+            let mut changed = HashSet::new();
+            let expired_services = zc.cache.evict_expired_services(now, &mut changed);
+            if !expired_services.is_empty() {
+                zc.forget_unlisted_instances();
+                zc.notify_service_removal(expired_services);
+            }
+            if !changed.is_empty() { zc.resolve_updated_instances(&changed); }
 
             // Notify hostname listeners about the expired records.
             let expired_addrs = zc.cache.evict_expired_addr(now);
@@ -676,6 +688,26 @@ impl ServiceDaemon {
 
                 zc.check_ip_changes();
             }
+        }
+    }
+}
+
+/// One consumed UDP datagram, including malformed or empty datagrams.
+fn receive_datagram(sock: &MioUdpSocket, interface: crate::dns_parser::InterfaceId) -> Option<Result<DnsIncoming>> {
+    let mut bytes = vec![0; MAX_MSG_ABSOLUTE];
+    match sock.recv(&mut bytes) {
+        Ok(size) => {
+            bytes.truncate(size);
+            Some(DnsIncoming::new(bytes, interface))
+        }
+        // Winsock discards the remainder of an oversized UDP datagram.
+        #[cfg(windows)]
+        Err(e) if e.raw_os_error() == Some(10040) => Some(Err(e_fmt!("oversized DNS datagram"))),
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::WouldBlock {
+                debug!("listening socket read failed: {}", e);
+            }
+            None
         }
     }
 }
@@ -1566,8 +1598,7 @@ impl Zeroconf {
             );
         }
 
-        // `out` data is non-empty, hence we can do this.
-        send_dns_outgoing(&out, intf, sock).remove(0)
+        send_dns_outgoing(&out, intf, sock).into_iter().next().unwrap_or_default()
     }
 
     /// Binds a channel `listener` to querying mDNS hostnames.
@@ -1638,53 +1669,10 @@ impl Zeroconf {
             Some(if_sock) => if_sock,
             None => return false,
         };
-        let mut buf = vec![0u8; MAX_MSG_ABSOLUTE];
-
-        // Read the next mDNS UDP datagram.
-        //
-        // If the datagram is larger than `buf`, excess bytes may or may not
-        // be truncated by the socket layer depending on the platform's libc.
-        // In any case, such large datagram will not be decoded properly and
-        // this function should return false but should not crash.
-        let sz = match sock.recv(&mut buf) {
-            Ok(sz) => sz,
-            Err(e) => {
-                if e.kind() != std::io::ErrorKind::WouldBlock {
-                    debug!("listening socket read failed: {}", e);
-                }
-                return false;
-            }
-        };
-
-        trace!("received {} bytes at IP: {}", sz, intf.ip());
-
-        // If sz is 0, it means sock reached End-of-File.
-        if sz == 0 {
-            debug!("socket {:?} was likely shutdown", &sock);
-            if let Err(e) = self.poller.registry().deregister(sock) {
-                debug!("failed to remove sock {:?} from poller: {}", sock, &e);
-            }
-
-            // Replace the closed socket with a new one.
-            let should_loop = if intf.ip().is_ipv4() {
-                self.multicast_loop_v4
-            } else {
-                self.multicast_loop_v6
-            };
-            match new_socket_bind(intf, should_loop) {
-                Ok(new_sock) => {
-                    trace!("reset socket for IP {}", intf.ip());
-                    self.intf_socks.insert(intf.clone(), new_sock);
-                }
-                Err(e) => debug!("re-bind a socket to {:?}: {}", intf, e),
-            }
-
+        let Some(datagram) = receive_datagram(sock, intf.into()) else {
             return false;
-        }
-
-        buf.truncate(sz); // reduce potential processing errors
-
-        match DnsIncoming::new(buf, intf.into()) {
+        };
+        match datagram {
             Ok(msg) => {
                 if msg.is_query() {
                     self.handle_query(msg, intf);
@@ -1946,26 +1934,25 @@ impl Zeroconf {
         // check possible conflicts and handle them.
         self.conflict_handler(&msg, intf);
 
-        // check if the message is for us.
-        let mut is_for_us = true; // assume it is for us.
-
-        // If there are any PTR records in the answers, there should be
-        // at least one PTR for us. Otherwise, the message is not for us.
-        // If there are no PTR records at all, assume this message is for us.
-        for answer in msg.answers() {
-            if answer.get_type() == RRType::PTR {
-                if self.service_queriers.contains_key(answer.get_name()) {
-                    is_for_us = true;
-                    break; // OK to break: at least one PTR for us.
-                } else {
-                    is_for_us = false;
+        // Link records to an active browse or hostname lookup, including
+        // dependencies arriving before their PTR or SRV within this packet.
+        let records: Vec<_> = msg.all_records().collect();
+        let queriers = &self.service_queriers;
+        let browsed = |name: &str| queriers.contains_key(name)
+            || queriers.contains_key(crate::service_info::split_sub_domain(name).0);
+        let mut instances = HashSet::new();
+        for ptr in self.cache.all_ptr().values().flatten().chain(records.iter()) {
+            if browsed(ptr.get_name()) {
+                if let Some(ptr) = ptr.any().downcast_ref::<DnsPointer>() {
+                    instances.insert(ptr.alias().to_string());
                 }
-            } else if answer.get_type() == RRType::A || answer.get_type() == RRType::AAAA {
-                // If there is a hostname querier for this address, then it is for us.
-                let answer_lowercase = answer.get_name().to_lowercase();
-                if self.hostname_resolvers.contains_key(&answer_lowercase) {
-                    is_for_us = true;
-                    break; // OK to break: at least one hostname for us.
+            }
+        }
+        let mut hosts: HashSet<_> = self.hostname_resolvers.keys().cloned().collect();
+        for srv in instances.iter().filter_map(|name| self.cache.get_srv(name)).flatten().chain(records.iter()) {
+            if instances.contains(srv.get_name()) {
+                if let Some(srv) = srv.any().downcast_ref::<DnsSrv>() {
+                    hosts.insert(srv.host().to_lowercase());
                 }
             }
         }
@@ -1984,25 +1971,25 @@ impl Zeroconf {
         // each record immediately as the answers are likely related to each
         // other.
         let mut changes = Vec::new();
-        let mut timers = Vec::new();
-        for record in msg.all_records() {
+        for record in records {
+            let name = record.get_name();
+            let is_for_us = match record.get_type() {
+                RRType::PTR => browsed(name),
+                RRType::SRV | RRType::TXT => instances.contains(name),
+                RRType::A | RRType::AAAA => hosts.contains(&name.to_lowercase()),
+                RRType::NSEC => instances.contains(name) || hosts.contains(&name.to_lowercase()),
+                _ => false,
+            };
             match self
                 .cache
-                .add_or_update(intf, record, &mut timers, is_for_us)
+                .add_or_update(intf, record, is_for_us)
             {
                 Some((dns_record, true)) => {
-                    timers.push(dns_record.get_record().get_expire_time());
-                    timers.push(dns_record.get_record().get_refresh_time());
-
                     let ty = dns_record.get_type();
                     let name = dns_record.get_name();
 
                     // Only process PTR that does not expire soon (i.e. TTL > 1).
                     if ty == RRType::PTR && dns_record.get_record().get_ttl() > 1 {
-                        if self.service_queriers.contains_key(name) {
-                            timers.push(dns_record.get_record().get_refresh_time());
-                        }
-
                         // send ServiceFound
                         if let Some(dns_ptr) = dns_record.any().downcast_ref::<DnsPointer>() {
                             call_service_listener(
@@ -2025,17 +2012,8 @@ impl Zeroconf {
                         });
                     }
                 }
-                Some((dns_record, false)) => {
-                    timers.push(dns_record.get_record().get_expire_time());
-                    timers.push(dns_record.get_record().get_refresh_time());
-                }
                 _ => {}
             }
-        }
-
-        // Add timers for the new records.
-        for t in timers {
-            self.add_timer(t);
         }
 
         // Go through remaining changes to see if any hostname resolutions were found or updated.
@@ -2434,6 +2412,13 @@ impl Zeroconf {
         self.add_timer(next_time);
     }
 
+    fn forget_unlisted_instances(&mut self) {
+        let listed: HashSet<_> = self.cache.all_ptr().values().flatten()
+            .filter_map(|r| r.any().downcast_ref::<DnsPointer>().map(DnsPointer::alias)).collect();
+        self.resolved.retain(|name| listed.contains(name.as_str()));
+        self.pending_resolves.retain(|name| listed.contains(name.as_str()));
+    }
+
     /// Sends service removal event to listeners for expired service records.
     fn notify_service_removal(&self, expired: HashMap<String, HashSet<String>>) {
         for (ty_domain, sender) in self.service_queriers.iter() {
@@ -2669,6 +2654,7 @@ impl Zeroconf {
     }
 
     fn exec_command_resolve(&mut self, instance: String, try_count: u16) {
+        if !self.pending_resolves.contains(&instance) { return; }
         let pending_query = self.query_unresolved(&instance);
         let max_try = 3;
         if pending_query && try_count < max_try {
@@ -2676,6 +2662,8 @@ impl Zeroconf {
             // will be no-op as the cache has been updated.
             let next_time = current_time_millis() + RESOLVE_WAIT_IN_MILLIS;
             self.add_retransmission(next_time, Command::Resolve(instance, try_count + 1));
+        } else {
+            self.pending_resolves.remove(&instance);
         }
     }
 
@@ -2755,6 +2743,7 @@ impl Zeroconf {
 
                 // Remove cache entries.
                 self.cache.remove_service_type(&ty_domain);
+                self.forget_unlisted_instances();
 
                 // Notify the client.
                 match sender.send(ServiceEvent::SearchStopped(ty_domain)) {
@@ -2854,9 +2843,7 @@ impl Zeroconf {
                 .collect();
             self.send_query_vec(&query_vec);
 
-            if let Some(new_expire) = expire_at {
-                self.add_timer(new_expire); // ensure a check for the new expire time.
-
+            if expire_at.is_some() {
                 // schedule a resend 1 second later
                 self.add_retransmission(now + 1000, Command::Verify(instance, timeout));
             }
@@ -2867,7 +2854,6 @@ impl Zeroconf {
     fn refresh_active_services(&mut self) {
         let mut query_ptr_count = 0;
         let mut query_srv_count = 0;
-        let mut new_timers = HashSet::new();
         let mut query_addr_count = 0;
 
         for (ty_domain, _sender) in self.service_queriers.iter() {
@@ -2876,10 +2862,9 @@ impl Zeroconf {
                 trace!("sending refresh query for PTR: {}", ty_domain);
                 self.send_query(ty_domain, RRType::PTR);
                 query_ptr_count += 1;
-                new_timers.extend(refreshed_timers);
             }
 
-            let (instances, timers) = self.cache.refresh_due_srv_txt(ty_domain);
+            let (instances, _) = self.cache.refresh_due_srv_txt(ty_domain);
             for (instance, types) in instances {
                 trace!("sending refresh query for: {}", &instance);
                 let query_vec = types
@@ -2889,18 +2874,12 @@ impl Zeroconf {
                 self.send_query_vec(&query_vec);
                 query_srv_count += 1;
             }
-            new_timers.extend(timers);
-            let (hostnames, timers) = self.cache.refresh_due_hosts(ty_domain);
+            let (hostnames, _) = self.cache.refresh_due_hosts(ty_domain);
             for hostname in hostnames.iter() {
                 trace!("sending refresh queries for A and AAAA:  {}", hostname);
                 self.send_query_vec(&[(hostname, RRType::A), (hostname, RRType::AAAA)]);
                 query_addr_count += 2;
             }
-            new_timers.extend(timers);
-        }
-
-        for timer in new_timers {
-            self.add_timer(timer);
         }
 
         self.increase_counter(Counter::CacheRefreshPTR, query_ptr_count);
@@ -3187,7 +3166,7 @@ fn check_service_name(fullname: &str) -> Result<()> {
     let remaining: Vec<&str> = fullname[..fullname.len() - DOMAIN_LEN].split('.').collect();
     let name = remaining.last().ok_or_else(|| e_fmt!("No service name"))?;
 
-    if &name[0..1] != "_" {
+    if !name.starts_with('_') {
         return Err(e_fmt!("Service name must start with '_'"));
     }
 
@@ -3490,32 +3469,7 @@ fn announce_service_on_intf(
 /// - `foo (2).local.` becomes `foo (3).local.`
 /// - `foo (9)` becomes `foo (10)`
 fn name_change(original: &str) -> String {
-    let mut parts: Vec<_> = original.split('.').collect();
-    let Some(first_part) = parts.get_mut(0) else {
-        return format!("{original} (2)");
-    };
-
-    let mut new_name = format!("{} (2)", first_part);
-
-    // check if there is already has `(<num>)` suffix.
-    if let Some(paren_pos) = first_part.rfind(" (") {
-        // Check if there's a closing parenthesis
-        if let Some(end_paren) = first_part[paren_pos..].find(')') {
-            let absolute_end_pos = paren_pos + end_paren;
-            // Only process if the closing parenthesis is the last character
-            if absolute_end_pos == first_part.len() - 1 {
-                let num_start = paren_pos + 2; // Skip " ("
-                                               // Try to parse the number between parentheses
-                if let Ok(number) = first_part[num_start..absolute_end_pos].parse::<u32>() {
-                    let base_name = &first_part[..paren_pos];
-                    new_name = format!("{} ({})", base_name, number + 1)
-                }
-            }
-        }
-    }
-
-    *first_part = &new_name;
-    parts.join(".")
+    conflict_name(original, true)
 }
 
 /// Returns a new name based on the `original` to avoid conflicts.
@@ -3526,24 +3480,24 @@ fn name_change(original: &str) -> String {
 /// - `foo-2.local.` becomes `foo-3.local.`
 /// - `foo` becomes `foo-2`
 fn hostname_change(original: &str) -> String {
-    let mut parts: Vec<_> = original.split('.').collect();
-    let Some(first_part) = parts.get_mut(0) else {
-        return format!("{original}-2");
+    conflict_name(original, false)
+}
+
+fn conflict_name(original: &str, instance: bool) -> String {
+    let label = original.split('.').next().unwrap_or("");
+    let numbered = if instance {
+        label.strip_suffix(')').and_then(|s| s.rsplit_once(" ("))
+    } else {
+        label.rsplit_once('-')
     };
-
-    let mut new_name = format!("{}-2", first_part);
-
-    // check if there is already a `-<num>` suffix
-    if let Some(hyphen_pos) = first_part.rfind('-') {
-        // Try to parse everything after the hyphen as a number
-        if let Ok(number) = first_part[hyphen_pos + 1..].parse::<u32>() {
-            let base_name = &first_part[..hyphen_pos];
-            new_name = format!("{}-{}", base_name, number + 1);
-        }
-    }
-
-    *first_part = &new_name;
-    parts.join(".")
+    let (base, n) = numbered.and_then(|(base, n)| n.parse::<u32>().ok().map(|n| (base, u64::from(n) + 1)))
+        .unwrap_or((label, 2));
+    let suffix = if instance { format!(" ({n})") } else { format!("-{n}") };
+    let tail = &original[label.len()..];
+    let max_label = 63.min(253usize.saturating_sub(tail.trim_end_matches('.').len()));
+    let mut end = base.len().min(max_label.saturating_sub(suffix.len()));
+    while !base.is_char_boundary(end) { end -= 1; }
+    format!("{}{suffix}{tail}", &base[..end])
 }
 
 fn add_answer_with_additionals(
@@ -4108,6 +4062,41 @@ mod tests {
         // Exit the server so that no more responses.
         mdns_server.shutdown().unwrap();
         mdns_client.shutdown().unwrap();
+    }
+
+    #[test]
+    fn discovery_limits_skip_bad_datagrams_and_read_the_next_advertisement() {
+        let addr = "127.0.0.1:0".parse().unwrap();
+        let rx = super::MioUdpSocket::bind(addr).unwrap();
+        let tx = super::UdpSocket::bind(addr).unwrap();
+        let dest = rx.local_addr().unwrap();
+        let mut reply = [0; 12];
+        reply[2] = 0x84;
+        for packet in [&[][..], &[0][..], &reply[..]] {
+            tx.send_to(packet, dest).unwrap();
+        }
+        let intf = if_addrs::get_if_addrs().unwrap().into_iter().find(|i| i.ip().is_loopback()).unwrap();
+        let next = || super::receive_datagram(&rx, InterfaceId::from(&intf));
+        assert!(next().unwrap().is_err());
+        assert!(next().unwrap().is_err());
+        assert!(next().unwrap().unwrap().is_response());
+        assert!(next().is_none());
+    }
+
+    #[test]
+    fn discovery_limits_conflicting_names_through_probe_encoding() {
+        let service = "_sendspin._tcp.local.";
+        let name = format!("{}.{service}", "台".repeat(21));
+        let changed = name_change(&name);
+        assert!(changed.ends_with(&format!(" (2).{service}")));
+        let mut probe = DnsOutgoing::new(0);
+        probe.add_question(&changed, RRType::ANY);
+        let bytes = probe.to_data_on_wire();
+        assert_eq!(bytes.len(), 1);
+        crate::dns_parser::check_datagram(&bytes[0]).unwrap();
+        let mut invalid = DnsOutgoing::new(0);
+        invalid.add_question(&"a".repeat(64), RRType::ANY);
+        assert!(invalid.to_data_on_wire().is_empty());
     }
 
     #[test]

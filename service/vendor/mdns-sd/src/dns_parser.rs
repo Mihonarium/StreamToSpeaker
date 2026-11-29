@@ -7,6 +7,7 @@
 #[cfg(feature = "logging")]
 use crate::log::trace;
 
+use crate::dns_cache::current_time_millis;
 use crate::error::{e_fmt, Error, Result};
 
 use if_addrs::Interface;
@@ -19,7 +20,6 @@ use std::{
     fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     str,
-    time::SystemTime,
 };
 
 /// InterfaceId is used to represent the interface identifier
@@ -247,6 +247,8 @@ pub struct DnsRecord {
 
 impl DnsRecord {
     fn new(name: &str, ty: RRType, class: u16, ttl: u32) -> Self {
+        // RFC 6762 recommends 4.5 hours for long-lived discovery records.
+        let ttl = ttl.min(4 * 3600 + 1800);
         let created = current_time_millis();
 
         // From RFC 6762 section 5.2:
@@ -342,7 +344,7 @@ impl DnsRecord {
 
     /// Returns the remaining TTL in seconds
     fn get_remaining_ttl(&self, now: u64) -> u32 {
-        let remaining_millis = get_expiration_time(self.created, self.ttl, 100) - now;
+        let remaining_millis = get_expiration_time(self.created, self.ttl, 100).saturating_sub(now);
         cmp::max(0, remaining_millis / 1000) as u32
     }
 
@@ -373,7 +375,7 @@ impl DnsRecord {
     pub fn update_ttl(&mut self, now: u64) {
         if now > self.created {
             let elapsed = now - self.created;
-            self.ttl -= (elapsed / 1000) as u32;
+            self.ttl = self.ttl.saturating_sub((elapsed / 1000).min(u64::from(u32::MAX)) as u32);
         }
     }
 
@@ -1256,8 +1258,14 @@ enum PacketState {
     Finished = 1,
 }
 
+pub(crate) fn valid_name(name: &str) -> bool {
+    let labels = name.strip_suffix('.').unwrap_or(name);
+    labels.is_empty() || (labels.len() <= 253 && labels.split('.').all(|s| (1..=63).contains(&s.len())))
+}
+
 /// A single packet for outgoing DNS message.
 pub struct DnsOutPacket {
+    invalid_name: bool,
     /// All bytes in `data` concatenated is the actual packet on the wire.
     data: Vec<Vec<u8>>,
 
@@ -1275,6 +1283,7 @@ impl DnsOutPacket {
     fn new() -> Self {
         Self {
             data: Vec::new(),
+            invalid_name: false,
             size: MSG_HEADER_LEN, // Header is mandatory.
             state: PacketState::Init,
             names: HashMap::new(),
@@ -1330,6 +1339,7 @@ impl DnsOutPacket {
 
         if self.size > MAX_MSG_ABSOLUTE {
             self.data.truncate(start_data_length);
+            self.names.retain(|_, offset| usize::from(*offset) < start_size);
             self.size = start_size;
             self.state = PacketState::Finished;
             return false;
@@ -1365,14 +1375,15 @@ impl DnsOutPacket {
     // domain header).  A zero offset specifies the first byte of the ID field,
     // etc.
     fn write_name(&mut self, name: &str) {
-        // ignore the ending "." if exists
-        let end = name.len();
-        let end = if end > 0 && &name[end - 1..] == "." {
-            end - 1
-        } else {
-            end
-        };
-
+        if !valid_name(name) {
+            self.invalid_name = true;
+            return;
+        }
+        let end = name.strip_suffix('.').unwrap_or(name).len();
+        if end == 0 {
+            self.write_byte(0);
+            return;
+        }
         let mut here = 0;
         while here < end {
             const POINTER_MASK: u16 = 0xC000;
@@ -1399,7 +1410,8 @@ impl DnsOutPacket {
                     // Find the current label to write into the packet
                     let stop = remaining.find('.').map_or(end, |i| here + i);
                     let label = &name[here..stop];
-                    self.write_utf8(label);
+                    self.write_byte(label.len() as u8);
+                    self.write_bytes(label.as_bytes());
 
                     here = stop + 1; // move past the current label
                 }
@@ -1409,12 +1421,6 @@ impl DnsOutPacket {
                 self.write_byte(0); // name ends with 0 if not using a pointer
             }
         }
-    }
-
-    fn write_utf8(&mut self, utf: &str) {
-        assert!(utf.len() < 64);
-        self.write_byte(utf.len() as u8);
-        self.write_bytes(utf.as_bytes());
     }
 
     fn write_bytes(&mut self, s: &[u8]) {
@@ -1709,6 +1715,7 @@ impl DnsOutgoing {
         );
 
         packet_list.push(packet);
+        packet_list.retain(|p| !p.invalid_name);
         packet_list
     }
 }
@@ -1716,6 +1723,7 @@ impl DnsOutgoing {
 /// An incoming DNS message. It could be a query or a response.
 #[derive(Debug)]
 pub struct DnsIncoming {
+    jumps_left: usize,
     offset: usize,
     data: Vec<u8>,
     questions: Vec<DnsQuestion>,
@@ -1734,6 +1742,7 @@ pub struct DnsIncoming {
 impl DnsIncoming {
     pub fn new(data: Vec<u8>, interface_id: InterfaceId) -> Result<Self> {
         let mut incoming = Self {
+            jumps_left: data.len(),
             offset: 0,
             data,
             questions: Vec::new(),
@@ -1958,6 +1967,8 @@ impl DnsIncoming {
             let ty = u16_from_be_slice(&slice[..2]);
             let class = u16_from_be_slice(&slice[2..4]);
             let mut ttl = u32_from_be_slice(&slice[4..8]);
+            // RFC 2181 section 8 treats a received TTL with its top bit set as zero.
+            if ttl > i32::MAX as u32 { ttl = 0; }
             if ttl == 0 && self.is_response() {
                 // RFC 6762 section 10.1:
                 // "...Queriers receiving a Multicast DNS response with a TTL of zero SHOULD
@@ -2209,6 +2220,7 @@ impl DnsIncoming {
         // let two pointers before it send the walk round forever, the name
         // growing by a label each time.
         let mut limit = start_offset;
+        let mut jumps = 0;
 
         // From RFC1035:
         // "...Domain names in messages are expressed in terms of a sequence of labels.
@@ -2257,6 +2269,9 @@ impl DnsIncoming {
                         )));
                     }
 
+                    if name.len() + length as usize + 2 > 255 {
+                        return Err(Error::Msg("expanded DNS name exceeds 255 bytes".into()));
+                    }
                     name += str::from_utf8(&data[offset..ending])
                         .map_err(|e| Error::Msg(format!("read_name: from_utf8: {}", e)))?;
                     name += ".";
@@ -2272,6 +2287,11 @@ impl DnsIncoming {
                             slice.len()
                         )));
                     }
+                    if jumps >= 32 || self.jumps_left == 0 {
+                        return Err(Error::Msg("too many DNS compression pointers".into()));
+                    }
+                    jumps += 1;
+                    self.jumps_left -= 1;
                     let pointer = (u16_from_be_slice(slice) ^ 0xC000) as usize;
                     if pointer >= limit {
                         // Error: could trigger an infinite loop.
@@ -2304,14 +2324,6 @@ impl DnsIncoming {
     }
 }
 
-/// Returns UNIX time in millis
-fn current_time_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .expect("failed to get current UNIX time")
-        .as_millis() as u64
-}
-
 const fn u16_from_be_slice(bytes: &[u8]) -> u16 {
     let u8_array: [u8; 2] = [bytes[0], bytes[1]];
     u16::from_be_bytes(u8_array)
@@ -2327,7 +2339,7 @@ const fn u32_from_be_slice(s: &[u8]) -> u32 {
 const fn get_expiration_time(created: u64, ttl: u32, percent: u32) -> u64 {
     // 'created' is in millis, 'ttl' is in seconds, hence:
     // ttl * 1000 * (percent / 100) => ttl * percent * 10
-    created + (ttl * percent * 10) as u64
+    created.saturating_add(ttl as u64 * percent as u64 * 10)
 }
 
 /// Parses `datagram` the way the daemon parses every message it receives,
@@ -2352,6 +2364,56 @@ mod tests {
             index: 0,
         };
         DnsIncoming::new(datagram, interface_id)
+    }
+
+    #[test]
+    fn discovery_limits_name_length_and_pointer_work() {
+        let mut q = header([0; 2], [0; 2], 1, 0);
+        for len in [63, 63, 63, 61] {
+            q.push(len);
+            q.extend(std::iter::repeat(b'a').take(len as usize));
+        }
+        q.extend_from_slice(&[0, 0, 1, 0, 1]);
+        assert!(parse(q.clone()).is_ok());
+        q[12 + 3 * 64] += 1;
+        q.insert(q.len() - 5, b'a');
+        assert!(parse(q).is_err());
+
+        let mut chain = parse(header([0; 2], [0; 2], 0, 0)).unwrap();
+        let mut last = chain.data.len();
+        chain.data.push(0);
+        for count in 1..=33 {
+            let start = chain.data.len();
+            chain.data.extend_from_slice(&(0xc000 | last as u16).to_be_bytes());
+            chain.offset = start;
+            chain.jumps_left = chain.data.len();
+            assert_eq!(chain.read_name().is_ok(), count <= 32);
+            last = start;
+        }
+
+        // The packet work budget is shared between names.
+        let mut incoming = parse(header([0; 2], [0; 2], 0, 0)).unwrap();
+        incoming.data.extend_from_slice(&[0, 0xc0, 12]);
+        incoming.offset = 13;
+        incoming.jumps_left = 1;
+        assert!(incoming.read_name().is_ok());
+        incoming.offset = 13;
+        assert!(incoming.read_name().is_err());
+    }
+
+    #[test]
+    fn discovery_limits_record_lifetimes_before_scheduling() {
+        for ttl in [50 * 86400, u32::MAX] {
+            let record = DnsRecord::new("host.local.", RRType::A, CLASS_IN, ttl);
+            assert_eq!(record.ttl, 16200);
+            assert_eq!(record.expires - record.created, 16_200_000);
+            assert_eq!(record.refresh - record.created, 12_960_000);
+        }
+        let mut packet = header([0; 2], [0x84, 0], 0, 1);
+        packet.extend_from_slice(&[0, 0, 1, 0, 1, 0xff, 0xff, 0xff, 0xff, 0, 4, 192, 0, 2, 1]);
+        let parsed = parse(packet).unwrap();
+        assert_eq!(parsed.answers()[0].get_record().get_ttl(), 1); // goodbye grace
+        assert_eq!(get_expiration_time(10, 50 * 86400, 100), 4_320_000_010);
     }
 
     /// A message header: `id`, `flags`, then the question and answer counts.
