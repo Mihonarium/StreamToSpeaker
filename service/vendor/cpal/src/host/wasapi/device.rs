@@ -24,10 +24,9 @@ use windows::Win32::Media::Audio::IAudioRenderClient;
 use windows::Win32::Media::{Audio, KernelStreaming, Multimedia};
 use windows::Win32::System::Com;
 use windows::Win32::System::Com::{StructuredStorage, STGM_READ};
-use windows::Win32::System::Threading;
 use windows::Win32::System::Variant::VT_LPWSTR;
 
-use super::stream::{AudioClientFlow, Stream, StreamInner};
+use super::stream::{AudioClientFlow, Event, Stream, StreamInner};
 use crate::{traits::DeviceTrait, BuildStreamError, StreamError};
 
 pub type SupportedInputConfigs = std::vec::IntoIter<SupportedStreamConfigRange>;
@@ -106,11 +105,7 @@ impl DeviceTrait for Device {
         E: FnMut(StreamError) + Send + 'static,
     {
         let stream_inner = self.build_output_stream_raw_inner(config, sample_format)?;
-        Ok(Stream::new_output(
-            stream_inner,
-            data_callback,
-            error_callback,
-        ))
+        Stream::new_output(stream_inner, data_callback, error_callback)
     }
 }
 
@@ -130,45 +125,56 @@ pub unsafe fn is_format_supported(
     client: &Audio::IAudioClient,
     waveformatex_ptr: *const Audio::WAVEFORMATEX,
 ) -> Result<bool, SupportedStreamConfigsError> {
-    // Check if the given format is supported.
-    let is_supported = |waveformatex_ptr, closest_waveformatex_ptr| {
-        let result = client.IsFormatSupported(
-            Audio::AUDCLNT_SHAREMODE_SHARED,
-            waveformatex_ptr,
-            Some(closest_waveformatex_ptr),
-        );
-        // `IsFormatSupported` can return `S_FALSE` (which means that a compatible format
-        // has been found, but not an exact match) so we also treat this as unsupported.
-        match result {
-            Audio::AUDCLNT_E_DEVICE_INVALIDATED => {
-                Err(SupportedStreamConfigsError::DeviceNotAvailable)
-            }
-            r if r.is_err() => Ok(false),
-            Foundation::S_FALSE => Ok(false),
-            _ => Ok(true),
-        }
-    };
-
-    // First we want to retrieve a pointer to the `WAVEFORMATEX`.
-    // Although `GetMixFormat` writes the format to a given `WAVEFORMATEX` pointer,
-    // the pointer itself may actually point to a `WAVEFORMATEXTENSIBLE` structure.
-    // We check the wFormatTag to determine this and get a pointer to the correct type.
     match (*waveformatex_ptr).wFormatTag as u32 {
-        Audio::WAVE_FORMAT_PCM | Multimedia::WAVE_FORMAT_IEEE_FLOAT => {
-            let mut closest_waveformatex = *waveformatex_ptr;
-            let mut closest_waveformatex_ptr = &mut closest_waveformatex as *mut _;
-            is_supported(waveformatex_ptr, &mut closest_waveformatex_ptr as *mut _)
-        }
-        KernelStreaming::WAVE_FORMAT_EXTENSIBLE => {
-            let waveformatextensible_ptr = waveformatex_ptr as *const Audio::WAVEFORMATEXTENSIBLE;
-            let mut closest_waveformatextensible = *waveformatextensible_ptr;
-            let closest_waveformatextensible_ptr = &mut closest_waveformatextensible as *mut _;
-            let mut closest_waveformatex_ptr =
-                closest_waveformatextensible_ptr as *mut Audio::WAVEFORMATEX;
-            is_supported(waveformatex_ptr, &mut closest_waveformatex_ptr as *mut _)
-        }
+        Audio::WAVE_FORMAT_PCM | Multimedia::WAVE_FORMAT_IEEE_FLOAT | KernelStreaming::WAVE_FORMAT_EXTENSIBLE => (),
+        _ => return Ok(false),
+    }
+    probe_shared_format(
+        |closest| client.IsFormatSupported(Audio::AUDCLNT_SHAREMODE_SHARED, waveformatex_ptr, Some(closest)),
+        |closest| drop(WaveFormatExPtr(closest)),
+    )
+}
+
+fn probe_shared_format(
+    query: impl FnOnce(&mut *mut Audio::WAVEFORMATEX) -> windows::core::HRESULT,
+    free: impl FnOnce(*mut Audio::WAVEFORMATEX),
+) -> Result<bool, SupportedStreamConfigsError> {
+    let mut closest = ptr::null_mut();
+    let result = query(&mut closest);
+    if !closest.is_null() {
+        free(closest);
+    }
+    match result {
+        Audio::AUDCLNT_E_DEVICE_INVALIDATED => Err(SupportedStreamConfigsError::DeviceNotAvailable),
+        // S_FALSE offers the closest format. Only the requested format qualifies.
+        Foundation::S_OK => Ok(true),
         _ => Ok(false),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_closest_format_is_freed_even_when_the_requested_format_is_refused() {
+    for result in [Foundation::S_FALSE, Audio::AUDCLNT_E_DEVICE_INVALIDATED] {
+        let offered: *mut Audio::WAVEFORMATEX = unsafe { Com::CoTaskMemAlloc(mem::size_of::<Audio::WAVEFORMATEX>()) }.cast();
+        assert!(!offered.is_null());
+        let mut freed = false;
+        let supported = probe_shared_format(|out| {
+            assert!(out.is_null());
+            *out = offered;
+            result
+        }, |p| {
+            assert_eq!(p, offered);
+            drop(WaveFormatExPtr(p));
+            freed = true;
+        });
+        assert!(freed);
+        assert!(matches!(supported, Ok(false) | Err(SupportedStreamConfigsError::DeviceNotAvailable)));
+    }
+    assert!(probe_shared_format(|out| {
+        assert!(out.is_null());
+        Foundation::S_OK
+    }, |_| panic!("no closest format to free")).unwrap());
 }
 
 // Get a cpal Format from a WAVEFORMATEX.
@@ -520,6 +526,8 @@ impl Device {
             // It's not actually sure that this is required, but when in doubt do it.
             com::com_initialized().map_err(BackendSpecificError::from)?;
 
+            // On a later setup error, release the audio client before its event.
+            let event;
             // Obtaining a `IAudioClient`.
             let audio_client = match self.build_audioclient() {
                 Ok(client) => client,
@@ -585,23 +593,10 @@ impl Device {
                 .map_err(windows_err_to_cpal_err::<BuildStreamError>)?;
 
             // Creating the event that will be signalled whenever we need to submit some samples.
-            let event = {
-                let event =
-                    Threading::CreateEventA(None, false, false, windows::core::PCSTR(ptr::null()))
-                        .map_err(|e| {
-                            let description = format!("failed to create event: {}", e);
-                            let err = BackendSpecificError { description };
-                            BuildStreamError::from(err)
-                        })?;
-
-                if let Err(e) = audio_client.SetEventHandle(event) {
-                    let description = format!("failed to call SetEventHandle: {}", e);
-                    let err = BackendSpecificError { description };
-                    return Err(err.into());
-                }
-
-                event
-            };
+            event = Event::new()
+                .map_err(|e| windows_err_to_cpal_err_message::<BuildStreamError>(e, "failed to create event: "))?
+                .register(|handle| audio_client.SetEventHandle(handle))
+                .map_err(|e| windows_err_to_cpal_err_message::<BuildStreamError>(e, "failed to call SetEventHandle: "))?;
 
             // Building a `IAudioCaptureClient` that will be used to read captured samples.
             let capture_client = audio_client
@@ -643,6 +638,8 @@ impl Device {
             // It's not actually sure that this is required, but when in doubt do it.
             com::com_initialized().map_err(BackendSpecificError::from)?;
 
+            // On a later setup error, release the audio client before its event.
+            let event;
             // Obtaining a `IAudioClient`.
             let audio_client = self
                 .build_audioclient()
@@ -680,23 +677,10 @@ impl Device {
             };
 
             // Creating the event that will be signalled whenever we need to submit some samples.
-            let event = {
-                let event =
-                    Threading::CreateEventA(None, false, false, windows::core::PCSTR(ptr::null()))
-                        .map_err(|e| {
-                            let description = format!("failed to create event: {}", e);
-                            let err = BackendSpecificError { description };
-                            BuildStreamError::from(err)
-                        })?;
-
-                if let Err(e) = audio_client.SetEventHandle(event) {
-                    let description = format!("failed to call SetEventHandle: {}", e);
-                    let err = BackendSpecificError { description };
-                    return Err(err.into());
-                }
-
-                event
-            };
+            event = Event::new()
+                .map_err(|e| windows_err_to_cpal_err_message::<BuildStreamError>(e, "failed to create event: "))?
+                .register(|handle| audio_client.SetEventHandle(handle))
+                .map_err(|e| windows_err_to_cpal_err_message::<BuildStreamError>(e, "failed to call SetEventHandle: "))?;
 
             // obtaining the size of the samples buffer in number of frames
             let max_frames_in_buffer = audio_client.GetBufferSize().map_err(|e| {
