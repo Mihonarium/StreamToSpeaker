@@ -72,7 +72,9 @@ impl PlaceDriver {
         self.jobs.insert(gen, attempt.clone());
         let speaker = job.speaker.clone();
         self.app.engine_connect_started(speaker.as_str(), gen);
-        let worker = Worker { app, target: id.clone(), job, own, chime_here, parked, attempt };
+        let server_wait_ms =
+            if speaker.is_music_assistant() { self.core.server_wait_ms(job.purpose, self.clock()) } else { None };
+        let worker = Worker { app, target: id.clone(), job, own, chime_here, parked, attempt, server_wait_ms };
         let spawned = std::thread::Builder::new().name("stream-to-speaker-connect".into()).spawn(move || {
             worker.run(&platform, tx);
         });
@@ -95,6 +97,9 @@ struct Worker {
     chime_here: Option<u64>,
     parked: Option<Arc<super::carry::Parked>>,
     attempt: Arc<Attempt>,
+    /// For Music Assistant: how long to wait for its server before the
+    /// connection ends as not found; `None` connects without one.
+    server_wait_ms: Option<u64>,
 }
 
 impl Worker {
@@ -107,6 +112,10 @@ impl Worker {
                 let name = app.speaker_name(target).unwrap_or_else(|| target.to_string());
                 let words = crate::model::view::busy_reply(crate::model::Lang::English, &name, who.as_deref());
                 (Ended::Busy { who }, Err(words))
+            }
+            Ok(Ended::NotFound) if self.job.speaker.is_music_assistant() => {
+                let ended = if platform.network.connections().is_empty() { Ended::NoNetwork } else { Ended::NotFound };
+                (ended, Err("Music Assistant isn’t connected to this PC.".into()))
             }
             Ok(ended) => (ended, Err(format!("The speaker {target} didn't respond."))),
             Err(msg) => (ended_by(app, platform, target, self.attempt.binding.password_rejected.get().copied(), &msg), Err(msg)),
@@ -164,6 +173,20 @@ impl Worker {
             app.chime_beside(target, !job.look_first, job.welcome_level, job.in_window)?;
             return Ok(Ended::Ready);
         }
+        // Before anything is taken off the speaker that plays now: without
+        // its server Music Assistant can't play, and nothing changes.
+        if let Some(wait_ms) = self.server_wait_ms {
+            let end = Instant::now() + Duration::from_millis(wait_ms);
+            while !server_connected(app) {
+                if cancel::cancelled() {
+                    return Err(SUPERSEDED.into());
+                }
+                if Instant::now() >= end {
+                    return Ok(Ended::NotFound);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
         let stopped = if let Some(parked) = &self.parked {
             // A sound can start while Stop is still on its way.
             while parked.done.recv_timeout(Duration::from_millis(100)).is_err_and(|e| e.is_timeout()) {
@@ -218,6 +241,11 @@ impl Worker {
         app.engine_connect(target, job.in_window)?;
         Ok(if self.attempt.binding.number.load(Ordering::Acquire) != 0 { Ended::Ready } else { Ended::NotResponding })
     }
+}
+
+/// Whether Music Assistant's server is connected to this PC.
+pub(super) fn server_connected(app: &App) -> bool {
+    matches!(app.sendspin_source_state(), Some(crate::sendspin::source::SourceState::Connected { .. }))
 }
 
 fn wait_for_delay(app: &App, id: &str, job: &cancel::Binding) -> Result<Ended, String> {

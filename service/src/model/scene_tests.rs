@@ -1193,6 +1193,47 @@ fn music_assistant_that_is_not_connected_says_so_and_opens_its_own_page() {
 }
 
 #[test]
+fn music_assistant_whose_server_left_says_where_the_sound_is_and_how_to_connect_it() {
+    let ma = SpeakerId::music_assistant();
+    let note_of = |s: &Scene| match view(s).about {
+        About::Note(n) => n,
+        v => panic!("{v:?}"),
+    };
+    // Its server left while it played.
+    let mut s = named("pc-music-assistant-moved");
+    let n = note_of(&s);
+    assert_eq!((n.title.as_str(), n.sentence.as_str()), ("Music Assistant isn’t connected", "The app moved the sound to this PC at 21:14."));
+    assert_button(n.button.as_ref(), Some(("How to connect it", Command::Open(Open::MusicAssistantSettings))));
+    assert_eq!(by_clock::tray(&s).tooltip, "Stream To Speaker – This PC · Playing · Music Assistant isn’t connected");
+    // Sound started while it wasn't connected, and a switch to it then.
+    for cause in [
+        Cause::NotRespondingAtStart { speaker: ma.clone(), why: Away::NotFound },
+        Cause::DidntGetReady { speaker: ma.clone(), why: PickWhy::NotFound },
+    ] {
+        s.situation.note = Some(note(cause));
+        let n = note_of(&s);
+        assert_eq!(n.title, "Music Assistant isn’t connected");
+        assert_button(n.button.as_ref(), Some(("How to connect it", Command::Open(Open::MusicAssistantSettings))));
+    }
+    // Before sound starts.
+    s.situation.note = Some(Note { ahead: Some(Ahead::WhenSoundStarts), ..note(Cause::NotRespondingAtStart { speaker: ma.clone(), why: Away::NotFound }) });
+    assert_eq!(note_of(&s).title, "Music Assistant isn’t connected");
+    // This PC without a network is the reason then, whatever the speaker.
+    s.situation.note = Some(note(Cause::NotRespondingAtStart { speaker: ma.clone(), why: Away::NoNetwork }));
+    assert_eq!(note_of(&s).title, "This PC isn’t connected to a network");
+    // Its server is back: the switch is offered, as for a speaker.
+    s.situation.speakers.iter_mut().find(|n| n.id == ma).unwrap().state = RowState::Plain;
+    s.situation.note = Some(Note { available_again: true, ..note(Cause::StoppedResponding { speaker: ma.clone(), vpn: None }) });
+    let n = note_of(&s);
+    assert_eq!(n.title, "Music Assistant is available again");
+    assert_button(n.button.as_ref(), Some(("Switch to Music Assistant", Command::Switch { place: Place::MusicAssistant, way: None })));
+    // A switch that failed for another reason while its server is there can
+    // be tried again.
+    s.situation.note = Some(note(Cause::DidntGetReady { speaker: ma.clone(), why: PickWhy::CouldntStart }));
+    assert_button(note_of(&s).button.as_ref(), Some(("Try Music Assistant again", Command::TryAgain(ma))));
+}
+
+#[test]
 fn rows_show_the_state_and_its_actions() {
     let mut s = pc();
     for (state, word, spoken, mark, why, grey) in [

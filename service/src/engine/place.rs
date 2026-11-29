@@ -321,6 +321,7 @@ pub struct Core {
     after_failed_start: AfterFailedStart,
     ask_before_taking: bool,
     cancel_while_connecting: bool,
+    without_server: WithoutServer,
     now: Clock,
 }
 
@@ -402,6 +403,7 @@ impl Core {
             after_failed_start: PLACE_AFTER_FAILED_START,
             ask_before_taking: ASK_BEFORE_TAKING_A_BUSY_SPEAKER,
             cancel_while_connecting: CANCEL_WHILE_CONNECTING,
+            without_server: MUSIC_ASSISTANT_WITHOUT_SERVER,
             now,
         }
     }
@@ -426,6 +428,33 @@ impl Core {
     #[cfg(test)]
     pub(super) fn cancel_while_connecting(&mut self, can: bool) {
         self.cancel_while_connecting = can;
+    }
+
+    /// Sets what happens while Music Assistant's server isn't connected, to
+    /// check the other value of that fixed choice.
+    #[cfg(test)]
+    pub(super) fn without_server(&mut self, what: WithoutServer) {
+        self.without_server = what;
+    }
+
+    /// How long a connection to Music Assistant waits for its server, which
+    /// connects to this PC by itself; `None` where the connection is made
+    /// without one ([`WithoutServer::Waits`]). The try at a start of sound
+    /// and the tries during play wait for as long as the rules let them
+    /// run. A person's switch waits only in the minute after a start or a
+    /// wake, when a server that is about to connect may not have yet.
+    pub(crate) fn server_wait_ms(&self, purpose: Purpose, now: Clock) -> Option<u64> {
+        if self.without_server == WithoutServer::Waits {
+            return None;
+        }
+        let waits = matches!(purpose, Purpose::SoundStarted | Purpose::Retry) || self.in_grace(now);
+        Some(if waits { START_TRY_MS } else { 0 })
+    }
+
+    /// Whether Music Assistant, with no server connected, counts as a
+    /// speaker that isn't there.
+    pub(crate) fn needs_server(&self) -> bool {
+        self.without_server == WithoutServer::PlaysOnPc
     }
 
     /// A command from a surface.

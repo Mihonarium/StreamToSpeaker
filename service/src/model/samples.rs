@@ -558,6 +558,18 @@ pub fn named(name: &str) -> Scene {
                 s.situation.standing.push(Standing::MusicAssistantNotConnected);
             }
         }
+        "pc-music-assistant-moved" => {
+            // Its server left while it played: the sound went on from this
+            // PC.
+            let ma = SpeakerId::music_assistant();
+            let row = SpeakerSeen { kind: SpeakerKind::Sendspin, ways: Vec::new(), ..seen(ma.clone(), "Music Assistant") };
+            add_speaker(&mut s, row);
+            let now = s.situation.speakers.last_mut().unwrap();
+            now.can_chime = false;
+            now.state = RowState::NotFound;
+            s.situation.amber = true;
+            s.situation.note = Some(note(Cause::StoppedResponding { speaker: ma, vpn: None }));
+        }
         "twins" => {
             speaker_mut(&mut s, &k).address = Some("192.168.1.7".into());
             let mut twin = seen(id("second"), "Kitchen");
@@ -585,7 +597,7 @@ pub fn named(name: &str) -> Scene {
     }
     // The moments that raise a pop-up by the clock: a speaker becoming
     // available again and headphones being connected raise none.
-    if matches!(name, "pc-kitchen-stopped-responding" | "pc-headphones-disconnected" | "pc-kitchen-didnt-respond" | "pc-long-name-didnt-respond") {
+    if matches!(name, "pc-kitchen-stopped-responding" | "pc-headphones-disconnected" | "pc-kitchen-didnt-respond" | "pc-long-name-didnt-respond" | "pc-music-assistant-moved") {
         s.situation.popups.popup = s.situation.note.clone().map(|n| shown(Popup::Note(n)));
     }
     if name == "question" {
@@ -723,6 +735,7 @@ macro_rules! with_sample_names {
             "music-assistant-playing",
             "music-assistant-not-connected",
             "pc-music-assistant-not-connected",
+            "pc-music-assistant-moved",
             "twins",
             "long-names"
         )

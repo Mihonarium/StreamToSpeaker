@@ -65,6 +65,25 @@ pub const PLACE_AFTER_FAILED_START: AfterFailedStart = AfterFailedStart::ThisPc;
 /// surface that can't ask. A test chime on a busy speaker asks either way.
 pub const ASK_BEFORE_TAKING_A_BUSY_SPEAKER: bool = false;
 
+/// What happens to this PC's sound while Music Assistant is the place and
+/// its server isn't connected to this PC. (The server connects to the app,
+/// so the app can't make the connection itself.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WithoutServer {
+    /// As for a speaker that can't be reached: sound that plays goes on
+    /// from this PC and a note says so, sound that starts plays on this PC,
+    /// and a switch to Music Assistant gets ready only once its server is
+    /// connected.
+    PlaysOnPc,
+    /// Music Assistant stays where the sound is sent: what plays isn't
+    /// heard until its server connects, and the panel says so. A switch to
+    /// it takes effect without a server.
+    Waits,
+}
+
+/// `PlaysOnPc`: sound is always heard somewhere.
+pub const MUSIC_ASSISTANT_WITHOUT_SERVER: WithoutServer = WithoutServer::PlaysOnPc;
+
 /// Whether a switch that is still connecting can be cancelled by itself
 /// (*Cancel* under the words that say it connects): the attempt is dropped
 /// and the sound stays where it is. The other value, `false`, leaves no
@@ -217,6 +236,7 @@ mod tests {
         assert_eq!(SLOW_CONNECT_NOTE_MS, 2 * s, "two seconds without an answer");
         assert!(SLOW_CONNECT_NOTE_MS < START_TRY_MS, "the note speaks before the try ends");
         assert!(!ASK_BEFORE_TAKING_A_BUSY_SPEAKER, "a busy speaker is taken without a question");
+        assert_eq!(MUSIC_ASSISTANT_WITHOUT_SERVER, WithoutServer::PlaysOnPc, "without its server, the sound plays on this PC");
         assert!(CANCEL_WHILE_CONNECTING, "a switch that connects can be cancelled");
         assert_eq!(NETWORK_WAIT_MS, TRIES_DURING_PLAY_MS, "the wait for the network is the length of the tries");
         assert_eq!(STREAM_REST_AFTER_WALL_MS, 30 * min as i64);
