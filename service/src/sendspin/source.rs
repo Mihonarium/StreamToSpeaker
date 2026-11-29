@@ -33,7 +33,7 @@ use super::mdns;
 use super::noise::{x25519_public, Suite};
 use super::pairing::{self, PairOutcome, PairingCtx};
 use super::proto::{self, Activation, AudioFormat, Dialect, PairMethod};
-use super::pump::{spawn_pump, Event};
+use super::pump::{spawn_pump, Event, Events};
 use super::store::{SendspinConfig, ServerPairing};
 use super::time_filter::TimeFilter;
 use super::{instant_to_us, now_us, unix_now, SendspinStore};
@@ -722,7 +722,7 @@ fn run_connection(sh: &Arc<Shared>, conn_id: u64, r: super::ws::WsReader, w: Arc
     let suite = hs.suite;
     info!(
         "Sendspin source: server {} connected from {} (key: {:?}, dialect {:?})",
-        &server_id[..8.min(server_id.len())],
+        server_id.chars().take(8).collect::<String>(),
         peer,
         hs.psk.category,
         dialect
@@ -1017,7 +1017,7 @@ fn send_hello(sh: &Shared, conn: &Conn, paired: bool) -> Result<()> {
     conn.writer.send_json(&proto::client_hello_source(conn.dialect, &params))
 }
 
-fn expect(events: &Receiver<Event>, ty: &str, timeout: Duration) -> Result<Value> {
+fn expect(events: &Events, ty: &str, timeout: Duration) -> Result<Value> {
     let deadline = Instant::now() + timeout;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -1183,7 +1183,7 @@ fn run_pairing(
     sh: &Shared,
     conn_id: u64,
     conn: &Conn,
-    events: &Receiver<Event>,
+    events: &Events,
     act: &Activation,
     category: PskCategory,
     pairing_index: u32,

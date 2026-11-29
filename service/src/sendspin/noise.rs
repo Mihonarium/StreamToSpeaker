@@ -538,6 +538,41 @@ mod tests {
     }
 
     #[test]
+    fn sendspin_pump_preserves_control_rekey_and_close_order_while_paused() {
+        use crate::sendspin::{channel, handshake::ResolvedPsk, pump::{self, Event}, ws};
+        use std::{io::Write, net::{TcpListener, TcpStream}, time::Duration};
+        let (mut first, local, _, _) = run(Suite::ChaChaPoly, [1; 32], [1; 32]).unwrap();
+        let (mut next, replacement, _, _) = run(Suite::ChaChaPoly, [2; 32], [2; 32]).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (r, w) = ws::test_pair_from_stream(listener.accept().unwrap().0);
+        let (reader, _writer) = channel::channel(r, w, Some(local.split()));
+        let mut replacement = Some(replacement.split().1);
+        let (switched, paused) = std::sync::mpsc::channel();
+        let events = pump::spawn_pump(reader, "rekey", Box::new(move |reader, _| {
+            reader.swap_cipher(replacement.take().unwrap());
+            switched.send(()).unwrap();
+            Some(Event::Rehandshake(Ok((ResolvedPsk::sentinel(), [7; 32]))))
+        }));
+        let mut send = |transport: &mut Transport, kind| {
+            let mut msg = vec![channel::MSG_JSON];
+            msg.extend_from_slice(format!(r#"{{"type":"{kind}"}}"#).as_bytes());
+            let body = transport.encrypt(&msg).unwrap();
+            peer.write_all(&ws::encode_frame(2, &body, ws::WsRole::Client)).unwrap();
+        };
+        send(&mut first, "before");
+        send(&mut first, "noise/handshake");
+        send(&mut next, "after");
+        peer.write_all(&ws::encode_frame(8, &[], ws::WsRole::Client)).unwrap();
+        let wait = Duration::from_secs(5);
+        paused.recv_timeout(wait).unwrap();
+        assert!(matches!(events.recv_timeout(wait), Ok(Event::Json { value, .. }) if value["type"] == "before"));
+        assert!(matches!(events.recv_timeout(wait), Ok(Event::Rehandshake(Ok((_, hash)))) if hash == [7; 32]));
+        assert!(matches!(events.recv_timeout(wait), Ok(Event::Json { value, .. }) if value["type"] == "after"));
+        assert!(matches!(events.recv_timeout(wait), Ok(Event::Closed(None))));
+    }
+
+    #[test]
     fn handshake_and_transport_roundtrip_both_suites() {
         for suite in [Suite::ChaChaPoly, Suite::AesGcm] {
             let (mut a, mut b, p1, p2) = run(suite, [7; 32], [7; 32]).unwrap();
