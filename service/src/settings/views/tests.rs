@@ -819,6 +819,16 @@ pub(in crate::settings) fn driver_again_states() -> Vec<DriverAgain> {
 }
 
 #[test]
+fn the_sound_driver_can_be_installed_again_while_the_sound_plays_on_this_pc() {
+    let port = scripted(|s| s.playback.speaker = None);
+    let mut h = H::new(port.clone(), Box::new(CantHearView::new(port.clone())), snap("pc-plain"));
+    assert!(h.has("If a speaker you pick stays silent, installing the app’s sound driver again may help. \
+        Windows asks for administrator approval first."));
+    h.click("Install the sound driver again");
+    assert_eq!(h.acts(), vec![Act::ReinstallDriver]);
+}
+
+#[test]
 fn cant_hear_offers_to_install_the_sound_driver_again_and_says_what_happened() {
     use crate::platform::{Reinstall, ReinstallFailure};
     // Before the click: what it may help with, and what it costs.

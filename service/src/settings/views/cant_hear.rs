@@ -104,6 +104,7 @@ impl ViewContent for CantHearView {
             });
             let Some(wanted) = wanted else {
                 check_line(ui, Found::Info, &w!(lang, SetCheckOnPc), Some(&w!(lang, SetCheckOnPcLineView)), |_| ());
+                driver_again(ui, self.port.as_ref(), true);
                 return;
             };
             let name = snap.scene.speaker_name(&wanted);
@@ -118,7 +119,7 @@ impl ViewContent for CantHearView {
                     }
                 });
             });
-            driver_again(ui, self.port.as_ref());
+            driver_again(ui, self.port.as_ref(), false);
             return;
         };
         sentence(ui, &w!(lang, SetCheckLead));
@@ -444,7 +445,7 @@ impl ViewContent for CantHearView {
             || matches!(c.volume, Some(Err(_)));
         let live = w!(lang, SetCheckLive);
         sentence(ui, &if broken { format!("{live} {}", w!(lang, SetCheckStops)) } else { live });
-        driver_again(ui, self.port.as_ref());
+        driver_again(ui, self.port.as_ref(), false);
     }
 }
 
@@ -452,7 +453,9 @@ impl ViewContent for CantHearView {
 /// last thing to try when the sound still doesn't reach the speaker, also
 /// where Windows says the driver is there and works. Before the click the
 /// line explains approval and where the sound may play during the install.
-fn driver_again(ui: &mut Ui, port: &dyn SettingsPort) {
+/// `on_pc`: the sound plays on this PC and no speaker was picked, so the
+/// line speaks of a speaker the person may pick.
+fn driver_again(ui: &mut Ui, port: &dyn SettingsPort, on_pc: bool) {
     use crate::platform::{Reinstall, ReinstallFailure};
     let lang = port.lang();
     let state = port.driver_again();
@@ -465,7 +468,7 @@ fn driver_again(ui: &mut Ui, port: &dyn SettingsPort) {
         DriverAgain::Off => {}
         DriverAgain::Ready => {
             gap(ui);
-            sentence(ui, &w!(lang, SetDriverAgainLine));
+            sentence(ui, &if on_pc { w!(lang, SetDriverAgainLineOnPc) } else { w!(lang, SetDriverAgainLine) });
             offer(ui);
         }
         DriverAgain::Asking | DriverAgain::Running => {
