@@ -8305,7 +8305,7 @@ mod tests {
         app.topology_watch.lock().unwrap().systems.push(watched("http://192.0.2.20:1400/ZoneGroupTopology/Event", None, &["RINCON_O"]));
         // A live subscription of the app's, made with another address.
         let elsewhere = crate::gena::registry().begin_subscribe(vec!["192.0.2.7".parse().unwrap()]);
-        crate::gena::registry().finish_subscribe(elsewhere, Some("uuid:elsewhere"));
+        crate::gena::registry().finish_subscribe(elsewhere, Some(("uuid:elsewhere", std::time::Instant::now() + std::time::Duration::from_secs(60))));
         let notify = |sid: &str, topology: &str| {
             let escaped = topology.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
             let body = format!(

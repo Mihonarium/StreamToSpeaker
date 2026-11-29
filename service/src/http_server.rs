@@ -1178,6 +1178,9 @@ impl Ctx {
             let _serial = self.notify_lock.lock().unwrap();
             // The callback can tell which of the app's subscriptions this
             // event came on: the one just checked, from its own publisher.
+            if registry.check(sid, peer) != NotifyAdmission::Live {
+                return Reply::text(412, "");
+            }
             gena::delivering(sid, peer, || cb(&path, &body));
         } else {
             debug!("NOTIFY received but no callback registered; path={}", path);
@@ -3519,9 +3522,9 @@ mod tests {
         let (port, _server) = start(cfg);
         let reg = gena::registry();
         let token = reg.begin_subscribe(vec!["127.0.0.1".parse().unwrap()]);
-        reg.finish_subscribe(token, Some("uuid:test-http-notify"));
+        reg.finish_subscribe(token, Some(("uuid:test-http-notify", std::time::Instant::now() + std::time::Duration::from_secs(60))));
         let token = reg.begin_subscribe(vec!["192.0.2.7".parse().unwrap()]);
-        reg.finish_subscribe(token, Some("uuid:test-http-elsewhere"));
+        reg.finish_subscribe(token, Some(("uuid:test-http-elsewhere", std::time::Instant::now() + std::time::Duration::from_secs(60))));
 
         let send = |sid: &str, body: &str| {
             exchange(
@@ -3535,6 +3538,10 @@ mod tests {
             )
         };
         assert!(send("uuid:test-http-notify", "<a/>").starts_with("HTTP/1.1 200"));
+        let token = reg.begin_subscribe(vec!["127.0.0.1".parse().unwrap()]);
+        reg.finish_subscribe(token, Some(("uuid:expired", Instant::now())));
+        assert!(send("uuid:expired", "<expired/>").starts_with("HTTP/1.1 412"));
+        reg.remove("uuid:expired");
         assert!(send("uuid:forged", "<b/>").starts_with("HTTP/1.1 412"));
         // Right SID, wrong source address.
         assert!(send("uuid:test-http-elsewhere", "<c/>").starts_with("HTTP/1.1 412"));
@@ -4076,7 +4083,7 @@ mod tests {
         let sid = format!("uuid:{marker}");
         let reg = gena::registry();
         let token = reg.begin_subscribe(vec!["127.0.0.1".parse().unwrap()]);
-        reg.finish_subscribe(token, Some(&sid));
+        reg.finish_subscribe(token, Some((&sid, std::time::Instant::now() + std::time::Duration::from_secs(60))));
         let notify = request("NOTIFY", KEY, &format!("Host: 127.0.0.1\r\nSID: {sid}\r\nContent-Length: 0\r\n"));
         reg.remove(&sid);
         assert!(notify.starts_with("HTTP/1.1 200"), "{notify}");
