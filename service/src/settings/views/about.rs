@@ -53,63 +53,138 @@ impl ViewContent for AboutView {
     }
 }
 
-/// Where the update check stands and what can be done.
-fn updates(ui: &mut Ui, lang: crate::model::text::Lang, u: &Updates, port: &dyn SettingsPort) {
-    let checked = |at: &Option<Seen>| at.map(|s| w!(lang, SetCheckedAt, when = &words::seen(lang, s)));
-    let (title, line): (String, Option<String>) = match &u.state {
-        UpdateState::DevBuild => (w!(lang, SetDevBuild), None),
-        UpdateState::NeverChecked => (w!(lang, SetNotChecked), None),
-        UpdateState::Checking => (w!(lang, SetChecking), None),
-        UpdateState::UpToDate { at } => (w!(lang, SetUpToDate), checked(&Some(*at))),
-        UpdateState::Available { version, at } if u.installs_here => {
-            let how = w!(lang, SetUpdateHow);
-            (w!(lang, NoticeUpdate, version = version), Some(checked(at).map_or(how.clone(), |c| format!("{c} {how}"))))
-        }
-        // The app opens the page that has the installer: its button says so.
-        UpdateState::Available { version, at } => (w!(lang, SetUpdateAvailable, version = version), checked(at)),
-        UpdateState::Failed { why } => (w!(lang, SetUpdateFailed), Some(why.clone())),
-        UpdateState::Downloading => (w!(lang, SetDownloading), None),
-        UpdateState::ReadyToInstall { version, speaker } => (
-            w!(lang, NoticeUpdate, version = version),
-            Some(match speaker {
-                Some(s) => w!(lang, SetClosesForSetup, speaker = s),
-                None => w!(lang, SetClosesForSetupPc),
-            }),
-        ),
-        UpdateState::NotSigned => (w!(lang, SetNotSigned), None),
+pub(crate) struct UpdateWords {
+    pub title: String,
+    pub lines: Vec<String>,
+    pub buttons: Vec<(String, Act)>,
+}
+
+pub(crate) fn update_words(lang: crate::model::text::Lang, u: &Updates) -> UpdateWords {
+    use crate::model::text::Key::*;
+    use UpdateState as State;
+    use UpdateStopped as Stop;
+    let sound = || match &u.speaker {
+        Some(s) => w!(lang, SetClosesForSetup, speaker = s),
+        None => w!(lang, SetClosesForSetupPc),
     };
-    plain(ui, &title);
-    if let Some(l) = &line {
-        sentence(ui, l);
+    let now = (SetUpdateNow, Act::UpdateNow);
+    let page = (SetOpenDownloadPage, Act::WhatsNew);
+    let skip = (SetSkipVersion, Act::SkipVersion);
+    let check = (SetCheckNow, Act::CheckNow);
+    let install = (SetInstall, Act::Install);
+    let cancel = (SetCancel, Act::CancelInstall);
+    let mut lines = Vec::new();
+    let (title, mut buttons) = match &u.state {
+        State::DevBuild => (w!(lang, SetDevBuild), vec![]),
+        State::NeverChecked => (w!(lang, SetNotChecked), vec![check.clone()]),
+        State::Checking => (w!(lang, SetChecking), vec![]),
+        State::UpToDate { at } => {
+            lines.push(w!(lang, SetCheckedAt, when = &words::seen(lang, *at)));
+            (w!(lang, SetUpToDate), vec![check.clone()])
+        }
+        State::Failed { why } => {
+            lines.push(why.clone());
+            (w!(lang, SetUpdateFailed), vec![check.clone()])
+        }
+        State::Available { version, at } => {
+            let buttons = if u.installs_here {
+                lines.extend([w!(lang, SetUpdateHow), sound()]);
+                vec![now.clone(), (SetWhatsNew, Act::WhatsNew), skip.clone()]
+            } else {
+                if let Some(at) = at {
+                    lines.push(w!(lang, SetCheckedAt, when = &words::seen(lang, *at)));
+                }
+                vec![page.clone(), skip.clone()]
+            };
+            (w!(lang, SetUpdateAvailable, version = version), buttons)
+        }
+        State::Downloading { version, received, size } => {
+            let title = match (version, size) {
+                (Some(v), Some(n)) => {
+                    let mb = |n: u64| format!("{:.1}", n as f64 / 1_000_000.0);
+                    w!(lang, SetDownloadBytes, version = v, got = &mb(*received), size = &mb(*n))
+                }
+                _ => w!(lang, SetDownloading),
+            };
+            (title, vec![cancel.clone()])
+        }
+        State::CheckingSignature { version } => (w!(lang, SetCheckingSignature, version = version), vec![cancel.clone()]),
+        State::ReadyToInstall { version } => {
+            lines.extend([w!(lang, SetInstallHow), sound()]);
+            (w!(lang, NoticeUpdate, version = version), vec![install.clone(), cancel.clone()])
+        }
+        State::Starting { version } => (w!(lang, SetStartingSetup, version = version), vec![cancel.clone()]),
+        State::SetupOpen { version } => {
+            lines.extend([w!(lang, SetSetupHow), sound()]);
+            (w!(lang, SetSetupOpen, version = version), vec![])
+        }
+        State::NotSigned { version } => {
+            lines.push(w!(lang, SetNotSignedLine));
+            (w!(lang, SetNotSigned, version = version), vec![check.clone(), skip.clone()])
+        }
+    };
+    if let Some(stop) = &u.stopped {
+        let retry = || vec![now.clone(), page.clone()];
+        let (line, choices) = match stop {
+            Stop::CantReach { why } => (w!(lang, SetUpdateCantReach, why = why), retry()),
+            Stop::RateLimited => (w!(lang, SetUpdateRateLimited), retry()),
+            Stop::CantRead => (w!(lang, SetUpdateCantRead), retry()),
+            Stop::CantDownload { version } => (w!(lang, SetUpdateCantDownload, version = version), retry()),
+            Stop::OtherHost { address } => (w!(lang, SetUpdateOtherHost, address = address), vec![page]),
+            Stop::BrokeOff => (w!(lang, SetUpdateBrokeOff), vec![now]),
+            Stop::DiskFull { drive, mb } => (w!(lang, SetUpdateDiskFull, drive = drive, mb = *mb), vec![now]),
+            Stop::CantSave { why } => (w!(lang, SetUpdateCantSave, why = why), retry()),
+            Stop::NoThread => (w!(lang, SetUpdateNoThread), buttons),
+            Stop::Withdrawn { version } => (w!(lang, SetUpdateWithdrawn, version = version), buttons),
+            Stop::NoSetup { version } => (w!(lang, SetUpdateNoSetup, version = version), vec![page]),
+            Stop::Replaced { version } => (w!(lang, SetUpdateReplaced, version = version), vec![now]),
+            Stop::Damaged => (w!(lang, SetUpdateDamaged), vec![now]),
+            Stop::OtherPublisher { version } => (w!(lang, SetOtherPublisher, version = version), vec![page, skip]),
+            Stop::CouldntCheck { why } => (w!(lang, SetUpdateCouldntCheck, why = why), retry()),
+            Stop::WrongVersion { version } => (w!(lang, SetUpdateWrongVersion, version = version), vec![check]),
+            Stop::SetupDidntStart { why } => (w!(lang, SetSetupDidntStart, why = why), vec![install, cancel]),
+            Stop::SetupCancelled => (w!(lang, SetSetupCancelled), vec![install, cancel]),
+            Stop::SetupStoppedEarly { code } => (w!(lang, SetSetupStoppedEarly, code = &code.to_string()), vec![install, cancel]),
+            Stop::SetupFailed { code: Some(code) } => (w!(lang, SetSetupFailed, code = &code.to_string()), vec![install, cancel, page]),
+            Stop::SetupFailed { code: None } => (w!(lang, SetSetupUnknown), vec![install, cancel]),
+        };
+        lines = vec![line];
+        buttons = choices;
     }
-    super::parts::buttons(ui, |ui| match &u.state {
-        UpdateState::Available { .. } => {
-            if u.installs_here {
-                if page_button(&w!(lang, SetUpdateNow)).show(ui).clicked() {
-                    port.act(Act::UpdateNow);
-                }
-                if page_button(&w!(lang, SetWhatsNew)).show(ui).clicked() {
-                    port.act(Act::WhatsNew);
-                }
-            } else if page_button(&w!(lang, SetOpenDownloadPage)).show(ui).clicked() {
-                port.act(Act::WhatsNew);
+    UpdateWords { title, lines, buttons: buttons.into_iter().map(|(k, act)| (words::tr(lang, k, &[]), act)).collect() }
+}
+
+pub(super) fn repaint_update(ui: &Ui, state: &UpdateState) {
+    if matches!(
+        state,
+        UpdateState::Checking
+            | UpdateState::Downloading { .. }
+            | UpdateState::CheckingSignature { .. }
+            | UpdateState::Starting { .. }
+            | UpdateState::SetupOpen { .. }
+    ) {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+    }
+}
+
+fn updates(ui: &mut Ui, lang: crate::model::text::Lang, u: &Updates, port: &dyn SettingsPort) {
+    let words = update_words(lang, u);
+    repaint_update(ui, &u.state);
+    plain(ui, &words.title);
+    for line in &words.lines {
+        sentence(ui, line);
+    }
+    if words.buttons.is_empty() {
+        return;
+    }
+    super::parts::buttons(ui, |ui| {
+        for (label, act) in words.buttons {
+            let mut button = page_button(&label);
+            if act == Act::CheckNow {
+                button = button.accessible_name(w!(lang, SetCheckUpdatesNow));
             }
-            if page_button(&w!(lang, SetSkipVersion)).show(ui).clicked() {
-                port.act(Act::SkipVersion);
-            }
-        }
-        UpdateState::ReadyToInstall { .. } => {
-            if page_button(&w!(lang, SetInstall)).show(ui).clicked() {
-                port.act(Act::Install);
-            }
-            if page_button(&w!(lang, SetCancel)).show(ui).clicked() {
-                port.act(Act::CancelInstall);
-            }
-        }
-        UpdateState::DevBuild | UpdateState::Checking | UpdateState::Downloading => {}
-        _ => {
-            if page_button(&w!(lang, SetCheckNow)).accessible_name(w!(lang, SetCheckUpdatesNow)).show(ui).clicked() {
-                port.act(Act::CheckNow);
+            if button.show(ui).clicked() {
+                port.act(act);
             }
         }
     });

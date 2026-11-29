@@ -28,6 +28,12 @@ pub trait SettingsPort: Send + Sync {
     /// The Windows key held while recording a shortcut.
     fn windows_key_down(&self) -> bool { false }
     fn music_assistant(&self) -> MaView;
+    /// What a Music Assistant on another network needs to reach this PC;
+    /// `None` while this PC isn't offered to Music Assistant. Asked only
+    /// while someone reads it: it lists this PC's network adapters.
+    fn music_assistant_elsewhere(&self) -> Option<Elsewhere> {
+        None
+    }
     fn privacy(&self) -> PrivacyView;
     fn about(&self) -> AboutView;
     fn lab(&self) -> LabView;
@@ -179,7 +185,29 @@ pub struct SpeakerView {
     pub song_titles: Option<bool>,
     /// *Show as*: the name in this app; `None` where it can't be renamed.
     pub show_as: Option<String>,
+    /// Devices allowed for this speaker: each gets this PC's sound
+    /// whenever the speaker plays. In the order they were allowed.
+    pub allowed: Vec<Allowed>,
     pub details: Details,
+    /// A Sonos group's rooms; `None` for any other speaker.
+    pub group: Option<GroupRooms>,
+}
+
+/// The rooms of a Sonos group, for its page.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroupRooms {
+    /// The room that leads it: the page's settings are this room's.
+    pub leader: String,
+    /// The rooms that play along with it.
+    pub others: Vec<String>,
+}
+
+/// A device allowed for a speaker.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Allowed {
+    /// Its name, when the search knew one.
+    pub name: Option<String>,
+    pub address: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -261,6 +289,20 @@ pub struct MaView {
     pub public_network: Option<String>,
 }
 
+/// What a Music Assistant on another network needs to reach this PC: an
+/// address to be given, and the port it then connects to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Elsewhere {
+    /// This PC's addresses, the likeliest first.
+    pub addresses: Vec<String>,
+    /// The port the input listens on.
+    pub port: u16,
+    /// The port Music Assistant connects to at an address it is given.
+    pub wanted: u16,
+    /// Why the input doesn't listen on `wanted`, when it doesn't.
+    pub refused: Option<crate::sendspin::source::PortRefusal>,
+}
+
 // -------------------------------------------------------------------------
 // Privacy & remote
 // -------------------------------------------------------------------------
@@ -282,7 +324,10 @@ pub struct Refused {
     pub address: String,
     /// When it asked.
     pub at: Seen,
-    /// The speaker whose group it belongs to: it can be allowed for it.
+    /// The speaker it asked beside, which it can be allowed for (its id
+    /// and name): the one the app played on when it asked, where that
+    /// speaker fetches the sound itself (Sonos and other UPnP speakers).
+    /// A device allowed for it since is no longer listed as refused.
     pub group_of: Option<(String, String)>,
 }
 
@@ -293,12 +338,16 @@ pub struct Phone {
     pub link: Option<String>,
     /// Why it couldn't start.
     pub problem: Option<String>,
+    /// The link is new because this app listens on another port now: why.
+    pub moved: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Api {
     pub on: bool,
     pub key: Option<String>,
+    /// The key is new because this app listens on another port now: why.
+    pub moved: Option<String>,
 }
 
 // -------------------------------------------------------------------------
@@ -314,12 +363,56 @@ pub struct AboutView {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Updates {
+    pub speaker: Option<String>,
     /// *Check for updates once a day*; `None` on a development build.
     pub daily: Option<bool>,
     pub state: UpdateState,
     /// *Update now* downloads and checks the installer here; otherwise the
     /// release page opens.
     pub installs_here: bool,
+    /// Why the last *Update now* or *Install* didn't get further, said
+    /// with the state it left (until the next try or check).
+    pub stopped: Option<UpdateStopped>,
+}
+
+/// Why *Update now* or *Install* didn't get further.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateStopped {
+    CantReach { why: String },
+    RateLimited,
+    CantRead,
+    CantDownload { version: String },
+    OtherPublisher { version: String },
+    NoThread,
+    /// GitHub sent the download from a host this app doesn't download from.
+    OtherHost { address: String },
+    /// The download broke off before it was complete; nothing of it is kept.
+    BrokeOff,
+    /// Too little free space on the drive the download goes to.
+    DiskFull { drive: String, mb: u64 },
+    /// The download couldn't be saved.
+    CantSave { why: String },
+    /// That version is no longer the newest release.
+    Withdrawn { version: String },
+    /// The release lists no Setup the app can download.
+    NoSetup { version: String },
+    /// The release lists another Setup now than the one the app had
+    /// downloaded; that one wasn't run and was deleted.
+    Replaced { version: String },
+    /// What arrived isn't the file the release lists; it was deleted.
+    Damaged,
+    /// Windows couldn't finish checking the signature; the file wasn't run.
+    CouldntCheck { why: String },
+    /// The signed file isn't Setup for that version.
+    WrongVersion { version: String },
+    /// Setup couldn't be started.
+    SetupDidntStart { why: String },
+    /// Setup ended before changing anything: Windows' approval wasn't
+    /// given, or Setup was cancelled.
+    SetupCancelled,
+    /// Setup ended with this exit code, and the app wasn't updated.
+    SetupStoppedEarly { code: u32 },
+    SetupFailed { code: Option<u32> },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -337,15 +430,16 @@ pub enum UpdateState {
     Failed {
         why: String,
     },
-    /// *Update now* is downloading or checking the installer.
-    Downloading,
-    /// The download is checked: ready to close and install.
-    ReadyToInstall {
+    Downloading { version: Option<String>, received: u64, size: Option<u64> },
+    CheckingSignature { version: String },
+    ReadyToInstall { version: String },
+    Starting { version: String },
+    NotSigned { version: String },
+    /// *Install* started Setup and it hasn't ended: Windows asks for
+    /// approval, or Setup shows its pages. Setup closes the app to install.
+    SetupOpen {
         version: String,
-        speaker: Option<String>,
     },
-    /// The download isn't signed by this project.
-    NotSigned,
 }
 
 // -------------------------------------------------------------------------
@@ -418,11 +512,16 @@ pub struct PlaybackCheck {
     pub windows: Link<WindowsSends>,
     pub connected: Link<()>,
     pub taking: Link<Taking>,
-    /// While the speaker isn't asking for the sound: a device that asked
-    /// for it during this connection and that privacy turned away. The app
-    /// can't tell whether it plays the speaker's sound, so the check only
-    /// says what happened; a device is allowed on the speaker's page.
-    pub turned_away: Option<TurnedAway>,
+    /// The room whose allowances apply when a device asked beside a Sonos group.
+    pub group_leader: Option<String>,
+    /// While a speaker that fetches the sound itself (Sonos and other UPnP
+    /// speakers) is connected, whether it takes the sound or not: the
+    /// devices that asked for the sound today during this connection and
+    /// that privacy turned away, newest first. One may play part of the
+    /// speaker's sound (its sub, a room grouped with it), or all of it;
+    /// the app can't tell, so the check says what happened and the person
+    /// decides. Each says whether it was allowed for the speaker since.
+    pub turned_away: Vec<TurnedAway>,
     /// While the speaker isn't asking for the sound and no device was
     /// turned away, or while an AirPlay speaker hasn't reached this PC:
     /// the network this PC reaches the speaker over, where Windows treats
@@ -505,6 +604,10 @@ pub enum Taking {
 pub struct TurnedAway {
     pub device: Option<String>,
     pub address: String,
+    /// When it asked.
+    pub at: Seen,
+    /// Allowed for the speaker since: it may fetch the sound now.
+    pub allowed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -717,7 +820,15 @@ pub enum Act {
     CancelMaPairing,
     // Privacy & remote
     OnlyPlaying(bool),
+    /// Let a refused device get the sound whenever `speaker` (the id of
+    /// the page that lists it) plays; from Lab's list of devices refused
+    /// beside no speaker (`speaker` empty), for the rest of this run.
     Allow {
+        address: String,
+        speaker: String,
+    },
+    /// Refuse a device allowed for `speaker` again.
+    StopAllowing {
         address: String,
         speaker: String,
     },
@@ -744,6 +855,8 @@ pub enum Act {
     CancelInstall,
     WhatsNew,
     SkipVersion,
+    /// The release notes of the version that runs.
+    ReleaseNotes,
     Donate,
     LicenceAndSource,
     // Lab

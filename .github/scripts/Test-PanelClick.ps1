@@ -262,12 +262,28 @@ function Get-AppArguments([bool]$startup) {
     $argv
 }
 
-# The app's process started after $since, waiting up to $seconds for it.
+# The app's watcher is the same program, started with --watch by the app; it
+# starts the app again after an end it wasn't told of.
+function Test-WatcherProcess([int]$id) {
+    $c = Get-CimInstance Win32_Process -Filter "ProcessId=$id" -ErrorAction SilentlyContinue
+    [bool]($c -and "$($c.CommandLine)" -like '* --watch *')
+}
+
+# End the app's watchers, so that ending the app by force doesn't start it
+# again.
+function Stop-Watchers {
+    Get-CimInstance Win32_Process -Filter "Name='$ExeName'" -ErrorAction SilentlyContinue |
+        Where-Object { "$($_.CommandLine)" -like '* --watch *' } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+}
+
+# The app's process started after $since (not its watcher), waiting up to
+# $seconds for it.
 function Wait-AppProcess([datetime]$since, [int]$seconds) {
     $deadline = (Get-Date).AddSeconds($seconds)
     while ((Get-Date) -lt $deadline) {
         $p = @(Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($ExeName)) -ErrorAction SilentlyContinue |
-            Where-Object { $_.StartTime -ge $since }) | Select-Object -First 1
+            Where-Object { $_.StartTime -ge $since -and -not (Test-WatcherProcess $_.Id) }) | Select-Object -First 1
         if ($p) {
             $null = $p.Handle
             return $p
@@ -462,6 +478,8 @@ function Stop-App($proc, $rec) {
     }
     Say "Quit: $why"
     if (-not $proc.HasExited) {
+        # Its watcher first: it would start the app again.
+        Stop-Watchers
         $proc.Kill()
         $null = $proc.WaitForExit(5000)
         $rec.Problem("the app must quit without being ended by force")

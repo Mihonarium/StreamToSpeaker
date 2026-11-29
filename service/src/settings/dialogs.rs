@@ -582,9 +582,16 @@ impl MaCodeDialog {
 pub struct ReportDialog {
     what: String,
     parts: Option<ReportParts>,
+    /// The report as made for these parts, when (egui's seconds): made
+    /// again when they change, or once it is [`REPORT_FRESH_FOR`] old. With
+    /// the log in it, making it reads the whole log file.
+    made: Option<(ReportParts, f64, String)>,
     /// The last thing done with it, said under the preview.
     done: Option<String>,
 }
+
+/// How long the report shown stays as it was made (seconds).
+const REPORT_FRESH_FOR: f64 = 2.0;
 
 impl ReportDialog {
     /// With *What happened?* already typed (for pictures).
@@ -626,7 +633,15 @@ impl ReportDialog {
                 }
                 {
                     let included = self.parts.unwrap();
-                    text = port.report(included);
+                    let now = cols[1].input(|i| i.time);
+                    let fresh = self
+                        .made
+                        .as_ref()
+                        .is_some_and(|(parts, at, _)| *parts == included && now - at < REPORT_FRESH_FOR);
+                    if !fresh {
+                        self.made = Some((included, now, port.report(included)));
+                    }
+                    text = self.made.as_ref().map(|(_, _, made)| made.clone()).unwrap_or_default();
                     if !self.what.trim().is_empty() {
                         text = format!("{}\n\n{text}", self.what.trim());
                     }

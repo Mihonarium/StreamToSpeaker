@@ -3,10 +3,10 @@
 use std::borrow::Cow;
 
 use super::facts::{
-    Applies, DelayRange, DelaySteps, NetworkSeen, PcOutput, Progress, SearchFacts, SpeakerDelay, SpeakerKind,
-    VolumeFacts,
+    Applies, DelayRange, DelaySteps, NetworkSeen, NoticeFacts, PcOutput, Progress, SearchFacts, SpeakerDelay,
+    SpeakerKind, VolumeFacts,
 };
-use super::situation::{ConnKind, RowState, Situation, Spot, WayChoice};
+use super::situation::{RowState, Situation, Spot, WayChoice};
 use super::state::{PcOutputId, SpeakerId};
 use super::text::{t, Lang};
 
@@ -23,17 +23,19 @@ pub struct Scene {
     pub outputs_open: bool,
     /// Visible speakers, in list order.
     pub speakers: Vec<SpeakerSeen>,
+    /// Speakers that have no row but that a note can name: a Sonos room
+    /// inside another room's group.
+    pub unlisted: Vec<(SpeakerId, String)>,
     pub volume: VolumeFacts,
     /// Progress of a delay change at the current place.
     pub progress: Progress,
     pub steps: DelaySteps,
     pub search: SearchFacts,
-    /// The kind of the network the app looks for speakers on; `None` while
-    /// there are several or none.
-    pub network: Option<ConnKind>,
     /// This PC's network connections, with the names Windows has for them.
     pub networks: Vec<NetworkSeen>,
     pub repair: RepairNow,
+    /// What the notice line can say.
+    pub notices: NoticeFacts,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +51,7 @@ pub struct SpeakerSeen {
     pub airplay: Option<WayChoice>,
     /// The identity the speaker uses for its AirPlay password.
     pub airplay_id: Option<SpeakerId>,
+    /// Played on from this PC before (the tray menu lists these first).
     pub used_here: bool,
     pub last_used: Option<u64>,
     /// Shown only to distinguish two rows with the same name.
@@ -127,7 +130,7 @@ impl SpeakerSeen {
 
 impl RowState {
     pub(crate) fn grey(self) -> bool {
-        matches!(self, Self::NotFound | Self::RepairFirst)
+        matches!(self, Self::NotFound | Self::RepairFirst | Self::PairWaiting { .. })
     }
 }
 
@@ -142,6 +145,7 @@ impl Scene {
         } else {
             self.speaker(id)
                 .map(|s| s.name.clone())
+                .or_else(|| self.unlisted.iter().find(|(k, _)| k == id).map(|(_, name)| name.clone()))
                 .unwrap_or_else(|| t!(self.lang, KindSpeaker))
         }
     }
@@ -162,11 +166,6 @@ impl Scene {
     /// Windows' full name, which adds the device, while another output
     /// has the same name.
     pub(crate) fn output_label(&self, output: &PcOutput) -> String {
-        let shared = self.outputs.iter().filter(|o| o.name == output.name).count() > 1;
-        if output.name.is_empty() || (shared && !output.friendly.is_empty()) {
-            output.friendly.clone()
-        } else {
-            output.name.clone()
-        }
+        output.label_among(&self.outputs)
     }
 }

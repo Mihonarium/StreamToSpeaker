@@ -82,6 +82,7 @@ pub fn scene() -> Scene {
         outputs: vec![output],
         outputs_open: false,
         speakers: vec![seen(kitchen(), "Kitchen")],
+        unlisted: Vec::new(),
         volume: VolumeFacts {
             pc: Some(Level::at(62)),
             place: Some(Level::at(35)),
@@ -89,9 +90,9 @@ pub fn scene() -> Scene {
         progress: Progress::Settled,
         steps: DelaySteps::default(),
         search: SearchFacts::default(),
-        network: None,
         networks: Vec::new(),
         repair: RepairNow::NotAsked,
+        notices: NoticeFacts::default(),
     }
 }
 pub fn on_pc(s: &mut Scene) {
@@ -187,17 +188,25 @@ fn home() -> Scene {
             },
         })
         .collect();
-    s.network = Some(ConnKind::WiFi);
     s
 }
 
+/// A newer version on offer, as the samples have it.
+pub fn offer(installs_here: bool) -> UpdateOffer {
+    UpdateOffer {
+        progress: Default::default(),
+        stopped: None,
+        version: "0.2.1".into(),
+        installs_here,
+    }
+}
+
 fn row_state(s: &mut Scene, id: &SpeakerId, state: RowState) {
-    s.situation
-        .speakers
-        .iter_mut()
-        .find(|r| r.id == *id)
-        .unwrap()
-        .state = state;
+    let row = s.situation.speakers.iter_mut().find(|r| r.id == *id).unwrap();
+    row.state = state;
+    if matches!(state, RowState::PairWaiting { .. }) {
+        row.can_chime = false;
+    }
 }
 
 fn speaker_mut<'a>(s: &'a mut Scene, id: &SpeakerId) -> &'a mut SpeakerSeen {
@@ -322,6 +331,12 @@ pub fn named(name: &str) -> Scene {
         }
         "office-playing" => on_speaker(&mut s, id("office")),
         "living-room-playing" => on_speaker(&mut s, id("living")),
+        "kitchen-pairs" => {
+            row_state(&mut s, &id("bedroom"), RowState::PairWaiting { found: 1, of: 2 });
+            let mut den = seen(id("den"), "Den");
+            den.kind = SpeakerKind::SonosPair;
+            add_speaker(&mut s, den);
+        }
         "kitchen-changing-way" => {
             s.situation.picking = Some(Picking {
                 way: WayChoice::AirPlaySteady,
@@ -444,11 +459,17 @@ pub fn named(name: &str) -> Scene {
             on_pc(&mut s);
             s.situation.doing = Doing::NothingToPlayOn;
         }
-        "fold-closed" | "fold-open" | "first-speakers" | "many-speakers" => {
+        "twelve-speakers" | "first-speakers" | "many-speakers" | "many-speakers-far" | "many-speakers-notice"
+        | "six-speakers" | "six-speakers-on-office" | "twelve-speakers-on-office" | "thirty-speakers"
+        | "thirty-speakers-notice" | "thirty-speakers-on-room-15" | "thirty-speakers-on-room-15-notice"
+        | "thirty-speakers-connecting-kitchen" | "thirty-speakers-on-kitchen"
+        | "thirty-speakers-connecting-room-7" | "thirty-speakers-on-room-7" => {
             let (count, used) = match name {
                 "first-speakers" => (6, 0),
-                "many-speakers" => (14, 14),
-                _ => (12, 7),
+                n if n.starts_with("six-") => (6, 6),
+                n if n.starts_with("twelve-") => (12, 7),
+                n if n.starts_with("thirty-") => (30, 14),
+                _ => (14, 14),
             };
             on_pc(&mut s);
             for index in s.speakers.len()..count {
@@ -459,8 +480,51 @@ pub fn named(name: &str) -> Scene {
                 sp.used_here = i < used;
             }
             if used == 0 {
+                // Nothing used from this PC yet: nothing remembered either.
                 row_state(&mut s, &id("garage"), RowState::Plain);
             }
+            let connecting = |s: &mut Scene, to: SpeakerId| {
+                s.situation.picking = Some(pick(to.clone()));
+                row_state(s, &to, RowState::Connecting);
+            };
+            match name {
+                // The place far down the list.
+                "many-speakers-far" => on_speaker(&mut s, id("Room 12")),
+                "many-speakers-notice" | "thirty-speakers-notice" => s.notices.update = Some(offer(false)),
+                "six-speakers-on-office" | "twelve-speakers-on-office" => on_speaker(&mut s, id("office")),
+                "thirty-speakers-on-room-15" => on_speaker(&mut s, id("Room 15")),
+                "thirty-speakers-on-room-15-notice" => {
+                    on_speaker(&mut s, id("Room 15"));
+                    s.notices.update = Some(offer(false));
+                }
+                // A click on a row, and that speaker once it plays.
+                "thirty-speakers-connecting-kitchen" => connecting(&mut s, k.clone()),
+                "thirty-speakers-on-kitchen" => on_speaker(&mut s, k.clone()),
+                "thirty-speakers-connecting-room-7" => connecting(&mut s, id("Room 7")),
+                "thirty-speakers-on-room-7" => on_speaker(&mut s, id("Room 7")),
+                _ => {}
+            }
+        }
+        "notice-update" => s.notices.update = Some(offer(false)),
+        "notice-update-here" => s.notices.update = Some(offer(true)),
+        "notice-updated" => s.notices.updated_to = Some("0.2.1".into()),
+        "notice-donation" => s.notices.donation_due = true,
+        "notice-lab" => s.notices.lab_on = true,
+        "notice-not-looking" => {
+            on_pc(&mut s);
+            s.speakers.clear();
+            s.situation.speakers.clear();
+            s.search.phase = SearchPhase::NoneFound;
+            s.notices.adapter_off = Some("Wi-Fi".into());
+        }
+        // Speakers listed all the same (added by address, say).
+        "notice-not-looking-listed" => {
+            on_pc(&mut s);
+            s.notices.adapter_off = Some("Wi-Fi".into());
+        }
+        "notice-with-problem" => {
+            s = named("pc-kitchen-stopped-responding");
+            s.notices.update = Some(offer(false));
         }
         "looking" | "none-found" => {
             on_pc(&mut s);
@@ -602,6 +666,7 @@ macro_rules! with_sample_names {
             "pc-long-name-didnt-respond",
             "office-playing",
             "living-room-playing",
+            "kitchen-pairs",
             "kitchen-changing-way",
             "kitchen-removing",
             "kitchen-least-delay",
@@ -629,10 +694,30 @@ macro_rules! with_sample_names {
             "repair-worked",
             "pc-outputs-open",
             "pc-no-output",
-            "fold-closed",
-            "fold-open",
+            "twelve-speakers",
             "first-speakers",
             "many-speakers",
+            "many-speakers-far",
+            "many-speakers-notice",
+            "six-speakers",
+            "six-speakers-on-office",
+            "twelve-speakers-on-office",
+            "thirty-speakers",
+            "thirty-speakers-notice",
+            "thirty-speakers-on-room-15",
+            "thirty-speakers-on-room-15-notice",
+            "thirty-speakers-connecting-kitchen",
+            "thirty-speakers-on-kitchen",
+            "thirty-speakers-connecting-room-7",
+            "thirty-speakers-on-room-7",
+            "notice-update",
+            "notice-update-here",
+            "notice-updated",
+            "notice-donation",
+            "notice-lab",
+            "notice-not-looking",
+            "notice-not-looking-listed",
+            "notice-with-problem",
             "looking",
             "none-found",
             "music-assistant-playing",

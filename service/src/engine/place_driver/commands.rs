@@ -2,7 +2,15 @@
 
 use super::*;
 use crate::engine::driver::refusal;
-use crate::model::command::{DelayOutcome, DelayStep, NoticeKind, VolumeOwner};
+use crate::model::command::{DelayOutcome, DelayStep, NoticeKind, Open, VolumeOwner};
+
+/// The × of the line about a newer version hides it this many days.
+const UPDATE_LINE_AGAIN_DAYS: u64 = 7;
+/// The × of the donation line hides it this many days: it asks at most
+/// once a month.
+const DONATION_AGAIN_DAYS: u64 = 30;
+/// After *Donate*, the line doesn't ask again for this many days.
+const DONATION_AFTER_DONATE_DAYS: u64 = 365;
 
 impl PlaceDriver {
     pub(super) fn command_id(&self, speaker: &SpeakerId) -> String {
@@ -13,6 +21,7 @@ impl PlaceDriver {
     }
 
     pub(crate) fn command(&mut self, from: Surface, cmd: &Command) -> Result<Effect, Refusal> {
+        if *cmd == Command::Quit { self.platform.ending.begin(); }
         let now = self.clock();
         let obs = self.observe(now, false);
         let app = self.app.clone();
@@ -111,10 +120,18 @@ impl PlaceDriver {
                 Ok(Effect::Done)
             }
             Command::DismissNotice(NoticeKind::Donation) => {
-                app.snooze_donation_prompt(30);
+                app.snooze_donation_prompt(DONATION_AGAIN_DAYS);
                 Ok(Effect::Done)
             }
             Command::Open(o) => {
+                match o {
+                    // Whoever followed the link isn't asked again for a
+                    // long while: the app can't know whether they gave.
+                    Open::Donate => app.snooze_donation_prompt(DONATION_AFTER_DONATE_DAYS),
+                    // The line about the update has done its job.
+                    Open::WhatsNew => app.version_seen(),
+                    _ => {}
+                }
                 let open = self.opener.lock().unwrap().take().ok_or(Refusal::WindowOnly)?;
                 open(from, o.clone());
                 self.opener.lock().unwrap().get_or_insert(open);
@@ -131,9 +148,7 @@ impl PlaceDriver {
                 Ok(Effect::Done)
             }
             Command::DismissNotice(NoticeKind::Updated) => {
-                let mut uc = app.user_config.lock().unwrap();
-                uc.last_version_seen = Some(crate::display_version().to_string());
-                uc.save();
+                app.version_seen();
                 Ok(Effect::Done)
             }
             Command::DismissNotice(NoticeKind::RefusedInGroup) => {
@@ -141,7 +156,7 @@ impl PlaceDriver {
                 Ok(Effect::Done)
             }
             Command::DismissNotice(NoticeKind::UpdateReady) => {
-                app.snooze_update_banner(7);
+                app.snooze_update_banner(UPDATE_LINE_AGAIN_DAYS);
                 Ok(Effect::Done)
             }
             Command::DismissNotice(_) => Ok(Effect::Done),
@@ -189,11 +204,11 @@ impl PlaceDriver {
                 }
                 self.execute(actions);
                 if matches!(cmd, Command::Quit) {
-                    let deadline = Instant::now() + crate::engine::driver::QUIT_MOVE_WAIT;
+                    let deadline = self.platform.ending.begin();
                     for done in self.releases.drain(..) {
                         let _ = done.recv_deadline(deadline);
                     }
-                    self.platform.handback.hand_back_now();
+                    self.platform.ending.finish(|| self.platform.handback.hand_back_now());
                 }
                 self.follow_calls(&obs.world);
                 if result.is_ok() {
@@ -207,6 +222,10 @@ impl PlaceDriver {
                             if matches!(cmd, Command::RemoveSpeaker(_)) && app.find_manual_speaker(&id).is_some() {
                                 app.remove_manual_speaker(&id);
                             } else {
+                                // Devices allowed for it are refused again at
+                                // once, also while it plays, as its page no
+                                // longer lists them.
+                                app.forget_allowed(&id);
                                 let mut cfg = app.user_config.lock().unwrap();
                                 if cfg.speaker_settings.remove(&id).is_some() {
                                     cfg.save();

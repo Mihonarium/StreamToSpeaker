@@ -14,9 +14,11 @@
 #![cfg(windows)]
 
 mod desk;
+mod endpoint_refresh;
 mod hotkeys;
 pub(crate) use hotkeys::windows_key_down;
 mod install;
+pub(crate) use install::running_install_dir;
 mod network;
 mod pnp;
 pub(crate) use pnp::topology_handles;
@@ -37,7 +39,7 @@ pub(super) fn reinstall_driver(approved: &mut dyn FnMut()) -> super::Reinstall {
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender};
@@ -72,6 +74,7 @@ pub(crate) fn platform() -> Platform {
     PLATFORM
         .get_or_init(|| {
             let mut p = Platform::passive();
+            p.ending = output_ending().clone();
             let audio = Shared::start();
             p.device = Arc::new(WindowsDevice(audio.clone()));
             if let Some(shared) = audio {
@@ -107,10 +110,10 @@ fn notices() -> &'static Arc<Notices> {
 impl Notices {
     fn tell(&self, event: SystemEvent) {
         let sinks = self.0.lock().unwrap().clone();
+        // The app's builds abort at a panic, so there is nothing to catch
+        // here: a subscriber only sends on a channel.
         for sink in sinks {
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sink(event.clone()))).is_err() {
-                debug!("A Windows event subscriber stopped while handling a notice");
-            }
+            sink(event.clone());
         }
     }
 }
@@ -163,6 +166,134 @@ fn find_process(mut visit: impl FnMut(u32, &str) -> bool) -> bool {
         }
         false
     }
+}
+
+/// See [`super::tcp_port_holder`].
+pub(super) fn tcp_port_holder(port: u16) -> Option<String> {
+    let pid = tcp_listener_pid(port)?;
+    let mut name = None;
+    find_process(|id, exe| {
+        if id == pid {
+            name = Some(exe.to_string());
+        }
+        id == pid
+    });
+    Some(match name {
+        Some(exe) => format!("{exe} (process {pid})"),
+        None => format!("process {pid}"),
+    })
+}
+
+/// The process listening on TCP `port`, IPv4 or IPv6, as Windows' tables
+/// of listening sockets say.
+fn tcp_listener_pid(port: u16) -> Option<u32> {
+    use windows::Win32::NetworkManagement::IpHelper::{MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER};
+    use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+    // The tables give a port in network byte order, in the low 16 bits.
+    let wanted = u32::from(port.to_be());
+    let v4 = tcp_table(u32::from(AF_INET.0), TCP_TABLE_OWNER_PID_LISTENER).and_then(|table| {
+        table_rows::<MIB_TCPROW_OWNER_PID>(&table).find(|r| r.dwLocalPort == wanted).map(|r| r.dwOwningPid)
+    });
+    v4.or_else(|| {
+        tcp_table(u32::from(AF_INET6.0), TCP_TABLE_OWNER_PID_LISTENER).and_then(|table| {
+            table_rows::<MIB_TCP6ROW_OWNER_PID>(&table).find(|r| r.dwLocalPort == wanted).map(|r| r.dwOwningPid)
+        })
+    })
+}
+
+/// Whether a program listens on TCP `port`, and whether connections on it
+/// hold it (closing ones among them: Windows keeps those a few minutes).
+fn tcp_port_use(port: u16) -> (bool, bool) {
+    use windows::Win32::NetworkManagement::IpHelper::{
+        MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID, MIB_TCP_STATE_LISTEN, TCP_TABLE_OWNER_PID_ALL,
+    };
+    use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+    let wanted = u32::from(port.to_be());
+    let mut states = Vec::new();
+    if let Some(table) = tcp_table(u32::from(AF_INET.0), TCP_TABLE_OWNER_PID_ALL) {
+        states.extend(table_rows::<MIB_TCPROW_OWNER_PID>(&table).filter(|r| r.dwLocalPort == wanted).map(|r| r.dwState));
+    }
+    if let Some(table) = tcp_table(u32::from(AF_INET6.0), TCP_TABLE_OWNER_PID_ALL) {
+        states.extend(table_rows::<MIB_TCP6ROW_OWNER_PID>(&table).filter(|r| r.dwLocalPort == wanted).map(|r| r.dwState));
+    }
+    let listen = MIB_TCP_STATE_LISTEN.0 as u32;
+    (states.contains(&listen), states.iter().any(|&s| s != listen))
+}
+
+/// See [`super::bind_tcp_listener`].
+pub(super) fn bind_exclusive(addr: std::net::SocketAddr) -> std::io::Result<std::net::TcpListener> {
+    match bind_listener(addr, true) {
+        Err(e) if addr.port() != 0 && {
+            let (listened, closing) = tcp_port_use(addr.port());
+            super::share_port_after(e.kind(), listened, closing)
+        } =>
+        {
+            warn!(
+                "port {} is held only by connections that are closing (the app's last run, most likely); \
+                 listening on it without keeping other programs off it",
+                addr.port()
+            );
+            bind_listener(addr, false)
+        }
+        other => other,
+    }
+}
+
+/// A listening TCP socket on `addr`, the port's only one when `exclusive`.
+fn bind_listener(addr: std::net::SocketAddr, exclusive: bool) -> std::io::Result<std::net::TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    use std::os::windows::io::AsRawSocket;
+    use windows::Win32::Networking::WinSock::{setsockopt, WSAGetLastError, SOCKET, SOL_SOCKET, SO_EXCLUSIVEADDRUSE};
+    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    if exclusive {
+        // SAFETY: an open socket; the option takes a BOOL, given as four
+        // bytes that outlive the call.
+        let rc = unsafe {
+            setsockopt(SOCKET(socket.as_raw_socket() as usize), SOL_SOCKET, SO_EXCLUSIVEADDRUSE, Some(&1i32.to_ne_bytes()))
+        };
+        if rc != 0 {
+            // SAFETY: reads this thread's last socket error.
+            return Err(std::io::Error::from_raw_os_error(unsafe { WSAGetLastError() }.0));
+        }
+    }
+    socket.bind(&addr.into())?;
+    socket.listen(128)?;
+    Ok(socket.into())
+}
+
+/// Windows' table of TCP sockets of address family `family` in the form
+/// `class` asks for, with each one's process: a count, then the rows.
+fn tcp_table(family: u32, class: windows::Win32::NetworkManagement::IpHelper::TCP_TABLE_CLASS) -> Option<Vec<u8>> {
+    use windows::Win32::Foundation::{BOOL, ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+    use windows::Win32::NetworkManagement::IpHelper::GetExtendedTcpTable;
+    let mut size = 0u32;
+    // The table can grow between asking its size and reading it.
+    for _ in 0..3 {
+        let mut table = vec![0u8; size as usize];
+        let buffer = (!table.is_empty()).then(|| table.as_mut_ptr().cast());
+        // SAFETY: `size` is the byte length of `table`; Windows fills it, or
+        // leaves it alone and says the size it needs.
+        let rc = unsafe { GetExtendedTcpTable(buffer, &mut size, BOOL(0), family, class, 0) };
+        if rc == NO_ERROR.0 && !table.is_empty() {
+            return Some(table);
+        }
+        if rc != ERROR_INSUFFICIENT_BUFFER.0 {
+            return None;
+        }
+    }
+    None
+}
+
+/// The rows of a table Windows wrote: a `u32` count, then that many rows
+/// of `T` (aligned to 4 bytes, so they start right after the count), each
+/// read where it lies.
+fn table_rows<T: Copy>(table: &[u8]) -> impl Iterator<Item = T> + '_ {
+    let count = table.get(..4).map_or(0, |b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    table.get(4..).unwrap_or_default().chunks_exact(size_of::<T>()).take(count).map(|row| {
+        // SAFETY: `row` is `size_of::<T>()` bytes Windows wrote as a `T`, a
+        // plain struct of integers, read without assuming its alignment.
+        unsafe { row.as_ptr().cast::<T>().read_unaligned() }
+    })
 }
 
 /// What the worker last saw.
@@ -235,13 +366,25 @@ impl Shared {
     }
 }
 
-/// The Core Audio objects of one active output, kept while it stays.
+/// The Core Audio objects of one active output, kept while it stays and
+/// opened again as [`endpoint_refresh::reopen_due`] says.
 struct Endpoint {
     ours: bool,
     info: OutputInfo,
     volume: Option<IAudioEndpointVolume>,
     meter: Option<IAudioMeterInformation>,
     sessions: Option<IAudioSessionManager2>,
+    /// When they were opened, or last tried again.
+    opened: Instant,
+    /// A call on one of them failed since.
+    failed: bool,
+}
+
+impl Endpoint {
+    /// Windows didn't make one of them.
+    fn missing(&self) -> bool {
+        self.volume.is_none() || self.meter.is_none() || self.sessions.is_none()
+    }
 }
 
 struct Worker {
@@ -257,7 +400,7 @@ impl Worker {
         loop {
             match rx.recv_timeout(LOOK_EVERY) {
                 Ok(Job::SetDefault(id, roles, reply)) => {
-                    let r = set_default(&id, &roles);
+                    let r = output_ending().change(|| set_default(&id, &roles));
                     self.look(shared);
                     let _ = reply.send(r);
                 }
@@ -278,7 +421,12 @@ impl Worker {
                     let _ = reply.send(name);
                 }
                 Ok(Job::SetVolume(id, level, muted, reply)) => {
-                    let r = self.set_volume(&id, level, muted);
+                    let mut r = self.set_volume(&id, level, muted);
+                    // Its volume object may be one Windows' audio service
+                    // dropped when it restarted: once more on a new one.
+                    if r.is_err() && self.reopen(&id) {
+                        r = self.set_volume(&id, level, muted);
+                    }
                     self.look(shared);
                     let _ = reply.send(r);
                 }
@@ -293,6 +441,15 @@ impl Worker {
         let mut seen = Seen::default();
         // SAFETY: calls on Core Audio objects this thread created.
         unsafe {
+            // An enumerator that can't list the outputs any more is made
+            // again (Windows' audio services restarted under it).
+            let active = match self.try_render_ids(DEVICE_STATE_ACTIVE) {
+                Some(active) => active,
+                None => {
+                    self.renew_enumerator();
+                    self.render_ids(DEVICE_STATE_ACTIVE)
+                }
+            };
             seen.default = self
                 .enumerator
                 .GetDefaultAudioEndpoint(eRender, eConsole)
@@ -300,11 +457,15 @@ impl Worker {
                 .and_then(|d| device_id(&d));
             seen.multimedia = self.enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia).ok().and_then(|d| device_id(&d));
             seen.calls = self.enumerator.GetDefaultAudioEndpoint(eRender, eCommunications).ok().and_then(|d| device_id(&d));
-            let active = self.render_ids(DEVICE_STATE_ACTIVE);
             self.endpoints.retain(|id, _| active.iter().any(|(a, _)| a == id));
             let looking_for_ours = !self.endpoints.values().any(|e| e.ours);
+            let now = Instant::now();
             for (id, device) in active {
-                if let Some(endpoint) = self.endpoints.get_mut(&id) {
+                let kept = self
+                    .endpoints
+                    .get_mut(&id)
+                    .filter(|e| !endpoint_refresh::reopen_due(e.opened, now, e.failed, e.missing()));
+                if let Some(endpoint) = kept {
                     // The PnP parent can appear after Core Audio first lists the endpoint.
                     if looking_for_ours {
                         if let Some(info) = endpoint_info(&id, &device) { endpoint.info = info; }
@@ -313,30 +474,45 @@ impl Worker {
                     if endpoint.ours && endpoint.volume.is_none() {
                         endpoint.volume = device.Activate(CLSCTX_ALL, None).ok();
                     }
-                } else if let Some(endpoint) = open_endpoint(&id, &device) {
-                    self.endpoints.insert(id, endpoint);
+                    continue;
+                }
+                match open_endpoint(&id, &device) {
+                    Some(endpoint) => {
+                        self.endpoints.insert(id, endpoint);
+                    }
+                    // Listed but not described this time: what was kept
+                    // stays until the next try.
+                    None => {
+                        if let Some(e) = self.endpoints.get_mut(&id) {
+                            e.opened = now;
+                            e.failed = false;
+                        }
+                    }
                 }
             }
-            for (id, e) in &self.endpoints {
+            for (id, e) in self.endpoints.iter_mut() {
                 seen.outputs.push(e.info.clone());
                 if e.ours {
                     seen.ours = Some(id.clone());
                 }
                 if let Some(v) = &e.volume {
-                    let muted = v.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                    let muted = v.GetMute();
                     let level = if e.ours {
                         v.GetMasterVolumeLevel()
-                            .ok()
                             .map(|db| crate::volume_sync::millibels_to_sonos((db * 100.0).round() as i32) as u8)
                     } else {
-                        v.GetMasterVolumeLevelScalar().ok().map(|s| (s * 100.0).round().clamp(0.0, 100.0) as u8)
+                        v.GetMasterVolumeLevelScalar().map(|s| (s * 100.0).round().clamp(0.0, 100.0) as u8)
                     };
-                    if let Some(level) = level {
+                    e.failed |= muted.is_err() || level.is_err();
+                    let muted = muted.map(|b| b.as_bool()).unwrap_or(false);
+                    if let Ok(level) = level {
                         seen.levels.insert(id.clone(), (level, muted));
                     }
                 }
                 if let Some(m) = &e.meter {
-                    seen.peaks.insert(id.clone(), m.GetPeakValue().unwrap_or(0.0));
+                    let peak = m.GetPeakValue();
+                    e.failed |= peak.is_err();
+                    seen.peaks.insert(id.clone(), peak.unwrap_or(0.0));
                 }
             }
             if seen.ours.is_none() {
@@ -346,7 +522,11 @@ impl Worker {
                 self.endpoints.iter().filter_map(|(id, e)| e.sessions.clone().map(|m| (id.clone(), m))).collect();
             let mut sessions = Vec::new();
             for (id, manager) in &managers {
-                self.sessions_on(id, manager, &mut sessions);
+                if !self.sessions_on(id, manager, &mut sessions) {
+                    if let Some(e) = self.endpoints.get_mut(id) {
+                        e.failed = true;
+                    }
+                }
             }
             seen.sessions = sessions;
         }
@@ -382,21 +562,64 @@ impl Worker {
     /// # Safety
     /// On this worker's thread only.
     unsafe fn render_ids(&self, state: DEVICE_STATE) -> Vec<(PcOutputId, IMMDevice)> {
-        let Ok(all) = self.enumerator.EnumAudioEndpoints(eRender, state) else { return Vec::new() };
-        let count = all.GetCount().unwrap_or(0);
-        (0..count)
-            .filter_map(|i| all.Item(i).ok())
-            .filter_map(|d| device_id(&d).map(|id| (id, d)))
-            .collect()
+        self.try_render_ids(state).unwrap_or_default()
     }
 
-    /// The apps that have an active session on `id`, with their peaks.
+    /// [`Self::render_ids`], or `None` when the enumerator can't list them.
     ///
     /// # Safety
     /// On this worker's thread only.
-    unsafe fn sessions_on(&mut self, id: &PcOutputId, manager: &IAudioSessionManager2, out: &mut Vec<AppAudio>) {
-        let Ok(list) = manager.GetSessionEnumerator() else { return };
-        for i in 0..list.GetCount().unwrap_or(0) {
+    unsafe fn try_render_ids(&self, state: DEVICE_STATE) -> Option<Vec<(PcOutputId, IMMDevice)>> {
+        let all = self.enumerator.EnumAudioEndpoints(eRender, state).ok()?;
+        let count = all.GetCount().ok()?;
+        Some(
+            (0..count)
+                .filter_map(|i| all.Item(i).ok())
+                .filter_map(|d| device_id(&d).map(|id| (id, d)))
+                .collect(),
+        )
+    }
+
+    /// A new enumerator in place of one that can't list the outputs; the
+    /// old one stays when Windows can't make one either.
+    fn renew_enumerator(&mut self) {
+        // SAFETY: made on this worker's thread, which is in its apartment.
+        match unsafe { CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) } {
+            Ok(fresh) => {
+                info!("Windows audio: the list of outputs couldn't be read; asking Windows again");
+                self.enumerator = fresh;
+            }
+            Err(e) => debug!("Windows audio: no new enumerator yet: {e}"),
+        }
+    }
+
+    /// Open `id`'s Core Audio objects again now; whether that worked.
+    fn reopen(&mut self, id: &PcOutputId) -> bool {
+        // SAFETY: the enumerator and the device belong to this worker's thread.
+        let fresh = unsafe {
+            self.enumerator
+                .GetDevice(&windows::core::HSTRING::from(id.as_str()))
+                .ok()
+                .and_then(|device| open_endpoint(id, &device))
+        };
+        match fresh {
+            Some(endpoint) => {
+                self.endpoints.insert(id.clone(), endpoint);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The apps that have an active session on `id`, with their peaks;
+    /// whether the session list could be read.
+    ///
+    /// # Safety
+    /// On this worker's thread only.
+    unsafe fn sessions_on(&mut self, id: &PcOutputId, manager: &IAudioSessionManager2, out: &mut Vec<AppAudio>) -> bool {
+        let Ok(list) = manager.GetSessionEnumerator() else { return false };
+        let Ok(count) = list.GetCount() else { return false };
+        for i in 0..count {
             let Ok(session) = list.GetSession(i) else { continue };
             if session.GetState().map(|s| s != AudioSessionStateActive).unwrap_or(true) {
                 continue;
@@ -412,6 +635,7 @@ impl Worker {
             };
             out.push(AppAudio { app, key, output: id.clone(), peak, system_sounds });
         }
+        true
     }
 
     fn set_volume(&self, id: &PcOutputId, level: u8, muted: bool) -> Result<(), String> {
@@ -494,6 +718,8 @@ unsafe fn open_endpoint(id: &PcOutputId, device: &IMMDevice) -> Option<Endpoint>
         meter: device.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None).ok(),
         sessions: device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None).ok(),
         info,
+        opened: Instant::now(),
+        failed: false,
     })
 }
 
@@ -686,25 +912,36 @@ static LAST_RENAME: Mutex<u64> = Mutex::new(0);
 
 /// Where the sound goes back to, and the device's name, if the app ends
 /// without quitting.
-static HANDBACK: Mutex<Option<super::HandbackPlan>> = Mutex::new(None);
+static HANDBACK: OnceLock<super::ending::HandbackPlans> = OnceLock::new();
+
+fn output_ending() -> &'static Arc<super::OutputEnding> {
+    static ENDING: OnceLock<Arc<super::OutputEnding>> = OnceLock::new();
+    ENDING.get_or_init(Arc::default)
+}
 
 impl Handback for Windows {
     fn hand_back_now(&self) {
-        let plan = HANDBACK.lock().unwrap().clone();
-        if let Some(plan) = plan { return_roles(&plan); }
+        if let Some(plans) = HANDBACK.get() { return_roles(&plans.current()); }
     }
     fn prepare(&self, plan: &super::HandbackPlan) {
-        *HANDBACK.lock().unwrap() = Some(plan.clone());
+        if let Some(plans) = HANDBACK.get() { plans.publish(plan.clone()); }
     }
 }
 
-/// Give each role back only if it still belongs to this app.
-fn hand_back_now() {
-    let Ok(guard) = HANDBACK.try_lock() else { return };
-    let Some(plan) = guard.clone() else { return };
-    drop(guard);
+fn crash_handback() {
+    let Some(plan) = HANDBACK.get().and_then(|plans| plans.try_current()) else { return };
     return_roles(&plan);
     let _ = crate::endpoint_name::rename_endpoint_now(&plan.name);
+}
+
+fn session_handback() {
+    let ending = output_ending();
+    ending.begin();
+    if let Some(plans) = HANDBACK.get() {
+        let plan = plans.current();
+        ending.finish(|| return_roles(&plan));
+        let _ = crate::endpoint_name::rename_endpoint_now(&plan.name);
+    }
 }
 
 fn return_roles(plan: &super::HandbackPlan) {
@@ -723,19 +960,89 @@ fn return_roles(plan: &super::HandbackPlan) {
     }
 }
 
-/// Hand the sound back before the app's own panic hook runs (which logs
-/// and may show a dialog).
+/// Hand the sound back before the app's own panic hook runs (which records
+/// what happened and logs it), unless the app's watcher is there to decide:
+/// it keeps Windows on the app's output for the copy it starts again, or
+/// gives Windows the PC's own output when it gives up.
 fn install_crash_handback(windows: &Windows) {
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(|| {
-        windows.prepare(&super::HandbackPlan::before_driver(windows));
+        let _ = HANDBACK.set(super::ending::HandbackPlans::new(super::HandbackPlan::before_driver(windows)));
         let earlier = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            hand_back_now();
+            if !crate::watcher::watcher_takes_over() {
+                crash_handback();
+            }
             earlier(info);
         }));
     });
 }
+
+/// What the watcher does when it gives the sound back, in its own process,
+/// after the app has ended (by a panic, a fault, a kill: nothing is
+/// expected of the app), as Quit does: give each of Windows' defaults that
+/// is the app's output the PC's own output (the one Windows used last,
+/// `used_last` most recent first, else by kind), return calls to their saved
+/// output while it is present, and name the app's output
+/// `name`. Nothing is paused. Returns where Windows plays afterwards;
+/// `None`, having changed nothing more, once `alone` says a copy of the app
+/// runs again (a person started one meanwhile: the sound is that copy's).
+pub(crate) fn hand_back_for_watcher(used_last: &[PcOutputId], saved_calls: Option<PcOutputId>, name: &str, alone: &dyn Fn() -> bool) -> Option<crate::watcher::SoundAfter> {
+    use crate::watcher::SoundAfter;
+    let Some(shared) = Shared::start() else { return Some(SoundAfter::MayBeOnApp) };
+    // Shared::start waits for the worker's first look only so long: until
+    // it is done, nothing the worker read means anything.
+    let until = std::time::Instant::now() + FIRST_LOOK_WITHIN;
+    while shared.jobs.get().is_none() && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if shared.jobs.get().is_none() {
+        warn!("watcher: Windows' outputs couldn't be read");
+        return Some(SoundAfter::MayBeOnApp);
+    }
+    let w = Windows(shared);
+    let ours = w.our_output();
+    let held: Vec<Role> = match &ours {
+        Some(ours) => super::ALL_ROLES.iter().copied().filter(|r| w.default_for(*r).as_ref() == Some(ours)).collect(),
+        None => Vec::new(),
+    };
+    if !alone() {
+        return None;
+    }
+    if !held.is_empty() {
+        let plan = super::HandbackPlan::for_outputs(&w, used_last, saved_calls, name.to_string());
+        return_roles(&plan);
+    }
+    if !alone() {
+        return None;
+    }
+    if let Err(e) = crate::endpoint_name::rename_endpoint_now(name) {
+        debug!("watcher: the app's output wasn't renamed: {e:#}");
+    }
+    // The worker looks every quarter second: read Windows' outputs again
+    // after its next look.
+    std::thread::sleep(LOOK_EVERY * 2);
+    let outputs = w.list();
+    if outputs.is_empty() {
+        // Not even the app's output: nothing plays anywhere.
+        return Some(SoundAfter::NoOutput);
+    }
+    let ours = w.our_output().or(ours);
+    Some(match w.default_output() {
+        Some(id) if Some(&id) != ours.as_ref() => match outputs.iter().find(|o| o.id == id) {
+            Some(o) => {
+                let models: Vec<_> = outputs.iter().map(OutputInfo::to_model).collect();
+                SoundAfter::On { output: o.to_model().label_among(&models), moved: !held.is_empty() }
+            }
+            None => SoundAfter::MayBeOnApp,
+        },
+        _ => SoundAfter::MayBeOnApp,
+    })
+}
+
+/// How long the watcher waits for the first look at Windows' outputs when
+/// it gives the sound back.
+const FIRST_LOOK_WITHIN: Duration = Duration::from_secs(4);
 
 /// A hidden top-level window on its own thread: Windows sends it the
 /// power and session messages every top-level window gets.
@@ -822,10 +1129,13 @@ unsafe extern "system" fn session_window_proc(
         // Signing out or shutting down is fine by this app.
         WM_QUERYENDSESSION => 1,
         WM_ENDSESSION if wparam != 0 => {
-            // The process may end as soon as this returns: hand the sound
+            // The process may end as soon as this returns: tell the watcher
+            // first that this end is coming (a sign-out, a shutdown, or an
+            // installer's Restart Manager closing the app), hand the sound
             // back here, then let the engine do the rest if it still can.
+            crate::watcher::announce(crate::watcher::Announced::SessionEnd);
             info!("Windows is ending the session: giving the sound back");
-            hand_back_now();
+            session_handback();
             notices().tell(SystemEvent::SessionEnding);
             0
         }

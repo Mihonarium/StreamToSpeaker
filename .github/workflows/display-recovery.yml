@@ -1,0 +1,143 @@
+name: Display recovery
+
+# Starts the app on a hosted Windows machine with its ordinary window open
+# and puts it through what a laptop's lid and a display driver do to a
+# running app: the display turned off and on, the display adapter stopped
+# and started, made-up refusals to draw and to show frames, refusals when
+# the app starts (EFRAME_FAIL_GL_SWITCH, EFRAME_FAIL_FIRST_GL_SWITCHES,
+# which only a build with debug assertions reads; this one has them) and
+# last a locked session. After each the app must still run, with no panic
+# in its log, its window shown, answering and drawing; its window is
+# pictured. The script is .github/scripts/Test-DisplayRecovery.ps1.
+#
+# OpenGL here is Mesa's, drawn in software, not a PC's display driver: a
+# run shows how the app gets through these moments and through refusals,
+# not what a given GPU driver does in them.
+#
+# It runs when started by hand, and on a push to a branch whose name
+# starts with rig/. Started by hand, app_ref can name another commit to
+# build the app from (the script always comes from this run's commit), so
+# an earlier build goes through the same moments. The workflow uses no
+# secrets, reads the repository and restores the Rust cache only.
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "Windows to run on"
+        type: choice
+        options: [windows-2025, windows-2022]
+        default: windows-2025
+      app_ref:
+        description: "Commit to build the app from (empty: this run's commit)"
+        type: string
+        default: ""
+      fail_pattern:
+        description: "EFRAME_FAIL_GL_SWITCH for the run with made-up refusals: seconds failing / seconds per cycle"
+        type: string
+        default: "2/6"
+  push:
+    branches: ['rig/**']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  recover:
+    runs-on: ${{ inputs.runner || 'windows-2025' }}
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # Windows PowerShell 5.1, the dialect the script runs in, parses it
+      # first: a mistake fails the run here, with its line and column.
+      - name: Parse the script (Windows PowerShell)
+        shell: powershell
+        run: |
+          $errors = $null
+          $path = (Resolve-Path ".github/scripts/Test-DisplayRecovery.ps1").Path
+          [void][System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$errors)
+          if ($errors) {
+            foreach ($e in $errors) { Write-Host ("::error::Test-DisplayRecovery.ps1:{0}:{1} {2}" -f $e.Extent.StartLineNumber, $e.Extent.StartColumnNumber, $e.Message) }
+            exit 1
+          }
+
+      - name: Check out the commit to build the app from
+        if: inputs.app_ref != ''
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.app_ref }}
+          path: app-src
+          persist-credentials: false
+
+      - name: Set up Rust (stable, x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+
+      # The cache build.yml's build job saves: rust-cache keys a cache on
+      # the job's id unless given a shared key, and this job saves none.
+      - name: Restore Rust dependencies (nothing is saved)
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: ${{ inputs.app_ref != '' && 'app-src/service' || 'service' }}
+          shared-key: build
+          save-if: false
+
+      # A release build, as installers have, with debug assertions, which
+      # the made-up refusals need.
+      - name: Build the app
+        shell: pwsh
+        env:
+          APP_REF: ${{ inputs.app_ref }}
+          CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "true"
+        run: |
+          $src = if ($env:APP_REF) { "app-src/service" } else { "service" }
+          Push-Location $src
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+          Pop-Location
+          $built = (Resolve-Path "$src/target/release/stream-to-speaker.exe").Path
+          "APP_BUILT=$built" >> $env:GITHUB_ENV
+
+      # As the panel click test does: hosted machines have no graphics
+      # driver, and Mesa from the image's MSYS2 draws OpenGL in software;
+      # its opengl32.dll is the one a program finds first in its own folder.
+      - name: Put the app next to Mesa's OpenGL
+        shell: pwsh
+        run: |
+          $msys = "C:\msys64"
+          if (-not (Test-Path "$msys\usr\bin\bash.exe")) { throw "this image has no MSYS2 at $msys" }
+          & "$msys\usr\bin\bash.exe" -lc "pacman -Sy --noconfirm --needed mingw-w64-x86_64-mesa"
+          if ($LASTEXITCODE -ne 0) { throw "pacman couldn't install Mesa" }
+          $bin = "$msys\mingw64\bin"
+          if (-not (Test-Path "$bin\opengl32.dll")) { throw "MSYS2's Mesa brought no opengl32.dll" }
+          Copy-Item $env:APP_BUILT $bin
+          "APP_EXE=$bin\stream-to-speaker.exe" >> $env:GITHUB_ENV
+
+      - name: Put the app through the display's moments
+        shell: powershell
+        env:
+          FAIL_PATTERN: ${{ inputs.fail_pattern || '2/6' }}
+          APP_REF: ${{ inputs.app_ref }}
+        run: >
+          .github/scripts/Test-DisplayRecovery.ps1
+          -Exe $env:APP_EXE
+          -Out (Join-Path $env:RUNNER_TEMP "display-recovery")
+          -FailPattern $env:FAIL_PATTERN
+          -AllowMissingRefusals:([bool]$env:APP_REF)
+
+      - name: Keep the pictures and logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: display-recovery
+          path: ${{ runner.temp }}/display-recovery
+          if-no-files-found: warn
+          retention-days: 14

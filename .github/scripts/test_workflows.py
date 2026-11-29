@@ -250,6 +250,24 @@ class ReleaseBuild(unittest.TestCase):
         self.assertTrue(m, timeout)
         self.assertGreater(int(m.group(1)), int(m.group(2)))
 
+    def test_the_apps_symbols_are_kept_as_an_artifact_and_never_staged_into_setup(self):
+        # The release profile writes the app's line tables to a PDB (only
+        # while nothing is stripped); the build keeps it as an artifact of
+        # its own, a tag's for 90 days, and copies it nowhere else.
+        with open(os.path.join(GITHUB_DIR, "..", "service", "Cargo.toml"), encoding="utf-8") as fh:
+            release = re.search(r"(?ms)^\[profile\.release\]\n(.*?)^\[", fh.read()).group(1)
+        self.assertRegex(release, r'(?m)^debug = "line-tables-only"$')
+        self.assertRegex(release, r'(?m)^strip = "none"$')
+        steps = jobs_steps("build.yml")["build"]
+        kept = [s for s in steps if "stream_to_speaker.pdb" in step_text(s)]
+        self.assertEqual([step_field(s, "name") for s in kept], ["Upload the app's symbols"])
+        self.assertEqual(step_with(kept[0], "path"), "service/target/release/stream_to_speaker.pdb")
+        self.assertEqual(step_with(kept[0], "if-no-files-found"), "error")
+        self.assertEqual(expression(step_with(kept[0], "retention-days")), "startsWith(github.ref,'refs/tags/v')&&90||0")
+        others = [step for steps in jobs_steps("build.yml").values() for step in steps
+                  if "stream_to_speaker.pdb" in step_text(step) and step not in kept]
+        self.assertEqual(others, [])
+
     def test_step_reader(self):
         # The reader the checks in this file rely on sees the jobs, their
         # steps and the steps' inputs.
@@ -616,6 +634,169 @@ class PanelClick(unittest.TestCase):
                                    ("click", "panel-click-${{ matrix.case.name }}", "14")])
         with open(os.path.join(GITHUB_DIR, "scripts", "Test-PanelClick.ps1"), encoding="utf-8") as fh:
             self.assertIn("Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY", fh.read())
+
+
+@unittest.skipUnless(HAVE_WORKFLOWS, "the workflow files are not checked out next to this script")
+class Watcher(unittest.TestCase):
+    # watcher.yml runs the app on a hosted Windows machine, makes it panic
+    # and kills it. It runs by hand or on a push to a rig/ branch, reads the
+    # repository only, uses no secrets and saves no cache.
+    NAME = "watcher.yml"
+
+    def text(self):
+        with open(os.path.join(WORKFLOWS_DIR, self.NAME), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_it_runs_by_hand_and_on_a_push_to_a_rig_branch_only(self):
+        on = top_block(self.NAME, "on")
+        triggers = [line.strip().rstrip(":") for line in on if _depth(line) == 2]
+        self.assertEqual(triggers, ["workflow_dispatch", "push"])
+        push = on[[line.strip() for line in on].index("push:") + 1:]
+        self.assertEqual([line.strip() for line in push], ["branches: ['rig/**']"])
+
+    def test_its_permissions_are_read_only_and_no_value_becomes_script_text(self):
+        self.assertEqual([line.strip() for line in top_block(self.NAME, "permissions")], ["contents: read"])
+        jobs = job_fields(self.NAME)
+        self.assertEqual(set(jobs), {"watcher"})
+        self.assertNotIn("permissions", jobs["watcher"])
+        self.assertNotIn("secrets.", self.text())
+        scripts = [line for steps in jobs_steps(self.NAME).values() for step in steps for line in step_script(step)]
+        self.assertTrue(scripts)
+        self.assertEqual([line for line in scripts if "${{" in line], [])
+
+    def test_its_actions_are_pinned_and_no_cache_is_saved(self):
+        refs = [(ref, rest) for where, ref, rest in uses_lines() if where.startswith(f"workflows/{self.NAME}:")]
+        self.assertGreater(len(refs), 0)
+        self.assertEqual([ref for ref, rest in refs
+                          if not (PINNED_RE.fullmatch(ref) and VERSION_COMMENT_RE.fullmatch(rest))], [])
+        caches = [step for steps in jobs_steps(self.NAME).values() for step in steps
+                  if (step_field(step, "uses") or "").startswith("Swatinem/rust-cache@")]
+        self.assertEqual([step_with(step, "save-if") for step in caches], ["false"])
+
+    def test_the_check_is_parsed_before_the_app_is_built_and_its_evidence_kept(self):
+        steps = jobs_steps(self.NAME)["watcher"]
+        names = [step_field(step, "name") for step in steps]
+        parse = names.index("Parse the check's PowerShell (Windows PowerShell)")
+        build = names.index("Build the app")
+        check = names.index("Make the app panic, kill it, and see what its watcher does")
+        kept = names.index("Keep the pictures and logs")
+        self.assertTrue(parse < build < check < kept)
+        self.assertEqual(step_field(steps[parse], "shell"), "powershell")
+        self.assertTrue(any("Test-Watcher.ps1" in line for line in step_script(steps[parse])))
+        self.assertEqual(step_field(steps[check], "shell"), "powershell")
+        self.assertEqual(expression(step_field(steps[kept], "if")), "always()")
+        self.assertEqual(step_with(steps[kept], "retention-days"), "14")
+
+    def test_the_app_is_built_with_the_made_panic_that_only_such_a_build_has(self):
+        # The check makes the app panic through a switch that exists only
+        # with debug assertions; the build turns them on, and the check sets
+        # the switch for every copy it starts.
+        steps = jobs_steps(self.NAME)["watcher"]
+        build = [s for s in steps if step_field(s, "name") == "Build the app"]
+        self.assertEqual(len(build), 1)
+        self.assertIn('CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "true"', step_text(build[0]))
+        with open(os.path.join(GITHUB_DIR, "..", "service", "src", "main.rs"), encoding="utf-8") as fh:
+            main = fh.read()
+        self.assertRegex(main, r"#\[cfg\(debug_assertions\)\]\nfn panic_when_asked\(\)")
+        self.assertIn('"STREAM_TO_SPEAKER_TEST_PANIC"', main)
+        with open(os.path.join(GITHUB_DIR, "scripts", "Test-Watcher.ps1"), encoding="utf-8") as fh:
+            self.assertIn("$env:STREAM_TO_SPEAKER_TEST_PANIC = $PanicFile", fh.read())
+
+
+@unittest.skipUnless(HAVE_WORKFLOWS, "the workflow files are not checked out next to this script")
+class DisplayRecoveryWorkflow(unittest.TestCase):
+    # Puts the app through a display's moments on a hosted machine. It runs
+    # by hand and on a push to a rig branch, reads the repository only, uses
+    # no secrets and restores the Rust cache build.yml saves, saving none.
+    NAME = "display-recovery.yml"
+    SCRIPT = "Test-DisplayRecovery.ps1"
+
+    def text(self):
+        with open(os.path.join(WORKFLOWS_DIR, self.NAME), encoding="utf-8") as fh:
+            return fh.read()
+
+    def script(self):
+        with open(os.path.join(GITHUB_DIR, "scripts", self.SCRIPT), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_it_runs_by_hand_and_on_a_push_to_a_rig_branch_only(self):
+        on = top_block(self.NAME, "on")
+        triggers = [line.strip().rstrip(":") for line in on if _depth(line) == 2]
+        self.assertEqual(triggers, ["workflow_dispatch", "push"])
+        push = on[[line.strip() for line in on].index("push:") + 1:]
+        self.assertEqual([line.strip() for line in push], ["branches: ['rig/**']"])
+
+    def test_its_repository_permissions_are_read_only(self):
+        self.assertEqual([line.strip() for line in top_block(self.NAME, "permissions")], ["contents: read"])
+        jobs = job_fields(self.NAME)
+        self.assertEqual(set(jobs), {"recover"})
+        self.assertNotIn("permissions", jobs["recover"])
+        self.assertNotIn("secrets.", self.text())
+        scripts = [line for steps in jobs_steps(self.NAME).values() for step in steps for line in step_script(step)]
+        self.assertTrue(scripts)
+        self.assertEqual([line for line in scripts if "${{" in line], [])
+
+    def test_its_actions_are_pinned_and_it_restores_the_build_cache_only(self):
+        refs = [(ref, rest) for where, ref, rest in uses_lines() if where.startswith(f"workflows/{self.NAME}:")]
+        self.assertGreater(len(refs), 0)
+        self.assertEqual([ref for ref, rest in refs
+                          if not (PINNED_RE.fullmatch(ref) and VERSION_COMMENT_RE.fullmatch(rest))], [])
+        self.assertFalse([ref for ref, _ in refs if ref.startswith("actions/cache")])
+        caches = [step for step in jobs_steps(self.NAME)["recover"]
+                  if (step_field(step, "uses") or "").startswith("Swatinem/rust-cache@")]
+        # build.yml's job is "build"; a cache is keyed on the job's id
+        # unless a shared key names another.
+        self.assertIn("build", job_fields("build.yml"))
+        self.assertEqual([(step_with(s, "save-if"), step_with(s, "shared-key")) for s in caches], [("false", "build")])
+
+    def test_the_script_is_parsed_before_anything_is_built(self):
+        steps = jobs_steps(self.NAME)["recover"]
+        self.assertEqual(step_field(steps[0], "uses").split("@")[0], "actions/checkout")
+        self.assertEqual(step_field(steps[1], "shell"), "powershell")
+        parse = "\n".join(step_script(steps[1]))
+        self.assertIn("Parser]::ParseFile", parse)
+        self.assertIn(self.SCRIPT, parse)
+        names = [step_field(step, "name") for step in steps]
+        self.assertLess(1, names.index("Build the app"))
+        run = set(re.findall(r"\.github/scripts/([A-Za-z-]+\.ps1)", self.text()))
+        self.assertEqual(run, {self.SCRIPT})
+
+    def test_its_build_makes_up_refusals_and_the_script_asks_for_them(self):
+        build = next(step for step in jobs_steps(self.NAME)["recover"] if step_field(step, "name") == "Build the app")
+        self.assertIn('CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "true"', step_text(build))
+        script = self.script()
+        self.assertIn('$env2["EFRAME_FAIL_GL_SWITCH"] = $FailPattern', script)
+        self.assertIn('$env3["EFRAME_FAIL_FIRST_GL_SWITCHES"] = "$FailFirst"', script)
+
+    def test_both_injections_are_required_for_the_current_build(self):
+        step = next(s for s in jobs_steps(self.NAME)["recover"] if step_field(s, "name") == "Put the app through the display's moments")
+        self.assertIn("APP_REF: ${{ inputs.app_ref }}", step_text(step))
+        self.assertIn("-AllowMissingRefusals:([bool]$env:APP_REF)", step_text(step))
+        script = self.script()
+        self.assertIn("if ($madeUp -or -not $AllowMissingRefusals)", script)
+        self.assertIn("$reached = $madeUp -and ($switches -gt 0) -and ($swaps -gt 0)", script)
+        self.assertIn('Add-Result "refusals reaching frames" $reached', script)
+        self.assertIn("if ($startupInjection -or -not $AllowMissingRefusals)", script)
+        self.assertIn('Add-Result "refusals at start" ($startupInjection -and $refusedAtStart -ge $FailFirst)', script)
+
+    def test_it_judges_the_app_by_its_own_window_answering_and_drawing(self):
+        script = self.script()
+        # Found by process id, window class and title (the app's message
+        # boxes carry the title too), answering, and changing when pointed at.
+        self.assertIn('$WindowClass = "Window Class"', script)
+        self.assertIn("FindOwnWindow($proc.Id, $WindowClass, $MainTitle)", script)
+        self.assertIn("Answers($hwnd, 3000)", script)
+        self.assertIn("Test-Drawing $hwnd", script)
+        self.assertNotIn("FindWindowW", script)
+        # Stopping and starting the display adapter can't hold the run up.
+        self.assertEqual(len(re.findall(r'Invoke-Limited "(?:stopping|starting) it"', script)), 2)
+
+    def test_it_keeps_the_evidence_for_fourteen_days_and_writes_a_summary(self):
+        uploads = [(step_with(s, "name"), step_with(s, "retention-days"))
+                   for s in jobs_steps(self.NAME)["recover"]
+                   if (step_field(s, "uses") or "").startswith("actions/upload-artifact@")]
+        self.assertEqual(uploads, [("display-recovery", "14")])
+        self.assertIn("Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY", self.script())
 
 
 if __name__ == "__main__":

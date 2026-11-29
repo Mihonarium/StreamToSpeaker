@@ -155,7 +155,8 @@ fn absent_speakers_follow_their_network_except_for_the_place_and_name() {
     assert!(scene.speakers.iter().all(|s| s.ways.is_empty()));
     assert_eq!(scene.speakers[0].name, "Room home");
     assert_eq!(scene.speakers[0].last_used, Some(8));
-    assert_eq!(scene.speakers[1].name, "named");
+    // Never listed with a name: the word for it, never its id.
+    assert_eq!(scene.speakers[1].name, "Speaker");
     // Startup grace ends. The rules can now move off the old network's place.
     r.advance(place::numbers::AFTER_WAKE_MS + 1);
     assert_eq!(
@@ -349,7 +350,6 @@ fn windows_outputs_and_networks_follow_the_observation() {
             .collect::<Vec<_>>(),
         [output(SPEAKERS), output(HEADPHONES)]
     );
-    assert_eq!(scene.network, Some(ConnKind::WiFi));
     // Each network comes with its name, its adapter and what Windows
     // treats it as, for the pages that say where the app looks.
     assert_eq!(
@@ -367,12 +367,7 @@ fn windows_outputs_and_networks_follow_the_observation() {
         conn("wire", ConnKind::Wired),
         conn("vpn", ConnKind::Other),
     ]);
-    assert_eq!(r.driver.scene().network, Some(ConnKind::Wired));
-    r.windows.connect_to(vec![
-        conn("one", ConnKind::WiFi),
-        conn("two", ConnKind::WiFi),
-    ]);
-    assert_eq!(r.driver.scene().network, None);
+    assert_eq!(r.driver.scene().networks.iter().map(|n| n.kind).collect::<Vec<_>>(), [ConnKind::Wired, ConnKind::Other]);
     let mut cafe = conn("cafe", ConnKind::WiFi);
     cafe.name = Some("Cafe".into());
     cafe.adapter = Some("ad-1".into());
@@ -382,6 +377,49 @@ fn windows_outputs_and_networks_follow_the_observation() {
         r.driver.scene().networks,
         [NetworkSeen { adapter: Some("ad-1".into()), name: Some("Cafe".into()), private: Some(false), kind: ConnKind::WiFi }]
     );
+}
+
+#[test]
+fn the_notice_line_follows_the_app_and_its_links_and_x_reach_it() {
+    use crate::model::command::NoticeKind;
+    use crate::model::Open;
+    let mut r = Rig::on(App::for_tests());
+    assert_eq!(r.driver.scene().notices, crate::model::facts::NoticeFacts::default());
+    // A Lab setting away from its default; the line's link resets it.
+    r.app.user_config.lock().unwrap().delay_at_once = true;
+    assert!(r.driver.scene().notices.lab_on);
+    r.send(Command::TurnOffLab);
+    assert!(!r.driver.scene().notices.lab_on);
+    // After an update, until the line is closed or its notes opened (no
+    // window opens them here).
+    for cmd in [Command::DismissNotice(NoticeKind::Updated), Command::Open(Open::WhatsNew)] {
+        r.app.user_config.lock().unwrap().last_version_seen = Some("0.0.1".into());
+        assert_eq!(r.driver.scene().notices.updated_to.as_deref(), Some(crate::display_version()));
+        let _ = r.driver.command(Surface::Panel, &cmd);
+        assert_eq!(r.driver.scene().notices.updated_to, None, "{cmd:?}");
+    }
+    // An older version than the one seen isn't an update.
+    r.app.user_config.lock().unwrap().last_version_seen = Some("999.0.0".into());
+    assert_eq!(r.driver.scene().notices.updated_to, None);
+    // Donations: due only once the app has played on a speaker; the ×
+    // puts the line away for a month, Donate for a year.
+    r.app.user_config.lock().unwrap().donation_prompt_hidden_until = Some(0);
+    assert!(!r.driver.scene().notices.donation_due);
+    for (cmd, days) in [(Command::DismissNotice(NoticeKind::Donation), 30), (Command::Open(Open::Donate), 365)] {
+        {
+            let mut uc = r.app.user_config.lock().unwrap();
+            uc.last_speaker_id = Some(DEN.into());
+            uc.donation_prompt_hidden_until = Some(0);
+        }
+        assert!(r.driver.scene().notices.donation_due);
+        let _ = r.driver.command(Surface::Panel, &cmd);
+        assert!(!r.driver.scene().notices.donation_due, "{cmd:?}");
+        let until = r.app.user_config.lock().unwrap().donation_prompt_hidden_until.unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        assert!(until.abs_diff(now + days * 24 * 60 * 60) < 60, "{cmd:?}");
+    }
+    // A dev build offers no newer version.
+    assert_eq!(r.driver.scene().notices.update, None);
 }
 
 #[test]

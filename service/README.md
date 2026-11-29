@@ -1,72 +1,60 @@
-# Stream To Speaker (service)
+# Stream To Speaker: the app
 
-User-mode Rust service that takes PCM audio from either:
+The Rust program behind Stream To Speaker, `stream-to-speaker.exe`: its
+window and the panel by the clock, the speakers' protocols (UPnP, AirPlay,
+Sendspin), the stream UPnP speakers fetch, the phone page and the HTTP API.
+How to use it is in the [README](../README.md); how it works and how the
+driver and the installer are built, in [TECHNICAL.md](../TECHNICAL.md).
 
-- the **Stream To Speaker virtual audio driver** (via `DeviceIoControl` over the IOCTL contract in `../include/stream_to_speaker_ioctl.h`), or
-- **WASAPI loopback** (mirrors whatever Windows is currently playing, through `cpal`), or
-- a built-in **440 Hz sine** for end-to-end testing
-
-…and streams it as raw L16 PCM (44.1 kHz, stereo, big-endian per RFC 3551) over HTTP to a UPnP/OpenHome network speaker. SSDP picks the speaker up, UPnP/SOAP starts playback, and a GENA subscription keeps Windows mixer volume in sync with the speaker hardware buttons.
-
-> The Rust **library crate** is still named `stream_to_speaker` internally — the **binary** is `stream-to-speaker`. Internal struct names follow the library convention; user-visible strings say "Stream To Speaker".
+> The Rust **library crate** is named `stream_to_speaker`; the **binary** is
+> `stream-to-speaker`. User-visible strings say "Stream To Speaker".
 
 ## Build
 
+With Rust 1.88 or later:
+
 ```powershell
-# Stable Rust 1.88+
 cd service
 cargo build --release
 ```
 
-The binary lands at `target/release/stream-to-speaker.exe`.
+The program is `target\release\stream-to-speaker.exe`. It reads the sound
+through the app's own driver; [TECHNICAL.md](../TECHNICAL.md#building-from-source)
+says how to build and install it. Without the driver, the default
+`--source auto` falls back to Windows' loopback capture.
 
 ## Run
 
 ```powershell
-# The window and the tray icon: the usual way to run it.
-stream-to-speaker
+# The window and the icon by the clock: the usual way to run it.
+.\target\release\stream-to-speaker.exe
 
-# No window, for services and terminals. In a terminal it asks which
-# speaker to use; otherwise it reconnects to the speaker used last time.
-stream-to-speaker --headless
-stream-to-speaker --headless --no-interactive
+# Without a window, for a service or a terminal. In a terminal it offers a
+# numbered list of speakers; otherwise it goes on with the place chosen last.
+.\target\release\stream-to-speaker.exe --headless
+.\target\release\stream-to-speaker.exe --headless --no-interactive
 
 # Play on a particular speaker (any kind), by part of its name or its
 # address, as soon as it is found
-stream-to-speaker --player "Living Room"
-stream-to-speaker --player 192.168.1.50
+.\target\release\stream-to-speaker.exe --player "Living Room"
+.\target\release\stream-to-speaker.exe --player 192.168.1.50
 
 # Search for speakers, print them and exit
-stream-to-speaker --list-speakers
+.\target\release\stream-to-speaker.exe --list-speakers
 
-# Force the kernel driver (will error if not installed)
-stream-to-speaker --source driver
+# Read the sound through the driver only (an error if it isn't installed)
+.\target\release\stream-to-speaker.exe --source driver
 
-# Loopback fallback explicitly, on a specific WASAPI output device
-stream-to-speaker --source wasapi-loopback --device "Speakers"
+# Loopback capture of a particular Windows output, by part of its name
+.\target\release\stream-to-speaker.exe --source wasapi-loopback --device "Speakers"
 
-# Just play a 440 Hz tone, useful for testing the network leg
-stream-to-speaker --source sine
+# A 440 Hz test tone instead of the PC's sound, for testing the network side
+.\target\release\stream-to-speaker.exe --source sine
 
-# Serve-only mode (no SSDP / UPnP). Point a speaker at our URL yourself.
-stream-to-speaker --no-discovery --port 5901
+# No search for UPnP or Sendspin speakers. The stream is still served, at
+# http://<this PC>:5901/stream.raw, for a player you point at it yourself.
+.\target\release\stream-to-speaker.exe --no-discovery --port 5901
 ```
 
-## HTTP endpoints
-
-| Method | Path                 | Purpose                                                      |
-| ------ | -------------------- | ------------------------------------------------------------ |
-| GET    | `/`                  | Tiny built-in HTML page: speaker list + one-click switching. |
-| GET    | `/stream.raw`        | Endless WAV (L16 PCM) stream consumed by the speaker.        |
-| GET    | `/healthz`           | Returns "ok" — for monitoring.                               |
-| GET    | `/api/speakers`      | JSON list of discovered speakers (with active marker).       |
-| POST   | `/api/select`        | JSON body `{"id": "<udn-or-ip>"}` — switch the active speaker. |
-| NOTIFY | `/gena`              | GENA events; accepted only from the subscribed speaker (SID + address). |
-
-The `/api/*` endpoints are the integration surface for any future tray icon or richer UI.
-
-## Known limitations
-
-- L16 only on the wire. FLAC, WAV, 24-bit, 48 kHz: future work.
-- Single active speaker at a time. Multi-room mirroring would need either Sonos groups (out of scope) or fanning the HTTP stream to multiple renderers.
-- Tray icon / proper GUI: not yet — the `/api/*` endpoints are the integration point when it ships.
+Every option: `--help`, or the [README](../README.md#command-line). The HTTP
+API: [TECHNICAL.md](../TECHNICAL.md#http-api).

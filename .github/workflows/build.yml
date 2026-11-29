@@ -454,8 +454,8 @@ jobs:
         run: |
           cargo test --release
           if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
-          cargo test --release -- --ignored live_github_fetch
-          if ($LASTEXITCODE -ne 0) { throw "live update-check fetch failed" }
+          cargo test --release -- --ignored live_github_fetch live_update_download
+          if ($LASTEXITCODE -ne 0) { throw "live update fetch or download failed" }
 
       - name: Stage artifacts for installer
         shell: pwsh
@@ -638,6 +638,21 @@ jobs:
             service/target/release/stream-to-speaker.exe
             service/target/release/stream-to-speaker.exe.sha256
           if-no-files-found: warn
+
+      # The app's line tables (service/Cargo.toml, release profile): they turn
+      # the stack offsets in a crash's details into places in the code. Kept
+      # apart from the binaries above, which go after a day on tag pushes: a
+      # released version's crash reports come in for longer, so a tag's are
+      # kept for 90 days, other builds' for the repository's default. Setup
+      # never has this file (the staging step names each file it copies).
+      - name: Upload the app's symbols
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: symbols-${{ steps.ver.outputs.version }}
+          overwrite: true
+          retention-days: ${{ startsWith(github.ref, 'refs/tags/v') && 90 || 0 }}
+          path: service/target/release/stream_to_speaker.pdb
+          if-no-files-found: error
 
       # Tag pushes: hand the build outputs to the release jobs below. The
       # release installer is NOT the one built above — the `package` job

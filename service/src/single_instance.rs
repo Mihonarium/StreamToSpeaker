@@ -1,24 +1,7 @@
-//! One GUI copy per PC, and handing a second launch over to it.
-//!
-//! The first GUI instance in a session owns a `Local\` named mutex and an
-//! auto-reset named event. A second launch in that session finds the
-//! mutex, signals the event and exits. The first instance has a thread
-//! parked on the event from the start of `main` — before any window
-//! exists — so the hand-off works even during startup or while the app
-//! sits hidden in the tray: the request is remembered, the window is
-//! shown as soon as it exists (and a start-at-sign-in launch doesn't hide
-//! it), or raised right away if it already does. A copy that is quitting
-//! says so first: it has no window left to show, so a launch then waits
-//! for it to end and starts in its place.
-//!
-//! Every instance, `--headless` included, also creates the machine-wide
-//! `Global\StreamToSpeaker.Singleton` mutex (in `main`), which Setup
-//! checks for a running copy. A GUI launch with no window in its own
-//! session to hand over to finds that mutex when a copy runs anyway:
-//! with `--headless`, in another session or account, or as administrator.
-//! It doesn't start then, because two copies can't work side by side: the
-//! second can't bind the stream port, and the driver hands each block of
-//! audio to only one reader. [`launch`] decides what it does instead.
+//! One running copy per PC. Tray and headless launches both claim the session
+//! before checking the machine-wide mutex that Setup also uses. A duplicate
+//! exits. If the running copy has a window, a manual launch asks to see it.
+//! A launch while the running copy is closing waits for it to end.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -68,7 +51,7 @@ const CLOSING_POLL: Duration = Duration::from_millis(100);
 pub const RUNNING_ELSEWHERE: &str = "Stream To Speaker is already running on this PC, in another \
      account or as administrator. Only one copy can run at a time.";
 
-/// What a GUI launch that has no window in its own session to hand over
+/// What a launch that has no window in its own session to hand over
 /// to does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Launch {
@@ -118,8 +101,8 @@ fn on_activation() {
 pub enum Claim {
     /// We are the first instance; keep this alive for the process.
     First,
-    /// Another instance owns the session; it has been asked to show
-    /// itself. The caller should exit.
+    /// Another copy owns the session. A manual launch asks for its window
+    /// if it has one. The caller should exit.
     Another,
     /// A copy in this session is quitting and hadn't ended after
     /// [`CLOSING_WAIT`]. The caller should exit, saying [`STILL_CLOSING`].
@@ -134,7 +117,11 @@ pub fn claim() -> Claim {
 
 /// A sign-in launch leaves an existing instance in the tray.
 pub fn claim_for_launch(activate: bool) -> Claim {
-    imp::claim(activate)
+    claim_for_mode(activate, true)
+}
+
+pub fn claim_for_mode(activate: bool, has_window: bool) -> Claim {
+    imp::claim(activate, has_window)
 }
 
 /// Say that this copy is quitting, as it stops showing its window: a launch
@@ -142,6 +129,22 @@ pub fn claim_for_launch(activate: bool) -> Claim {
 pub fn announce_closing() {
     imp::announce_closing()
 }
+
+/// A copy of the app is the session's instance now: the app's watcher asks
+/// before it starts one again, since a copy a person started meanwhile has
+/// a watcher of its own.
+pub fn session_copy_runs() -> bool {
+    imp::session_copy_runs()
+}
+
+/// Whether the copy that owns this session has a window a launch can ask for.
+pub fn session_has_window() -> bool {
+    imp::session_has_window()
+}
+
+/// Said to a person who starts the app while a copy without a window runs.
+pub const RUNNING_WITHOUT_WINDOW: &str = "Stream To Speaker is already running on this PC without a window (it was started with \
+     --headless). Only one copy can run at a time.";
 
 /// One look at the session's instance.
 #[derive(Clone, Copy, Debug)]
@@ -217,7 +220,7 @@ mod imp {
         Seen { exists: true, closing: !closing.is_null() }
     }
 
-    pub fn claim(activate: bool) -> Claim {
+    pub fn claim(activate: bool, has_window: bool) -> Claim {
         let started = std::time::Instant::now();
         let claim = super::claim_with(look, || {
             if started.elapsed() >= super::CLOSING_WAIT {
@@ -227,6 +230,7 @@ mod imp {
             true
         });
         match claim {
+            Claim::First if !has_window => return Claim::First,
             Claim::First => {}
             Claim::Another => {
                 if activate { signal_first(); }
@@ -255,6 +259,27 @@ mod imp {
             })
             .ok();
         Claim::First
+    }
+
+    pub fn session_has_window() -> bool {
+        let name = wide(EVENT_NAME);
+        let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
+        if event.is_null() { return false; }
+        unsafe { CloseHandle(event) };
+        true
+    }
+
+    pub fn session_copy_runs() -> bool {
+        use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+        use windows_sys::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+        let name = wide(MUTEX_NAME);
+        let h = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) };
+        if h.is_null() {
+            // There, but this process may not open it.
+            return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+        }
+        unsafe { CloseHandle(h) };
+        true
     }
 
     pub fn announce_closing() {
@@ -293,10 +318,16 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     use super::Claim;
-    pub fn claim(_activate: bool) -> Claim {
+    pub fn claim(_activate: bool, _has_window: bool) -> Claim {
         Claim::First
     }
     pub fn announce_closing() {}
+    pub fn session_has_window() -> bool {
+        false
+    }
+    pub fn session_copy_runs() -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

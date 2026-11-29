@@ -14,6 +14,7 @@ pub mod audio_source;
 pub mod equalizer;
 pub mod silence;
 pub mod http_server;
+pub mod remote;
 pub mod sonos;
 pub mod ssdp;
 pub mod upnp;
@@ -32,6 +33,7 @@ pub mod settings_file;
 pub mod lenient_json;
 pub mod secret_store;
 pub mod update_check;
+pub mod update_install;
 pub mod stream_gate;
 pub mod web_access;
 pub mod ui;
@@ -43,6 +45,7 @@ pub mod discovery_net;
 pub mod diagnostics;
 pub mod autostart;
 pub mod single_instance;
+pub mod watcher;
 pub mod now_playing;
 #[cfg(windows)]
 pub mod wasapi_source;
@@ -199,6 +202,13 @@ pub fn release_version() -> Option<&'static str> {
 /// crate version (dev builds).
 pub fn display_version() -> &'static str {
     release_version().unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
+/// The commit this exe was built from, where the build said so (CI builds:
+/// GitHub sets `GITHUB_SHA` for every step). For crash records, so that a
+/// report leads to the code.
+pub fn build_commit() -> Option<&'static str> {
+    option_env!("GITHUB_SHA").filter(|s| !s.trim().is_empty())
 }
 
 /// Wire format: only L16 PCM, 44.1 kHz, stereo in v1.

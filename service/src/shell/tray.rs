@@ -9,10 +9,15 @@ use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use super::icons;
+use crate::model::text::Lang;
+
 use super::placement::PxRect;
 use crate::model::command::Command;
 use crate::model::state::{Arcs, Badge};
 use crate::model::by_clock::{MenuEntry, Tray as TrayWords};
+
+/// Stable across menu refreshes while the native popup is open.
+pub const RESTART_ITEM: &str = "restart-app";
 
 /// What happened at the icon, for the shell.
 #[derive(Clone, Debug)]
@@ -39,6 +44,7 @@ pub struct Tray {
     look: (Arcs, Badge, bool),
     tooltip: String,
     menu: Vec<MenuEntry>,
+    stalled: Option<(Lang, bool)>,
     commands: Vec<(MenuId, Command)>,
     /// The ticked entries: the place.
     ticked: Vec<CheckMenuItem>,
@@ -52,11 +58,20 @@ fn menu_text(s: &str) -> String {
 /// The native menu, the command of each entry that has one, and the ticked
 /// entries. The place's entry is ticked and drawn as the others are, not
 /// greyed: a click on it changes nothing.
-fn build_menu(entries: &[MenuEntry]) -> Result<(Menu, Vec<(MenuId, Command)>, Vec<CheckMenuItem>)> {
+fn build_menu(entries: &[MenuEntry], stalled: Option<(Lang, bool)>) -> Result<(Menu, Vec<(MenuId, Command)>, Vec<CheckMenuItem>)> {
     let menu = Menu::new();
     let mut commands = Vec::new();
     let mut ticked = Vec::new();
     for e in entries {
+        if e.command == Some(Command::Quit) {
+            if let Some((lang, can_restart)) = stalled {
+                let (status, restart) = crate::model::view::window_cant_draw_lines(lang, can_restart);
+                menu.append(&MenuItem::new(menu_text(&status), false, None))?;
+                if let Some(restart) = restart {
+                    menu.append(&MenuItem::with_id(RESTART_ITEM, menu_text(&restart), true, None))?;
+                }
+            }
+        }
         let text = menu_text(&e.label);
         let enabled = e.command.is_some() || e.checked;
         let id = if e.checked {
@@ -84,9 +99,9 @@ fn picture(arcs: Arcs, badge: Badge, dark: bool) -> Result<Icon> {
 impl Tray {
     /// Put the icon by the clock. Its events go to `events`, and `wake` is
     /// called after each so the shell looks at them.
-    pub fn new(words: &TrayWords, dark_taskbar: bool, events: Sender<TrayEvent>, wake: impl Fn() + Send + Sync + Clone + 'static) -> Result<Tray> {
+    pub fn new(words: &TrayWords, stalled: Option<(Lang, bool)>, dark_taskbar: bool, events: Sender<TrayEvent>, wake: impl Fn() + Send + Sync + Clone + 'static) -> Result<Tray> {
         let (arcs, badge) = icons::appearance(words);
-        let (menu, commands, ticked) = build_menu(&words.menu)?;
+        let (menu, commands, ticked) = build_menu(&words.menu, stalled)?;
         let tooltip = icons::tooltip(&words.tooltip);
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
@@ -122,11 +137,11 @@ impl Tray {
             let _ = events.send(TrayEvent::Menu(e.id));
             wake();
         }));
-        Ok(Tray { icon, look: (arcs, badge, dark_taskbar), tooltip, menu: words.menu.clone(), commands, ticked })
+        Ok(Tray { icon, look: (arcs, badge, dark_taskbar), tooltip, menu: words.menu.clone(), stalled, commands, ticked })
     }
 
     /// Show what `words` says, changing only what changed.
-    pub fn sync(&mut self, words: &TrayWords, dark_taskbar: bool) {
+    pub fn sync(&mut self, words: &TrayWords, stalled: Option<(Lang, bool)>, dark_taskbar: bool) {
         let (arcs, badge) = icons::appearance(words);
         let look = (arcs, badge, dark_taskbar);
         if look != self.look {
@@ -143,13 +158,14 @@ impl Tray {
         if tooltip != self.tooltip && self.icon.set_tooltip(Some(&tooltip)).is_ok() {
             self.tooltip = tooltip;
         }
-        if words.menu != self.menu {
-            match build_menu(&words.menu) {
+        if words.menu != self.menu || self.stalled != stalled {
+            match build_menu(&words.menu, stalled) {
                 Ok((menu, commands, ticked)) => {
                     self.icon.set_menu(Some(Box::new(menu)));
                     self.commands = commands;
                     self.ticked = ticked;
                     self.menu = words.menu.clone();
+                    self.stalled = stalled;
                 }
                 Err(e) => log::warn!("tray menu: {e:#}"),
             }
@@ -174,12 +190,27 @@ impl Tray {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::text::t;
     use crate::model::{fake::ScriptedEngine, Port};
     use tray_icon::menu::MenuItemKind;
     #[test]
+    fn a_stall_adds_a_status_and_restart_beside_quit_while_the_watcher_runs() {
+        let view = ScriptedEngine::new("kitchen-playing").snapshot();
+        for can_restart in [true, false] {
+            let (menu, _, _) = build_menu(&view.tray.menu, Some((view.lang, can_restart))).unwrap();
+            let items = menu.items();
+            assert_eq!(items.len(), view.tray.menu.len() + 1 + usize::from(can_restart));
+            let MenuItemKind::MenuItem(status) = &items[items.len() - 2 - usize::from(can_restart)] else { panic!() };
+            assert_eq!(status.text(), t!(view.lang, WindowCantDraw));
+            assert!(!status.is_enabled());
+            assert_eq!(items.iter().any(|i| i.id().0 == RESTART_ITEM), can_restart);
+        }
+    }
+
+    #[test]
     fn native_menu_has_the_views_labels_checks_and_commands() {
         let view = ScriptedEngine::new("kitchen-playing").snapshot();
-        let (menu, commands, ticked) = build_menu(&view.tray.menu).unwrap();
+        let (menu, commands, ticked) = build_menu(&view.tray.menu, None).unwrap();
         assert_eq!(ticked.len(), view.tray.menu.iter().filter(|e| e.checked).count());
         assert_eq!(menu.items().len(), view.tray.menu.len());
         for (item, entry) in menu.items().iter().zip(&view.tray.menu) {

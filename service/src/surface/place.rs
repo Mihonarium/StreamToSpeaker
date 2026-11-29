@@ -143,7 +143,13 @@ fn volume(
         muted: !v.muted,
     });
     out.record(ui, &resp, &v.mute_spoken, enabled, cmd.as_ref());
-    let track = line(origin, TEXT, END, cy, BODY_LINE);
+    // The number's place holds the widest it shows (*Muted*, or 100), so
+    // the slider keeps its length when the place is muted.
+    let room = [v.number.as_str(), v.muted_text.as_str(), "100"]
+        .into_iter()
+        .map(|s| width(ui, s, t.font(BODY)))
+        .fold(0.0, f32::max);
+    let track = line(origin, TEXT, END.min(RIGHT - room - GAP), cy, BODY_LINE);
     state.pending = state.pending.take().filter(|(id, value)| {
         enabled
             && v.owner.as_ref() == Some(id)
@@ -179,7 +185,7 @@ fn volume(
     });
     let number = state.pending.as_ref().map(|(_, value)| value.to_string());
     let number = number.as_deref().unwrap_or(&v.number);
-    let w = width(ui, number, t.font(BODY)).min(RIGHT - END);
+    let w = width(ui, number, t.font(BODY)).min(room);
     label(
         ui,
         line(origin, RIGHT - w, RIGHT, cy, BODY_LINE),

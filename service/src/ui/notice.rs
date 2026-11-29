@@ -1,47 +1,11 @@
-//! Messages that sit in the layout, never over it: the notice line above a
-//! footer, and the coloured bar at the top of a page or dialog.
+//! Messages that sit in the layout, never over it: the coloured bar at the
+//! top of a page or dialog. (The panel's notice line is the panel's own.)
 
 use egui::{Margin, Ui, Vec2};
 
 use super::button::Button;
-use super::text::{Mark, Para, ParaClick, Tone};
+use super::text::{Mark, Para, Tone};
 use super::theme::{size, Theme};
-
-/// One line above the panel's footer: a background fact with its action
-/// (*Restart Windows to finish updating.* Restart…).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Notice<'a> {
-    pub mark: Mark,
-    /// The fact, in semibold.
-    pub lead: &'a str,
-    /// More words after it, in grey (may be empty).
-    pub text: &'a str,
-    /// Its actions, as links after the words.
-    pub actions: &'a [&'a str],
-    /// Whether a × closes it.
-    pub dismissable: bool,
-}
-
-/// Draw the notice line: a divider above it and its padding included.
-/// Returns the action clicked (its index), or a dismissal.
-pub fn notice_line(ui: &mut Ui, n: &Notice) -> Option<ParaClick> {
-    let t = Theme::of(ui.ctx());
-    let (line, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
-    ui.painter().rect_filled(line, 0.0, t.c.divider);
-    egui::Frame::none()
-        .inner_margin(Margin { left: 16.0, right: 16.0, top: 9.0, bottom: 9.0 })
-        .show(ui, |ui| {
-            let mut para = Para::new(n.text).mark(n.mark).lead(n.lead).size(size::SMALL);
-            for a in n.actions {
-                para = para.link(a);
-            }
-            if n.dismissable {
-                para = para.dismiss("Close this message");
-            }
-            para.show(ui)
-        })
-        .inner
-}
 
 /// The kind of an [`InfoBar`]: its colour and icon.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

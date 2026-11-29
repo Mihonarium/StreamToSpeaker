@@ -31,12 +31,16 @@ pub struct State {
     pub general: GeneralView,
     pub rejected_shortcut: Option<Vec<String>>,
     pub ma: MaView,
+    /// What a Music Assistant on another network is told.
+    pub ma_elsewhere: Option<Elsewhere>,
     pub privacy: PrivacyView,
     pub about: AboutView,
     pub lab: LabView,
     pub playback: PlaybackCheck,
     pub driver_again: DriverAgain,
     pub report_save: ReportSave,
+    /// How many reports were made (the real one reads the log file).
+    pub reports_made: usize,
     pub discovery: DiscoveryCheck,
     pub wanted: Option<Wanted>,
     /// A password typed now is used for one connection and not saved.
@@ -134,8 +138,19 @@ impl SettingsPort for ScriptedSettings {
     fn music_assistant(&self) -> MaView {
         self.state.lock().unwrap().ma.clone()
     }
+    fn music_assistant_elsewhere(&self) -> Option<Elsewhere> {
+        self.state.lock().unwrap().ma_elsewhere.clone()
+    }
     fn privacy(&self) -> PrivacyView {
-        self.state.lock().unwrap().privacy.clone()
+        let s = self.state.lock().unwrap();
+        let mut privacy = s.privacy.clone();
+        // As the real app lists them: a device allowed since for the
+        // speaker it asked beside is listed with that speaker's allowed
+        // ones, not as refused.
+        if let Some(refused) = &mut privacy.refused {
+            refused.retain(|r| !allowed_beside(&s, r));
+        }
+        privacy
     }
     fn about(&self) -> AboutView {
         self.state.lock().unwrap().about.clone()
@@ -177,6 +192,7 @@ impl SettingsPort for ScriptedSettings {
         Some(ToneView { name, eq: EqSettings::default(), headroom_db: None })
     }
     fn report(&self, parts: ReportParts) -> String {
+        self.state.lock().unwrap().reports_made += 1;
         let mut lines = Vec::new();
         if parts.versions {
             lines.push("Stream To Speaker 0.2.0 · Windows".to_string());
@@ -206,6 +222,14 @@ impl SettingsPort for ScriptedSettings {
         apply(&mut self.state.lock().unwrap(), &act);
         self.acts.lock().unwrap().push(act);
     }
+}
+
+/// Whether the device refused in `r` is allowed for the speaker it asked
+/// beside.
+fn allowed_beside(s: &State, r: &Refused) -> bool {
+    r.group_of.as_ref().is_some_and(|(id, _)| {
+        s.pages.iter().any(|p| p.row.id == *id && p.allowed.iter().any(|a| a.address == r.address))
+    })
 }
 
 /// What an act changes in the scripted app.
@@ -299,9 +323,36 @@ fn apply(s: &mut State, act: &Act) {
         Act::AllowPairingAgain => s.ma.paused = false,
         Act::AppearsAs(n) => s.ma.appears_as = n.clone(),
         Act::OnlyPlaying(on) => s.privacy.only_playing = *on,
-        Act::Allow { address, .. } => {
+        // From Lab's list of devices refused beside no speaker: for this
+        // run, and off the list.
+        Act::Allow { address, speaker } if speaker.is_empty() => {
             if let Some(r) = &mut s.privacy.refused {
                 r.retain(|x| &x.address != address);
+            }
+        }
+        // For a speaker: on its page's list, and said allowed where it was
+        // said refused.
+        Act::Allow { address, speaker } => {
+            let refused = s.privacy.refused.iter().flatten()
+                .find(|r| &r.address == address && r.group_of.as_ref().is_some_and(|(id, _)| id == speaker))
+                .map(|r| r.name.clone())
+                .or_else(|| s.playback.turned_away.iter().find(|t| &t.address == address).map(|t| t.device.clone()));
+            let Some(name) = refused else { return };
+            if let Some(p) = s.pages.iter_mut().find(|p| &p.row.id == speaker) {
+                if !p.allowed.iter().any(|a| &a.address == address) {
+                    p.allowed.push(Allowed { name, address: address.clone() });
+                }
+            }
+            for t in s.playback.turned_away.iter_mut().filter(|t| &t.address == address) {
+                t.allowed = true;
+            }
+        }
+        Act::StopAllowing { address, speaker } => {
+            if let Some(p) = s.pages.iter_mut().find(|p| &p.row.id == speaker) {
+                p.allowed.retain(|a| &a.address != address);
+            }
+            for t in s.playback.turned_away.iter_mut().filter(|t| &t.address == address) {
+                t.allowed = false;
             }
         }
         Act::Phone(on) => {
@@ -360,7 +411,9 @@ fn page(row: SpeakerRow, model: Option<&str>) -> SpeakerView {
         tone: Some((0.0, 0.0)),
         song_titles: None,
         show_as: Some(name),
+        allowed: Vec::new(),
         details: Details { model: model.map(Into::into), ..Default::default() },
+        group: None,
     }
 }
 
@@ -388,6 +441,7 @@ pub fn example() -> State {
     };
 
     let mut living_p = page(living.clone(), None);
+    living_p.group = Some(GroupRooms { leader: "Living Room".into(), others: vec!["Dining Room".into()] });
     living_p.song_titles = Some(true);
     living_p.show_as = Some("Living Room + Dining Room".into());
 
@@ -457,6 +511,7 @@ pub fn example() -> State {
             token: Some("SP:0f3a9c2e7b5d41a8c6e0b9d2f1a47e3c".into()),
             public_network: None,
         },
+        ma_elsewhere: Some(Elsewhere { addresses: vec!["192.168.1.23".into()], port: 8928, wanted: 8928, refused: None }),
         privacy: PrivacyView {
             only_playing: true,
             refused: Some(vec![
@@ -468,16 +523,18 @@ pub fn example() -> State {
                 },
                 Refused { name: None, address: "192.168.1.77".into(), at: Seen::Today(LocalTime::new(21, 12)), group_of: None },
             ]),
-            phone: Some(Phone { on: true, link: Some("http://192.168.1.23:5901/r/2f7a9c41d0b85e63a1c4f09b7d2e8a56/".into()), problem: None }),
-            api: Some(Api { on: false, key: Some("2f7a9c41d0b85e63a1c4f09b7d2e8a56".into()) }),
+            phone: Some(Phone { on: true, link: Some("http://192.168.1.23:5901/r/2f7a9c41d0b85e63a1c4f09b7d2e8a56/".into()), problem: None, moved: None }),
+            api: Some(Api { on: false, key: Some("2f7a9c41d0b85e63a1c4f09b7d2e8a56".into()), moved: None }),
         },
         about: AboutView {
             version: "0.2.0".into(),
             show_lab: false,
             updates: Updates {
+                speaker: None,
                 daily: Some(true),
                 state: UpdateState::Available { version: "0.2.1".into(), at: Some(Seen::Today(LocalTime::new(9, 12))) },
                 installs_here: false,
+                stopped: None,
             },
         },
         lab: LabView {
@@ -498,13 +555,15 @@ pub fn example() -> State {
             carried_over: None,
         },
         report_save: ReportSave::Opened,
+        reports_made: 0,
         playback: PlaybackCheck {
             speaker: Some("Kitchen".into()),
             playing: Some(Ok(None)),
             windows: Some(Ok(WindowsSends::ToUs)),
             connected: Some(Ok(())),
             taking: Some(Ok(Taking::Yes)),
-            turned_away: None,
+            group_leader: None,
+            turned_away: Vec::new(),
             public_network: None,
             public_network_near: false,
             not_reached: false,

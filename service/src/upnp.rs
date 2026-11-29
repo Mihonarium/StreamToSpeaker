@@ -205,6 +205,7 @@ pub fn other_pc_in_title(title: &str) -> Option<String> {
 /// addressed to a non-coordinator, so callers must route to the
 /// coordinator (ssdp::Renderer::group_volume_control_url does).
 pub fn set_group_volume(control_url: &str, level: u32) -> Result<()> {
+    snapshot_group_volume(control_url)?;
     let level = level.min(100);
     let body = format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
@@ -218,6 +219,23 @@ pub fn set_group_volume(control_url: &str, level: u32) -> Result<()> {
 </s:Envelope>"#
     );
     soap_post(control_url, GROUP_RENDERING_CONTROL, "SetGroupVolume", &body, &SHORT)?;
+    Ok(())
+}
+
+/// SnapshotGroupVolume: Sonos changes each room of a group by the ratio
+/// between their volumes at the last snapshot, so one is taken right
+/// before each change, as SoCo does: the balance set in the Sonos app
+/// stays.
+fn snapshot_group_volume(control_url: &str) -> Result<()> {
+    let body = r#"<?xml version="1.0" encoding="utf-8"?>
+<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
+<s:Body>
+<u:SnapshotGroupVolume xmlns:u="urn:schemas-upnp-org:service:GroupRenderingControl:1">
+<InstanceID>0</InstanceID>
+</u:SnapshotGroupVolume>
+</s:Body>
+</s:Envelope>"#;
+    soap_post(control_url, GROUP_RENDERING_CONTROL, "SnapshotGroupVolume", body, &SHORT)?;
     Ok(())
 }
 
@@ -723,6 +741,15 @@ mod tests {
     use std::time::Instant;
 
     const RC: &str = RENDERING_CONTROL;
+
+    /// A group's balance stays as the Sonos app left it: a snapshot of the
+    /// rooms' ratio comes right before each change of the group's volume.
+    #[test]
+    fn group_volume_is_set_after_a_snapshot() {
+        let fake = FakeRenderer::start(|req| Reply::soap_ok(GROUP_RENDERING_CONTROL, req.soap_action().unwrap_or_default(), &[]));
+        set_group_volume(&fake.url("/MediaRenderer/GroupRenderingControl/Control"), 30).unwrap();
+        assert_eq!(fake.soap_actions(), ["SnapshotGroupVolume", "SetGroupVolume"]);
+    }
 
     fn volume_body(level: &str) -> String {
         format!(

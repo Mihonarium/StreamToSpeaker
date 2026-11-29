@@ -1,11 +1,9 @@
-//! The four parts of the panel.
+//! The four parts of the panel, and the notice line above its links.
 
-use super::command::{Command, DelayStep, Open, VolumeOwner};
+use super::command::{Command, DelayStep, NoticeKind, Open, VolumeOwner};
 use super::facts::press;
 use super::facts::{Applies, Progress, SearchPhase, SpeakerDelay, SpeakerKind};
 use super::notes;
-/// Beyond this many rows, speakers never used from this PC fold away.
-pub const UNFOLDED_ROWS: usize = 8;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowIcon {
     Pc,
@@ -20,7 +18,7 @@ pub enum RowIcon {
 
 use super::scene::{RepairNow, Scene, SpeakerSeen, WaySeen};
 use super::situation::{
-    Ahead, Away, Cause, ConnKind, Doing, Picking, RowState, Spot, Standing, SwitchBy, WayChoice,
+    Ahead, Away, Cause, Doing, Picking, RowState, Spot, Standing, SwitchBy, WayChoice,
 };
 use super::state::{Place, SpeakerId};
 use super::text::{t, Lang, Number};
@@ -30,7 +28,21 @@ pub struct Panel {
     pub place: PlacePart,
     pub list: ListPart,
     pub about: About,
+    /// The line above the links, while there is something to say there.
+    pub notice: Option<NoticeLine>,
     pub links: [Act; 3],
+}
+/// Something in the background (a newer version, Lab settings that are
+/// on), in one line above the links: at most one at a time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoticeLine {
+    pub kind: NoticeKind,
+    pub mark: Option<Mark>,
+    pub text: String,
+    /// What to do about it.
+    pub link: Option<Act>,
+    /// The ×, named by what it does.
+    pub close: Option<Act>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlacePart {
@@ -45,7 +57,10 @@ pub struct VolumeView {
     pub owner: Option<VolumeOwner>,
     pub level: u8,
     pub muted: bool,
+    /// What the place of the number shows: the level, or *Muted*.
     pub number: String,
+    /// The word it shows while muted, so that it keeps one width either way.
+    pub muted_text: String,
     pub limit: Option<u8>,
     pub spoken: String,
     pub mute_spoken: String,
@@ -90,11 +105,12 @@ impl Act {
         self
     }
 }
+/// This PC, then every speaker, in the order the app lists them: none is
+/// ever folded away behind a click.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListPart {
     pub this_pc: PcRow,
     pub rows: Vec<Row>,
-    pub more: Option<Fold>,
     pub search: Option<SearchLine>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,11 +145,6 @@ pub struct Row {
     pub tooltip: Option<String>,
     pub gear: Act,
     pub spoken: String,
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Fold {
-    pub label: String,
-    pub rows: Vec<Row>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchLine {
@@ -212,10 +223,14 @@ pub struct DelayRow {
 pub fn panel(scene: &Scene) -> Panel {
     let lang = scene.lang;
     let list = list(scene);
+    let place = place_part(scene);
+    let about = about(scene, &list);
+    let notice = notice(scene, &place, &list, &about);
     Panel {
-        place: place_part(scene),
-        about: about(scene, &list),
+        place,
+        about,
         list,
+        notice,
         links: [
             Act::open(
                 t!(lang, CantHear),
@@ -252,7 +267,8 @@ pub(super) fn place_part(scene: &Scene) -> PlacePart {
         owner,
         level: level.value,
         muted: level.muted,
-        number: t!(lang, VolumeNumber, level = level.value),
+        number: if level.muted { t!(lang, VolumeMuted) } else { t!(lang, VolumeNumber, level = level.value) },
+        muted_text: t!(lang, VolumeMuted),
         limit: level.limit,
         spoken: t!(lang, PlaceVolume, place = &name),
         mute_spoken: if level.muted {
@@ -448,7 +464,7 @@ impl SpeakerSeen {
     pub(super) fn way_name(&self, lang: Lang, way: WayChoice, with_native: bool) -> String {
         match way {
             WayChoice::Native => match &self.kind {
-                SpeakerKind::Sonos | SpeakerKind::SonosGroup => t!(lang, KindSonos),
+                SpeakerKind::Sonos | SpeakerKind::SonosPair | SpeakerKind::SonosGroup => t!(lang, KindSonos),
                 SpeakerKind::Other { maker: Some(maker) } => maker.clone(),
                 _ => t!(lang, Directly),
             },
@@ -464,7 +480,8 @@ impl SpeakerSeen {
         }
         match self.kind {
             SpeakerKind::SonosGroup => RowIcon::Group,
-            SpeakerKind::HomePodPair => RowIcon::HomePodPair,
+            // A Sonos stereo pair shows the same pair glyph as HomePods.
+            SpeakerKind::HomePodPair | SpeakerKind::SonosPair => RowIcon::HomePodPair,
             SpeakerKind::AppleTv => RowIcon::Tv,
             _ => RowIcon::Speaker,
         }
@@ -507,6 +524,10 @@ pub(crate) fn speaker_row(scene: &Scene, speaker: &SpeakerSeen) -> Row {
         RowState::RepairFirst => (
             Some(t!(lang, RowRepairFirst)),
             t!(lang, SpokenRepairFirst, name = &name),
+        ),
+        RowState::PairWaiting { found, of } => (
+            Some(t!(lang, RowPairWaiting, found = found, of = of)),
+            t!(lang, SpokenPairWaiting, name = &name, found = found, of = of),
         ),
     };
     let mark = match state {
@@ -565,52 +586,106 @@ pub(crate) fn speaker_row(scene: &Scene, speaker: &SpeakerSeen) -> Row {
     }
 }
 
+/// Every speaker gets its row, in the app's order, which doesn't change
+/// when one is used for the first time. While the app isn't looking for
+/// speakers, the notice line says so instead of a line about the search.
 fn list(scene: &Scene) -> ListPart {
-    let lang = scene.lang;
-    let all_new = scene.speakers.iter().all(|s| !s.used_here);
-    let crowded = scene.speakers.len() >= UNFOLDED_ROWS;
-    let mut rows = Vec::new();
-    let mut folded = Vec::new();
-    for s in &scene.speakers {
-        let row = speaker_row(scene, s);
-        let picking = scene
-            .situation
-            .picking
-            .as_ref()
-            .is_some_and(|p| p.speaker == s.id);
-        if (all_new || crowded)
-            && !s.used_here
-            && !row.marked
-            && !picking
-            && row.state != RowState::Connecting
-        {
-            folded.push(row);
-        } else {
-            rows.push(row);
-        }
-    }
-    let more = (!folded.is_empty()).then(|| {
-        let count = folded.len();
-        let wifi = scene.network == Some(ConnKind::WiFi);
-        let label = if !all_new {
-            t!(lang, RowMoreSpeakers, count = count)
-        } else if wifi {
-            t!(lang, FoundOnWifi, count = count)
-        } else {
-            t!(lang, FoundOnNetwork, count = count)
-        };
-        Fold {
-            label,
-            rows: folded,
-        }
-    });
-    let search = if scene.speakers.is_empty() { search_line(scene) } else { None };
+    let not_looking = scene.notices.adapter_off.is_some();
     ListPart {
         this_pc: pc_row(scene),
-        rows,
-        more,
-        search,
+        rows: scene.speakers.iter().map(|s| speaker_row(scene, s)).collect(),
+        search: if scene.speakers.is_empty() && !not_looking { search_line(scene) } else { None },
     }
+}
+
+/// The notice line: the first of these that applies. The donation line
+/// waits while any problem shows.
+fn notice(scene: &Scene, place: &PlacePart, list: &ListPart, about: &About) -> Option<NoticeLine> {
+    let lang = scene.lang;
+    let facts = &scene.notices;
+    let line = |kind, mark, text, link: Act, close: Option<Act>| NoticeLine {
+        kind,
+        mark,
+        text,
+        link: Some(link),
+        close,
+    };
+    let close = |label: String, kind| Some(Act::new(label, Command::DismissNotice(kind)));
+    // Said under an empty list already (see `about`), it isn't said twice.
+    let said_under_the_list = matches!(about, About::Line { link: Some(a), .. } if *a == not_looking_link(lang));
+    if let Some(adapter) = facts.adapter_off.as_ref().filter(|_| !said_under_the_list) {
+        return Some(line(
+            NoticeKind::AdapterOff,
+            Some(Mark::Warn),
+            t!(lang, NoticeNotLooking, adapter = adapter),
+            not_looking_link(lang),
+            None,
+        ));
+    }
+    if facts.lab_on {
+        return Some(line(
+            NoticeKind::LabOn,
+            Some(Mark::Info),
+            t!(lang, NoticeLab),
+            Act::new(t!(lang, SetLabReset), Command::TurnOffLab),
+            None,
+        ));
+    }
+    if let Some(offer) = &facts.update {
+        use crate::settings::port::{Act as Setting, UpdateState, Updates};
+        let available = UpdateState::Available { version: offer.version.clone(), at: None };
+        let (state, stopped) = crate::settings::real::update_view(available, offer.progress.clone(), offer.stopped.clone());
+        let speaker = scene.situation.place_speaker().map(|id| scene.speaker_name(id));
+        let u = Updates { state, stopped, speaker, installs_here: offer.installs_here, daily: None };
+        let words = crate::settings::views::update_words(lang, &u);
+        let link = words.buttons.first().and_then(|(label, act)| {
+            let open = match act {
+                Setting::UpdateNow => Open::Update,
+                Setting::Install => Open::InstallUpdate,
+                Setting::CancelInstall => Open::CancelUpdate,
+                Setting::CheckNow => Open::CheckForUpdates,
+                Setting::WhatsNew => Open::DownloadPage,
+                _ => return None,
+            };
+            Some(Act::open(label.clone(), open))
+        });
+        let text = std::iter::once(words.title).chain(words.lines).collect::<Vec<_>>().join(" ");
+        let hide = matches!(offer.progress, crate::update_install::Progress::Idle)
+            .then(|| Act::new(t!(lang, HideForAWeek), Command::DismissNotice(NoticeKind::UpdateReady)));
+        return Some(NoticeLine { kind: NoticeKind::UpdateReady, mark: Some(Mark::Info), text, link, close: hide });
+    }
+    if let Some(version) = &facts.updated_to {
+        return Some(line(
+            NoticeKind::Updated,
+            Some(Mark::Info),
+            t!(lang, NoticeUpdated, version = version),
+            Act::open(t!(lang, SetWhatsNew), Open::WhatsNew),
+            close(t!(lang, Close), NoticeKind::Updated),
+        ));
+    }
+    if facts.donation_due && scene.situation.first_run.is_none() && !problem_shows(scene, place, list, about) {
+        return Some(line(
+            NoticeKind::Donation,
+            None,
+            t!(lang, NoticeDonate),
+            Act::open(t!(lang, Donate), Open::Donate),
+            close(t!(lang, HideForAMonth), NoticeKind::Donation),
+        ));
+    }
+    None
+}
+
+/// Whether the panel shows a problem: the mark by the clock, the app's
+/// missing sound output, not looking for speakers, the place's state, a
+/// note, a row, or no speaker found.
+fn problem_shows(scene: &Scene, place: &PlacePart, list: &ListPart, about: &About) -> bool {
+    scene.situation.amber
+        || scene.situation.standing.contains(&Standing::OutputMissing)
+        || scene.notices.adapter_off.is_some()
+        || matches!(place.state.sign, Sign::Warn | Sign::SpinnerWarn)
+        || matches!(about, About::Note(n) if n.mark == Mark::Warn)
+        || list.rows.iter().any(|r| r.mark == Some(Mark::Warn))
+        || list.search.as_ref().is_some_and(|s| s.link.is_some())
 }
 
 pub(crate) fn search_line(scene: &Scene) -> Option<SearchLine> {
@@ -690,19 +765,22 @@ fn about(scene: &Scene, list: &ListPart) -> About {
         }
         return delay_about(scene, id);
     }
-    if list
-        .rows
-        .iter()
-        .chain(list.more.iter().flat_map(|f| &f.rows))
-        .any(|row| row.command.is_some())
-    {
+    if list.rows.iter().any(|row| row.command.is_some()) {
         About::Line {
             text: if sit.only_some_apps { t!(lang, ClickSpeakerApps) } else { t!(lang, ClickSpeaker) },
             link: None,
         }
+    } else if let Some(adapter) = scene.notices.adapter_off.as_ref().filter(|_| list.rows.is_empty()) {
+        // Nothing is listed because the app isn't looking: the line under
+        // the list says why, in place of the notice line.
+        About::Line { text: t!(lang, NoticeNotLooking, adapter = adapter), link: Some(not_looking_link(lang)) }
     } else {
         About::Empty
     }
+}
+
+fn not_looking_link(lang: Lang) -> Act {
+    Act::open(t!(lang, ChooseWhereToLook), Open::SpeakerMissing)
 }
 
 fn cancel_connecting(lang: Lang, speaker: &str) -> Act {

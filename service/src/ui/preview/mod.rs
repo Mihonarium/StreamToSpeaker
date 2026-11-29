@@ -40,6 +40,8 @@ pub struct Stage {
     mode: Mode,
     time: f64,
     forced: Forced,
+    pointer: Option<Pos2>,
+    pass: usize,
 }
 
 impl Stage {
@@ -51,6 +53,20 @@ impl Stage {
     /// are at this time.
     pub fn time(&self) -> f64 {
         self.time
+    }
+
+    /// Which pass of the picture this is, from 0: one frame of the UI each
+    /// (egui may draw a frame twice; both are the same pass).
+    pub fn pass(&self) -> usize {
+        self.pass
+    }
+
+    /// Put the pointer at `at` from the next pass on: what is under it is
+    /// drawn as egui draws it under a pointer, and the UI can tell where
+    /// it is. (Scenes draw no pointer; one that shows where it is paints
+    /// its own.)
+    pub fn point_at(&mut self, at: Pos2) {
+        self.pointer = Some(at);
     }
 
     /// Show the control behind `r` as if the pointer were on it.
@@ -211,14 +227,17 @@ fn render_inner(scene: &Scene, fonts: &FontDefinitions, s: Settings) -> Result<P
     let mut size = Vec2::new(scene.size[0], if fit { 4000.0 } else { scene.size[1] });
     let mut textures = raster::Textures::default();
     let mut forced = Forced::default();
+    let mut pointer = None;
     let mut output = None;
     let mut content = Rect::NOTHING;
     // Pass 1 lays out and learns which controls the scene wants in which
     // state; later passes draw them so, until nothing changes.
     for pass in 0..8 {
         ctx.data_mut(|d| d.insert_temp(forced_id(), forced.clone()));
-        let mut stage = Stage { mode: s.mode, time: s.time, forced: Forced::default() };
-        let out = ctx.run(input(size, s.scale, s.time), |ctx| {
+        let mut stage = Stage { mode: s.mode, time: s.time, forced: Forced::default(), pointer, pass };
+        let mut raw = input(size, s.scale, s.time);
+        raw.events.extend(pointer.map(egui::Event::PointerMoved));
+        let out = ctx.run(raw, |ctx| {
             egui::CentralPanel::default().frame(egui::Frame::none().fill(theme.c.surface)).show(ctx, |ui| {
                 content = ui.scope(|ui| (scene.draw)(ui, &mut stage)).response.rect;
             });
@@ -230,12 +249,14 @@ fn render_inner(scene: &Scene, fonts: &FontDefinitions, s: Settings) -> Result<P
             if (h - size.y).abs() > 0.5 {
                 size.y = h;
                 forced = stage.forced;
+                pointer = stage.pointer;
                 output = Some(out);
                 continue;
             }
         }
-        let settled = pass >= 2 && stage.forced == forced;
+        let settled = pass >= 2 && stage.forced == forced && stage.pointer == pointer;
         forced = stage.forced;
+        pointer = stage.pointer;
         output = Some(out);
         if settled {
             break;

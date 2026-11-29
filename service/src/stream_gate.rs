@@ -31,6 +31,12 @@
 //!   request) can't be parked behind a SOAP call that another thread is
 //!   making while holding `App::session`.
 //!
+//! A speaker's grant also carries the devices the person allowed for that
+//! speaker (a sub, a surround, the other speaker of a pair that asks for
+//! the sound itself): they are admitted exactly while it is, and allowing
+//! or no longer allowing one changes the live grant at once (see
+//! [`StreamGate::grant_beside`]).
+//!
 //! Pruning existing connections uses [`StreamGate::snapshot`]: a copy of
 //! the allow-set taken under the brief lock, then applied as a pure
 //! predicate — so the hub's subscriber lock (taken by the audio thread
@@ -57,11 +63,27 @@ pub struct StreamGate {
     /// Whether an address is one of this machine's own, asked at each
     /// check: the PC's addresses change as it moves between networks.
     is_this_pc: fn(IpAddr) -> bool,
-    /// Live grants: id → canonical addresses. Held only for lookups.
-    grants: Mutex<HashMap<u64, Vec<IpAddr>>>,
+    /// Live grants by id. Held only for lookups and brief edits.
+    grants: Mutex<HashMap<u64, Granted>>,
     next_id: AtomicU64,
     /// Last time a refusal from each peer was reported (rate limit).
     refusals: Mutex<HashMap<IpAddr, Instant>>,
+}
+
+/// What one live grant admits (canonical addresses).
+struct Granted {
+    /// The speaker it was issued for, when it belongs to one.
+    speaker: Option<String>,
+    /// The speaker's own addresses (its group's included).
+    ips: Vec<IpAddr>,
+    /// Devices the person allowed for that speaker.
+    allowed: Vec<IpAddr>,
+}
+
+impl Granted {
+    fn admits(&self, peer: IpAddr) -> bool {
+        self.ips.contains(&peer) || self.allowed.contains(&peer)
+    }
 }
 
 /// Addresses admitted for as long as this value lives. Owned by the
@@ -197,12 +219,60 @@ impl StreamGate {
     /// Admit `ips` until the returned [`Grant`] is dropped. Addresses are
     /// canonicalised and de-duplicated; an empty grant is harmless.
     pub fn grant(self: &Arc<Self>, ips: impl IntoIterator<Item = IpAddr>) -> Grant {
-        let mut list: Vec<IpAddr> = ips.into_iter().map(canonical_ip).collect();
-        list.sort();
-        list.dedup();
+        self.issue(None, ips, [])
+    }
+
+    /// [`grant`](Self::grant) for the session of `speaker` (its id): its
+    /// own addresses `ips`, and `allowed`, the devices the person allowed
+    /// for it, which [`allow_beside`](Self::allow_beside) and
+    /// [`stop_allowing_beside`](Self::stop_allowing_beside) change while
+    /// the grant lives.
+    pub fn grant_beside(
+        self: &Arc<Self>,
+        speaker: &str,
+        ips: impl IntoIterator<Item = IpAddr>,
+        allowed: impl IntoIterator<Item = IpAddr>,
+    ) -> Grant {
+        self.issue(Some(speaker.to_string()), ips, allowed)
+    }
+
+    fn issue(
+        self: &Arc<Self>,
+        speaker: Option<String>,
+        ips: impl IntoIterator<Item = IpAddr>,
+        allowed: impl IntoIterator<Item = IpAddr>,
+    ) -> Grant {
+        let canonical = |ips: &mut dyn Iterator<Item = IpAddr>| {
+            let mut list: Vec<IpAddr> = ips.map(canonical_ip).collect();
+            list.sort();
+            list.dedup();
+            list
+        };
+        let list = canonical(&mut ips.into_iter());
+        let allowed = canonical(&mut allowed.into_iter());
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.grants.lock().unwrap().insert(id, list.clone());
+        self.grants.lock().unwrap().insert(id, Granted { speaker, ips: list.clone(), allowed });
         Grant { gate: self.clone(), id, ips: list }
+    }
+
+    /// Admit `peer` beside every live grant of `speaker`, for as long as
+    /// each lives: a device the person allowed while that speaker plays.
+    pub fn allow_beside(&self, speaker: &str, peer: IpAddr) {
+        let peer = canonical_ip(peer);
+        for g in self.grants.lock().unwrap().values_mut().filter(|g| g.speaker.as_deref() == Some(speaker)) {
+            if !g.allowed.contains(&peer) {
+                g.allowed.push(peer);
+            }
+        }
+    }
+
+    /// No longer admit `peer` as a device allowed beside `speaker`. One of
+    /// the speaker's own addresses stays admitted.
+    pub fn stop_allowing_beside(&self, speaker: &str, peer: IpAddr) {
+        let peer = canonical_ip(peer);
+        for g in self.grants.lock().unwrap().values_mut().filter(|g| g.speaker.as_deref() == Some(speaker)) {
+            g.allowed.retain(|a| *a != peer);
+        }
     }
 
     /// May `peer` pull the stream right now? Brief lock only.
@@ -216,10 +286,11 @@ impl StreamGate {
     }
 
     /// Is `peer` one of the addresses a live session granted, whatever
-    /// the privacy setting? (The selected speaker and its group.)
+    /// the privacy setting? (The selected speaker, its group and the
+    /// devices allowed for it.)
     pub fn is_granted(&self, peer: IpAddr) -> bool {
         let peer = canonical_ip(peer);
-        self.grants.lock().unwrap().values().any(|ips| ips.contains(&peer))
+        self.grants.lock().unwrap().values().any(|g| g.admits(peer))
     }
 
     pub fn snapshot(&self) -> AllowSnapshot {
@@ -228,7 +299,7 @@ impl StreamGate {
             .lock()
             .unwrap()
             .values()
-            .flat_map(|v| v.iter().copied())
+            .flat_map(|g| g.ips.iter().chain(&g.allowed).copied())
             .collect();
         AllowSnapshot {
             privacy: self.privacy(),
@@ -388,6 +459,33 @@ mod tests {
         drop(b);
         assert!(!g.allows(ip("192.168.1.50")));
         assert!(!g.allows(ip("192.168.1.60")));
+    }
+
+    #[test]
+    fn a_device_allowed_for_a_speaker_is_admitted_exactly_while_that_speaker_is() {
+        let g = gate(true, nowhere);
+        let (sub, other_sub) = (ip("192.168.1.51"), ip("192.168.1.52"));
+        // A device allowed earlier comes with the speaker's grant.
+        let kitchen = g.grant_beside("uuid:kitchen", [ip("192.168.1.50")], [ip("::ffff:192.168.1.51")]);
+        assert!(g.allows(sub) && g.snapshot().allows(sub));
+        // One allowed while it plays is admitted at once, and only beside
+        // that speaker's grant.
+        let den = g.grant_beside("uuid:den", [ip("192.168.1.60")], []);
+        g.allow_beside("uuid:kitchen", other_sub);
+        assert!(g.allows(other_sub));
+        drop(kitchen);
+        assert!(!g.allows(sub) && !g.allows(other_sub), "gone with the speaker's session");
+        assert!(!g.snapshot().allows(sub));
+        g.allow_beside("uuid:kitchen", sub);
+        assert!(!g.allows(sub), "no session of that speaker is live");
+        // No longer allowed: refused at once; the speaker's own address
+        // stays admitted.
+        let kitchen = g.grant_beside("uuid:kitchen", [ip("192.168.1.50")], [sub]);
+        g.stop_allowing_beside("uuid:kitchen", sub);
+        g.stop_allowing_beside("uuid:kitchen", ip("192.168.1.50"));
+        assert!(!g.allows(sub) && g.allows(ip("192.168.1.50")));
+        assert!(g.allows(ip("192.168.1.60")));
+        drop((kitchen, den));
     }
 
     #[test]

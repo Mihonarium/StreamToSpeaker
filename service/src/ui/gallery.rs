@@ -11,10 +11,10 @@ use super::delay::{DelayControl, DelayFigure, DelayLine, DelayNote, DelayState, 
 use super::icon::Icon;
 use super::inputs::{Check, Choice, DropDown, Switch, TextField};
 use super::menu::{menu_frame, menu_header, menu_separator, MenuItem};
-use super::notice::{info_bar, notice_line, BarKind, InfoBar, Notice};
+use super::notice::{info_bar, BarKind, InfoBar};
 use super::preview::{Scene, Stage};
 use super::row::{PlaceRow, Problem, RowStyle, Status};
-use super::text::{Mark, Para, Tone};
+use super::text::{Para, Tone};
 use super::theme::{size, space, Theme};
 use super::volume::{volume_row, VolumeView};
 
@@ -27,7 +27,7 @@ pub fn scenes() -> Vec<Scene> {
         Scene { name: "parts-rows", size: [1180.0, 0.0], draw: rows },
         Scene { name: "parts-delay-line", size: [1200.0, 1200.0], draw: delay_line },
         Scene { name: "parts-delay-page", size: [680.0, 550.0], draw: delay_page },
-        Scene { name: "parts-notices", size: [1060.0, 640.0], draw: notices },
+        Scene { name: "parts-notices", size: [660.0, 0.0], draw: notices },
         Scene { name: "parts-inputs", size: [1060.0, 620.0], draw: inputs },
         Scene { name: "parts-cards", size: [700.0, 840.0], draw: cards },
         Scene { name: "parts-menus", size: [960.0, 360.0], draw: menus },
@@ -361,7 +361,6 @@ fn rows(ui: &mut Ui, st: &mut Stage) {
                     problem: Some(Problem { text: "Couldn't connect — no answer.", tone: Tone::Red, button: Some("Try again") }),
                     ..PlaceRow::new(Icon::Tv, "Den TV", "Apple TV · about 2 s delay")
                 },
-                PlaceRow { status: Status::Expand { open: false }, ..PlaceRow::new(Icon::List, "More speakers (12)", "Never used from this PC") },
             ];
             for r in &list {
                 let _ = r.show(ui);
@@ -525,27 +524,6 @@ fn notices(ui: &mut Ui, st: &mut Stage) {
     ui.horizontal_top(|ui| {
         ui.add_space(16.0);
         ui.spacing_mut().item_spacing.x = 24.0;
-        panel_column(ui, "The notice line, one at a time", |ui| {
-            let list: [Notice; 7] = [
-                Notice { mark: Mark::Info, lead: "Restart Windows to finish updating.", text: "", actions: &["Restart…"], dismissable: false },
-                Notice { mark: Mark::Warning, lead: "Not looking for speakers:", text: "the network adapter “Wi-Fi” is off.", actions: &["Settings"], dismissable: false },
-                Notice { mark: Mark::Warning, lead: "Kitchen Sub asked for the sound and was refused.", text: "", actions: &["Allow"], dismissable: false },
-                Notice { mark: Mark::Lab, lead: "Lab settings are on.", text: "", actions: &["Turn off"], dismissable: false },
-                Notice { mark: Mark::Info, lead: "Version 0.2.1 is ready to install.", text: "", actions: &["What's new"], dismissable: false },
-                Notice { mark: Mark::Info, lead: "Updated to 0.2.1.", text: "", actions: &["What's new"], dismissable: true },
-                Notice {
-                    mark: Mark::Person,
-                    lead: "",
-                    text: "Stream To Speaker is free. Donations pay for signing its sound driver.",
-                    actions: &["Donate"],
-                    dismissable: true,
-                },
-            ];
-            for n in &list {
-                ui.add_space(10.0);
-                let _ = notice_line(ui, n);
-            }
-        });
         ui.allocate_ui(Vec2::new(600.0, 0.0), |ui| {
             ui.vertical(|ui| {
                 board_caption(ui, "Bars at the top of a page or dialog");

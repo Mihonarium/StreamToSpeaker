@@ -1,8 +1,9 @@
 //! Paint a model panel at the cursor. Only the list changes height under a cap.
 pub use super::grid::WIDTH;
-use super::{about, grid::*, links, list, place};
+use super::{about, grid::*, links, list, notice, place};
 use crate::model::{
-    panel::{Act, Panel},
+    panel::{Act, ListPart, NoticeLine, Panel, Row},
+    state::Place,
     Command, VolumeOwner,
 };
 use crate::ui::{
@@ -12,23 +13,146 @@ use crate::ui::{
     look::look_as_exact,
     theme::{focus_ring, Theme},
 };
-use egui::{vec2, Color32, Rect, Response, Sense, Ui, WidgetInfo, WidgetType};
+use egui::{vec2, Color32, Pos2, Rect, Response, Sense, Ui, WidgetInfo, WidgetType};
 
 /// Presentation state retained by the open panel.
 #[derive(Clone, Debug, Default)]
 pub struct PanelUi {
-    /// Show the speakers inside the fold.
-    pub more_open: bool,
     pub(super) keyboard: list::Keyboard,
     /// Last volume requested while waiting for the model to acknowledge it.
     pub(super) pending: Option<(VolumeOwner, u8)>,
+    pub(super) notice: Held,
+    pub(super) zone: Zone,
+    rows: HeldRows,
+    /// Where the panel was in the last frame; `None` before it is drawn.
+    area: Option<Rect>,
 }
 
 impl PanelUi {
-    /// On the next frame, focus the current place (or This PC when none is marked).
+    /// As the panel opens: on the next frame, focus the current place (or
+    /// This PC when none is marked) and scroll the list to it, and take the
+    /// notice line, the rows and the part about the place as they are.
     pub fn focus_place(&mut self) {
         self.keyboard.focus_place();
+        self.area = None;
+        self.zone = Zone::default();
+        self.rows = HeldRows::default();
     }
+
+    /// The person switched to the speaker at `to` from this panel, with the
+    /// pointer at `at`: see [`Zone`].
+    pub(crate) fn switched(&mut self, to: Place, at: Option<Pos2>) {
+        self.zone.clicked = Some(Clicked { place: to, at });
+    }
+
+    /// Whether the pointer is on the panel as it was last drawn.
+    fn aimed_at(&self, pointer: Option<Pos2>) -> bool {
+        self.area.zip(pointer).is_some_and(|(area, p)| area.contains(p))
+    }
+}
+
+/// The notice line as the panel lays it out. Its height comes from the
+/// panel's own: the panel is one line taller while it shows (or, at its
+/// tallest, the list shows fewer rows). So that this never moves the list
+/// or the controls under the pointer, the line follows the model only
+/// while the pointer isn't on the panel: a line that comes meanwhile waits
+/// until the pointer leaves, and one that goes (its × was clicked) leaves
+/// its place empty until then. When the panel opens, it takes the line as
+/// it is.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Held {
+    line: Option<NoticeLine>,
+    /// Its place is kept, empty.
+    blank: bool,
+}
+
+impl Held {
+    /// What it holds after a frame in which the model has `now`, the
+    /// pointer on the panel or not.
+    fn next(&self, now: Option<&NoticeLine>, aimed_at: bool) -> (Option<NoticeLine>, bool) {
+        match (&self.line, now) {
+            _ if !aimed_at => (now.cloned(), false),
+            // The same line: its words may change, its place stays.
+            (Some(held), Some(now)) if held.kind == now.kind => (Some(now.clone()), false),
+            (Some(held), _) => (Some(held.clone()), true),
+            (None, _) => (None, false),
+        }
+    }
+
+    fn follow(&mut self, now: Option<&NoticeLine>, aimed_at: bool) {
+        (self.line, self.blank) = self.next(now, aimed_at);
+    }
+}
+
+/// The part about the place where the list can't show every row (the
+/// panel at the display's limit, or a window shorter than the panel): it is
+/// as tall as what it shows, so that the list has every point nothing else
+/// needs. Where every row fits, it keeps one height in every state instead,
+/// so that nothing moves when the place changes or a note comes.
+///
+/// While the list scrolls, it never gives room back while the pointer is on
+/// the panel: a row would come in under the pointer. It opens to its full
+/// height at once when the person switches to a speaker from the panel,
+/// for what that brings (the line while the app connects, then the delay
+/// controls or a note), so that the layout moves once, as the answer to the
+/// click, and not again seconds later. The row clicked stays where it is,
+/// or, where the part would cover it, is lifted just above it; what comes
+/// under the pointer there doesn't take a click until the pointer moves
+/// (the second click of a double-click lands on nothing).
+#[derive(Clone, Debug, Default)]
+pub(super) struct Zone {
+    /// Its height in the last frame; 0 before it was drawn.
+    held: f32,
+    /// The person switched to a speaker from this panel, since the pointer
+    /// came onto it.
+    clicked: Option<Clicked>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Clicked {
+    place: Place,
+    /// Where the pointer was at the click, until it moves.
+    at: Option<Pos2>,
+}
+
+/// The speakers' rows as last shown. While the pointer is on the panel, a
+/// speaker found meanwhile gets its row only when the pointer leaves, and
+/// a row whose speaker went (a Sonos group changed in the Sonos app, say)
+/// keeps its place until then, without its click: rows never move under the
+/// pointer by themselves.
+#[derive(Clone, Debug, Default)]
+struct HeldRows(Option<Vec<Row>>);
+
+impl HeldRows {
+    fn follow(&mut self, now: &[Row], aimed_at: bool) {
+        let rows = match &self.0 {
+            Some(held) if aimed_at => held
+                .iter()
+                .map(|old| {
+                    now.iter().find(|r| r.place == old.place).cloned().unwrap_or_else(|| Row {
+                        command: None,
+                        marked: false,
+                        ..old.clone()
+                    })
+                })
+                .collect(),
+            _ => now.to_vec(),
+        };
+        self.0 = Some(rows);
+    }
+
+    /// The list with the rows as shown.
+    fn list(&self, now: &ListPart) -> ListPart {
+        ListPart {
+            this_pc: now.this_pc.clone(),
+            rows: self.0.clone().unwrap_or_else(|| now.rows.clone()),
+            search: now.search.clone(),
+        }
+    }
+}
+
+fn pointer(ui: &Ui) -> Option<Pos2> {
+    ui.input(|i| i.pointer.hover_pos())
 }
 
 /// An action in reading order. Its rectangle is clipped to the visible list.
@@ -36,7 +160,7 @@ impl PanelUi {
 pub struct Control {
     pub rect: Rect,
     pub name: String,
-    /// Disabled actions, the fold and the slider have no fixed command.
+    /// Disabled actions and the slider have no fixed command.
     pub command: Option<Command>,
     pub enabled: bool,
 }
@@ -44,8 +168,9 @@ pub struct Control {
 pub struct Drawn {
     pub commands: Vec<Command>,
     pub natural_height: f32,
-    /// Place, list, detail and footer, in screen coordinates.
-    pub parts: [Rect; 4],
+    /// Place, list, detail, notice line (nothing without one) and footer,
+    /// in the coordinates of the window.
+    pub parts: [Rect; 5],
     pub controls: Vec<Control>,
 }
 pub(super) fn name(a: &Act) -> &str {
@@ -142,9 +267,61 @@ pub(super) fn hit(ui: &mut Ui, r: Rect, enabled: bool) -> Response {
 
 /// The panel at full height and with its list scrolled down to its minimum.
 pub fn heights(ui: &Ui, panel: &Panel, state: &PanelUi) -> (f32, f32) {
-    let full = list::height(&panel.list, state.more_open);
-    let fixed = PLACE + about::Layout::new(ui, &panel.about, &Theme::of(ui.ctx())).height() + FOOT + 3.0 * RULE;
-    (fixed + full, fixed + full.min(ROW + MIN_SCROLL + 2.0 * TIGHT))
+    let t = Theme::of(ui.ctx());
+    let aimed_at = state.aimed_at(pointer(ui));
+    let (line, _) = state.notice.next(panel.notice.as_ref(), aimed_at);
+    let mut rows = state.rows.clone();
+    rows.follow(&panel.list.rows, aimed_at);
+    let list = rows.list(&panel.list);
+    let notice = line.as_ref().map(|n| notice::Layout::new(ui, n, &t));
+    let plan = plan(&list, &about::Layout::new(ui, &panel.about, &t), notice.as_ref(), state, aimed_at, f32::INFINITY);
+    (plan.natural, plan.minimum)
+}
+
+/// How the panel shares its height in a frame.
+struct Plan {
+    /// The part about the place, the list part, and whether the notice
+    /// line shows.
+    zone: f32,
+    list: f32,
+    notice: bool,
+    /// The panel with every row, and with its list at the least it takes.
+    natural: f32,
+    minimum: f32,
+}
+
+/// Where every row fits in `max_height` with each part at its one height,
+/// the panel is that tall. Otherwise it takes all of `max_height`: the part
+/// about the place is as tall as it needs (see [`Zone`]); the notice line
+/// shows where it leaves the list This PC and three rows, and otherwise
+/// waits until there is room (a short window, a small display); the list
+/// gets the rest in whole rows, and what is left over goes to the part
+/// about the place.
+fn plan(
+    list: &ListPart,
+    detail: &about::Layout<'_>,
+    notice: Option<&notice::Layout<'_>>,
+    state: &PanelUi,
+    aimed_at: bool,
+    max_height: f32,
+) -> Plan {
+    let full_list = list::height(list);
+    let line = notice.map_or(0.0, |n| n.height() + RULE);
+    let natural = PLACE + detail.height() + line + FOOT + 3.0 * RULE + full_list;
+    let busy = list.rows.iter().any(|r| r.state == crate::model::situation::RowState::Connecting);
+    let clicked = aimed_at && state.zone.clicked.is_some();
+    let wants = if busy || clicked { detail.height() } else { detail.content_height() };
+    let need = if aimed_at { wants.max(state.zone.held) } else { wants };
+    let bare = PLACE + need + FOOT + 3.0 * RULE;
+    let minimum = bare + full_list.min(list::least());
+    if natural <= max_height + 0.5 {
+        return Plan { zone: detail.height(), list: full_list, notice: notice.is_some(), natural, minimum };
+    }
+    let shows = notice.is_some() && max_height - bare - line >= list::least_beside_a_notice().min(full_list);
+    let fixed = bare + if shows { line } else { 0.0 };
+    let room = (max_height - fixed).floor().max(list::least());
+    let shown = list::fit(list, room);
+    Plan { zone: need + (room - shown).max(0.0), list: shown, notice: shows, natural, minimum }
 }
 
 /// Draw the same delay rows inside a page that already supplies the side margins.
@@ -152,33 +329,67 @@ pub(crate) fn page_delay(ui: &mut Ui, about: &crate::model::panel::About) -> Vec
     let theme = Theme::of(ui.ctx());
     let layout = about::Layout::new(ui, about, &theme);
     let (inner, _) = ui.allocate_exact_size(vec2(ui.available_width(), layout.content_height()), Sense::hover());
-    let mut out = Drawn { commands: Vec::new(), controls: Vec::new(), parts: [Rect::NOTHING; 4], natural_height: inner.height() };
+    let mut out = Drawn { commands: Vec::new(), controls: Vec::new(), parts: [Rect::NOTHING; 5], natural_height: inner.height() };
     layout.draw(ui, inner.expand2(vec2(LEFT, 0.0)), &theme, &mut out);
     out.commands
 }
 
-/// Draw at the cursor. Only the speaker list scrolls under a height limit.
+/// Draw at the cursor. Only the speaker list scrolls under a height limit:
+/// where it scrolls, it shows whole rows, and what is left over goes to the
+/// part about the place (see [`plan`]).
 pub fn show(ui: &mut Ui, panel: &Panel, state: &mut PanelUi, max_height: f32) -> Drawn {
     crate::ui::look::follow_input(ui.ctx());
     let t = Theme::of(ui.ctx());
+    let pointer = pointer(ui);
+    let aimed_at = state.aimed_at(pointer);
+    if !aimed_at {
+        state.zone.clicked = None;
+    }
+    if let Some(c) = state.zone.clicked.as_mut() {
+        // Once the pointer moves, what is under it takes clicks again.
+        if c.at.zip(pointer).is_some_and(|(at, p)| at.distance(p) > 3.0) {
+            c.at = None;
+        }
+    }
+    let still = state.zone.clicked.as_ref().is_some_and(|c| c.at.is_some());
+    state.notice.follow(panel.notice.as_ref(), aimed_at);
+    state.rows.follow(&panel.list.rows, aimed_at);
+    let list = state.rows.list(&panel.list);
     let detail = about::Layout::new(ui, &panel.about, &t);
-    let full_list = list::height(&panel.list, state.more_open);
-    let fixed = PLACE + detail.height() + FOOT + 3.0 * RULE;
-    let shown = full_list.min(
-        (max_height - fixed)
-            .floor()
-            .max(ROW + MIN_SCROLL + 2.0 * TIGHT),
-    );
-    let heights = [PLACE, shown, detail.height(), FOOT];
-    let (outer, _) = ui.allocate_exact_size(vec2(WIDTH, fixed + shown), Sense::hover());
+    let line = state.notice.line.clone();
+    let notice = line.as_ref().map(|n| notice::Layout::new(ui, n, &t));
+    let plan = plan(&list, &detail, notice.as_ref(), state, aimed_at, max_height);
+    let notice = notice.filter(|_| plan.notice);
+    // Where the part about the place grew, the list's lower edge moved up:
+    // the row just clicked, or the place's, stays whole above it.
+    let grew = if state.area.is_some() { plan.zone - state.zone.held } else { 0.0 };
+    let keep = state
+        .zone
+        .clicked
+        .as_ref()
+        .map(|c| c.place.clone())
+        .or_else(|| list.rows.iter().find(|r| r.marked).map(|r| r.place.clone()))
+        .filter(|_| grew > 0.5)
+        .map(|place| (place, grew));
+    state.zone.held = plan.zone;
+    // The list scrolls to the place when the panel opens, once its height
+    // is known (a panel by the clock is first measured without a limit).
+    let reveal = max_height.is_finite() && std::mem::take(&mut state.keyboard.reveal);
+    let mut heights = vec![(0, PLACE), (1, plan.list), (2, plan.zone)];
+    heights.extend(notice.as_ref().map(|n| (3, n.height())));
+    heights.push((4, FOOT));
+    let total: f32 = heights.iter().map(|(_, h)| h).sum::<f32>() + RULE * (heights.len() - 1) as f32;
+    let (outer, _) = ui.allocate_exact_size(vec2(WIDTH, total), Sense::hover());
+    state.area = Some(outer);
     let mut out = Drawn {
         commands: vec![],
-        natural_height: fixed + full_list,
-        parts: [Rect::NOTHING; 4],
+        natural_height: plan.natural,
+        parts: [Rect::NOTHING; 5],
         controls: vec![],
     };
     let mut y = 0.0;
-    for (i, h) in heights.into_iter().enumerate() {
+    let last = heights.len() - 1;
+    for (n, (i, h)) in heights.into_iter().enumerate() {
         let r = rect(outer.min, 0.0, y, WIDTH, h);
         let mut part = ui.new_child(
             egui::UiBuilder::new()
@@ -189,11 +400,11 @@ pub fn show(ui: &mut Ui, panel: &Panel, state: &mut PanelUi, max_height: f32) ->
         let (r, _) = part.allocate_exact_size(r.size(), Sense::hover());
         out.parts[i] = r;
         let mut corners = egui::Rounding::ZERO;
-        if i == 0 {
+        if n == 0 {
             corners.nw = GAP;
             corners.ne = GAP;
         }
-        if i == 3 {
+        if n == last {
             corners.sw = GAP;
             corners.se = GAP;
         }
@@ -204,12 +415,23 @@ pub fn show(ui: &mut Ui, panel: &Panel, state: &mut PanelUi, max_height: f32) ->
         );
         match i {
             0 => place::draw(&mut part, r, &panel.place, state, &t, &mut out),
-            1 => list::draw(&mut part, r, &panel.list, state, &t, &mut out),
-            2 => detail.draw(&mut part, r, &t, &mut out),
+            1 => list::draw(&mut part, r, &list, state, reveal, keep.as_ref(), &t, &mut out),
+            2 => {
+                let before = out.commands.len();
+                detail.draw(&mut part, r, &t, &mut out);
+                if still {
+                    out.commands.truncate(before);
+                }
+            }
+            3 => {
+                if let Some(n) = notice.as_ref().filter(|_| !state.notice.blank) {
+                    n.draw(&mut part, r, &t, &mut out);
+                }
+            }
             _ => links::footer(&mut part, r, &panel.links, &t, &mut out),
         }
         y += h;
-        if i < 3 {
+        if n < last {
             ui.painter().rect_filled(
                 ui.painter()
                     .round_rect_to_pixels(rect(outer.min, 0.0, y, WIDTH, RULE)),
@@ -217,6 +439,16 @@ pub fn show(ui: &mut Ui, panel: &Panel, state: &mut PanelUi, max_height: f32) ->
                 t.c.divider,
             );
             y += RULE;
+        }
+    }
+    for c in &out.commands {
+        let to = match c {
+            Command::Switch { place: p @ (Place::Speaker(_) | Place::MusicAssistant), .. } => Some(p.clone()),
+            Command::TryAgain(id) => Some(Place::of_speaker(id)),
+            _ => None,
+        };
+        if let Some(to) = to {
+            state.switched(to, pointer);
         }
     }
     out

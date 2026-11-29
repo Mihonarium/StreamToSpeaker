@@ -256,6 +256,29 @@ fn a_sendspin_code_or_its_token() {
 }
 
 #[test]
+fn the_report_is_made_again_only_when_what_it_includes_changes_or_it_is_old() {
+    // With the log in it, making the report reads the whole log file: not
+    // at every frame the dialog draws.
+    let mut h = Harness::dialog(Dialog::Report(ReportDialog::default()), ScriptedSettings::new());
+    let made = |h: &Harness| {
+        let mut n = 0;
+        h.port.set(|s| n = s.reports_made);
+        n
+    };
+    for _ in 0..10 {
+        h.run(vec![]);
+    }
+    assert_eq!(made(&h), 1, "one report for 13 frames");
+    h.click("The log file");
+    assert_eq!(made(&h), 2, "made again for what it includes now");
+    // Each frame here is 0.05 s apart: three seconds on, made again once.
+    for _ in 0..60 {
+        h.run(vec![]);
+    }
+    assert_eq!(made(&h), 3);
+}
+
+#[test]
 fn the_report_previews_exactly_what_is_copied() {
     let mut h = Harness::dialog(Dialog::Report(ReportDialog::default()), ScriptedSettings::new());
     let preview = |h: &Harness| h.texts.iter().find(|t| t.text.contains("Speakers: Kitchen")).unwrap().text.clone();
@@ -354,6 +377,15 @@ const REAL_ONLY: &[Key] = &[
     Key::SetReportVersionLine,
     Key::SetReportFolderClosed,
     Key::SetReportSaveFailed,
+    // A start on another port than the link's (see
+    // `the_phone_section_says_why_its_link_and_key_are_new`).
+    Key::SetLinkMovedInUse,
+    Key::SetLinkMovedInUseUnknown,
+    Key::SetLinkMovedKept,
+    Key::SetLinkMoved,
+    Key::SetKeyMoved,
+    Key::SetLinkMoveUnsaved,
+    Key::SetKeyMoveUnsaved,
 ];
 
 #[test]
@@ -418,7 +450,8 @@ fn every_sentence_of_the_settings_block_is_said_and_none_is_left_unfilled() {
         }
     }
     for expected in ["Set", "Use the default: 150 ms", "Try Kitchen again", "Switch to Kitchen by AirPlay", "Use “Steadier”",
-        "Ask for a new code", "Stream To Speaker closes while Setup runs, and your sound plays on this PC meanwhile. When Setup is done, it plays on Kitchen again."] {
+        "Ask for a new code",
+        "Kitchen plays nothing from this PC while Setup installs the update."] {
         assert!(drawn.iter().any(|t| t == expected), "missing {expected:?}");
     }
     for t in &drawn {
@@ -559,6 +592,41 @@ fn a_slow_driver_file_probe_leaves_settings_free_and_returns_the_current_run() {
     approve.send(()).unwrap();
 }
 
+#[test]
+fn the_phone_section_says_why_its_link_and_key_are_new() {
+    use crate::http_server::{Listening, PortRefused};
+    let said = |refused: Option<PortRefused>, recorded: u16| {
+        let (app, port, _) = real();
+        app.user_config.lock().unwrap().stream_port = Some(recorded);
+        app.set_web_ui_enabled(true).unwrap();
+        app.set_scripts_access(true, false).unwrap();
+        app.stream_server_started(&Listening { port: 5902, refused: refused.map(|why| (5901, why)) }).unwrap();
+        let p = port.privacy();
+        (p.phone.unwrap().moved.unwrap_or_default(), p.api.unwrap().moved.unwrap_or_default())
+    };
+    let (phone, scripts) = said(Some(PortRefused::InUse(Some("vncserver.exe (process 3120)".into()))), 5901);
+    assert_eq!(
+        phone,
+        "This link is new. Port 5901, which the old link named, is in use by vncserver.exe (process 3120), so \
+         this app now listens on port 5902, and the old link no longer works. Scan this code again, or copy \
+         this link to your phone."
+    );
+    assert_eq!(
+        scripts,
+        "This key is new: this app now listens on port 5902, not on port 5901. Give your scripts the new port \
+         and the new key; the old key no longer works."
+    );
+    assert!(said(Some(PortRefused::InUse(None)), 5901).0.contains("is in use by another program"));
+    assert!(said(Some(PortRefused::Kept), 5901).0.contains("Windows keeps port 5901"));
+    assert!(said(None, 5903).0.starts_with("This link is new. This app now listens on port 5902, not on port 5903"));
+    // The port the link was made for: nothing to say.
+    let (app, port, _) = real();
+    app.user_config.lock().unwrap().stream_port = Some(5902);
+    app.set_web_ui_enabled(true).unwrap();
+    app.stream_server_started(&Listening { port: 5902, refused: None }).unwrap();
+    assert_eq!(port.privacy().phone.unwrap().moved, None);
+}
+
 /// A speaker the test app lists: added by address.
 fn with_speaker(app: &crate::app::App) -> String {
     app.add_manual_speaker(crate::manual_speakers::ManualKind::AirPlay, "Garage", "192.0.2.40", "7000").unwrap()
@@ -587,6 +655,20 @@ fn the_real_app_lists_its_speakers_and_keeps_each_change() {
 
     app.remove_manual_speaker(&id);
     assert!(port.speaker(&id).is_none(), "removed");
+}
+
+/// A " + " in a speaker's own name makes no Sonos group of it: what kind
+/// it is comes from what the app found.
+#[test]
+fn a_plus_in_a_name_is_no_sonos_group() {
+    let (app, port, _) = real();
+    let id = app
+        .add_manual_speaker(crate::manual_speakers::ManualKind::Upnp, "Bang + Olufsen", "http://192.0.2.41:8080/description.xml", "")
+        .unwrap();
+    let page = port.speaker(&id).expect("the speaker is listed");
+    assert_eq!(page.row.name, "Bang + Olufsen");
+    assert_eq!(page.row.kind, SpeakerKind::Other { maker: None });
+    assert_eq!(page.details.connection.as_deref(), Some("UPnP"));
 }
 
 #[test]
@@ -667,7 +749,7 @@ fn the_check_finds_a_muted_speaker_before_it_reads_the_level() {
 #[test]
 fn every_link_the_app_opens_is_one_it_can_open() {
     let (_, port, desk) = real();
-    for act in [Act::OpenApiHelp, Act::WhatsNew, Act::UpdateNow, Act::Donate, Act::LicenceAndSource, Act::OpenIssue(String::new())] {
+    for act in [Act::OpenApiHelp, Act::WhatsNew, Act::UpdateNow, Act::ReleaseNotes, Act::Donate, Act::LicenceAndSource, Act::OpenIssue(String::new())] {
         let before = desk.opened.lock().unwrap().len();
         port.act(act.clone());
         // The test desktop fails on an address the real one would refuse to open.
@@ -679,6 +761,28 @@ fn every_link_the_app_opens_is_one_it_can_open() {
     assert!(page.ends_with("/TECHNICAL.md"), "{page}");
     let heading = include_str!("../../../TECHNICAL.md").lines().filter_map(|l| l.strip_prefix("## ")).find(|h| h.to_lowercase().replace(' ', "-") == place);
     assert!(heading.is_some(), "TECHNICAL.md has no heading for #{place}");
+}
+
+#[test]
+fn about_shows_a_download_or_setup_under_way_before_what_the_check_found() {
+    use super::real::update_view;
+    use crate::update_install::{Progress, Stop};
+    let checked = || UpdateState::Available { version: "0.2.1".into(), at: None };
+    let ready = Progress::Ready { version: "0.2.1".into() };
+    assert_eq!(update_view(checked(), Progress::Idle, None), (checked(), None));
+    assert_eq!(update_view(checked(), ready, Some(Stop::SetupCancelled)),
+        (UpdateState::ReadyToInstall { version: "0.2.1".into() }, Some(UpdateStopped::SetupCancelled)));
+    assert_eq!(update_view(checked(), Progress::Idle, Some(Stop::NotSigned("0.2.1".into()))),
+        (UpdateState::NotSigned { version: "0.2.1".into() }, None));
+    assert_eq!(update_view(UpdateState::Checking, Progress::Idle, Some(Stop::CantRead)), (UpdateState::Checking, None));
+    assert_eq!(update_view(checked(), Progress::Idle, Some(Stop::DiskFull { drive: "C:".into(), needed: 40_000_001 })).1,
+        Some(UpdateStopped::DiskFull { drive: "C:".into(), mb: 41 }));
+    // This app, a development build, doesn't update in place: its Update
+    // now opens the download page.
+    let (_, port, desk) = real();
+    assert!(!port.about().updates.installs_here);
+    port.act(Act::UpdateNow);
+    assert_eq!(desk.opened.lock().unwrap().len(), 1);
 }
 
 #[test]
@@ -798,6 +902,29 @@ fn the_real_app_lists_refused_devices_and_allows_one() {
     port.act(Act::Allow { address: "192.0.2.77".into(), speaker: String::new() });
     assert!(port.privacy().refused.unwrap().is_empty());
     assert!(app.check_stream_client(peer).is_ok(), "allowed for this run");
+}
+
+#[test]
+fn a_speakers_page_lists_the_devices_allowed_for_it_and_takes_one_back() {
+    let (app, port, _) = real();
+    let den = app.add_manual_speaker(crate::manual_speakers::ManualKind::Upnp, "Den", "http://192.0.2.31:49152/desc.xml", "").unwrap();
+    let garage = with_speaker(&app);
+    // Allowed for Den, as kept from an earlier run: listed on Den's page,
+    // in the order they were allowed, and on no other.
+    app.allow_for(&den, "192.0.2.51".parse().unwrap(), Some("Den Sub".into()));
+    app.allow_for(&den, "192.0.2.52".parse().unwrap(), None);
+    let listed = |id: &str| port.speaker(id).unwrap().allowed;
+    let sub = Allowed { name: Some("Den Sub".into()), address: "192.0.2.51".into() };
+    let other = Allowed { name: None, address: "192.0.2.52".into() };
+    assert_eq!(listed(&den), vec![sub.clone(), other.clone()]);
+    assert!(listed(&garage).is_empty());
+    // Taken back from Den's page, and only from there: no longer kept,
+    // and the other stays.
+    port.act(Act::StopAllowing { address: "192.0.2.51".into(), speaker: garage.clone() });
+    assert_eq!(listed(&den), vec![sub, other.clone()]);
+    port.act(Act::StopAllowing { address: "192.0.2.51".into(), speaker: den.clone() });
+    assert_eq!(listed(&den), vec![other]);
+    assert_eq!(app.allowed_for(&den).len(), 1);
 }
 
 #[test]
@@ -1169,4 +1296,12 @@ fn diagnostics_follows_the_report_versions_checkbox() {
     assert_eq!(without.lines().next().unwrap(), format!("{} diagnostics", crate::PRODUCT_NAME));
     assert!(!without.contains(crate::display_version()));
     assert!(without.contains("[now]"));
+}
+
+#[test]
+fn release_about_reads_the_daily_switch_without_waiting_on_itself() {
+    let (_, port, _) = real();
+    let (send, recv) = std::sync::mpsc::channel();
+    std::thread::spawn(move || send.send(port.about_as(false).updates.daily).unwrap());
+    assert_eq!(recv.recv_timeout(std::time::Duration::from_secs(2)).unwrap(), Some(true));
 }

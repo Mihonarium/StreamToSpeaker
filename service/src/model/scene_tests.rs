@@ -24,7 +24,7 @@ fn check_question(q: &QuestionView, check: &impl Fn(&str)) {
     check_act(&q.no, check);
 }
 
-// Walk the actual display and accessibility fields, including folded rows.
+// Walk the actual display and accessibility fields.
 fn view(s: &Scene) -> Panel {
     let p = panel(s);
     let twins: Vec<_> = s
@@ -72,6 +72,7 @@ fn view(s: &Scene) -> Panel {
     action(&p.place.state.link);
     if let Some(v) = &p.place.volume {
         check(&v.number);
+        check(&v.muted_text);
         check(&v.spoken);
         check(&v.mute_spoken);
     }
@@ -84,19 +85,11 @@ fn view(s: &Scene) -> Panel {
         check(&o.name);
         check(&o.tooltip);
     }
-    if let Some(f) = &p.list.more {
-        check(&f.label);
-    }
     if let Some(line) = &p.list.search {
         check(&line.text);
         action(&line.link);
     }
-    for row in p
-        .list
-        .rows
-        .iter()
-        .chain(p.list.more.iter().flat_map(|f| &f.rows))
-    {
+    for row in &p.list.rows {
         check(&row.name);
         optional(&row.text);
         action(&row.link);
@@ -138,6 +131,11 @@ fn view(s: &Scene) -> Panel {
             }
             optional(&d.line);
         }
+    }
+    if let Some(n) = &p.notice {
+        check(&n.text);
+        action(&n.link);
+        action(&n.close);
     }
     for act in &p.links {
         check_act(act, &check);
@@ -271,6 +269,40 @@ fn the_tray_tooltip_says_why_the_icon_is_amber_over_this_pc() {
     // A speaker as the place says its trouble in its own state.
     let s = named("kitchen-not-responding-trying");
     assert_eq!(by_clock::tray(&s).tooltip, "Stream To Speaker – Kitchen · Not responding. Trying again…");
+}
+
+/// A pair with a speaker missing says so in its state's place, and what a
+/// click does: it can't play yet, so the row is grey and does nothing.
+#[test]
+fn a_pair_with_a_speaker_missing_says_it_cant_play_yet() {
+    let mut s = scene();
+    let pair = id("bedroom");
+    let mut row = seen(pair.clone(), "Bedroom");
+    row.kind = SpeakerKind::HomePodPair;
+    s.speakers.push(row);
+    s.situation.speakers.push(SpeakerNow {
+        id: pair.clone(),
+        state: RowState::PairWaiting { found: 1, of: 2 },
+        way: WayChoice::Native,
+        is_place: false,
+        can_chime: false,
+    });
+    let drawn = speaker_row(&s, s.speaker(&pair).unwrap());
+    assert_eq!(drawn.text.as_deref(), Some("1 of 2 found · can’t play yet"));
+    assert_eq!(drawn.spoken, "Bedroom, 1 of 2 found, can’t play yet");
+    assert!(drawn.grey && drawn.command.is_none());
+    view(&s);
+}
+
+/// Two speakers that play as one carry the pair glyph: a Sonos stereo
+/// pair as a HomePod pair does.
+#[test]
+fn a_sonos_stereo_pair_shows_the_pair_icon() {
+    let s = scene();
+    let mut pair = seen(id("bedroom"), "Bedroom");
+    pair.kind = SpeakerKind::SonosPair;
+    assert_eq!(speaker_row(&s, &pair).icon, RowIcon::HomePodPair);
+    assert_eq!(speaker_row(&s, &seen(id("den"), "Den")).icon, RowIcon::Speaker);
 }
 
 #[test]
@@ -1262,7 +1294,7 @@ fn rows_show_the_state_and_its_actions() {
 }
 
 #[test]
-fn names_folds_and_search() {
+fn every_speaker_has_its_row_in_one_order_and_search() {
     let mut s = pc();
     let mut twin = seen(id("twin"), "Kitchen");
     twin.address = Some("192.168.1.8".into());
@@ -1274,38 +1306,30 @@ fn names_folds_and_search() {
     assert_eq!(by_clock::tray(&s).menu[4].label, rows[1].name);
     s.speakers.pop();
     assert_eq!(view(&s).list.rows[0].name, "Kitchen");
-    for i in 1..UNFOLDED_ROWS {
+    // Fourteen speakers, half of them never used from this PC: every one
+    // has its row, in the app's order, behind no click.
+    for i in 1..14 {
         let name = format!("Room {i}");
         let mut sp = seen(id(&name), &name);
-        sp.used_here = false;
+        sp.used_here = i % 2 == 0;
         s.speakers.push(sp);
     }
-    let list = view(&s).list;
-    assert_eq!(list.rows.len(), 1);
-    assert_eq!(list.more.unwrap().label, "More speakers (7)");
-    s.speakers[0].used_here = false;
-    s.speakers.truncate(6);
-    let list = view(&s).list;
-    assert!(list.rows.is_empty());
-    assert_eq!(
-        list.more.unwrap().label,
-        "Speakers found on this network (6)"
-    );
-    s.network = Some(ConnKind::Wired);
-    assert_eq!(
-        view(&s).list.more.unwrap().label,
-        "Speakers found on this network (6)"
-    );
-    s.network = Some(ConnKind::WiFi);
-    assert_eq!(
-        view(&s).list.more.unwrap().label,
-        "Speakers found on this Wi-Fi (6)"
-    );
+    let names = |s: &Scene| view(s).list.rows.iter().map(|r| r.name.clone()).collect::<Vec<_>>();
+    let all: Vec<String> = s.speakers.iter().map(|sp| sp.name.clone()).collect();
+    assert_eq!(names(&s), all);
+    // A speaker used for the first time keeps its row where it was.
+    s.speakers[5].used_here = true;
+    assert_eq!(names(&s), all);
+    // None used yet (an office, a friend's home): still every row, with
+    // no caption over them.
+    for sp in &mut s.speakers {
+        sp.used_here = false;
+    }
+    assert_eq!(names(&s), all);
+    // While one connects, it stays where it is too.
     s.situation.spot = Spot::Speaker(kitchen());
-    s.situation.picking = Some(pick(s.speakers[1].id.clone()));
-    let list = view(&s).list;
-    assert_eq!(list.rows.len(), 2);
-    assert_eq!(list.more.unwrap().rows.len(), 4);
+    s.situation.picking = Some(pick(s.speakers[3].id.clone()));
+    assert_eq!(names(&s), all);
     s.speakers.clear();
     s.situation.picking = None;
     on_pc(&mut s);
@@ -1323,6 +1347,105 @@ fn names_folds_and_search() {
     );
     s.speakers.push(seen(kitchen(), "Kitchen"));
     assert!(view(&s).list.search.is_none());
+}
+
+#[test]
+fn the_notice_line_says_one_thing_in_order() {
+    let mut s = scene();
+    assert_eq!(view(&s).notice, None);
+    s.notices = NoticeFacts {
+        adapter_off: Some("Wi-Fi".into()),
+        lab_on: true,
+        update: Some(offer(false)),
+        updated_to: Some("0.2.0".into()),
+        donation_due: true,
+    };
+    use super::command::NoticeKind as K;
+    for (kind, text, link, close) in [
+        (K::AdapterOff, "Not looking for speakers: Wi-Fi isn’t connected.", ("Choose where to look", Command::Open(Open::SpeakerMissing)), None),
+        (K::LabOn, "Lab settings are on.", ("Reset everything in Lab", Command::TurnOffLab), None),
+        (K::UpdateReady, "Version 0.2.1 is available.", ("Open the download page", Command::Open(Open::DownloadPage)), Some("Hide for a week")),
+        (K::Updated, "Updated to 0.2.0.", ("What’s new", Command::Open(Open::WhatsNew)), Some("Close")),
+        (K::Donation, "Stream To Speaker is free. Donations pay for signing its sound driver.", ("Donate", Command::Open(Open::Donate)), Some("Hide for a month")),
+    ] {
+        // One line at a time: the first that applies.
+        let n = view(&s).notice.unwrap();
+        assert_eq!((n.kind, n.text.as_str()), (kind, text));
+        assert_button(n.link.as_ref(), Some(link));
+        assert_button(n.close.as_ref(), close.map(|label| (label, Command::DismissNotice(kind))));
+        match kind {
+            K::AdapterOff => s.notices.adapter_off = None,
+            K::LabOn => s.notices.lab_on = false,
+            K::UpdateReady => s.notices.update = None,
+            K::Updated => s.notices.updated_to = None,
+            _ => s.notices.donation_due = false,
+        }
+    }
+    assert_eq!(view(&s).notice, None);
+    // Where the app installs the update itself, the link does that, as
+    // About's button does.
+    s.notices.update = Some(offer(true));
+    assert_button(view(&s).notice.unwrap().link.as_ref(), Some(("Update now", Command::Open(Open::Update))));
+    let notice = view(&s).notice.unwrap();
+    assert!(notice.text.starts_with("Version 0.2.1 is available. Update now downloads Setup"));
+    s.notices.update.as_mut().unwrap().progress = crate::update_install::Progress::Starting { version: "0.2.1".into() };
+    let notice = view(&s).notice.unwrap();
+    assert_eq!(notice.text, "Starting Setup for version 0.2.1…");
+    assert_button(notice.link.as_ref(), Some(("Cancel", Command::Open(Open::CancelUpdate))));
+    s.notices.update.as_mut().unwrap().progress = crate::update_install::Progress::SetupOpen { version: "0.2.1".into() };
+    let notice = view(&s).notice.unwrap();
+    assert!(notice.text.starts_with("Setup for version 0.2.1 is running."));
+    assert!(notice.link.is_none() && notice.close.is_none());
+
+}
+
+#[test]
+fn the_donation_line_waits_while_a_problem_shows_and_during_first_run() {
+    use super::command::NoticeKind as K;
+    for sample in [
+        "pc-kitchen-stopped-responding",
+        "kitchen-not-responding-trying",
+        "kitchen-away",
+        "pc-kitchen-didnt-respond",
+        "repair-needed",
+        "repair-running",
+        "none-found",
+    ] {
+        let mut s = named(sample);
+        s.notices.donation_due = true;
+        assert_eq!(view(&s).notice, None, "{sample}");
+        // The other lines don't wait.
+        s.notices.updated_to = Some("0.2.1".into());
+        assert_eq!(view(&s).notice.map(|n| n.kind), Some(K::Updated), "{sample}");
+    }
+    let mut s = named("kitchen-nothing-playing");
+    s.notices.donation_due = true;
+    assert_eq!(view(&s).notice.map(|n| n.kind), Some(K::Donation));
+    s.situation.first_run = Some(FirstRunStep::One);
+    assert_eq!(view(&s).notice, None);
+}
+
+#[test]
+fn while_the_app_isnt_looking_the_list_claims_no_search_and_it_is_said_once() {
+    use super::command::NoticeKind as K;
+    let mut s = named("none-found");
+    assert!(view(&s).list.search.is_some());
+    s.notices.adapter_off = Some("Wi-Fi".into());
+    s.notices.donation_due = true;
+    // Nothing listed: the line under the list says why, and the notice
+    // line doesn't say it again (nor ask for donations meanwhile).
+    let p = view(&s);
+    assert_eq!(p.list.search, None);
+    let About::Line { text, link } = &p.about else { panic!("{:?}", p.about) };
+    assert_eq!(text, "Not looking for speakers: Wi-Fi isn’t connected.");
+    assert_button(link.as_ref(), Some(("Choose where to look", Command::Open(Open::SpeakerMissing))));
+    assert_eq!(p.notice, None);
+    // With speakers listed (added by address, say), the notice line says it.
+    let mut s = named("pc-plain");
+    s.notices.adapter_off = Some("Wi-Fi".into());
+    let p = view(&s);
+    assert_eq!(p.about, About::Line { text: "Click a speaker to play this PC’s sound on it.".into(), link: None });
+    assert_eq!(p.notice.map(|n| n.kind), Some(K::AdapterOff));
 }
 
 #[test]
@@ -1401,9 +1524,10 @@ fn outputs_and_volume_belong_to_the_place() {
         v.owner,
         Some(VolumeOwner::PcOutput(s.outputs[0].id.clone()))
     );
+    // Muted: the level stays the slider's, the word takes the number's place.
     assert_eq!(
         (v.level, v.muted, v.limit, v.number.as_str()),
-        (42, true, Some(80), "42")
+        (42, true, Some(80), "Muted")
     );
     assert_eq!(v.mute_spoken, "Unmute This PC");
     let ma = SpeakerId::music_assistant();
@@ -1633,7 +1757,8 @@ pub(super) fn check_all_scenes() {
     figures_ways_and_a_press();
     delay_limits_fixed_progress_and_dimmed_states();
     rows_show_the_state_and_its_actions();
-    names_folds_and_search();
+    every_speaker_has_its_row_in_one_order_and_search();
+    the_notice_line_says_one_thing_in_order();
     outputs_and_volume_belong_to_the_place();
     no_speaker_chosen_names_the_list_in_the_panel_and_the_icon_in_the_popup();
     popup_words_and_actions();

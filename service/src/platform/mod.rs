@@ -15,6 +15,8 @@ use std::sync::Arc;
 pub use crate::model::facts::OutputKind;
 pub use crate::model::PcOutputId;
 
+mod ending;
+pub(crate) use ending::OutputEnding;
 pub mod fake;
 #[cfg(any(windows, test))]
 mod install_hashes;
@@ -28,6 +30,41 @@ pub(crate) mod win;
 #[cfg(windows)]
 pub use win::{reinstall_driver_elevated, repair_output};
 
+/// The program listening on TCP `port` on this PC, as Windows names it
+/// (`vncserver.exe (process 3120)`), when that can be known.
+pub fn tcp_port_holder(port: u16) -> Option<String> {
+    #[cfg(windows)]
+    return win::tcp_port_holder(port);
+    #[cfg(not(windows))]
+    {
+        let _ = port;
+        None
+    }
+}
+
+/// A listening TCP socket on `addr`. On Windows it is the port's only one
+/// (`SO_EXCLUSIVEADDRUSE`): no other program can bind the same port beside
+/// it, on any address, and the bind fails when one already has; see
+/// [`share_port_after`] for the one exception. Elsewhere, as
+/// `TcpListener::bind` makes it.
+pub fn bind_tcp_listener(addr: std::net::SocketAddr) -> std::io::Result<std::net::TcpListener> {
+    #[cfg(windows)]
+    return win::bind_exclusive(addr);
+    #[cfg(not(windows))]
+    std::net::TcpListener::bind(addr)
+}
+
+/// Whether a port that can't be had for one socket alone (`error`) is
+/// taken shared instead: only when no program listens on it and what holds
+/// it are connections that are closing. Windows keeps a closed connection
+/// a few minutes, and an exclusive port can't be bound again before its
+/// connections are gone: the app started again at once would otherwise
+/// lose its port to its own last run. No other program is let in beside it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn share_port_after(error: std::io::ErrorKind, listened: bool, closing: bool) -> bool {
+    error == std::io::ErrorKind::AddrInUse && !listened && closing
+}
+
 // Exercise the platform-independent parts of the Windows implementation on test hosts.
 #[cfg(all(test, not(windows)))]
 #[path = "win/players.rs"]
@@ -38,6 +75,9 @@ mod network;
 #[cfg(all(test, not(windows)))]
 #[path = "win/pass.rs"]
 mod pass;
+#[cfg(all(test, not(windows)))]
+#[path = "win/endpoint_refresh.rs"]
+mod endpoint_refresh;
 
 /// One of Windows' sound outputs, with Windows' own names.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -357,13 +397,18 @@ impl HandbackPlan {
     /// A crash can happen before the driver has read the person's saved place.
     #[cfg(any(windows, test))]
     fn before_driver(outputs: &dyn Outputs) -> Self {
+        let default: Vec<_> = outputs.default_output().into_iter().collect();
+        Self::for_outputs(outputs, &default, outputs.calls_output(), crate::model::view::device_name_not_running(crate::model::text::Lang::English))
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn for_outputs(outputs: &dyn Outputs, used_last: &[PcOutputId], saved_calls: Option<PcOutputId>, name: String) -> Self {
         let ours = outputs.our_output();
         let active: Vec<_> = outputs.list().into_iter().filter(|o| Some(&o.id) != ours.as_ref())
             .map(|o| crate::engine::place::OutputWorld { id: o.id, kind: o.kind, name: o.name }).collect();
-        let default: Vec<_> = outputs.default_output().into_iter().collect();
-        let pc = crate::engine::place::outputs::pc_own_output(&default, &active);
-        let calls = outputs.calls_output().filter(|id| active.iter().any(|o| o.id == *id)).or_else(|| pc.clone());
-        Self { our_output: ours, calls, playback: pc, name: crate::model::view::device_name_not_running(crate::model::text::Lang::English) }
+        let pc = crate::engine::place::outputs::pc_own_output(used_last, &active);
+        let calls = saved_calls.filter(|id| active.iter().any(|o| o.id == *id)).or_else(|| pc.clone());
+        Self { our_output: ours, calls, playback: pc, name }
     }
 
     fn return_roles(&self, lookup: impl FnOnce() -> Option<PcOutputId>,
@@ -423,6 +468,7 @@ pub trait SystemEvents: Send + Sync {
 /// Everything the engine asks of Windows.
 #[derive(Clone)]
 pub struct Platform {
+    pub(crate) ending: Arc<OutputEnding>,
     pub outputs: Arc<dyn Outputs>,
     pub hotkeys: Arc<dyn Hotkeys>,
     pub sessions: Arc<dyn AudioSessions>,
@@ -461,6 +507,7 @@ impl Platform {
     pub fn passive() -> Self {
         let p = Arc::new(Passive);
         Platform {
+            ending: Arc::default(),
             outputs: p.clone(),
             hotkeys: p.clone(),
             sessions: p.clone(),
@@ -626,5 +673,17 @@ mod tests {
         assert_eq!(app_key("Apple Music.exe"), "apple music", "a space in the name stays");
         assert_eq!(app_key("foobar2000"), "foobar2000");
         assert_eq!(app_key(""), "");
+    }
+
+    #[test]
+    fn a_port_is_shared_only_with_connections_that_are_closing() {
+        use std::io::ErrorKind::{AddrInUse, PermissionDenied};
+        // Only closing connections hold it (the app's own last run): shared.
+        assert!(share_port_after(AddrInUse, false, true));
+        // A program listens there, or nothing is seen holding it, or
+        // Windows keeps it: never shared.
+        assert!(!share_port_after(AddrInUse, true, true));
+        assert!(!share_port_after(AddrInUse, false, false));
+        assert!(!share_port_after(PermissionDenied, false, true));
     }
 }

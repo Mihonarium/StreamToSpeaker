@@ -14,6 +14,14 @@ pub mod content;
 pub mod page;
 #[cfg(test)]
 mod eframe_model;
+/// When eframe draws a window again after Windows' display driver refused to
+/// draw it, and when it leaves the root window undrawn: the rules live with
+/// the vendored eframe that uses them, and are built here as well so that
+/// their tests run on every platform (eframe itself is built for Windows only).
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../vendor/eframe/src/native/gl_recovery.rs"]
+mod gl_recovery;
 pub mod icons;
 pub mod main_window;
 pub mod panel_window;
@@ -166,6 +174,7 @@ pub fn root_builder(mode: RootMode) -> ViewportBuilder {
         .with_taskbar(false)
         .with_decorations(false)
         .with_resizable(false)
+        .with_clamp_size_to_monitor_size(false)
         .with_inner_size([1.0, 1.0]);
     match mode {
         RootMode::Hidden => base.with_visible(false),
@@ -196,6 +205,38 @@ pub fn panel_builder(mode: PanelMode) -> ViewportBuilder {
         .with_minimize_button(false)
         .with_maximize_button(false)
         .with_decorations(mode == PanelMode::Window)
+}
+
+/// What the shell does with eframe's word that a window which should be
+/// shown hasn't been drawn for a while (`eframe::drawing_stalled`):
+/// log the start of a stall, a change of window, and its end.
+#[derive(Debug, Default)]
+pub struct StallWatch {
+    told: Option<String>,
+}
+
+impl StallWatch {
+    /// This frame's word from eframe (the window's title, for how long it
+    /// had gone undrawn, the tries that failed): what to log, if anything.
+    pub fn note(&mut self, stalled: Option<(&str, std::time::Duration, u32)>) -> Option<(log::Level, String)> {
+        match (stalled, self.told.as_deref()) {
+            (Some((window, undrawn_for, tries)), told) if told != Some(window) => {
+                self.told = Some(window.to_owned());
+                Some((
+                    log::Level::Warn,
+                    format!(
+                        "shell: the window {window:?} hasn't been drawn for {} s ({tries} tries failed): Windows' display driver keeps refusing",
+                        undrawn_for.as_secs()
+                    ),
+                ))
+            }
+            (None, Some(_)) => {
+                self.told = None;
+                Some((log::Level::Info, "shell: no visible window has been waiting ten seconds for a frame".to_string()))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// What a view or a window's content asks of the shell while it is drawn.
@@ -270,7 +311,8 @@ pub trait Views {
     /// `Open::SpeakerSettings(id)` (a speaker's options, one per row, so
     /// two ways to one speaker are two views), `Open::Settings`,
     /// `Open::SpeakerMissing`, `Open::CantHear(_)`,
-    /// `Open::MusicAssistantSettings` and `Open::MusicAssistantHowTo`.
+    /// `Open::MusicAssistantSettings`, `Open::MusicAssistantHowTo`, and
+    /// `Open::Update` (About, where the update shows as it goes).
     fn view(&self, open: &Open, snap: &Snapshot) -> Option<Box<dyn ViewContent>>;
 }
 
@@ -316,6 +358,9 @@ pub struct Wiring {
     /// The last height chosen by dragging the ordinary window, in points.
     pub window_height: Option<f32>,
     pub save_height: Box<dyn Fn(f32)>,
+    /// The zoom chosen with the keyboard and where to keep changes to it.
+    pub zoom: f32,
+    pub save_zoom: Box<dyn Fn(f32)>,
     /// The engine (or the scripted one).
     pub port: std::sync::Arc<dyn crate::model::port::Port>,
     /// The panel's views (asked first).
@@ -329,7 +374,7 @@ pub struct Wiring {
     /// Quit for good: give the sound back and end the app.
     pub quit: Box<dyn Fn(crate::model::Surface)>,
     /// The app is quitting another way (Ctrl+C, an update): close.
-    pub quitting: Box<dyn Fn() -> bool>,
+    pub quitting: std::rc::Rc<dyn Fn() -> bool>,
     /// Called every frame (at least four times a second): what the app
     /// does while its windows run (a settings save that failed is tried
     /// again).
@@ -703,6 +748,7 @@ mod tests {
     fn the_root_is_hidden_or_a_transparent_pixel_that_takes_no_clicks() {
         let hidden = root_builder(RootMode::Hidden);
         assert_eq!(hidden.visible, Some(false));
+        assert_eq!(hidden.clamp_size_to_monitor_size, Some(false));
         let tool = root_builder(RootMode::ToolWindow);
         assert_eq!((tool.transparent, tool.taskbar, tool.inner_size), (Some(true), Some(false), Some(Vec2::new(1.0, 1.0))));
         assert_eq!((tool.mouse_passthrough, tool.active), (Some(true), Some(false)));
@@ -719,5 +765,24 @@ mod tests {
         // Bigger than the work area: its corner stays on screen.
         let p = centred(&[primary], Vec2::new(4000.0, 4000.0)).unwrap();
         assert_eq!(p, Pos2::new(0.0, 0.0));
+    }
+
+    #[test]
+    fn a_window_left_undrawn_is_told_once_when_it_starts_and_once_when_it_ends() {
+        use std::time::Duration;
+        let mut watch = StallWatch::default();
+        assert_eq!(watch.note(None), None);
+        let stalled = Some(("Stream To Speaker", Duration::from_secs(10), 7));
+        let (level, line) = watch.note(stalled).expect("told when it starts");
+        assert_eq!(level, log::Level::Warn);
+        assert!(line.contains("\"Stream To Speaker\"") && line.contains("10 s") && line.contains("7 tries"), "{line}");
+        // Not again while it lasts.
+        assert_eq!(watch.note(stalled), None);
+        assert_eq!(watch.note(Some(("Stream To Speaker", Duration::from_secs(10), 9))), None);
+        assert!(watch.note(Some(("Settings", Duration::from_secs(11), 8))).unwrap().1.contains("Settings"));
+        let (level, line) = watch.note(None).expect("told when it ends");
+        assert_eq!(level, log::Level::Info);
+        assert!(line.contains("no visible window"), "{line}");
+        assert_eq!(watch.note(None), None);
     }
 }

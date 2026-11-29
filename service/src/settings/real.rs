@@ -210,6 +210,42 @@ const REPOSITORY: &str = "https://github.com/Mihonarium/StreamToSpeaker";
 const DONATE: &str = "https://buymeacoffee.com/ms00";
 
 impl AppSettings {
+    pub(super) fn about_as(&self, dev: bool) -> AboutView {
+        let app = &self.app;
+        let st = app.update_state();
+        let checked = if dev {
+            UpdateState::DevBuild
+        } else if st.checking {
+            UpdateState::Checking
+        } else {
+            match st.last {
+                Some((UpdateOutcome::UpToDate, at)) => UpdateState::UpToDate { at: self.seen(at) },
+                Some((UpdateOutcome::Available(r), at)) => {
+                    UpdateState::Available { version: crate::update_check::shown_version(&r.tag), at: Some(self.seen(at)) }
+                }
+                Some((UpdateOutcome::Failed(why), _)) => UpdateState::Failed { why },
+                Some((UpdateOutcome::DevBuild, _)) => UpdateState::DevBuild,
+                None => match app.update_banner() {
+                    Some(r) => UpdateState::Available { version: crate::update_check::shown_version(&r.tag), at: None },
+                    None => UpdateState::NeverChecked,
+                },
+            }
+        };
+        let (progress, stop) = app.update_install.view();
+        let speaker = || {
+            let view = app.engine_view()?;
+            let id = view.scene.situation.place_speaker()?;
+            Some(view.scene.speaker_name(id))
+        };
+        let (state, stopped) = update_view(checked, progress, stop);
+        let show_lab = app.user_config.lock().unwrap().show_lab;
+        AboutView {
+            version: crate::display_version().to_string(),
+            show_lab,
+            updates: Updates { speaker: speaker(), daily: (!dev).then(|| app.is_check_for_updates()), state, installs_here: app.installs_here(), stopped },
+        }
+    }
+
     pub fn new(app: Arc<App>) -> Self {
         Self::with_desktop(app, Arc::new(SystemDesktop))
     }
@@ -231,28 +267,83 @@ impl AppSettings {
         self.app.engine_view().map(|view| view.scene.networks.clone()).unwrap_or_default()
     }
 
-    /// A device that asked for the sound during the present connection to
-    /// `speaker` and that privacy still refuses.
-    fn refused_now(&self, speaker: &crate::model::SpeakerId) -> Option<crate::app::RefusedDevice> {
+    /// The speaker a refused device is listed beside and can be allowed
+    /// for, as the panel names it: the one the app was connected to when
+    /// the device asked, where that speaker fetches the sound itself (by
+    /// UPnP). Beside an AirPlay, Sendspin or Music Assistant connection,
+    /// or none, no device fetches the speaker's sound: such a refusal is
+    /// listed beside no speaker.
+    fn beside(&self, r: &crate::app::RefusedDevice) -> Option<crate::model::SpeakerId> {
+        r.speaker.as_deref().filter(|_| r.upnp).map(|id| crate::engine::place_driver::speaker_for_pick(&self.app, id))
+    }
+
+    /// Whether the device refused in `r` was allowed since for the
+    /// speaker it asked beside.
+    fn allowed_since(&self, r: &crate::app::RefusedDevice) -> bool {
+        r.upnp && r.speaker.as_deref().is_some_and(|id| self.app.allowed_for(id).iter().any(|d| d.address == r.address))
+    }
+
+    fn seen_of(&self, at: std::time::SystemTime) -> Seen {
+        self.seen(at.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0))
+    }
+
+    /// The devices that asked for the sound today during the present
+    /// connection to `speaker` and that privacy turned away, newest first,
+    /// each with whether it was allowed since. One that last asked on an
+    /// earlier day isn't said beside today's silence: the speaker's page
+    /// lists it, with its day. None while any device may listen.
+    fn turned_away_now(&self, speaker: &crate::model::SpeakerId) -> Vec<TurnedAway> {
         let app = &self.app;
         if !app.is_privacy_mode() {
-            return None;
+            return Vec::new();
         }
         let session = app.session_number();
-        app.recently_refused().into_iter().find(|r| {
-            r.session == session && r.speaker.as_deref().is_some_and(|id| crate::engine::place_driver::speaker_for_pick(app, id) == *speaker)
+        app.recently_refused()
+            .into_iter()
+            .filter(|r| r.session == session && self.beside(r).as_ref() == Some(speaker))
+            .map(|r| {
+                let address = r.address.to_string();
+                TurnedAway { allowed: self.allowed_since(&r), at: self.seen_of(r.at), device: (r.name != address).then_some(r.name), address }
+            })
+            .filter(|t| matches!(t.at, Seen::Today(_)))
+            .collect()
+    }
+
+    /// The refusal of `address` listed beside `speaker` (beside none, for
+    /// an empty one).
+    fn refusal(&self, address: IpAddr, speaker: &str) -> Option<crate::app::RefusedDevice> {
+        let address = crate::stream_gate::canonical_ip(address);
+        self.app.recently_refused().into_iter().find(|r| {
+            r.address == address && self.beside(r).as_ref().map_or("", |id| id.as_str()) == speaker
         })
     }
 
-    /// Whether `address` asked for the sound and was refused while the app
-    /// was connected to `speaker` (to no speaker, for an empty one).
-    fn was_refused(&self, address: IpAddr, speaker: &str) -> bool {
-        let app = &self.app;
-        let address = crate::stream_gate::canonical_ip(address);
-        app.recently_refused().iter().any(|r| {
-            let beside = r.speaker.as_deref().map(|id| crate::engine::place_driver::speaker_for_pick(app, id));
-            r.address == address && beside.as_ref().map_or("", |id| id.as_str()) == speaker
+    /// A Sonos group's settings and device allowances belong to its leading room.
+    fn group_rooms(&self, id: &str) -> Option<GroupRooms> {
+        let rooms = |r: &crate::ssdp::Renderer| r.is_group().then(|| GroupRooms {
+            leader: r.room_name().to_owned(),
+            others: r.group_members.clone(),
+        });
+        self.app.discovery.as_ref().and_then(|d| d.find_by_id(id)).as_ref().and_then(rooms).or_else(|| {
+            let bound = self.app.session.lock().unwrap();
+            match bound.as_ref().filter(|s| s.stable_id() == id) {
+                Some(crate::app::ActiveSession::Upnp(s)) => rooms(&s.renderer),
+                _ => None,
+            }
         })
+    }
+
+    /// The devices allowed for the speaker whose page is `id`: those kept
+    /// under any id the panel shows as that speaker.
+    fn allowed_on_page(&self, id: &str) -> Vec<(String, crate::user_config::AllowedDevice)> {
+        let app = &self.app;
+        let mut kept: Vec<(String, Vec<crate::user_config::AllowedDevice>)> =
+            app.user_config.lock().unwrap().allowed_devices.iter().map(|(key, list)| (key.clone(), list.clone())).collect();
+        kept.sort_by(|a, b| a.0.cmp(&b.0));
+        kept.into_iter()
+            .filter(|(key, _)| key == id || crate::engine::place_driver::speaker_for_pick(app, key).as_str() == id)
+            .flat_map(|(key, list)| list.into_iter().map(move |d| (key.clone(), d)))
+            .collect()
     }
 
     /// The network this PC reaches the connected speaker over, by the name
@@ -282,7 +373,7 @@ impl AppSettings {
             .filter(|s| s.id != MA_OUTPUT_ID)
             .map(|s| {
                 let (name, unsupported) = clean_name(&s.friendly_name);
-                let kind = self.kind_of(&s.id, &name);
+                let kind = self.kind_of(&s.id);
                 let presence = if s.active {
                     if sending {
                         Presence::PlayingNow
@@ -309,7 +400,7 @@ impl AppSettings {
     }
 
     /// What kind of speaker `id` is, from what discovery announced.
-    fn kind_of(&self, id: &str, name: &str) -> SpeakerKind {
+    fn kind_of(&self, id: &str) -> SpeakerKind {
         let app = &self.app;
         if is_sendspin_id(id) {
             return SpeakerKind::Sendspin;
@@ -326,8 +417,10 @@ impl AppSettings {
         }
         match app.discovery.as_deref().and_then(|d| d.find_by_id(id)) {
             Some(r) if r.is_sonos() && r.is_group() => SpeakerKind::SonosGroup,
+            Some(r) if r.is_sonos() && r.stereo_pair => SpeakerKind::SonosPair,
             Some(r) if r.is_sonos() => SpeakerKind::Sonos,
-            _ if name.contains(" + ") => SpeakerKind::SonosGroup,
+            // What discovery says of it, never a guess from its name: many
+            // a speaker's own name has a " + " in it.
             _ => SpeakerKind::Other { maker: None },
         }
     }
@@ -538,9 +631,12 @@ impl SettingsPort for AppSettings {
             let stored = cfg.speaker_settings.get(id);
             let remembered = cfg.sound_place.as_ref().is_some_and(|p| p.named.iter().chain(&p.place).any(|k| k.as_str() == id));
             if stored.is_none() && !remembered { return None; }
-            let name = stored.and_then(|s| s.show_as.clone()).unwrap_or_else(|| id.into());
+            // Never its id: the name it was last listed under, else the word.
+            let name = stored
+                .and_then(|s| s.show_as.clone().filter(|n| !n.trim().is_empty()).or_else(|| s.seen_name.clone()))
+                .unwrap_or_else(|| w!(self.lang(), KindSpeaker));
             drop(cfg);
-            Some(SpeakerRow { id: id.into(), kind: self.kind_of(id, &name), name, presence: Presence::NotFound { last_seen: None },
+            Some(SpeakerRow { id: id.into(), kind: self.kind_of(id), name, presence: Presence::NotFound { last_seen: None },
                 added_by_address: false, cant_play: None })
         })?;
         let shown_name = row.name.clone();
@@ -557,8 +653,8 @@ impl SettingsPort for AppSettings {
         let song_titles = titles.then(|| stored.song_titles.unwrap_or(app.is_forward_now_playing()));
         let tone = self.tone_of(id);
         let connection = match &row.kind {
-            SpeakerKind::Sonos | SpeakerKind::SonosGroup if twin.is_some() => "Sonos / AirPlay",
-            SpeakerKind::Sonos | SpeakerKind::SonosGroup => "UPnP, Sonos",
+            SpeakerKind::Sonos | SpeakerKind::SonosPair | SpeakerKind::SonosGroup if twin.is_some() => "Sonos / AirPlay",
+            SpeakerKind::Sonos | SpeakerKind::SonosPair | SpeakerKind::SonosGroup => "UPnP, Sonos",
             SpeakerKind::Other { .. } => "UPnP",
             SpeakerKind::Sendspin => "Sendspin",
             SpeakerKind::HomePodPair => "AirPlay 2",
@@ -577,6 +673,8 @@ impl SettingsPort for AppSettings {
             tone: Some((tone.bands_db[0], tone.bands_db[crate::equalizer::EQ_BANDS - 1])),
             song_titles,
             show_as: Some(stored.show_as.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| shown_name.clone())),
+            allowed: self.allowed_on_page(id).into_iter().map(|(_, d)| Allowed { name: d.name, address: d.address.to_string() }).collect(),
+            group: self.group_rooms(id),
         })
     }
 
@@ -648,6 +746,16 @@ impl SettingsPort for AppSettings {
         }
     }
 
+    fn music_assistant_elsewhere(&self) -> Option<Elsewhere> {
+        let ports = self.app.sendspin_source_ports()?;
+        Some(Elsewhere {
+            addresses: self.app.music_assistant_addresses().iter().map(|ip| ip.to_string()).collect(),
+            port: ports.port,
+            wanted: ports.wanted,
+            refused: ports.refused,
+        })
+    }
+
     fn privacy(&self) -> PrivacyView {
         let app = &self.app;
         let on = app.is_web_ui_enabled();
@@ -656,54 +764,45 @@ impl SettingsPort for AppSettings {
             refused: Some(
                 app.recently_refused()
                     .into_iter()
-                    .map(|r| {
-                        let unix = r.at.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-                        let at = self.seen(unix);
+                    .filter_map(|r| {
+                        // A device allowed since for the speaker it asked
+                        // beside is listed with that speaker's allowed ones.
+                        let beside = self.beside(&r);
+                        if beside.is_some() && self.allowed_since(&r) {
+                            return None;
+                        }
+                        let at = self.seen_of(r.at);
                         let address = r.address.to_string();
-                        let group_of = r.speaker.map(|id| {
-                            let id = crate::engine::place_driver::speaker_for_pick(app, &id).as_str().to_owned();
-                            let name = app.speaker_name(&id).unwrap_or_else(|| id.clone());
+                        let group_of = beside.map(|id| {
+                            let id = id.as_str().to_owned();
+                            let name = self.group_rooms(&id).map(|g| g.leader)
+                                .or_else(|| app.speaker_name(&id)).unwrap_or_else(|| w!(self.lang(), KindSpeaker));
                             (id, name)
                         });
-                        Refused { name: (r.name != address).then_some(r.name), address, at, group_of }
+                        Some(Refused { name: (r.name != address).then_some(r.name), address, at, group_of })
                     })
                     .collect(),
             ),
-            phone: Some(Phone { on, link: on.then(|| app.web_link()).flatten(), problem: self.inner.lock().unwrap().phone_problem.clone() }),
+            phone: Some(Phone {
+                on,
+                link: on.then(|| app.web_link()).flatten(),
+                problem: self.inner.lock().unwrap().phone_problem.clone(),
+                moved: app.link_move().filter(|m| m.phone).map(|m| link_moved_line(self.lang(), &m)),
+            }),
             api: Some({
+                let moved = app.link_move().filter(|m| m.scripts);
                 let cfg = app.user_config.lock().unwrap();
-                Api { on: cfg.scripts_enabled, key: cfg.scripts_key.clone() }
+                Api {
+                    on: cfg.scripts_enabled,
+                    key: cfg.scripts_key.clone(),
+                    moved: moved.map(|m| if m.saved { w!(self.lang(), SetKeyMoved, old = m.old, new = m.new) } else { w!(self.lang(), SetKeyMoveUnsaved) }),
+                }
             }),
         }
     }
 
     fn about(&self) -> AboutView {
-        let app = &self.app;
-        let dev = crate::release_version().is_none();
-        let st = app.update_state();
-        let state = if dev {
-            UpdateState::DevBuild
-        } else if st.checking {
-            UpdateState::Checking
-        } else {
-            match st.last {
-                Some((UpdateOutcome::UpToDate, at)) => UpdateState::UpToDate { at: self.seen(at) },
-                Some((UpdateOutcome::Available(r), at)) => {
-                    UpdateState::Available { version: r.tag.trim_start_matches('v').to_string(), at: Some(self.seen(at)) }
-                }
-                Some((UpdateOutcome::Failed(why), _)) => UpdateState::Failed { why },
-                Some((UpdateOutcome::DevBuild, _)) => UpdateState::DevBuild,
-                None => match app.update_banner() {
-                    Some(r) => UpdateState::Available { version: r.tag.trim_start_matches('v').to_string(), at: None },
-                    None => UpdateState::NeverChecked,
-                },
-            }
-        };
-        AboutView {
-            version: crate::display_version().to_string(),
-            show_lab: app.user_config.lock().unwrap().show_lab,
-            updates: Updates { daily: (!dev).then(|| app.is_check_for_updates()), state, installs_here: false },
-        }
+        self.about_as(crate::release_version().is_none())
     }
 
     fn lab(&self) -> LabView {
@@ -777,7 +876,8 @@ impl SettingsPort for AppSettings {
             windows: None,
             connected: None,
             taking: None,
-            turned_away: None,
+            group_leader: None,
+            turned_away: Vec::new(),
             public_network: None,
             public_network_near: false,
             not_reached: false,
@@ -847,21 +947,23 @@ impl SettingsPort for AppSettings {
         let taking = match kind {
             _ if paused => Err(Taking::Paused),
             Some(Kind::Upnp) => {
+                // The devices privacy turned away during this connection,
+                // whether the speaker takes the sound or not: one may play
+                // part of it (its sub, a room grouped with it), or all of
+                // it. Whether one does, the app can't tell.
+                c.turned_away = self.turned_away_now(id);
+                if !c.turned_away.is_empty() {
+                    c.group_leader = self.group_rooms(id.as_str()).map(|g| g.leader);
+                }
                 if app.subscriber_count() > 0 {
                     Ok(Taking::Yes)
                 } else {
-                    // Nothing fetches the sound. A device privacy turned
-                    // away is said beside that; whether it plays the
-                    // speaker's sound, the app can't tell.
-                    c.turned_away = self.refused_now(id).map(|refused| {
-                        let address = refused.address.to_string();
-                        TurnedAway { device: (refused.name != address).then_some(refused.name), address }
-                    });
-                    // With no device turned away either, a network Windows
-                    // treats as public may be why: Windows Firewall is
-                    // stricter there, and such networks often keep their
-                    // devices apart.
-                    if c.turned_away.is_none() {
+                    // Nothing fetches the sound. With no device turned
+                    // away either, nothing reached this PC for it: a
+                    // network Windows treats as public may be why. Windows
+                    // Firewall is stricter there, and such networks often
+                    // keep their devices apart.
+                    if c.turned_away.is_empty() {
                         if let Some((network, near)) = self.public_network_toward_speaker() {
                             c.public_network = Some(network);
                             c.public_network_near = near;
@@ -1092,12 +1194,27 @@ impl SettingsPort for AppSettings {
             }
             Act::Allow { address, speaker } => match address.parse::<IpAddr>() {
                 // Only a device that asked for the sound and was refused
-                // is allowed, from the page that lists it: its speaker's,
-                // or Privacy for one that asked beside no speaker.
-                Ok(ip) if self.was_refused(ip, &speaker) => app.allow_device(ip),
-                Ok(_) => log::warn!("settings: {address} wasn't refused beside {speaker:?}: not allowed"),
+                // is allowed, from a page that lists it: for the speaker
+                // it asked beside, or, from Lab's list of those refused
+                // beside no speaker, for this run.
+                Ok(ip) => match self.refusal(ip, &speaker) {
+                    Some(_) if speaker.is_empty() => app.allow_device(ip),
+                    Some(r) => {
+                        let name = (r.name != r.address.to_string()).then_some(r.name);
+                        app.allow_for(r.speaker.as_deref().unwrap_or_default(), ip, name);
+                    }
+                    None => log::warn!("settings: {address} wasn't refused beside {speaker:?}: not allowed"),
+                },
                 Err(_) => log::warn!("settings: can't allow {address}: not an address"),
             },
+            Act::StopAllowing { address, speaker } => {
+                let ip = address.parse::<IpAddr>().ok().map(crate::stream_gate::canonical_ip);
+                for (key, d) in self.allowed_on_page(&speaker) {
+                    if Some(d.address) == ip {
+                        app.stop_allowing(&key, d.address);
+                    }
+                }
+            }
             Act::StartAtSignIn(on) => {
                 let r = crate::autostart::set_enabled(on);
                 self.inner.lock().unwrap().sign_in_problem = r.err();
@@ -1175,14 +1292,28 @@ impl SettingsPort for AppSettings {
             Act::Unmute => app.set_speaker_muted(false),
             Act::DailyUpdateCheck(on) => app.set_check_for_updates(on),
             Act::CheckNow => app.check_for_updates_now(),
+            // An app that doesn't update in place opens the page that has
+            // the update, as its button says.
+            Act::UpdateNow if app.installs_here() => {
+                app.update_now();
+            }
             Act::WhatsNew | Act::UpdateNow => {
                 let url = app.update_banner().map(|r| r.url).unwrap_or_else(|| crate::update_check::RELEASES_PAGE.to_string());
                 self.desktop.open_url(&url);
             }
+            Act::Install => app.install_update(),
+            Act::CancelInstall => app.cancel_update(),
             Act::SkipVersion => {
                 if let Some(r) = app.update_banner() {
                     app.skip_update(&r.tag);
                 }
+            }
+            Act::ReleaseNotes => {
+                // A release's page; a build that isn't a release has none.
+                let url = crate::release_version()
+                    .map(|v| format!("{REPOSITORY}/releases/tag/v{v}"))
+                    .unwrap_or_else(|| crate::update_check::RELEASES_PAGE.to_string());
+                self.desktop.open_url(&url);
             }
             Act::Donate => self.desktop.open_url(DONATE),
             Act::LicenceAndSource => self.desktop.open_url(REPOSITORY),
@@ -1244,11 +1375,59 @@ impl SettingsPort for AppSettings {
             // Controls the real app's views leave out.
             Act::Language(_)
             | Act::OpenMusicAssistant
-            | Act::Install
-            | Act::CancelInstall
             | Act::CancelPassword(_) => log::debug!("settings: {described} isn't offered by this version"),
         }
     }
+}
+
+/// What About says about updates: a download or a Setup under way stands
+/// before what the last check found; a download Windows doesn't accept as
+/// this project's is a state of its own; any other reason a try stopped is
+/// said with the state it left.
+pub(crate) fn update_view(
+    checked: UpdateState,
+    progress: crate::update_install::Progress,
+    stop: Option<crate::update_install::Stop>,
+) -> (UpdateState, Option<UpdateStopped>) {
+    use crate::update_install::{Progress, Stop};
+    let stop = if matches!(checked, UpdateState::Checking) && progress == Progress::Idle { None } else { stop };
+    let state = match progress {
+        Progress::Downloading { version, received, size } => UpdateState::Downloading { version, received, size },
+        Progress::Checking { version } => UpdateState::CheckingSignature { version },
+        Progress::Starting { version } => UpdateState::Starting { version },
+        Progress::Ready { version } => UpdateState::ReadyToInstall { version },
+        Progress::SetupOpen { version } => UpdateState::SetupOpen { version },
+        Progress::Idle => match &stop {
+            Some(Stop::NotSigned(version)) => UpdateState::NotSigned { version: version.clone() },
+            _ => checked,
+        },
+    };
+    let stopped = stop.and_then(|s| {
+        Some(match s {
+            Stop::CantReach(why) => UpdateStopped::CantReach { why },
+            Stop::RateLimited => UpdateStopped::RateLimited,
+            Stop::CantRead => UpdateStopped::CantRead,
+            Stop::CantDownload(version) => UpdateStopped::CantDownload { version },
+            Stop::OtherPublisher(version) => UpdateStopped::OtherPublisher { version },
+            Stop::NoThread => UpdateStopped::NoThread,
+            Stop::SetupStoppedEarly(code) => UpdateStopped::SetupStoppedEarly { code },
+            Stop::OtherHost(address) => UpdateStopped::OtherHost { address },
+            Stop::BrokeOff => UpdateStopped::BrokeOff,
+            Stop::DiskFull { drive, needed } => UpdateStopped::DiskFull { drive, mb: needed.div_ceil(1_000_000) },
+            Stop::CantSave(why) => UpdateStopped::CantSave { why },
+            Stop::Withdrawn(version) => UpdateStopped::Withdrawn { version },
+            Stop::NoSetup(version) => UpdateStopped::NoSetup { version },
+            Stop::Replaced(version) => UpdateStopped::Replaced { version },
+            Stop::Damaged => UpdateStopped::Damaged,
+            Stop::CouldntCheck(why) => UpdateStopped::CouldntCheck { why },
+            Stop::WrongVersion(version) => UpdateStopped::WrongVersion { version },
+            Stop::SetupDidntStart(why) => UpdateStopped::SetupDidntStart { why },
+            Stop::SetupCancelled => UpdateStopped::SetupCancelled,
+            Stop::SetupFailed(code) => UpdateStopped::SetupFailed { code },
+            Stop::NotSigned(_) | Stop::Cancelled => return None,
+        })
+    });
+    (state, stopped)
 }
 
 /// The check's last step. Mute comes first: a muted speaker is silent at
@@ -1414,6 +1593,21 @@ fn subnet(ip: &str) -> String {
     match ip.rsplit_once('.') {
         Some((net, _)) => format!("{net}.x"),
         None => ip.to_string(),
+    }
+}
+
+/// What the phone section says of a link made new because this app
+/// listens on another port now (see `App::stream_server_started`).
+fn link_moved_line(lang: Lang, m: &crate::app::LinkMove) -> String {
+    use crate::http_server::PortRefused;
+    if !m.saved { return w!(lang, SetLinkMoveUnsaved); }
+    match &m.refused {
+        Some(PortRefused::InUse(Some(holder))) => {
+            w!(lang, SetLinkMovedInUse, old = m.old, new = m.new, holder = holder)
+        }
+        Some(PortRefused::InUse(None)) => w!(lang, SetLinkMovedInUseUnknown, old = m.old, new = m.new),
+        Some(PortRefused::Kept) => w!(lang, SetLinkMovedKept, old = m.old, new = m.new),
+        None => w!(lang, SetLinkMoved, old = m.old, new = m.new),
     }
 }
 

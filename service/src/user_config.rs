@@ -76,6 +76,9 @@ pub struct UserConfig {
     /// The ordinary window’s inner height after a person resizes it, in points.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_height: Option<f32>,
+    /// The scale chosen with the window’s zoom shortcuts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_zoom: Option<f32>,
     /// The level this PC sends to Music Assistant (0–100); full when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ma_level: Option<u8>,
@@ -138,6 +141,11 @@ pub struct UserConfig {
     /// stored sealed in the file's `protected` section.
     #[serde(default)]
     pub airplay_pairings: HashMap<String, PairingCredentials>,
+    /// HomePod stereo pairs seen: each pair's group id and its HomePods'
+    /// identities, so that a pair with a HomePod missing is known as one
+    /// after a restart.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub homepod_pairs: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     /// Persistent per-install HomeKit controller identity (pairing id +
     /// Ed25519 seed, hex), minted by the first PIN ceremony and reused
     /// for every later pair-setup: HAP accessories key stored pairings on
@@ -157,6 +165,12 @@ pub struct UserConfig {
     /// `--web-link` may store one while the app runs.
     #[serde(default)]
     pub web_secret: Option<String>,
+    /// The port the stream server listened on at the last start, which
+    /// the phone's link and scripts name. `--web-link` prints a link with
+    /// it; a start on another port makes new keys (see
+    /// `App::stream_server_started`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scripts_key: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -268,9 +282,14 @@ pub struct UserConfig {
     /// hidden until a *different* newer release appears.
     #[serde(default)]
     pub update_skipped_tag: Option<String>,
-    /// "Later" on the update banner: hidden until this unix time.
+    /// The × of the panel's line about a newer version: that line is
+    /// hidden until this unix time...
     #[serde(default)]
     pub update_banner_hidden_until: Option<u64>,
+    /// ...for this release only (a newer one shows at once). `None`: for
+    /// any release (a value from before the panel had the line).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_banner_hidden_tag: Option<String>,
     /// Sendspin (Music Assistant) identities, pairing records and
     /// settings — see `sendspin::store`. The identities and pairing
     /// records are stored sealed in the file's `protected` section.
@@ -288,6 +307,16 @@ pub struct UserConfig {
     /// non-default setting have an entry.
     #[serde(default)]
     pub speaker_settings: HashMap<String, SpeakerSettings>,
+    /// Devices the person allowed to fetch the stream whenever a speaker
+    /// plays (by UPnP) while privacy mode admits only that speaker: its
+    /// sub, the other speaker of a pair, a room grouped with it. Keyed by
+    /// the speaker's id, in the order they were allowed; each asked for
+    /// the sound and was refused first. Kept apart from `speaker_settings`,
+    /// which is read and written back whole, and changed only by
+    /// `App::allow_for`, `App::stop_allowing` and `App::forget_allowed`,
+    /// together with the stream gate.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub allowed_devices: HashMap<String, Vec<AllowedDevice>>,
     /// Ten-band equalizer applied to everything streamed (all output
     /// types). Off by default; disabling keeps the curve. A malformed
     /// entry falls back to the default rather than failing the file.
@@ -381,10 +410,23 @@ pub struct SpeakerSettings {
     /// *Show as*: the name every surface of this app uses for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_as: Option<String>,
+    /// The name it was last listed under, its own (not *Show as*): what
+    /// its row and the notes call it while it isn't found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen_name: Option<String>,
     /// This speaker's settings that a newer version wrote and this one
     /// doesn't know, kept as they are across saves.
     #[serde(flatten)]
     pub unknown_keys: serde_json::Map<String, serde_json::Value>,
+}
+
+/// A device allowed for a speaker (see `UserConfig::allowed_devices`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllowedDevice {
+    pub address: std::net::IpAddr,
+    /// Its name, when the search knew one when it was allowed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 impl SpeakerSettings {
@@ -1055,6 +1097,7 @@ const SETTING_LABELS: &[(&str, &str, bool)] = &[
     ("calls_back", "The output calls return to", false),
     ("pc_output", "The output This PC plays on", false),
     ("window_height", "Window height", false),
+    ("window_zoom", "Window zoom", false),
     ("pc_outputs_open", "This PC's outputs shown in the panel", false),
     ("ma_level", "The level sent to Music Assistant", false),
     ("last_version_seen", "What's new after an update", false),
@@ -1070,6 +1113,7 @@ const SETTING_LABELS: &[(&str, &str, bool)] = &[
     ("airplay_controller_id", "This PC's AirPlay pairing identity", false),
     ("airplay_controller_seed_hex", "This PC's AirPlay pairing identity", false),
     ("web_secret", "Control from your phone", true),
+    ("stream_port", "Control from your phone", true),
     ("phone_enabled", "Control from your phone", true),
     ("scripts_enabled", "Let scripts and home automation control this app", true),
     ("scripts_key", "Scripts and home automation key", false),
@@ -1088,6 +1132,7 @@ const SETTING_LABELS: &[(&str, &str, bool)] = &[
     ("update_latest_url", "Check for updates", true),
     ("update_skipped_tag", "Check for updates", true),
     ("update_banner_hidden_until", "Check for updates", true),
+    ("update_banner_hidden_tag", "Check for updates", true),
     // Two switches shown apart (*Look for Sendspin speakers*, *Offer this
     // PC to Music Assistant*) and the pairings: no one name of the views
     // covers them all.
@@ -1097,6 +1142,7 @@ const SETTING_LABELS: &[(&str, &str, bool)] = &[
     ("manual_speakers", "Speakers added by address", false),
     ("discovery_adapter", "Look for speakers on", true),
     ("speaker_settings", "Each speaker's settings", false),
+    ("allowed_devices", "Devices allowed to get a speaker's sound", false),
     // The tone of every speaker without one of its own, shown only as
     // that speaker's *Bass* and *Treble*.
     ("equalizer", "Equalizer", false),
@@ -1137,6 +1183,11 @@ const RELEARNED: &[&[&str]] = &[
     // The AirPlay 1 opener that worked for a speaker when it wasn't the
     // usual one (see `airplay::session::Opener`).
     &["speaker_settings", "*", "airplay_opener"],
+    // The name a speaker was last listed under: written whenever it is
+    // listed.
+    &["speaker_settings", "*", "seen_name"],
+    // HomePod stereo pairs seen: learned again from their announcements.
+    &["homepod_pairs"],
 ];
 
 /// Whether `path` is one of [`RELEARNED`].
@@ -2213,6 +2264,7 @@ mod tests {
         c.delay_keys.0 = ["F8", "F9"].map(|key| vec!["Alt".into(), "Ctrl".into(), key.into()]);
         c.pc_outputs_open = true;
         c.window_height = Some(512.0);
+        c.window_zoom = Some(1.3);
         c.ma_level = Some(60);
         c.last_version_seen = Some("0.1.9".into());
         c.prefer_realtime_airplay = true;
@@ -2277,8 +2329,16 @@ mod tests {
                 last_played: Some(1_790_000_000),
                 volume_limit: Some(70),
                 show_as: Some("Kitchen speaker".into()),
+                seen_name: Some("Kitchen".into()),
                 unknown_keys: [("future_speaker_setting".to_string(), serde_json::json!({"x": 1}))].into_iter().collect(),
             },
+        );
+        c.allowed_devices.insert(
+            "uuid:RINCON_ALL".into(),
+            vec![
+                AllowedDevice { address: "192.168.1.51".parse().unwrap(), name: Some("Kitchen Sub".into()) },
+                AllowedDevice { address: "fe80::51".parse().unwrap(), name: None },
+            ],
         );
         c.equalizer = EqSettings { enabled: true, preamp_db: -3.0, bands_db: [1.5; crate::equalizer::EQ_BANDS] };
         c.equalizer.bands_db[0] = -2.0;
@@ -2439,6 +2499,7 @@ mod tests {
             &["sound_place", "closed_note", "cause", "Disconnected", "speaker"],
             &["manual_speakers", "*", "kind"],
             &["manual_speakers", "*", "host"],
+            &["allowed_devices", "*", "*", "address"],
             &["discovery_adapter", "key"],
             &["discovery_adapter", "name"],
             &["sendspin", "server_pairings", "*", "server_id"],

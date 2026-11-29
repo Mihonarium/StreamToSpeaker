@@ -472,6 +472,9 @@ impl Core {
                 if rec.away == Some(Away::NotFound) {
                     rec.away = None;
                 }
+                // A room listed on its own is in no other room's group:
+                // the rooms of a group are never listed.
+                rec.grouped = None;
                 if rec.last_try == Some(PickWhy::NotFound) {
                     rec.last_try = None;
                 }
@@ -560,6 +563,12 @@ impl Core {
                 let rec = self.rec(&id);
                 rec.grouped = None;
                 rec.answered_ms = Some(now.mono_ms);
+            }
+            // The session moved already: the place follows it.
+            SpeakerSignal::MovedTo { to } => {
+                if is_place && to != id {
+                    self.sound_moved(to, w, now, out);
+                }
             }
         }
     }

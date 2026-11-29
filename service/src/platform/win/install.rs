@@ -107,18 +107,32 @@ fn registry_string(key: &str, name: &str) -> std::io::Result<Option<String>> {
         .map_err(|e| Error::new(ErrorKind::InvalidData, e))
 }
 
+/// Setup's uninstall entry for the app.
+const UNINSTALL: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{8A6C7F92-3E1B-4A2B-9F1C-77F1B6B2A6E0}_is1";
+
+/// The folder Setup recorded for the app (`InstallLocation` of its uninstall
+/// entry), as Setup wrote it, when `app` is that folder.
+fn recorded_as(app: &Path) -> Result<Option<PathBuf>> {
+    let Some(dir) = registry_string(UNINSTALL, "InstallLocation")? else { return Ok(None) };
+    let dir = PathBuf::from(dir);
+    Ok(program_path(&dir, dir.canonicalize(), ordinary_path).is_ok_and(|p| p == app).then_some(dir))
+}
+
 /// A registered installation can report exactly which files went missing.
 /// Copies without an uninstall entry offer these actions when their tools exist.
 pub(super) fn available_app(files: &[&str]) -> Result<PathBuf> {
     app_with(files).or_else(|err| {
         let app = app_with(&[])?;
-        let key = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{8A6C7F92-3E1B-4A2B-9F1C-77F1B6B2A6E0}_is1";
-        if let Some(dir) = registry_string(key, "InstallLocation")? {
-            let dir = Path::new(&dir);
-            if program_path(dir, dir.canonicalize(), ordinary_path).is_ok_and(|p| p == app) { return Ok(app); }
-        }
+        if recorded_as(&app)?.is_some() { return Ok(app); }
         Err(err)
     })
+}
+
+/// The folder Setup recorded for the app, when this program runs from it:
+/// the folder an update in place goes to, wherever the person installed
+/// the app, and spelled as Setup recorded it.
+pub(crate) fn running_install_dir() -> Result<PathBuf> {
+    recorded_as(&app_with(&[])?)?.context("This program isn't in the folder Setup recorded for the app")
 }
 
 /// The checked files, each held open so that it can be read and not changed

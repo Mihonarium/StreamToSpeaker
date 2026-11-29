@@ -10,7 +10,7 @@ use crate::shell::{Ask, ViewBar, ViewContent};
 use crate::ui::icon::Icon;
 use crate::ui::text::{Mark, Tone};
 
-use super::parts::{page_button, page_link, control_line, gap, marked, sentence, switch_line, thin};
+use super::parts::{page_button, page_link, control_line, gap, marked, plain, sentence, switch_line, thin};
 use super::AboutView;
 use crate::settings::port::*;
 use crate::settings::words::{self, w};
@@ -76,16 +76,23 @@ impl ViewContent for SettingsView {
         let p = self.port.privacy();
         let ma = self.port.music_assistant();
         let about = self.port.about();
-        if let UpdateState::Available { version, .. } = &about.updates.state {
-            // The line and its button say what happens: the app installs
-            // the update, or opens the page that has it.
-            let (line, label, act) = if about.updates.installs_here {
-                (w!(lang, NoticeUpdate, version = version), w!(lang, SetUpdateNow), Act::UpdateNow)
+        let u = &about.updates;
+        if u.stopped.is_some() || matches!(u.state, UpdateState::Available { .. } | UpdateState::Downloading { .. } |
+            UpdateState::CheckingSignature { .. } | UpdateState::ReadyToInstall { .. } | UpdateState::Starting { .. } |
+            UpdateState::SetupOpen { .. } | UpdateState::NotSigned { .. } | UpdateState::Checking) {
+            let words = super::about::update_words(lang, u);
+            super::about::repaint_update(ui, &u.state);
+            let under = words.lines.join(" ");
+            let under = (!under.is_empty()).then_some(under.as_str());
+            if let Some((label, act)) = words.buttons.into_iter().next() {
+                if control_line(ui, &words.title, under, |ui| page_button(&label).show(ui).clicked()) {
+                    let open = matches!(act, Act::UpdateNow | Act::Install);
+                    self.port.act(act);
+                    if open { ask(Ask::View(Box::new(AboutView::new(self.port.clone())))); }
+                }
             } else {
-                (w!(lang, SetUpdateAvailable, version = version), w!(lang, SetOpenDownloadPage), Act::WhatsNew)
-            };
-            if control_line(ui, &line, None, |ui| page_button(&label).show(ui).clicked()) {
-                self.port.act(act);
+                plain(ui, &words.title);
+                if let Some(line) = under { sentence(ui, line); }
             }
             gap(ui);
         }
@@ -104,6 +111,7 @@ impl ViewContent for SettingsView {
             if let Some(on) = setting(ui, &w!(lang, SetPhone), Some(w!(lang, SetPhoneHelp)), phone.on) { self.port.act(Act::Phone(on)); }
             if let Some(why) = &phone.problem { marked(ui, Mark::Error, Tone::Red, why, &[]); }
             if let (true, Some(link)) = (phone.on, &phone.link) {
+                if let Some(why) = &phone.moved { marked(ui, Mark::Warning, Tone::Amber, why, &[]); }
                 crate::settings::phone_qr::show(ui, link);
                 ui.add(egui::Hyperlink::from_label_and_url(link, link));
                 crate::settings::widgets::note(ui, &w!(lang, SetPhoneLinkLine));
@@ -165,6 +173,7 @@ impl ViewContent for SettingsView {
         if let Some(api) = &p.api {
             if let Some(on) = switch_line(ui, &w!(lang, SetApi), api.on) { self.port.act(Act::Api(on)); }
             if let (true, Some(key)) = (api.on, &api.key) {
+                if let Some(why) = &api.moved { marked(ui, Mark::Warning, Tone::Amber, why, &[]); }
                 super::parts::buttons(ui, |ui| {
                     crate::settings::widgets::copy_button(ui, &mut self.st, "api-key", &w!(lang, SetCopyKey), &w!(lang, SetCopied), key);
                     if page_button(&w!(lang, SetNewKey)).show(ui).clicked() { self.port.act(Act::NewKey); }

@@ -470,7 +470,7 @@ impl Core {
         if let Some(OutputRef::Pc(o)) = &w.default_output {
             outputs::used(&mut self.last_outputs, o, OUTPUTS_REMEMBERED);
         }
-        if kind == StartKind::AfterGivingUp && !w.settings.only_some_apps && self.place.is_some() {
+        if kind == StartKind::AfterGivingUp && self.place.is_some() {
             // The watcher gave Windows the PC's own output: the start
             // begins on this PC.
             self.place = None;

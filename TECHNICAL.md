@@ -1,7 +1,7 @@
 # Stream To Speaker — technical documentation
 
 How it works and how to build it. Install and use: [README](README.md).
-Flags: [README](README.md#cli-flags). Driver signing pipeline:
+Flags: [README](README.md#command-line). Driver signing pipeline:
 [docs/driver-signing.md](docs/driver-signing.md).
 
 ## Architecture
@@ -240,10 +240,7 @@ uninstall leaves each person's own folders, so a reinstall keeps their
 speakers and pairings:
 `%APPDATA%\StreamToSpeaker` (`config.json`, the settings, and `config.json.bak`,
 a second copy the app reads if the first is damaged) and
-`%LOCALAPPDATA%\StreamToSpeaker` (the log, `startup.txt`, and
-`window-state.ron`, which keeps the window's open sections and zoom). Earlier
-versions kept the window's state in `%APPDATA%\Stream To Speaker\data`; the
-window moves it on its first start and removes that folder once it is empty.
+`%LOCALAPPDATA%\StreamToSpeaker` (the log and `startup.txt`).
 Files the app sets aside in the settings folder, `config.json.corrupt-<time>` (a
 file it couldn't use, kept as it was) and `config.json.before-reset-<time>` (the
 file as it was before settings it couldn't read were reset; at most three), hold
@@ -257,26 +254,30 @@ and keeps it across reinstalls, so upgrades over an older install show the
 stale name. The installer replaces a name Windows made up ("Speakers (Stream To
 Speaker)", "Internal AUX Jack") and keeps one the person chose;
 `scripts\Rename-Endpoint.ps1`, run elevated, names the output by hand (`-Name`
-sets a custom one).
+sets a custom one). While the app runs, it names the output after the speaker
+it plays on ("Kitchen (Stream To Speaker)"), and quitting names it "Stream To
+Speaker (not running)" (`endpoint_name.rs`).
 
 ## Modes
 
 | Flag | Behaviour |
 |---|---|
-| *(none)* | GUI window + tray. Closing the window minimises to tray. |
-| `--no-tray` | GUI only. Closing the window exits. |
-| `--headless` | No GUI; the last place, `--player`, or (in a terminal) a prompt. For service installs and SSH; `--web-link` prints the web UI's link. |
-| `--web` | Adds the web UI and HTTP/JSON API, behind a secret link ([HTTP API](#http-api)). Combines with any mode; with `--headless` the link is printed once at start, to a console that a service may not have. |
-| `--web-link` | Prints the web UI's link and exits (making its key if there is none yet). Run it as the account the app runs under, with the app's `--port` and `--advertise-ip`. |
+| *(none)* | The window and the icon by the clock (the panel opens from the icon). Started by the sign-in entry (`--startup`), only the icon. Closing the window leaves the app running; Quit, in Settings or the icon's menu, ends it. |
+| `--no-tray` | No icon by the clock: the window opens at start, and closing it quits. |
+| `--headless` | No window and no icon; the last place, `--player`, or (in a terminal) a prompt. For service installs and SSH; `--web-link` prints the phone page's link. |
+| `--web` | Turns on *Control from your phone* for this run: the phone page and the HTTP/JSON API, behind a secret link ([HTTP API](#http-api)). Combines with any mode; with `--headless` the link is printed once at start, to a console that a service may not have. |
+| `--web-link` | Prints the phone page's link and exits (making its key if there is none yet). Run it as the account the app runs under, with the app's `--port` and `--advertise-ip`. |
 
 `/stream.raw` is always served — the speaker pulls from it: to this PC, and to
-other devices while streaming is enabled (with privacy mode on, only to the
-speaker being played on and its Sonos group). The API is available with either control switch in Settings,
-or with `--web` ([HTTP API](#http-api)).
+other devices while the app runs (with *Let any device on this network
+listen* turned off in Lab, only to the speaker being played on and its Sonos
+group). The API is available with either switch in Settings, *Control from
+your phone* or *Let scripts and home automation control this app*, or with
+`--web` ([HTTP API](#http-api)).
 
 ## Speaker selection
 
-The GUI and tray lists update as discovery runs. `--player` names a
+The panel's list and the icon's menu update as discovery runs. `--player` names a
 speaker of any kind. The app starts anyway and decides once discovery has
 had its first look (the first UPnP sweep is published, or 5 s; a speaker
 added by address is taken at once), then from whatever is listed when
@@ -332,76 +333,103 @@ client de-chunks response bodies — Sonos chunks HTTP/1.1 responses, which
 small replies survive by accident but a multi-KB `GetZoneGroupState` does
 not.
 
-## Latency control
+## Delay
 
-End-to-end latency is `Windows engine + driver buffer + network + speaker
-prebuffer`. The first three are O(1) ms; the speaker's prebuffer dominates.
-Sonos prebuffers ~150-200 ms and drifts against the host clock.
+End-to-end delay is `Windows engine + driver buffer + network + speaker
+buffer`. The first three are O(1) ms; the speaker's buffer dominates. Sonos
+prebuffers ~150-200 ms and drifts against the host clock; AirPlay delay is
+mostly a buffer the *sender* asks for (each sync packet tells the speaker
+"the frame written N samples ago is playing now").
 
-The GUI and web UI expose:
+The panel says about how far behind the picture a speaker plays, and changes
+it: *Sound behind the picture?* **Remove** 25 or 100 ms, *Sound breaking
+up?* **Add** 25 or 100 ms. A speaker's page also takes an exact value, and
+Settings has keyboard shortcuts. What was removed or added is kept for each
+speaker, more exactly for each way of reaching it (a Sonos played over
+AirPlay has its own), and applies every time it plays (`service/src/delay/`).
+How a change reaches the speaker depends on how it is reached:
 
-- **−25 / −100 ms** — drain over ~0.5-2 s, dropping sub-millisecond amounts
-  per packet, below the audibility floor.
-- **+25 / +100 ms** — pad with duplicated frames, if you overshot.
-- **Resync** — stop and restart the session: one brief glitch, minimal
-  prebuffer afterwards.
+| Speaker | Its own delay | Range | A change applies |
+|---|---|---|---|
+| Sonos and other UPnP speakers | 200 ms (the speaker's prebuffer, ~150-200 ms) | up to 200 ms removed, 1000 ms added | while it plays: the stream drops or repeats single frames, a few per packet, without a gap (Lab: or at once, with a short skip) |
+| AirPlay, **Less delay** | 300 ms | the speaker's own minimum (20 ms at least) to 999 ms | by connecting again: a few seconds of silence |
+| AirPlay speaker or HomePod, **Steadier** | 2000 ms | 1000–3000 ms | by connecting again; over the AirPlay 2 buffered stream the speaker keeps its own delay (~2 s), which nothing here changes |
+| HomePod on **Less delay**, or a HomePod stereo pair | 200 ms | 20–2000 ms | by connecting again |
+| Sendspin speaker | what it reports (500 ms until it does) | up to 2000 ms added | by connecting again |
+| Music Assistant | set in Music Assistant | — | — |
 
-```bash
-KEY=...   # the web UI link's key: see HTTP API, below
-curl -X POST -H "Authorization: Bearer $KEY" "http://localhost:5901/api/latency/adjust?ms=100"   # trim 100 ms
-curl -X POST -H "Authorization: Bearer $KEY" "http://localhost:5901/api/latency/adjust?ms=-25"   # pad 25 ms
-curl -X POST -H "Authorization: Bearer $KEY" "http://localhost:5901/api/resync"
-```
-
-For *ongoing* drift (typically ±10-100 ppm), set `--rate-fudge-ppm` once at
-startup: positive duplicates a frame every `1 000 000 / N` frames (speaker
-crystal faster than the host), negative drops one. Start at 0 and tune until
-the speaker's buffer level holds steady.
-
-### AirPlay buffer
-
-AirPlay delay is dominated by a buffer the *sender* asks for: each sync
-packet tells the speaker "the frame written N samples ago is playing now",
-so N is the receiver's buffer depth and most of the audible delay. iTunes
-uses 2 s (88200 samples). **Advanced → AirPlay buffer (latency)** sets N in
-milliseconds (`airplay_latency_ms` in config.json; default 2000, range
-20–3000):
+Over AirPlay:
 
 - The receiver's own `Audio-Latency` (stated on SETUP and/or RECORD) is a
-  floor: the anchor is `max(configured, advertised)`, so a speaker that
-  reports its minimum is never driven below it, and a big-DSP AVR asking
-  for more than 2 s still gets it.
-- AirPlay 2: the value drives the realtime stream's declared
-  `latencyMin/Max` and its sync anchor. Below 1000 ms the buffered stream
-  (which holds 1–2 s regardless) is skipped in favour of realtime.
-- Realistic floors: a recent Apple TV accepts very small values on a good
-  network; AirPort Express and most AirPlay speakers need ~100–350 ms. Any
-  Wi-Fi hiccup longer than the buffer is a dropout, so lower it until
-  playback stutters, then back off. Applies on the next connect.
+  floor: a speaker that reports its minimum is never asked for less, and a
+  big-DSP AVR asking for more than 2 s still gets it.
+- An AirPlay 2 speaker plays **Less delay** over the realtime stream, and
+  **Steadier** over the buffered stream where it offers one. Lab's *AirPlay 2
+  stream* → *Realtime* (`prefer_realtime_airplay`) keeps every AirPlay 2
+  speaker on the realtime stream.
+- Realistic floors on **Less delay**: a recent Apple TV accepts very small
+  values on a good network; AirPort Express and most AirPlay speakers need
+  ~100–350 ms. Any Wi-Fi hiccup longer than the buffer is a dropout.
+
+Scripts change a speaker's delay with `POST /api/delay`: `{"remove_ms": N}`
+or `{"add_ms": N}` as the panel's buttons do, `{"delay_ms": N}` to set the
+delay itself, `{"use_default": true}` for the speaker's own delay. The older
+`POST /api/latency/adjust?ms=N` ([HTTP API](#http-api)) changes the playing
+speaker's: a positive `N` removes that much, a negative one adds it, within
+the speaker's range.
+
+```bash
+KEY=...   # Copy key in Settings, or the 32 hex digits after /r/ in the phone link
+curl -X POST -H "Authorization: Bearer $KEY" "http://localhost:5901/api/latency/adjust?ms=100"   # remove 100 ms
+curl -X POST -H "Authorization: Bearer $KEY" "http://localhost:5901/api/latency/adjust?ms=-25"   # add 25 ms
+curl -X POST -H "Authorization: Bearer $KEY" "http://localhost:5901/api/resync"                  # reconnect
+```
+
+### Settings from earlier versions
+
+Earlier versions had one AirPlay buffer for every AirPlay speaker
+(`airplay_latency_ms`, default 2000), a HomePod delay
+(`airplay_homepod_latency_ms`, default 200), and a switch that sent single
+HomePods the buffered stream (`airplay_homepod_buffered`). An AirPlay
+speaker or HomePod whose delay hasn't been changed in this version still
+gets its delay from them. While any of them differs from its default, Lab
+lists them under *Carried over from an earlier version*, with *Use the
+defaults*.
 
 ### Tuning notes
 
-- `--silence-pace-ms` is wall-clock ms between silence packets while the
-  audio engine is paused. Default 10 = real-time; higher under-produces,
-  draining the speaker's prebuffer between tracks so post-pause latency is
-  smaller. Useful range 12-25; above 30 risks underrun.
+Lab (Settings → About → *Show Lab*) changes the first three of these while
+the app runs, until it quits.
+
 - `--latency-adjust-step-frames` caps frames added or dropped per packet
-  while adjusting. Default 4 (≈0.09 ms per packet); higher is snappier at the
-  cost of audible clicks.
-- Silence injection (default on) replaces silent packets with ~|4|-peak white
-  noise after 500 ms so the speaker doesn't treat the stream as dead.
+  while a change applies on a UPnP speaker (Lab: *Catch-up step*). Default 4
+  (≈0.09 ms per packet); higher is snappier at the cost of audible clicks.
+- For *ongoing* drift (typically ±10-100 ppm), `--rate-fudge-ppm` (Lab:
+  *Clock drift*): positive duplicates a frame every `1 000 000 / N` frames
+  (speaker crystal faster than the host), negative drops one. Start at 0 and
+  tune until the speaker's buffer level holds steady.
+- `--silence-pace-ms` is wall-clock ms between silence packets while the
+  audio engine is paused (Lab: *Silence pacing*). Default 10 = real-time;
+  higher under-produces, draining the speaker's prebuffer between tracks so
+  the delay after a pause is smaller. Useful range 12-25; above 30 risks
+  underrun.
+- Silence injection (default on; `--no-silence-injection` turns it off)
+  replaces silent packets with ~|4|-peak white noise after 500 ms so the
+  speaker doesn't treat the stream as dead.
 
 ## Update check
 
-`src/update_check.rs`. Once a day (first ~20 s after launch, never on the
-startup path) the app GETs
+`src/update_check.rs`. About 20 s after launch (never on the startup path),
+then at most once every 24 hours, the app GETs
 `https://api.github.com/repos/Mihonarium/StreamToSpeaker/releases/latest` over
 WinHTTP — the OS HTTPS stack, so the system certificate store and proxy
 apply and no TLS library is bundled. The request carries only a
 `User-Agent` with the app version. If the release tag is newer (strict
-semver) a banner offers the release page; nothing is downloaded or installed
-automatically. "Skip this version" / "Later" and the on/off switch
-(`check_for_updates`, Advanced) persist in `config.json`.
+semver), Settings and About say which version is available, with a button
+that opens its release page; nothing is downloaded or installed
+automatically. About also has *Check now*, *Skip this version* and the
+switch *Check for updates once a day* (`check_for_updates`); the skipped
+version and the switch persist in `config.json`.
 
 The version compared is the **release tag**, baked in by CI as
 `STS_RELEASE_VERSION` on `v*` tag builds (`release_version()` /
@@ -418,7 +446,7 @@ and choose **Copy key**. Send the key in the HTTP authorization header.
 **Make a new key** immediately retires the previous scripts key.
 
 **Control from your phone** in Settings, or `--web` at launch, enables the
-status page and JSON API using a phone link, `http://<host>:5901/r/<key>/`.
+phone page and JSON API using a phone link, `http://<host>:5901/r/<key>/`.
 Scan the QR code or choose **Copy link**. A `--headless --web` run prints
 the link to standard output once at startup. For a service, run
 `stream-to-speaker.exe --web-link` under its Windows account with the same
@@ -430,24 +458,43 @@ credential can control the app on this network.
 
 | Endpoint | Method | Effect | Available with |
 |---|---|---|---|
-| `/stream.raw` | GET | Raw PCM the speaker pulls. | yes |
-| `/r/<key>/` | GET | The status page (its script: `/r/<key>/app.js`). | phone control or `--web` |
-| `/api/speakers` | GET | Discovered speakers. | scripts, phone control or `--web` |
-| `/api/select` | POST | `{"id": "<udn-or-ip>"}` with `Content-Type: application/json` — switch speaker. | scripts, phone control or `--web` |
-| `/api/resync` | POST | Restart the session. | scripts, phone control or `--web` |
-| `/api/latency/adjust?ms=N` | POST | `N>0` drains, `N<0` pads. | scripts, phone control or `--web` |
+| `/stream.raw` | GET | The sound, as the stream a UPnP speaker fetches ([Formats](#formats)). | yes |
+| `/r/<key>/` | GET | The phone page (its script: `/r/<key>/app.js`): the panel on a phone, drawn from `/api/status`, which it asks about once a second, changing in place. What plays now comes first (the place, its volume, then its delay control or what the app says about it, with the app's buttons), then the list. What only the PC does, the page names: *On the PC, choose “Enter the code…”.* When the PC can't be reached it says so and its controls stop; when the link no longer works, it says where to get a new one. | phone control or `--web` |
+| `/api/status` | GET | What the panel shows, in its words: the `place` (its `id`, `name`, `state`, `volume` and `offers`), the `delay` (its `text`, the `ways` to choose from, two `columns` of `buttons`, a `line`, and `exact`: the delay in use for typing in) or a `message` (with its `offers`), the `places` (This PC first, then every speaker, each with its `id`, `name`, `state`, `current` and `can_switch`), `search`, and a `version` that changes whenever any of it does. `offers` hold the app's `buttons`, each with the `act` that `/api/act` takes, and `on_pc`, the sentence for what only the PC does. | scripts, phone control or `--web` |
+| `/api/speakers` | GET | The speakers: `{"speakers": [{"id", "name", "ip", "active", "manual"}]}`. | scripts, phone control or `--web` |
+| `/api/select` | POST | `{"id": "<id>"}` with `Content-Type: application/json` — switch to that speaker (an `id` from `/api/speakers` or `/api/status`), or with `"this-pc"` to This PC. Answers `{"ok": true}` once it plays, else an `error`. | scripts, phone control or `--web` |
+| `/api/volume` | POST | `{"level": N}` (0–100) and/or `{"muted": true}` (or `false`) — the place's volume, within its limit. With `"place"` (an `id` from `/api/status`), nothing changes once that isn't the place any more. | scripts, phone control or `--web` |
+| `/api/delay` | POST | One of `{"remove_ms": N}` and `{"add_ms": N}` (1 ≤ `N` ≤ 5000), `{"delay_ms": N}` (the delay itself, 0 ≤ `N` ≤ 60000) and `{"use_default": true}` (the speaker's own delay again) — on the place's speaker, or on `"speaker"` (an `id`), within its range. | scripts, phone control or `--web` |
+| `/api/act` | POST | `{"act": "<act>"}` — do what a button in `/api/status` does (*Cancel*, *Try Kitchen again*, a way to the speaker, *Use the default: 150 ms*), while it is offered. | scripts, phone control or `--web` |
+| `/api/resync` | POST | Reconnect the speaker that plays. | scripts, phone control or `--web` |
+| `/api/latency/adjust?ms=N` | POST | Remove `N` ms of the playing speaker's delay (`N<0` adds), −5000 ≤ `N` ≤ 5000. Answers `{"ok": true, "pending_frames": F}`: what is still to apply, in 44.1 kHz frames. | scripts, phone control or `--web` |
 | `/healthz` | GET | Returns `ok`. | yes |
 
 With phone and script access both off, API routes return `404` before checking
 a key. With either on, send an enabled scripts or phone key in the
 `Authorization: Bearer <key>` header. An incorrect or missing key returns
-`401` with a JSON `error`.
+`401` with a JSON `error`. `/api/select`, `/api/volume`, `/api/delay` and
+`/api/act` answer a request the app refuses in its current state with `409`
+and the app's words in `error`: no speaker delay to change, a switch the app
+asks about first (which only its own window makes), a button that is no
+longer offered. A switch that was tried and didn't happen, or a request the
+app couldn't be asked, answers `500` with the reason. The routes that take a
+JSON body answer `415` without `Content-Type: application/json`, and `400`
+for a body that isn't what they take.
 
 ```bash
 KEY=...   # Copy key in Settings, or the 32 hex digits after /r/ in the phone link
-curl -H "Authorization: Bearer $KEY" http://localhost:5901/api/speakers
+curl -H "Authorization: Bearer $KEY" http://localhost:5901/api/status
 curl -X POST -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
      -d '{"id":"uuid:RINCON_..."}' http://localhost:5901/api/select
+curl -X POST -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+     -d '{"id":"this-pc"}' http://localhost:5901/api/select
+curl -X POST -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+     -d '{"level":30}' http://localhost:5901/api/volume
+curl -X POST -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+     -d '{"remove_ms":25}' http://localhost:5901/api/delay
+curl -X POST -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+     -d '{"delay_ms":180}' http://localhost:5901/api/delay
 ```
 
 With phone control off the page returns `404`. With it on,
@@ -462,13 +509,17 @@ refuse requests a browser marks as coming from another site (`Origin` /
 read the stream through DNS rebinding.
 
 `/stream.raw` and the speakers' event callbacks take no key: speakers can't
-send one. The stream follows the streaming switch and privacy mode instead.
+send one. Who may fetch the stream is decided by the app instead
+(`stream_gate.rs`): this PC always; other devices while the app runs, and
+with *Let any device on this network listen* turned off in Lab, only the
+speaker that plays and its Sonos group.
 
 ## Continuous integration
 
-`build.yml` builds driver + service + installer on every push, PR and tag.
-Pushes to `main` also produce an installer bundling the Microsoft-signed
-driver whenever one matches the current driver source.
+`build.yml` builds driver + service + installer on pushes to `main`, pull
+requests, `v*` tags and manual runs. Pushes to `main` also produce an
+installer bundling the Microsoft-signed driver whenever one matches the
+current driver source.
 
 A `v*` tag runs the release chain — build → sign the service binary → package
 → sign the installer — publishing signed binaries with checksums and, on
@@ -499,19 +550,31 @@ StreamToSpeaker/
 ├── driver/                             C++ kernel driver (PortCls / WaveRT)
 ├── installer/                          Inno Setup script + build-installer.ps1
 ├── scripts/                            the installer's driver, firewall and uninstall steps; Diagnose
-├── docs/                               signing pipeline, specs, plans
+├── docs/                               signing pipeline, the README's pictures
 └── service/src/
     ├── main.rs          CLI parsing, mode dispatch
     ├── app.rs           central Arc<App> state + actions
+    ├── engine/          where the sound plays: the rules (place/) and the
+    │                    part that runs them against Windows and speakers
+    ├── model/           what people see: every sentence (text.rs), the
+    │                    panel, notes, tray menu and pop-ups
+    ├── surface/         drawing the panel · ui/  look and controls
+    ├── settings/        the pages: a speaker's, Settings, Can't hear it?,
+    │                    Speaker missing?, Music Assistant, About, Lab
+    ├── platform/        what Windows does for the engine: outputs, apps,
+    │                    players, networks, power
+    ├── delay/           each speaker's delay and how a change applies
     ├── audio_loop.rs    audio loop; silence while Windows plays nothing
     ├── audio_source.rs  source abstraction
     ├── ioctl_source.rs  driver IOCTL consumer (audio + events)
     ├── wasapi_source.rs loopback fallback · sine_source.rs  test tone
-    ├── shell/           eframe/egui windows · tray.rs  tray icon + menu
+    ├── shell/           eframe/egui windows, the panel by the clock,
+    │                    dialogs · tray.rs  icon + menu
     ├── picker.rs        terminal picker (--headless)
     ├── http_server.rs   /stream.raw + /api/*
     ├── ssdp.rs          discovery · upnp.rs  SOAP + DIDL · gena.rs  events
     ├── airplay/         RAOP + AirPlay 2: pairing, crypto, RTSP, PTP, AAC
+    ├── sendspin/        Sendspin speakers and the Music Assistant input
     ├── volume_sync.rs   bidirectional volume bridge
     ├── silence.rs       silence detection + noise floor
     ├── now_playing.rs   track metadata · endpoint_name.rs  endpoint rename

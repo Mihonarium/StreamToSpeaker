@@ -11,8 +11,3 @@ pub(crate) mod place_driver;
 pub mod signals;
 
 pub use driver::{Engine, Opener};
-
-/// How many threads this process has now (Linux; 0 where it can't tell).
-pub fn thread_count() -> usize {
-    std::fs::read_dir("/proc/self/task").map(|d| d.count()).unwrap_or(0)
-}

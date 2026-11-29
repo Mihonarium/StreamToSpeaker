@@ -161,6 +161,28 @@ pub fn registry() -> &'static SubscriptionRegistry {
     REGISTRY.get_or_init(SubscriptionRegistry::new)
 }
 
+thread_local! {
+    /// The subscription and publisher of the NOTIFY being handed to the
+    /// app's callback on this thread (see [`delivering`]).
+    static DELIVERY: std::cell::RefCell<Option<(String, IpAddr)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f`, the app's NOTIFY callback, for an event the registry admitted:
+/// one on the live subscription `sid`, sent from `publisher`, the address
+/// that subscription was made with. [`delivery`] tells `f` which.
+pub fn delivering<R>(sid: &str, publisher: IpAddr, f: impl FnOnce() -> R) -> R {
+    DELIVERY.with(|d| *d.borrow_mut() = Some((sid.to_string(), canonical_ip(publisher))));
+    let r = f();
+    DELIVERY.with(|d| *d.borrow_mut() = None);
+    r
+}
+
+/// The subscription and publisher of the admitted NOTIFY whose callback
+/// runs now; `None` outside one.
+pub fn delivery() -> Option<(String, IpAddr)> {
+    DELIVERY.with(|d| d.borrow().clone())
+}
+
 /// Addresses the publisher behind `event_url` can send NOTIFYs from:
 /// the event URL's host (an IP literal for every renderer we know of;
 /// a name is resolved).
@@ -191,6 +213,8 @@ pub struct GenaManager {
     /// Wakes the renewer when the subscription closes, so its thread ends
     /// with the session instead of sleeping out the renewal interval.
     wake: Condvar,
+    #[cfg(test)]
+    waiting: AtomicBool,
 }
 
 impl GenaManager {
@@ -200,6 +224,8 @@ impl GenaManager {
             callback_url,
             closed: AtomicBool::new(false),
             wake: Condvar::new(),
+            #[cfg(test)]
+            waiting: AtomicBool::new(false),
         })
     }
 
@@ -235,10 +261,27 @@ impl GenaManager {
         Ok(sid)
     }
 
+    /// The live subscription's SID, if there is one.
+    pub fn sid(&self) -> Option<String> {
+        self.state.lock().unwrap().as_ref().map(|s| s.sid.clone())
+    }
+
+    /// The URL the publisher calls back on.
+    pub fn callback_url(&self) -> &str {
+        &self.callback_url
+    }
+
     /// Background renewer loop. Renews well before the timeout expires.
     /// Exits once [`GenaManager::unsubscribe`] has run.
     pub fn spawn_renewer(self: Arc<Self>) {
-        thread::Builder::new()
+        let _ = self.spawn_renewer_on(thread::Builder::new());
+    }
+
+    /// [`Self::spawn_renewer`] on a thread `builder` makes. One that can't
+    /// be made is said in the log: the subscription then runs out at the
+    /// speaker's timeout and its events stop, and the session goes on.
+    fn spawn_renewer_on(self: Arc<Self>, builder: thread::Builder) -> Option<thread::JoinHandle<()>> {
+        let spawned = builder
             .name("stream-to-speaker-gena-renew".to_string())
             .spawn(move || loop {
                 {
@@ -251,6 +294,8 @@ impl GenaManager {
                         if left.is_zero() {
                             break;
                         }
+                        #[cfg(test)]
+                        self.waiting.store(true, Ordering::Release);
                         st = self.wake.wait_timeout(st, left).unwrap().0;
                     }
                 }
@@ -278,8 +323,10 @@ impl GenaManager {
                         }
                     }
                 }
-            })
-            .expect("spawning GENA renewer");
+            });
+        spawned.map_err(|e| {
+            warn!("GENA: couldn't start renewing the subscription ({}); its events stop when it runs out", e);
+        }).ok()
     }
 
     /// UNSUBSCRIBE on shutdown / speaker switch.  Best-effort. NOTIFYs
@@ -295,6 +342,34 @@ impl GenaManager {
             registry().remove(&s.sid);
             let _ = http_unsubscribe(&s.event_url, &s.sid);
         }
+    }
+}
+
+/// How long a subscription for one event asks to last: it ends as soon as
+/// that event is in (see [`subscribe_once`]).
+const ONE_EVENT_SECS: u64 = 60;
+
+/// SUBSCRIBE to `event_url` for the event its publisher sends on
+/// subscribing, which carries every evented value. `named` learns the SID
+/// before a NOTIFY on it can be admitted, so the event can't arrive before
+/// anyone waits for it. End the subscription with [`end_subscription`].
+pub(crate) fn subscribe_once(event_url: &str, callback_url: &str, named: impl FnOnce(&str)) -> Result<String> {
+    let reg = registry();
+    let token = reg.begin_subscribe(publisher_addresses(event_url));
+    let result = http_subscribe(event_url, callback_url, ONE_EVENT_SECS);
+    if let Ok((sid, _)) = &result {
+        named(sid);
+    }
+    reg.finish_subscribe(token, result.as_ref().ok().map(|(sid, _)| sid.as_str()));
+    result.map(|(sid, _)| sid)
+}
+
+/// End a subscription [`subscribe_once`] made: NOTIFYs on it are refused
+/// from now on.
+pub(crate) fn end_subscription(event_url: &str, sid: &str) {
+    registry().remove(sid);
+    if let Err(e) = http_unsubscribe(event_url, sid) {
+        debug!("GENA unsubscribe of {} failed: {:#}", sid, e);
     }
 }
 
@@ -720,15 +795,30 @@ mod tests {
     }
 
     #[test]
+    fn a_renewer_that_cant_start_leaves_the_session_going() {
+        // A stack of 128 TiB can't be reserved: Windows and Linux refuse
+        // the thread, as when either runs short of memory or threads.
+        assert!(thread::Builder::new().stack_size(1 << 47).spawn(|| ()).is_err(), "this host makes such a thread");
+        let gena = GenaManager::new("http://127.0.0.1:9/gena".into());
+        assert!(gena.clone().spawn_renewer_on(thread::Builder::new().stack_size(1 << 47)).is_none());
+        gena.unsubscribe();
+    }
+
+    #[test]
     fn an_unsubscribed_renewer_ends_at_once() {
         let gena = GenaManager::new("http://127.0.0.1:9/gena".into());
-        let before = crate::engine::thread_count();
-        gena.clone().spawn_renewer();
+        let renewer = gena.clone().spawn_renewer_on(thread::Builder::new()).unwrap();
+        let start = Instant::now();
+        while !gena.waiting.load(Ordering::Acquire) {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::yield_now();
+        }
         gena.unsubscribe();
         let started = Instant::now();
-        while crate::engine::thread_count() > before && started.elapsed() < Duration::from_secs(5) {
+        while !renewer.is_finished() && started.elapsed() < Duration::from_secs(5) {
             std::thread::yield_now();
         }
-        assert!(started.elapsed() < Duration::from_secs(5), "the renewer thread outlived its subscription");
+        assert!(renewer.is_finished(), "the renewer thread outlived its subscription");
+        renewer.join().unwrap();
     }
 }

@@ -14,6 +14,20 @@ pub struct PcOutput {
     pub kind: OutputKind,
 }
 
+impl PcOutput {
+    /// The name it is shown by among `outputs`: its own name ("Speakers"),
+    /// or Windows' full name, which adds the device, while another output
+    /// has the same name.
+    pub(crate) fn label_among(&self, outputs: &[PcOutput]) -> String {
+        let shared = outputs.iter().filter(|o| o.name == self.name).count() > 1;
+        if self.name.is_empty() || (shared && !self.friendly.is_empty()) {
+            self.friendly.clone()
+        } else {
+            self.name.clone()
+        }
+    }
+}
+
 /// One of this PC's network connections, as Windows describes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetworkSeen {
@@ -45,12 +59,14 @@ pub struct SpeakerFacts {
     /// The name as the speaker's own app shows it (or the person's *Show
     /// as* name).
     pub name: String,
+    /// Its own name, without *Show as*: kept as the name it was last seen
+    /// under.
+    pub own_name: String,
     pub kind: SpeakerKind,
     /// Its network address, shown only when two entries share a name.
     pub address: String,
     pub presence: Presence,
-    /// Played on from this PC before; speakers never used fold away on a
-    /// crowded network.
+    /// Played on from this PC before (the tray menu lists these first).
     pub used_here: bool,
     pub hidden: bool,
     /// The same speaker reached another way (a Sonos speaker by its own
@@ -64,6 +80,8 @@ pub struct SpeakerFacts {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SpeakerKind {
     Sonos,
+    /// A Sonos stereo pair: two speakers that play as one room.
+    SonosPair,
     SonosGroup,
     HomePod,
     HomePodPair,
@@ -102,8 +120,9 @@ pub enum Presence {
     /// Found, but this app can't play to it (left out of the panel; its
     /// page in Settings says why).
     CantPlay,
-    /// A stereo pair with one HomePod missing.
-    WaitingForPair,
+    /// A stereo pair with `found` of its `of` HomePods present: it can't
+    /// play until they all are.
+    WaitingForPair { found: u8, of: u8 },
 }
 
 /// The search for speakers.
@@ -124,6 +143,35 @@ pub enum SearchPhase {
     /// Nothing found after 10 seconds.
     NoneFound,
 }
+/// What the notice line above the panel's links can say, as facts. The
+/// panel shows the first that applies.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NoticeFacts {
+    /// The network adapter the app is set to look for speakers on isn't
+    /// connected, so the app isn't looking: the adapter's name.
+    pub adapter_off: Option<String>,
+    /// A Lab setting differs from its default.
+    pub lab_on: bool,
+    /// A newer version is on offer and its line isn't hidden.
+    pub update: Option<UpdateOffer>,
+    /// The version the app was updated to, until its line is closed or its
+    /// release notes opened.
+    pub updated_to: Option<String>,
+    /// The line about donations is due: two weeks after the app first
+    /// played on a speaker, then at most once a month.
+    pub donation_due: bool,
+}
+
+/// A newer version than the one that runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateOffer {
+    pub progress: crate::update_install::Progress,
+    pub stopped: Option<crate::update_install::Stop>,
+    pub version: String,
+    /// *Update now* installs it here; otherwise its download page opens.
+    pub installs_here: bool,
+}
+
 /// Volume levels the Now card may show; the state decides whose.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VolumeFacts {

@@ -44,6 +44,8 @@ url = "2"
 # the obvious fit.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Read the zoom from eframe’s old settings before retiring them.
+ron = "0.8"
 # Release-tag comparison for the once-a-day update check (src/update_check.rs).
 semver = "1"
 # egui is cross-platform here (unlike eframe, which stays Windows-gated) so
@@ -200,6 +202,15 @@ features = [
     "Win32_System_JobObjects",
     # DPAPI (CryptProtectData) for the secrets stored in config.json.
     "Win32_Security_Cryptography",
+    # WinVerifyTrust: an update's Setup runs only with a signature Windows
+    # accepts, from this project's publisher (src/update_install). The
+    # signer's certificate is read from the verification's own state, whose
+    # helpers need the catalog and SIP types.
+    "Win32_Security_WinTrust",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
+    # FormatMessageW: Windows' words for WinHTTP's errors.
+    "Win32_System_Diagnostics_Debug",
     # MultiByteToWideChar: config.json saved in the ANSI code page.
     "Win32_Globalization",
     "Win32_System_LibraryLoader",
@@ -220,6 +231,14 @@ features = [
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
+    # The watcher's window: a task dialog (version 6 of the common
+    # controls, through an activation context), copying its details, and a
+    # crash's stack as offsets into the program.
+    "Win32_UI_Controls",
+    "Win32_System_ApplicationInstallationAndServicing",
+    "Win32_System_DataExchange",
+    "Win32_System_Ole",
+    "Win32_System_Diagnostics_Debug",
 ]
 
 [profile.release]
@@ -234,7 +253,33 @@ codegen-units = 16
 # own crate anyway, so this only helps dev machines.
 incremental = true
 panic = "abort"
-strip = "symbols"
+# Line tables, kept out of the program: the linker writes them to
+# stream_to_speaker.pdb next to it (it writes none while anything is
+# stripped), which turns the stack offsets in a crash's details into
+# places in the code. Builds keep it as an artifact; Setup never has it.
+debug = "line-tables-only"
+strip = "none"
 
 [profile.dev]
 opt-level = 1
+
+# eframe 0.29.1 as published, with its OpenGL window code changed so that
+# a context switch or a buffer swap that Windows' display driver refuses
+# (as it may while a display sleeps, wakes or changes) skips that window's
+# frame and is tried again, instead of ending the app. The changes are in
+# vendor/eframe/src/native/glow_integration.rs (see its module comment).
+[patch.crates-io]
+eframe = { path = "vendor/eframe" }
+
+# mdns-sd 0.13.11 with two fixes to how it reads a message, which any device
+# on the network can send it: a name whose compression pointers go round
+# (the daemon looped, eating memory) and a host-info record cut short (a
+# read past the end, a panic). See the comments in vendor/mdns-sd.
+[patch.crates-io.mdns-sd]
+path = "vendor/mdns-sd"
+
+# cpal 0.15.3 whose WASAPI device name is an error, not a panic, when the
+# device's properties can't be read (it went away after it was listed):
+# the loopback capture without the driver reads every output's name.
+[patch.crates-io.cpal]
+path = "vendor/cpal"

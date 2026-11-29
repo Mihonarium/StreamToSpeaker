@@ -13,6 +13,7 @@ use crate::settings::{exact_delay::ExactDelay, port::*, words::w, widgets, PageS
 use crate::shell::{Ask, ViewBar, ViewContent, WindowContent};
 use crate::ui::theme::{size, Theme};
 
+use super::devices::{self, Device};
 use super::parts::{page_button, page_link, buttons, edit_field, gap, plain, sentence, slider_line, switch_line, thin};
 
 pub struct SpeakerOptions {
@@ -39,8 +40,7 @@ impl SpeakerOptions {
     }
 
     fn row<'a>(&self, snap: &'a Snapshot) -> Option<&'a Row> {
-        let list = &snap.panel.list;
-        list.rows.iter().chain(list.more.iter().flat_map(|fold| &fold.rows))
+        snap.panel.list.rows.iter()
             .find(|r| r.place.speaker().is_some_and(|id| id.as_str() == self.id))
     }
 
@@ -74,11 +74,14 @@ impl ViewContent for SpeakerOptions {
         let name = v.row.name.as_str();
         let row = self.row(snap);
         let missing = row.map_or(matches!(v.row.presence, Presence::NotFound { .. }), |r| r.state == RowState::NotFound);
+        // A pair waiting for one of its HomePods can't be switched to yet:
+        // its page leads where that is explained.
+        let waiting = row.is_some_and(|r| matches!(r.state, RowState::PairWaiting { .. }));
         let here = snap.scene.situation.place_speaker() == Some(&id);
         let can_chime = snap.scene.situation.speaker(&id).is_some_and(|s| s.can_chime);
         let chime = w!(lang, PlayTestChime);
         buttons(ui, |ui| {
-            if missing {
+            if missing || waiting {
                 if page_button(&w!(lang, SetSearchAgain)).show(ui).clicked() { self.port.act(Act::SearchAgain); }
                 // What keeps a speaker from being found: the link its row
                 // has in the panel.
@@ -104,6 +107,10 @@ impl ViewContent for SpeakerOptions {
                 }
             }
         });
+
+        if let Some(g) = &v.group {
+            sentence(ui, &group_words(lang, g));
+        }
 
         // The engine can discover that a speaker is busy after the initial click.
         if let Some(q) = snap.scene.situation.confirm_in_panel.as_ref().filter(|q| q.speaker() == &id) {
@@ -173,7 +180,9 @@ impl ViewContent for SpeakerOptions {
             if let Some(n) = slider_line(ui, "", &limit.to_string(), limit as f32, 0.0..=100.0, 1.0, &spoken) {
                 self.port.act(Act::VolumeLimit(self.id.clone(), n.round() as u8));
             }
-            widgets::note(ui, &w!(lang, SetVolumeLimitLine, speaker = name));
+            // A group's volume is its rooms' average: a room can be louder.
+            let line = if v.row.kind == SpeakerKind::SonosGroup { w!(lang, SetVolumeLimitGroupLine) } else { w!(lang, SetVolumeLimitLine, speaker = name) };
+            widgets::note(ui, &line);
             gap(ui);
         }
         if let Some(on) = v.song_titles {
@@ -181,9 +190,14 @@ impl ViewContent for SpeakerOptions {
             widgets::note(ui, &w!(lang, SetTitlesLine, speaker = name));
             gap(ui);
         }
-        for r in self.port.privacy().refused.iter().flatten().filter(|r| r.group_of.as_ref().is_some_and(|(id, _)| id == &self.id)) {
-            super::settings_list::refused(ui, self.port.as_ref(), r);
-        }
+        let reach = match v.row.kind {
+            SpeakerKind::Sonos | SpeakerKind::SonosPair | SpeakerKind::SonosGroup => w!(lang, SetSonosMoreRooms),
+            _ => w!(lang, SetOneAtATime),
+        };
+        widgets::note(ui, &reach);
+        gap(ui);
+        let owner = v.group.as_ref().map_or(name, |g| g.leader.as_str());
+        self.devices(ui, lang, owner, &v.allowed);
         if let Some(value) = &v.show_as {
             let label = w!(lang, SetNameInApp);
             ui.horizontal(|ui| {
@@ -266,6 +280,30 @@ impl WindowContent for ConfirmSettings {
 }
 
 impl SpeakerOptions {
+    /// The devices that asked for this speaker's sound, only when there are
+    /// any, in the words of *Can't hear it?*: those privacy refused, each
+    /// with what allowing it does and the button, then those allowed, each
+    /// with the way to take that back.
+    fn devices(&self, ui: &mut Ui, lang: Lang, name: &str, allowed: &[Allowed]) {
+        let privacy = self.port.privacy();
+        let refused: Vec<&Refused> = privacy.refused.iter().flatten().filter(|r| r.group_of.as_ref().is_some_and(|(id, _)| id == &self.id)).collect();
+        for r in &refused {
+            let device = Device { name: r.name.as_deref(), address: &r.address };
+            if devices::refused(ui, lang, device, r.at, name, page_button) {
+                self.port.act(Act::Allow { address: r.address.clone(), speaker: self.id.clone() });
+            }
+        }
+        for a in allowed {
+            let device = Device { name: a.name.as_deref(), address: &a.address };
+            if devices::allowed(ui, lang, device, name, None, page_button, None) == devices::AllowedClick::StopAllowing {
+                self.port.act(Act::StopAllowing { address: a.address.clone(), speaker: self.id.clone() });
+            }
+        }
+        if !refused.is_empty() || !allowed.is_empty() {
+            gap(ui);
+        }
+    }
+
     fn tone_part(&mut self, ui: &mut Ui, lang: Lang, name: &str, bass: f32, treble: f32) {
         for (label, value, act) in [(w!(lang, SetBass), bass, ToneAct::Bass as fn(f32) -> ToneAct), (w!(lang, SetTreble), treble, ToneAct::Treble)] {
             if let Some(db) = slider_line(ui, &label, &crate::settings::common::speaker_db(lang, value), value, -12.0..=12.0, 0.5, &spoken_db(lang, &label, value)) {
@@ -322,6 +360,19 @@ impl SpeakerOptions {
         }
     }
 
+}
+
+/// *These are Living Room’s settings. Dining Room plays along while the
+/// two are grouped. The volume moves both.*
+fn group_words(lang: Lang, g: &GroupRooms) -> String {
+    match g.others.as_slice() {
+        [one] => format!("{} {}", w!(lang, SetGroupLedByTwo, leader = &g.leader, other = one), w!(lang, SetGroupVolumeTwo)),
+        [first @ .., last] => {
+            let others = w!(lang, SetListAnd, list = &first.join(", "), last = last);
+            format!("{} {}", w!(lang, SetGroupLedByMore, leader = &g.leader, others = &others), w!(lang, SetGroupVolumeMore))
+        }
+        [] => String::new(),
+    }
 }
 
 /// *Bass, minus 2 decibels*.

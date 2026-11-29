@@ -82,6 +82,60 @@ pub type ResyncCallback = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 /// counter so the caller can see how much remains to be applied.
 pub type LatencyAdjustCallback = Arc<dyn Fn(i32) -> i64 + Send + Sync>;
 
+/// What the phone page, and the API routes it uses, ask of the app.
+pub trait Remote: Send + Sync {
+    /// `GET /api/status`: where the sound plays and what the panel shows,
+    /// in its words; `None` until the app has a view.
+    fn status(&self) -> Option<crate::model::phone::Status>;
+    /// `POST /api/select`: switch to `id`, a speaker's or This PC's.
+    fn select(&self, id: &str) -> Result<(), Declined>;
+    /// `POST /api/volume`: `place` is the place the asker saw (an id the
+    /// status gave); a request about a place that isn't the place any
+    /// more changes nothing.
+    fn volume(&self, place: Option<&str>, level: Option<u8>, muted: Option<bool>) -> Result<(), Declined>;
+    /// `POST /api/delay`: change the delay of `speaker`, or of the place's
+    /// speaker when `None`.
+    fn delay(&self, speaker: Option<&str>, ask: DelayAsk) -> Result<(), Declined>;
+    /// `POST /api/act`: do what the act named `act` does, while the status
+    /// offers it.
+    fn act(&self, act: &str) -> Result<(), Declined>;
+}
+
+/// Why the app didn't do what a request asked, in its words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Declined {
+    /// The app refuses it in its current state: `409`.
+    Refused(String),
+    /// It was tried and didn't happen, or the app couldn't be asked: `500`.
+    Failed(String),
+}
+
+impl Declined {
+    pub fn into_text(self) -> String {
+        match self {
+            Declined::Refused(text) | Declined::Failed(text) => text,
+        }
+    }
+
+    fn reply(&self) -> Reply {
+        match self {
+            Declined::Refused(text) => Reply::error(409, text),
+            Declined::Failed(text) => Reply::error(500, text),
+        }
+    }
+}
+
+/// What `POST /api/delay` asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DelayAsk {
+    /// Remove or add this much.
+    Step(crate::model::DelayStep),
+    /// The delay itself, in ms.
+    To(u32),
+    /// The speaker's own delay again.
+    Default,
+}
+
 /// Callback deciding whether a client IP may fetch the stream (the
 /// stream gate: streaming enabled, privacy mode), and if not, why: the
 /// refused device and the log are told which rule it was. Consulted per
@@ -310,9 +364,75 @@ impl StreamHub {
     }
 }
 
+/// The stream server's port when none is asked for (`--port`).
+pub const DEFAULT_PORT: u16 = 5901;
+
+/// Where the stream server listens when no port is asked for and
+/// [`DEFAULT_PORT`] can't be had (another program uses it, or Windows keeps
+/// it for something else): the first of these it can bind, else one the
+/// system picks. The same ports in the same order at every start, so the
+/// phone's link stays the same while the default port stays taken.
+const FALLBACK_PORTS: std::ops::RangeInclusive<u16> = 5902..=5910;
+
+/// The ports a copy of the app started without `--port` listens on, in
+/// the order it tries them (before one the system picks).
+pub fn default_ports() -> impl Iterator<Item = u16> {
+    std::iter::once(DEFAULT_PORT).chain(FALLBACK_PORTS)
+}
+
+/// Why the stream server didn't listen on the port it wanted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PortRefused {
+    /// Another program uses it: that program, when Windows can tell.
+    InUse(Option<String>),
+    /// Windows keeps it for other uses.
+    Kept,
+}
+
+/// The stream server can't have the port it has to listen on (the one
+/// `--port` asks for, or the last one left to try): another program uses
+/// it, or Windows keeps it. It reads as the sentence the app says it with,
+/// then the system's own words; the watcher's window, which says that the
+/// app couldn't start, finds it in the error's chain and shows
+/// [`PortUnavailable::sentence`].
+#[derive(Debug)]
+pub struct PortUnavailable {
+    pub port: u16,
+    pub why: PortRefused,
+    sentence: String,
+    details: String,
+}
+
+impl PortUnavailable {
+    /// What happened and what to do, for a person.
+    pub fn sentence(&self) -> &str {
+        &self.sentence
+    }
+}
+
+impl std::fmt::Display for PortUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} Details: {}", self.sentence, self.details)
+    }
+}
+
+impl std::error::Error for PortUnavailable {}
+
+/// Where the stream server listens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listening {
+    pub port: u16,
+    /// The port it wanted and didn't get, and why.
+    pub refused: Option<(u16, PortRefused)>,
+}
+
 /// Configuration for the HTTP server.
 pub struct HttpServerConfig {
     pub bind: SocketAddr,
+    /// `bind`'s port was asked for (`--port`): the server listens there or
+    /// doesn't start. Otherwise it may take another (see [`FALLBACK_PORTS`]);
+    /// [`start_http_server`] returns the one it took.
+    pub port_asked: bool,
     pub hub: Arc<StreamHub>,
     pub gena_callback: Option<GenaNotifyCallback>,
     /// If set, exposes `GET /api/speakers` returning a JSON list.
@@ -325,6 +445,10 @@ pub struct HttpServerConfig {
     /// If set, exposes `POST /api/latency/adjust?ms=N` for gradual
     /// runtime latency trim / pad.
     pub latency_adjust: Option<LatencyAdjustCallback>,
+    /// If set, exposes `GET /api/status`, `POST /api/volume`, `POST
+    /// /api/delay` and `POST /api/act`, which the phone page lives on, and
+    /// answers `POST /api/select` in place of `speaker_select`.
+    pub remote: Option<Arc<dyn Remote>>,
     /// The web page (under `/r/<key>/`) and the JSON API (`/api/*`):
     /// whether they are on, and the key they need (see `web_access`).
     /// The stream paths are always served regardless — the speaker
@@ -359,12 +483,14 @@ impl HttpServerConfig {
     pub fn minimal(bind: SocketAddr, hub: Arc<StreamHub>) -> Self {
         Self {
             bind,
+            port_asked: true,
             hub,
             gena_callback: None,
             speaker_list: None,
             speaker_select: None,
             resync: None,
             latency_adjust: None,
+            remote: None,
             web_access: None,
             stream_client_allowed: None,
             stream_goes_on: None,
@@ -391,8 +517,11 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const BODY_TIMEOUT: Duration = Duration::from_secs(10);
 /// Writing an ordinary (non-stream) response.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
-/// GENA event bodies: a full RenderingControl LastChange is a few KB.
-const MAX_NOTIFY_BODY: usize = 64 * 1024;
+/// GENA event bodies: a full RenderingControl LastChange is a few KB, but
+/// a Sonos group-change event carries the whole system's topology
+/// (escaped), tens of KB in a large household. Only a NOTIFY for a
+/// subscription this app holds, from that subscription's speaker, is read.
+const MAX_NOTIFY_BODY: usize = 1024 * 1024;
 /// `/api/select` bodies: `{"id":"..."}`.
 const MAX_API_BODY: usize = 4 * 1024;
 /// Connections from everyone but the active speaker (see [`ConnLimiter`]).
@@ -421,16 +550,107 @@ const STATUS_PAGE_CSP: &str = "default-src 'none'; script-src 'self'; connect-sr
 // -----------------------------------------------------------------------------
 
 /// Start the HTTP server on a background thread.  Returns the actual port
-/// it bound to.
+/// it bound to (see [`HttpServerConfig::port_asked`]).
 pub fn start_http_server(cfg: HttpServerConfig) -> Result<u16> {
-    let bind = cfg.bind;
-    let listener = TcpListener::bind(bind)
-        .map_err(|e| anyhow::anyhow!("HTTP server bind {} failed: {}", bind, e))?;
-    let actual = listener.local_addr().map(|a| a.port()).unwrap_or(bind.port());
-    info!("HTTP server listening on {}", actual);
+    start_stream_server(cfg).map(|l| l.port)
+}
 
+/// [`start_http_server`], saying also which port it wanted and didn't get.
+/// The socket is the port's only one on Windows (see
+/// `platform::bind_tcp_listener`).
+pub fn start_stream_server(cfg: HttpServerConfig) -> Result<Listening> {
+    start_stream_server_with(cfg, |_| Ok(()))
+}
+
+/// Run `bound` once the port is ours and before the first request is read.
+pub fn start_stream_server_with(cfg: HttpServerConfig, bound: impl FnOnce(&Listening) -> Result<()>) -> Result<Listening> {
+    let bind = cfg.bind;
+    let (listener, refused) =
+        bind_stream_listener(bind, cfg.port_asked, &crate::platform::bind_tcp_listener, &crate::platform::tcp_port_holder)?;
+    let port = listener.local_addr()?.port();
+    info!("HTTP server listening on {}", port);
+
+    let listening = Listening { port, refused };
+    bound(&listening)?;
     serve_on(listener, cfg, || false)?;
-    Ok(actual)
+    Ok(listening)
+}
+
+/// A port another program uses, or one Windows keeps for other uses (it
+/// sets ranges aside for Hyper-V and the like, and refuses those).
+fn unavailable(e: &std::io::Error) -> bool {
+    matches!(e.kind(), std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied)
+}
+
+/// The stream server's socket, bound with `try_bind`: on `bind`, or, when
+/// its port wasn't asked for and is [`unavailable`], on the first of
+/// [`FALLBACK_PORTS`] that isn't, else on one the system picks; then also
+/// the port it wanted and why it didn't get it. `holder` names the program
+/// listening on a port, when that can be known.
+fn bind_stream_listener(
+    bind: SocketAddr,
+    asked: bool,
+    try_bind: &dyn Fn(SocketAddr) -> std::io::Result<TcpListener>,
+    holder: &dyn Fn(u16) -> Option<String>,
+) -> Result<(TcpListener, Option<(u16, PortRefused)>)> {
+    let error = match try_bind(bind) {
+        Ok(listener) => return Ok((listener, None)),
+        Err(e) => e,
+    };
+    let refused =
+        |addr: SocketAddr, asked: bool, e: &std::io::Error| port_refused(addr, asked, e, holder(addr.port()).as_deref());
+    if asked || bind.port() == 0 || !unavailable(&error) {
+        return Err(refused(bind, asked, &error));
+    }
+    let held_by = holder(bind.port());
+    let why = match error.kind() {
+        std::io::ErrorKind::AddrInUse => PortRefused::InUse(held_by.clone()),
+        _ if held_by.is_some() => PortRefused::InUse(held_by.clone()),
+        _ => PortRefused::Kept,
+    };
+    let took = |listener: TcpListener| {
+        let port = listener.local_addr().map_or(0, |a| a.port());
+        let who = held_by.as_ref().map(|h| format!("in use by {h}: ")).unwrap_or_default();
+        warn!("stream server: port {} can't be used ({}{}); listening on port {} instead", bind.port(), who, error, port);
+        (listener, Some((bind.port(), why.clone())))
+    };
+    for port in FALLBACK_PORTS.filter(|&p| p != bind.port()) {
+        match try_bind(SocketAddr::new(bind.ip(), port)) {
+            Ok(listener) => return Ok(took(listener)),
+            Err(e) if unavailable(&e) => {}
+            Err(e) => return Err(refused(SocketAddr::new(bind.ip(), port), false, &e)),
+        }
+    }
+    let any = SocketAddr::new(bind.ip(), 0);
+    try_bind(any).map(took).map_err(|e| refused(any, false, &e))
+}
+
+/// Why the stream server can't listen on `addr`, and what to do, for the
+/// message the app doesn't start with: a [`PortUnavailable`] when the port
+/// is taken or kept, else what the system said. `asked`: the port came from
+/// `--port`; `holder`: the program that listens on it, if known.
+fn port_refused(addr: SocketAddr, asked: bool, error: &std::io::Error, holder: Option<&str>) -> anyhow::Error {
+    let port = addr.port();
+    let which = if asked { format!("Port {port}, which --port asks for,") } else { format!("Port {port}") };
+    let (why, sentence) = match (error.kind(), holder) {
+        (_, Some(program)) if unavailable(error) => (
+            PortRefused::InUse(Some(program.to_string())),
+            format!("{which} is in use by {program}. Close that program, or choose another port with --port."),
+        ),
+        (std::io::ErrorKind::AddrInUse, None) => (
+            PortRefused::InUse(None),
+            format!("{which} is in use by another program. Close that program, or choose another port with --port."),
+        ),
+        (std::io::ErrorKind::PermissionDenied, None) => (
+            PortRefused::Kept,
+            format!(
+                "{which} can't be used: Windows keeps it for other uses (it sets ranges of ports aside for \
+                 Hyper-V, for example). Choose another port with --port."
+            ),
+        ),
+        _ => return anyhow::anyhow!("HTTP server bind {addr} failed: {error}"),
+    };
+    anyhow::Error::new(PortUnavailable { port, why, sentence, details: error.to_string() })
 }
 
 /// Serve an already bound socket. A scoped server can wake accept after
@@ -448,6 +668,7 @@ pub(crate) fn serve_on(
         speaker_select: cfg.speaker_select,
         resync: cfg.resync,
         latency_adjust: cfg.latency_adjust,
+        remote: cfg.remote,
         web_access: cfg.web_access,
         stream_client_allowed: cfg.stream_client_allowed,
         stream_goes_on: cfg.stream_goes_on,
@@ -472,6 +693,7 @@ struct Ctx {
     speaker_select: Option<SpeakerSelectCallback>,
     resync: Option<ResyncCallback>,
     latency_adjust: Option<LatencyAdjustCallback>,
+    remote: Option<Arc<dyn Remote>>,
     web_access: Option<Arc<WebAccess>>,
     stream_client_allowed: Option<StreamClientAllowedCallback>,
     stream_goes_on: Option<StreamClientAllowedCallback>,
@@ -696,8 +918,8 @@ impl Ctx {
             // `/`, `/app.js` and everything under the link's prefix,
             // whatever the key.
             ("GET", p, _) if p == "/" || p == "/app.js" || p.starts_with(LINK_PREFIX) => self.page(p),
-            ("GET", "/api/speakers", _)
-            | ("POST", "/api/select" | "/api/resync" | "/api/latency/adjust", _) => {
+            ("GET", "/api/speakers" | "/api/status", _)
+            | ("POST", "/api/select" | "/api/resync" | "/api/latency/adjust" | "/api/volume" | "/api/delay" | "/api/act", _) => {
                 self.api(conn, head, path, &mut body_read)
             }
             (m, _, _) if m.eq_ignore_ascii_case("NOTIFY") => self.notify(conn, head, path, &mut body_read),
@@ -771,7 +993,7 @@ impl Ctx {
             );
         }
         if head.method == "GET" {
-            return self.speakers_json();
+            return if path == "/api/status" { self.status_json() } else { self.speakers_json() };
         }
         if let Some(why) = cross_site_refusal(head) {
             info!("http: refused POST {} from {}: {}", path, conn.peer.ip(), why);
@@ -780,7 +1002,112 @@ impl Ctx {
         match path {
             "/api/select" => self.select(conn, head, body_read),
             "/api/resync" => self.resync(),
+            "/api/volume" => self.volume(conn, head, body_read),
+            "/api/delay" => self.delay(conn, head, body_read),
+            "/api/act" => self.act(conn, head, body_read),
             _ => self.latency_adjust(&head.target),
+        }
+    }
+
+    /// `GET /api/status`: the phone page's view of the app.
+    fn status_json(&self) -> Reply {
+        match self.remote.as_ref().and_then(|r| r.status()) {
+            Some(status) => Reply::json(200, &status),
+            None => Reply::error(503, "status unavailable"),
+        }
+    }
+
+    /// The JSON body of a `POST`, read under the API's limits; `Err` is the
+    /// reply that says what was wrong with it.
+    fn json_body<T: serde::de::DeserializeOwned>(&self, conn: &mut Conn, head: &Head, body_read: &mut bool) -> Result<T, Reply> {
+        if !is_json_content_type(head.header("content-type")) {
+            return Err(Reply::error(415, "Content-Type must be application/json"));
+        }
+        let body = read_body(conn, head, MAX_API_BODY).map_err(|e| e.reply())?;
+        *body_read = true;
+        serde_json::from_slice(&body).map_err(|_| Reply::error(400, "the body isn't the JSON this route takes"))
+    }
+
+    /// `POST /api/volume`: `{"level": 0-100}` and/or `{"muted": bool}`,
+    /// with the place they are for as `"place"` (optional).
+    fn volume(&self, conn: &mut Conn, head: &Head, body_read: &mut bool) -> Reply {
+        #[derive(serde::Deserialize)]
+        struct Body {
+            place: Option<String>,
+            level: Option<u8>,
+            muted: Option<bool>,
+        }
+        let body: Body = match self.json_body(conn, head, body_read) {
+            Ok(b) => b,
+            Err(reply) => return reply,
+        };
+        if body.level.is_some_and(|l| l > 100) {
+            return Reply::error(400, "level must be from 0 to 100");
+        }
+        if body.level.is_none() && body.muted.is_none() {
+            return Reply::error(400, "missing 'level' or 'muted' field");
+        }
+        let Some(remote) = &self.remote else {
+            return Reply::error(503, "volume unavailable");
+        };
+        Self::done(remote.volume(body.place.as_deref(), body.level, body.muted))
+    }
+
+    /// `POST /api/delay`: one of `{"remove_ms": N}`, `{"add_ms": N}`,
+    /// `{"delay_ms": N}` (the delay itself) and `{"use_default": true}`,
+    /// with the speaker as `"speaker"` (optional: the place's speaker).
+    fn delay(&self, conn: &mut Conn, head: &Head, body_read: &mut bool) -> Reply {
+        #[derive(serde::Deserialize)]
+        struct Body {
+            speaker: Option<String>,
+            remove_ms: Option<u32>,
+            add_ms: Option<u32>,
+            delay_ms: Option<u32>,
+            use_default: Option<bool>,
+        }
+        let body: Body = match self.json_body(conn, head, body_read) {
+            Ok(b) => b,
+            Err(reply) => return reply,
+        };
+        let ask = match (body.remove_ms, body.add_ms, body.delay_ms, body.use_default) {
+            (Some(ms), None, None, None) if (1..=5000).contains(&ms) => DelayAsk::Step(crate::model::DelayStep::Remove(ms)),
+            (None, Some(ms), None, None) if (1..=5000).contains(&ms) => DelayAsk::Step(crate::model::DelayStep::Add(ms)),
+            (None, None, Some(ms), None) if ms <= 60_000 => DelayAsk::To(ms),
+            (None, None, None, Some(true)) => DelayAsk::Default,
+            _ => {
+                return Reply::error(
+                    400,
+                    "give one of 'remove_ms' or 'add_ms' (1 to 5000), 'delay_ms' (0 to 60000) and 'use_default': true",
+                )
+            }
+        };
+        let Some(remote) = &self.remote else {
+            return Reply::error(503, "delay unavailable");
+        };
+        Self::done(remote.delay(body.speaker.as_deref(), ask))
+    }
+
+    /// `POST /api/act`: `{"act": "<name>"}`, a button the status offers.
+    fn act(&self, conn: &mut Conn, head: &Head, body_read: &mut bool) -> Reply {
+        #[derive(serde::Deserialize)]
+        struct Body {
+            act: String,
+        }
+        let body: Body = match self.json_body(conn, head, body_read) {
+            Ok(b) => b,
+            Err(reply) => return reply,
+        };
+        let Some(remote) = &self.remote else {
+            return Reply::error(503, "acts unavailable");
+        };
+        Self::done(remote.act(&body.act))
+    }
+
+    /// The answer to a request the app was asked to carry out.
+    fn done(result: Result<(), Declined>) -> Reply {
+        match result {
+            Ok(()) => Reply::json(200, &ApiOk { ok: true }),
+            Err(why) => why.reply(),
         }
     }
 
@@ -824,34 +1151,20 @@ impl Ctx {
         let path = redact_target(path);
         if let Some(cb) = &self.gena_callback {
             let _serial = self.notify_lock.lock().unwrap();
-            cb(&path, &body);
+            // The callback can tell which of the app's subscriptions this
+            // event came on: the one just checked, from its own publisher.
+            gena::delivering(sid, peer, || cb(&path, &body));
         } else {
             debug!("NOTIFY received but no callback registered; path={}", path);
         }
         Reply::text(200, "")
     }
 
+    /// The phone page. Its script asks `/api/status` for what to show; the
+    /// words it needs when it can't ask are put into the page here.
     fn status_page(&self) -> Reply {
-        let mut rows = String::new();
-        if let Some(cb) = &self.speaker_list {
-            let list = cb();
-            if list.is_empty() {
-                rows.push_str("<tr><td colspan=\"3\"><em>No speakers discovered yet.</em></td></tr>");
-            } else {
-                for s in list {
-                    let active_marker = if s.active { " &#9679;" } else { "" };
-                    rows.push_str(&format!(
-                        "<tr><td>{}{}</td><td>{}</td><td><button type=\"button\" data-select=\"{}\">select</button></td></tr>",
-                        html_escape(&s.friendly_name),
-                        active_marker,
-                        html_escape(&s.ip),
-                        html_escape(&s.id),
-                    ));
-                }
-            }
-        } else {
-            rows.push_str("<tr><td colspan=\"3\"><em>Speaker selection unavailable (--no-discovery?).</em></td></tr>");
-        }
+        let lang = crate::model::Lang::English;
+        let pc = crate::sendspin::machine_name();
         Reply {
             status: 200,
             content_type: Some("text/html; charset=utf-8"),
@@ -861,7 +1174,7 @@ impl Ctx {
                 ("Referrer-Policy", "no-referrer".into()),
                 ("Cache-Control", "no-store".into()),
             ],
-            body: STATUS_PAGE_HTML.replace("{rows}", &rows).into_bytes(),
+            body: phone_page(lang, &pc).into_bytes(),
         }
     }
 
@@ -888,6 +1201,11 @@ impl Ctx {
         let Some(id) = extract_json_string(&body, "id") else {
             return Reply::error(400, "missing 'id' field");
         };
+        // The app behind the phone page tells a switch it refuses (409) from
+        // one that didn't happen (500).
+        if let Some(remote) = &self.remote {
+            return Self::done(remote.select(&id));
+        }
         let Some(cb) = &self.speaker_select else {
             return Reply::error(503, "speaker switching unavailable");
         };
@@ -1734,84 +2052,35 @@ fn http_date(t: SystemTime) -> String {
 // Web UI
 // -----------------------------------------------------------------------------
 
-const STATUS_PAGE_HTML: &str = r#"<!doctype html>
-<html lang="en"><head>
-<meta charset="utf-8">
-<title>Stream To Speaker</title>
-<style>
-  body { font-family: -apple-system, system-ui, Segoe UI, sans-serif; max-width: 640px; margin: 2em auto; padding: 0 1em; }
-  h1 { margin-bottom: 0.2em; }
-  small { color: #666; }
-  table { border-collapse: collapse; width: 100%; margin-top: 1em; }
-  td, th { padding: 0.4em 0.6em; border-bottom: 1px solid #ddd; text-align: left; }
-  button { padding: 0.3em 0.8em; }
-  .actions { margin-top: 1.5em; }
-  .actions button { margin-right: 0.5em; }
-  #pending { margin-left: 0.6em; color: #666; font-size: 0.9em; }
-</style>
-<script src="app.js" defer></script>
-</head><body>
-<h1>Stream To Speaker</h1>
-<small>Active marker &#9679; shows the currently-targeted device.</small>
-<table>
-  <thead><tr><th>Speaker</th><th>IP</th><th></th></tr></thead>
-  <tbody>{rows}</tbody>
-</table>
-<div class="actions">
-  <button type="button" data-latency="-100" title="Pad 100 ms — sends a sample-doubled gap into the stream so Sonos buffers more, in case a drain went too far and Sonos is glitching">+100 ms latency</button>
-  <button type="button" data-latency="-25" title="Pad 25 ms">+25 ms</button>
-  <button type="button" data-latency="25" title="Drain 25 ms from Sonos's prebuffer by dropping that much audio, spread over ~0.5 s">&minus;25 ms</button>
-  <button type="button" data-latency="100" title="Drain 100 ms — same as above, larger step">&minus;100 ms latency</button>
-  &nbsp;
-  <button type="button" data-action="resync" title="Hard reset: UPnP Stop + Play, Sonos picks a fresh prebuffer. Brief audio glitch.">resync</button>
-  <span id="pending"></span>
-</div>
-</body></html>"#;
+/// The phone page, with `{lang}`, `{title}`, `{words}` and `{footer}` to
+/// fill (see [`phone_page`]). It holds no script of its own and nothing
+/// from the network: its script draws what `/api/status` says, as text.
+const STATUS_PAGE_HTML: &str = include_str!("phone_page/page.html");
 
-/// Served as `/r/<key>/app.js`. Speaker ids reach it only through `data-*`
-/// attributes (read as plain strings), never through generated code. The
-/// API's key is the one in the page's own address.
-const STATUS_PAGE_JS: &str = r#"'use strict';
-const key = location.pathname.split('/')[2] || '';
-function post(url, body) {
-  const opts = {method: 'POST', headers: {'Authorization': 'Bearer ' + key}};
-  if (body !== undefined) {
-    opts.headers['Content-Type'] = 'application/json';
-    opts.body = JSON.stringify(body);
-  }
-  return fetch(url, opts);
+/// Served as `/r/<key>/app.js`. The API's key is the one in the page's own
+/// address. Everything it shows from the app goes in as text, never as
+/// markup.
+const STATUS_PAGE_JS: &str = include_str!("phone_page/app.js");
+
+/// The phone page in `lang`, for this PC, `pc`: the words its script needs
+/// when the app can't be asked go into the page as attributes.
+fn phone_page(lang: crate::model::Lang, pc: &str) -> String {
+    let w = crate::model::phone::page_words(lang, pc);
+    let attribute = |name: &str, value: &str| format!(" data-{name}=\"{}\"", html_escape(value));
+    let words = [
+        attribute("cant-reach", &w.cant_reach),
+        attribute("try-again", &w.try_again),
+        attribute("link-gone", &w.link_gone),
+        attribute("close", &w.close),
+    ]
+    .concat();
+    let footer = lang.join_parts(&[w.title.clone(), pc.to_string()]);
+    STATUS_PAGE_HTML
+        .replace("{lang}", w.code)
+        .replace("{title}", &html_escape(&w.title))
+        .replace("{words}", &words)
+        .replace("{footer}", &html_escape(&footer))
 }
-function selectSpeaker(id) {
-  post('/api/select', {id: id}).then(() => location.reload());
-}
-function resync() {
-  post('/api/resync').then(r => r.json()).then(j => {
-    if (j.error) { alert('resync failed: ' + j.error); }
-  });
-}
-function adjustLatency(ms) {
-  post('/api/latency/adjust?ms=' + encodeURIComponent(ms))
-    .then(r => r.json()).then(j => {
-      if (j.error) { alert('latency adjust failed: ' + j.error); return; }
-      const f = j.pending_frames || 0;
-      const remaining_ms = (f / 44.1).toFixed(0);
-      document.getElementById('pending').textContent =
-        f === 0 ? '' : 'pending: ' + remaining_ms + ' ms';
-    });
-}
-document.addEventListener('click', ev => {
-  const b = ev.target.closest('button');
-  if (!b) { return; }
-  if (b.dataset.select !== undefined) {
-    selectSpeaker(b.dataset.select);
-  } else if (b.dataset.latency !== undefined) {
-    adjustLatency(parseInt(b.dataset.latency, 10));
-  } else if (b.dataset.action === 'resync') {
-    resync();
-  }
-});
-setTimeout(() => location.reload(), 5000);
-"#;
 
 /// The answer for `/`, `/app.js` and a link whose key is wrong or was
 /// replaced.
@@ -2422,14 +2691,36 @@ mod tests {
 
     // ---- live server --------------------------------------------------
 
-    fn start(cfg: HttpServerConfig) -> u16 {
-        start_http_server(cfg).unwrap()
+    struct TestServer {
+        address: SocketAddr,
+        stopped: Arc<AtomicBool>,
+        listener: Option<thread::JoinHandle<()>>,
     }
 
-    fn minimal() -> (u16, Arc<StreamHub>) {
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            self.stopped.store(true, Ordering::Release);
+            // Wake accept so the listening thread ends with this test.
+            let _ = TcpStream::connect(self.address);
+            if let Some(listener) = self.listener.take() {
+                let _ = listener.join();
+            }
+        }
+    }
+
+    fn start(cfg: HttpServerConfig) -> (u16, TestServer) {
+        let socket = TcpListener::bind(cfg.bind).unwrap();
+        let address = socket.local_addr().unwrap();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stopping = stopped.clone();
+        let listener = serve_on(socket, cfg, move || stopping.load(Ordering::Acquire)).unwrap();
+        (address.port(), TestServer { address, stopped, listener: Some(listener) })
+    }
+
+    fn minimal() -> (u16, Arc<StreamHub>, TestServer) {
         let hub = StreamHub::new();
-        let port = start(HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), hub.clone()));
-        (port, hub)
+        let (port, server) = start(HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), hub.clone()));
+        (port, hub, server)
     }
 
     fn connect(port: u16) -> TcpStream {
@@ -2476,50 +2767,121 @@ mod tests {
 
     #[test]
     fn stalled_stream_listeners_cannot_lock_out_the_speaker() {
+        // When the system refuses the server a thread for a connection,
+        // the server says so and closes the connection unanswered.
+        log_capture::start();
+        let refusals = || log_capture::lines().iter().filter(|l| l.starts_with("http: could not spawn connection thread")).count();
+        let refused_before = refusals();
         let hub = StreamHub::new();
         let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), hub.clone());
         let speaker: IpAddr = "127.0.0.1".parse().unwrap();
         cfg.speaker_peer = Some(Arc::new(move |ip| ip == speaker));
-        let port = start(cfg);
-        let h = hub.clone();
+        let (port, _server) = start(cfg);
+        // The stream goes on throughout. Each frame notes how many
+        // listeners had no room left for it in their queues.
+        let no_room = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (h, n) = (hub.clone(), no_room.clone());
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
         thread::spawn(move || {
             while !stop2.load(Ordering::Relaxed) {
+                let before = h.dropped_frames();
                 h.publish(PcmFrame(Arc::new(vec![1u8; 4096])));
+                n.store((h.dropped_frames() - before) as usize, Ordering::Relaxed);
                 thread::sleep(Duration::from_millis(2));
             }
         });
         // Many hosts open streams and never read them. (Loopback sources
         // are protected themselves; eviction of LAN hosts is covered by
-        // the limiter test above.)
+        // the limiter test above.) Each takes a small window in small
+        // segments, so it stalls after a few kilobytes and all of them
+        // together hold little of the machine's memory.
+        let open = |host: u8| {
+            use socket2::{Domain, Socket, Type};
+            let sock = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+            sock.set_recv_buffer_size(4096).unwrap();
+            #[cfg(unix)]
+            sock.set_mss(536).unwrap();
+            sock.bind(&SocketAddr::from(([127, 0, 0, host], 0)).into()).unwrap();
+            sock.connect(&SocketAddr::from(([127, 0, 0, 1], port)).into()).unwrap();
+            let mut s: TcpStream = sock.into();
+            s.write_all(b"GET /stream.raw HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+            (host, s)
+        };
         let mut hogs = Vec::new();
         for host in 2..=12u8 {
             for _ in 0..MAX_CONNECTIONS_PER_PEER {
-                let mut s = connect_from([127, 0, 0, host], port);
-                s.write_all(b"GET /stream.raw HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
-                hogs.push(s);
+                hogs.push(open(host));
             }
         }
-        thread::sleep(Duration::from_millis(300));
+        // Closed without a word: the server never took the connection.
+        let unanswered = |s: &TcpStream| {
+            s.set_nonblocking(true).unwrap();
+            let seen = s.peek(&mut [0u8; 1]);
+            s.set_nonblocking(false).unwrap();
+            match seen {
+                Ok(n) => n == 0,
+                Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+            }
+        };
+        // Nobody else asks before every listener has stalled: served,
+        // with its socket full and its queue full. No fixed wait: on a
+        // busy machine that comes later, never before.
+        let mut opened_again = 0;
+        let t = Instant::now();
+        while hub.subscriber_count() != hogs.len() || no_room.load(Ordering::Relaxed) != hogs.len() {
+            for hog in hogs.iter_mut() {
+                if unanswered(&hog.1) {
+                    *hog = open(hog.0);
+                    opened_again += 1;
+                }
+            }
+            assert!(
+                t.elapsed() < STREAM_WRITE_TIMEOUT / 4,
+                "{} of {} listeners served, {} stalled ({} threads refused)",
+                hub.subscriber_count(),
+                hogs.len(),
+                no_room.load(Ordering::Relaxed),
+                refusals() - refused_before
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        // The speaker gets through, and so does a newcomer, on every path:
+        // the stream's whole head.
         let probe = |src: [u8; 4], path: &str| {
             let mut s = connect_from(src, port);
+            s.set_read_timeout(Some(STREAM_WRITE_TIMEOUT / 4)).unwrap();
             s.write_all(format!("HEAD {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_bytes()).unwrap();
+            let mut reply = Vec::new();
             let mut buf = [0u8; 512];
-            let n = s.read(&mut buf).unwrap_or(0);
-            String::from_utf8_lossy(&buf[..n]).to_string()
+            while !reply.ends_with(b"\r\n\r\n") {
+                match s.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => reply.extend_from_slice(&buf[..n]),
+                }
+            }
+            String::from_utf8_lossy(&reply).into_owned()
         };
-        // The speaker gets through, and so does a newcomer, on every path.
         for path in crate::stream_profile::ALL.map(|p| p.path()) {
-            assert!(probe([127, 0, 0, 1], path).starts_with("HTTP/1.1 200"), "{path}");
-            assert!(probe([127, 0, 0, 13], path).starts_with("HTTP/1.1 200"), "{path}");
+            for src in [[127, 0, 0, 1], [127, 0, 0, 13]] {
+                let reply = probe(src, path);
+                let refused = refusals() - refused_before;
+                assert!(reply.starts_with("HTTP/1.1 200"), "{src:?} {path}: {reply:?} ({refused} threads refused)");
+            }
         }
+        // Every listener stayed stalled while the two were answered, and a
+        // listener was opened again only where the system had refused the
+        // server its thread.
+        assert_eq!(hub.subscriber_count(), hogs.len());
+        assert_eq!(no_room.load(Ordering::Relaxed), hogs.len());
+        let refused = refusals() - refused_before;
+        assert!(opened_again <= refused, "{opened_again} listeners opened again, {refused} threads refused");
         stop.store(true, Ordering::Relaxed);
     }
 
     #[test]
     fn huge_content_length_is_refused_without_reading() {
-        let (port, _hub) = minimal();
+        let (port, _hub, _server) = minimal();
         let r = exchange(
             port,
             b"NOTIFY /gena HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 99999999999999\r\n\r\n",
@@ -2538,7 +2900,7 @@ mod tests {
 
     #[test]
     fn stalled_clients_do_not_block_others() {
-        let (port, hub) = minimal();
+        let (port, hub, _server) = minimal();
         // Half a request head, and a body that never arrives.
         let mut a = connect(port);
         a.write_all(b"GET /stream.raw HTTP/1.1\r\nHo").unwrap();
@@ -2569,7 +2931,7 @@ mod tests {
 
     #[test]
     fn head_probe_then_get_on_one_connection() {
-        let (port, hub) = minimal();
+        let (port, hub, _server) = minimal();
         let mut s = connect(port);
         s.write_all(b"HEAD /stream.raw HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
         let mut buf = [0u8; 512];
@@ -2597,7 +2959,7 @@ mod tests {
             Ok(())
         }));
         cfg.stream_goes_on = Some(Arc::new(move |_| if o.load(Ordering::Acquire) { Ok(()) } else { Err(Refusal::NotGranted) }));
-        let port = start(cfg);
+        let (port, _server) = start(cfg);
         let h = hub.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
@@ -2641,7 +3003,7 @@ mod tests {
             1 => Err(Refusal::StreamingOff),
             _ => Err(Refusal::NotGranted),
         }));
-        let port = start(cfg);
+        let (port, _server) = start(cfg);
         let h = hub.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
@@ -2697,7 +3059,7 @@ mod tests {
 
     #[test]
     fn rebinding_host_is_refused() {
-        let (port, _hub) = minimal();
+        let (port, _hub, _server) = minimal();
         let r = exchange(port, b"GET /stream.raw HTTP/1.1\r\nHost: evil.example:5901\r\n\r\n", 4096);
         assert!(r.starts_with("HTTP/1.1 421"), "{r}");
     }
@@ -2770,7 +3132,7 @@ mod tests {
         let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), hub.clone());
         cfg.speaker_peer = Some(Arc::new(|ip: IpAddr| ip == IpAddr::from([127, 0, 0, 2])));
         cfg.catch_up = Some(catch_up.clone());
-        let port = start(cfg);
+        let (port, _server) = start(cfg);
         let request = b"GET /stream.raw HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
         let mut speaker = connect_from([127, 0, 0, 2], port);
         speaker.write_all(request).unwrap();
@@ -2822,7 +3184,7 @@ mod tests {
 
     #[test]
     fn every_profile_is_served_at_its_path_with_its_type_on_head_and_get_alike() {
-        let (port, hub) = minimal();
+        let (port, hub, _server) = minimal();
         let stop = keep_publishing(&hub, vec![1, 2, 3, 4]);
         for p in new_profiles() {
             let want = format!(
@@ -2856,7 +3218,7 @@ mod tests {
         let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), hub.clone());
         cfg.stream_client_allowed =
             Some(Arc::new(move |_| if gate.load(Ordering::Acquire) { Ok(()) } else { Err(Refusal::NotGranted) }));
-        let port = start(cfg);
+        let (port, _server) = start(cfg);
         let stop = keep_publishing(&hub, vec![0; 256]);
         // Streams already open on every path, cut together when the gate closes.
         let mut streams = Vec::new();
@@ -2902,7 +3264,7 @@ mod tests {
 
     #[test]
     fn a_speakers_stream_fetch_is_seen_by_whoever_waits_for_it() {
-        let (port, hub) = minimal();
+        let (port, hub, _server) = minimal();
         let speaker: IpAddr = "127.0.0.1".parse().unwrap();
         let since = Instant::now();
         let wav = StreamProfile::Wav;
@@ -2931,7 +3293,7 @@ mod tests {
 
     #[test]
     fn an_absolute_form_target_is_served_when_its_authority_is_ours() {
-        let (port, hub) = minimal();
+        let (port, hub, _server) = minimal();
         let r = exchange(port, format!("GET http://127.0.0.1:{port}/healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes(), 4096);
         assert!(r.starts_with("HTTP/1.1 200") && r.ends_with("ok"), "{r}");
         // The target's authority is what counts (RFC 9112 3.2.2), whatever Host says.
@@ -2953,7 +3315,7 @@ mod tests {
 
     #[test]
     fn header_values_need_not_be_utf8() {
-        let (port, _hub) = minimal();
+        let (port, _hub, _server) = minimal();
         let mut req = b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: Caf\xe9 Renderer/1.0\r\nConnection: close\r\n\r\n".to_vec();
         let r = String::from_utf8_lossy(&exchange_raw(port, &req, 4096)).into_owned();
         assert!(r.starts_with("HTTP/1.1 200"), "{r}");
@@ -2973,7 +3335,7 @@ mod tests {
     fn a_range_value_with_a_character_across_its_unit_is_just_another_range() {
         // Eight bytes long, with a character straddling byte 6: a UTF-8
         // "é", and an invalid byte read as U+FFFD (three bytes).
-        let (port, hub) = minimal();
+        let (port, hub, _server) = minimal();
         let stop = keep_publishing(&hub, vec![1, 2, 3, 4]);
         for range in [&b"12345\xc3\xa9x"[..], &b"1234\xffx"[..]] {
             for method in ["HEAD", "GET"] {
@@ -2999,7 +3361,7 @@ mod tests {
         let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), hub);
         let speaker: IpAddr = "127.0.0.1".parse().unwrap();
         cfg.speaker_peer = Some(Arc::new(move |ip| ip == speaker));
-        let port = start(cfg);
+        let (port, _server) = start(cfg);
         let bad = b"GET  /stream.raw HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
         let mut s = connect(port);
         s.write_all(bad).unwrap();
@@ -3019,7 +3381,7 @@ mod tests {
 
     #[test]
     fn a_range_from_the_start_gets_206_on_the_new_paths_only() {
-        let (port, hub) = minimal();
+        let (port, hub, _server) = minimal();
         let stop = keep_publishing(&hub, vec![1, 2, 3, 4]);
         for p in new_profiles() {
             for method in ["HEAD", "GET"] {
@@ -3059,7 +3421,7 @@ mod tests {
         cfg.gena_callback = Some(Arc::new(move |_p: &str, body: &str| {
             seen2.lock().unwrap().push(body.to_string());
         }));
-        let port = start(cfg);
+        let (port, _server) = start(cfg);
         let reg = gena::registry();
         let token = reg.begin_subscribe(vec!["127.0.0.1".parse().unwrap()]);
         reg.finish_subscribe(token, Some("uuid:test-http-notify"));
@@ -3101,10 +3463,92 @@ mod tests {
     }
 
     struct ApiServer {
+        _server: TestServer,
         port: u16,
         picked: Arc<Mutex<Vec<String>>>,
         resyncs: Arc<Mutex<u32>>,
         access: Arc<WebAccess>,
+        remote: Arc<FakeRemote>,
+    }
+
+    /// The app as the phone page's routes see it: a sample's status, and
+    /// what was asked of it.
+    #[derive(Default)]
+    struct FakeRemote {
+        asked: Mutex<Vec<String>>,
+        /// The ids switched to, as the select callback keeps them.
+        picked: Arc<Mutex<Vec<String>>>,
+        refuse: Mutex<Option<Declined>>,
+    }
+
+    impl FakeRemote {
+        fn answer(&self, asked: String) -> Result<(), Declined> {
+            self.asked.lock().unwrap().push(asked);
+            self.refuse.lock().unwrap().clone().map_or(Ok(()), Err)
+        }
+    }
+
+    impl Remote for FakeRemote {
+        fn status(&self) -> Option<crate::model::phone::Status> {
+            let sample = crate::model::samples::named("kitchen-playing");
+            Some(crate::model::phone::status(&crate::model::view::view(sample, None, false, 7)))
+        }
+        fn select(&self, id: &str) -> Result<(), Declined> {
+            let answer = self.refuse.lock().unwrap().clone().map_or(Ok(()), Err);
+            if answer.is_ok() {
+                self.picked.lock().unwrap().push(id.to_string());
+            }
+            answer
+        }
+        fn volume(&self, place: Option<&str>, level: Option<u8>, muted: Option<bool>) -> Result<(), Declined> {
+            self.answer(format!("volume {place:?} {level:?} {muted:?}"))
+        }
+        fn delay(&self, speaker: Option<&str>, ask: DelayAsk) -> Result<(), Declined> {
+            self.answer(format!("delay {speaker:?} {ask:?}"))
+        }
+        fn act(&self, act: &str) -> Result<(), Declined> {
+            self.answer(format!("act {act}"))
+        }
+    }
+
+    #[test]
+    fn first_requests_on_a_moved_port_refuse_old_keys_even_if_saving_fails() {
+        use crate::app::App;
+        use crate::settings::{real::AppSettings, SettingsPort};
+        use crate::user_config::UserConfig;
+        let mut saved = UserConfig::unsaveable();
+        let script = "ffeeddccbbaa99887766554433221100";
+        saved.phone_enabled = true;
+        saved.web_secret = Some(KEY.into());
+        saved.scripts_enabled = true;
+        saved.scripts_key = Some(script.into());
+        saved.stream_port = Some(1);
+        let app = App::with_settings(App::test_config(), saved, None, None);
+        let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), app.hub.clone());
+        cfg.web_access = Some(app.web_access.clone());
+        let mut queued = Vec::new();
+        start_stream_server_with(cfg, |listening| {
+            for (path, auth) in [(format!("/r/{KEY}/"), String::new()), ("/api/speakers".into(), format!("Authorization: Bearer {script}\r\n"))] {
+                let mut client = connect(listening.port);
+                write!(client, "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{auth}\r\n")?;
+                client.set_read_timeout(Some(Duration::from_millis(100)))?;
+                let err = client.peek(&mut [0]).expect_err("a request was served before the keys changed");
+                assert!(matches!(err.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut));
+                client.set_read_timeout(Some(Duration::from_secs(5)))?;
+                queued.push(client);
+            }
+            app.stream_server_started(listening)
+        }).unwrap();
+        for mut client in queued {
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+        }
+        let privacy = AppSettings::new(app.clone()).privacy();
+        assert!(privacy.phone.unwrap().moved.unwrap().contains("This link is new, and it works until the app closes"));
+        assert!(privacy.api.unwrap().moved.unwrap().contains("This key is new, and it works until the app closes"));
+        let key = app.web_access.secret_hex().unwrap();
+        assert!(get(app.stream_port(), &format!("/r/{key}/"), "").starts_with("HTTP/1.1 200"));
     }
 
     fn api_server() -> ApiServer {
@@ -3135,8 +3579,33 @@ mod tests {
             Ok(())
         }));
         cfg.latency_adjust = Some(Arc::new(|ms| ms as i64 * 10));
+        // Switches go to the app behind the phone page, which keeps them
+        // where the callback would.
+        let remote = Arc::new(FakeRemote { picked: picked.clone(), ..Default::default() });
+        cfg.remote = Some(remote.clone());
         cfg.web_access = Some(access.clone());
-        ApiServer { port: start(cfg), picked, resyncs, access }
+        let (port, server) = start(cfg);
+        ApiServer { port, _server: server, picked, resyncs, access, remote }
+    }
+
+    /// A `POST` of `body` to `path` with the key, as the phone page sends it.
+    fn post_json(port: u16, path: &str, body: &str) -> String {
+        exchange(
+            port,
+            format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost:5901\r\nConnection: close\r\n{}\
+                 Content-Type: application/json\r\nContent-Length: {}\r\nOrigin: http://localhost:5901\r\n\
+                 Sec-Fetch-Site: same-origin\r\n\r\n{body}",
+                auth(),
+                body.len()
+            )
+            .as_bytes(),
+            65536,
+        )
+    }
+
+    fn json_of(reply: &str) -> serde_json::Value {
+        serde_json::from_str(reply.split("\r\n\r\n").nth(1).unwrap()).unwrap()
     }
 
     fn get(port: u16, path: &str, extra: &str) -> String {
@@ -3161,15 +3630,204 @@ mod tests {
         let r = get(srv.port, &format!("/r/{KEY}/"), "");
         assert!(r.starts_with("HTTP/1.1 200"), "{r}");
         assert!(r.contains("Content-Security-Policy: default-src 'none'; script-src 'self'"), "{r}");
-        assert!(!r.contains("onclick"));
+        // No inline handler (` onclick=`, ` oninput=`…) anywhere.
+        let handler = r.match_indices(" on").any(|(at, _)| {
+            let rest = &r[at + 3..];
+            let name_len = rest.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(rest.len());
+            name_len > 0 && rest[name_len..].starts_with('=')
+        });
+        assert!(!handler, "an inline handler: {r}");
         assert!(!r.contains("<script>"));
         assert!(!r.contains("<img"));
-        assert!(r.contains("data-select=\"uuid:x&#39;);alert(1);//&quot;&gt;&lt;script&gt;"), "{r}");
+        // Nothing from the network is in the page itself: its script asks
+        // for it and draws it as text.
+        assert!(!r.contains("uuid:x") && !r.contains("onerror"), "{r}");
         // Its script is addressed relative to the page, under the link.
         assert!(r.contains("<script src=\"app.js\" defer>"), "{r}");
         let js = get(srv.port, &format!("/r/{KEY}/app.js"), "");
-        assert!(js.contains("application/javascript") && js.contains("dataset.select"));
+        assert!(js.contains("application/javascript"), "{js}");
         assert!(js.contains("'Authorization': 'Bearer ' + key"), "{js}");
+        for unsafe_sink in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "alert(", "location.reload"] {
+            assert!(!js.contains(unsafe_sink), "the page's script uses {unsafe_sink}");
+        }
+    }
+
+    #[test]
+    fn the_phone_page_carries_the_words_it_needs_when_the_app_cant_be_asked() {
+        let page = phone_page(crate::model::Lang::English, "DESK<TOP>-7Q");
+        assert!(page.starts_with("<!doctype html>\n<html lang=\"en\">"), "{page}");
+        assert!(page.contains("data-cant-reach=\"Can’t reach DESK&lt;TOP&gt;-7Q. Last update {time}.\""), "{page}");
+        assert!(page.contains("data-try-again=\"Try DESK&lt;TOP&gt;-7Q again\""), "{page}");
+        assert!(page.contains("data-link-gone=\"This link no longer works."), "{page}");
+        assert!(page.contains("data-close=\"Close\""), "{page}");
+        assert!(page.contains("<footer>Stream To Speaker · DESK&lt;TOP&gt;-7Q</footer>"), "{page}");
+        for slot in ["{lang}", "{title}", "{words}", "{footer}"] {
+            assert!(!page.contains(slot), "{slot} left unfilled");
+        }
+        // The script reads every word the page gives it.
+        for word in ["cantReach", "tryAgain", "linkGone", "close"] {
+            assert!(STATUS_PAGE_JS.contains(&format!("words.{word}")), "{word}");
+        }
+    }
+
+    #[test]
+    fn the_page_keeps_itself_current_in_place_and_says_when_it_cant() {
+        let js = STATUS_PAGE_JS;
+        // It asks the app what to show about once a second, instead of
+        // loading the page again.
+        assert!(js.contains("call('GET', '/api/status'") && js.contains("setTimeout(poll, failures >= 2 ? 3000 : 1000)"), "{js}");
+        // A link that was replaced, or phone control turned off.
+        assert!(js.contains("r.status === 401 || r.status === 404") && js.contains("showGone()"), "{js}");
+        // The PC out of reach: said, with the controls frozen.
+        assert!(js.contains("$('controls').disabled = on"), "{js}");
+        // A refused tap shows the app's words in the page.
+        assert!(js.contains("(await r.json()).error") && js.contains("showError(text)"), "{js}");
+        // Taps go to the API scripts use.
+        for route in ["'/api/select'", "'/api/volume'", "'/api/delay'", "'/api/act'"] {
+            assert!(js.contains(route), "{route}");
+        }
+    }
+
+    #[test]
+    fn the_status_route_gives_the_panel_on_a_phone() {
+        let srv = api_server();
+        let r = get(srv.port, "/api/status", &auth());
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        assert_eq!(header(&r, "Cache-Control"), Some("no-store"), "{r}");
+        let doc = json_of(&r);
+        assert_eq!(doc["version"], 7);
+        assert_eq!(doc["place"]["name"], "Kitchen");
+        assert_eq!(doc["places"][0]["id"], crate::model::phone::THIS_PC_ID);
+        assert_eq!(doc["delay"]["columns"][0]["buttons"][1]["label"], "Remove 25 ms");
+        // Without the app behind it: unavailable, not an empty page.
+        let access = WebAccess::with_secret(crate::web_access::WebSecret::parse(KEY).unwrap());
+        let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), StreamHub::new());
+        cfg.web_access = Some(access);
+        let (port, _server) = start(cfg);
+        assert!(get(port, "/api/status", &auth()).starts_with("HTTP/1.1 503"));
+    }
+
+    #[test]
+    fn the_volume_and_delay_routes_pass_on_what_they_were_asked() {
+        let srv = api_server();
+        for (path, body) in [
+            ("/api/volume", r#"{"place":"this-pc","level":40}"#),
+            ("/api/volume", r#"{"muted":true}"#),
+            ("/api/delay", r#"{"speaker":"kitchen","remove_ms":25}"#),
+            ("/api/delay", r#"{"add_ms":100}"#),
+            ("/api/delay", r#"{"delay_ms":180}"#),
+            ("/api/delay", r#"{"speaker":"kitchen","use_default":true}"#),
+            ("/api/act", r#"{"act":"0123456789abcdef"}"#),
+        ] {
+            let r = post_json(srv.port, path, body);
+            assert!(r.starts_with("HTTP/1.1 200"), "{path} {body}: {r}");
+            assert_eq!(json_of(&r)["ok"], true);
+        }
+        assert_eq!(
+            *srv.remote.asked.lock().unwrap(),
+            [
+                "volume Some(\"this-pc\") Some(40) None",
+                "volume None None Some(true)",
+                "delay Some(\"kitchen\") Step(Remove(25))",
+                "delay None Step(Add(100))",
+                "delay None To(180)",
+                "delay Some(\"kitchen\") Default",
+                "act 0123456789abcdef",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_volume_and_delay_routes_refuse_what_they_cant_do_in_words() {
+        let srv = api_server();
+        for (path, body) in [
+            ("/api/volume", r#"{"level":101}"#),
+            ("/api/volume", r#"{"place":"kitchen"}"#),
+            ("/api/volume", r#"{"level":"loud"}"#),
+            ("/api/delay", r#"{"remove_ms":25,"add_ms":25}"#),
+            ("/api/delay", r#"{"remove_ms":0}"#),
+            ("/api/delay", r#"{"add_ms":5001}"#),
+            ("/api/delay", r#"{"delay_ms":60001}"#),
+            ("/api/delay", r#"{"delay_ms":100,"add_ms":5}"#),
+            ("/api/delay", r#"{"use_default":false}"#),
+            ("/api/delay", "not json"),
+            ("/api/act", "{}"),
+            ("/api/act", r#"{"act":7}"#),
+        ] {
+            let r = post_json(srv.port, path, body);
+            assert!(r.starts_with("HTTP/1.1 400"), "{path} {body}: {r}");
+            assert!(json_of(&r)["error"].as_str().is_some_and(|e| !e.is_empty()), "{r}");
+        }
+        assert!(srv.remote.asked.lock().unwrap().is_empty());
+        // The app's own refusal reaches the asker as it was said, on every
+        // route that asks the app, switching too.
+        let refused = "Kitchen’s delay can’t be changed.";
+        *srv.remote.refuse.lock().unwrap() = Some(Declined::Refused(refused.into()));
+        for (path, body) in [
+            ("/api/delay", r#"{"remove_ms":25}"#),
+            ("/api/volume", r#"{"level":5}"#),
+            ("/api/act", r#"{"act":"0123456789abcdef"}"#),
+            ("/api/select", r#"{"id":"kitchen"}"#),
+        ] {
+            let r = post_json(srv.port, path, body);
+            assert!(r.starts_with("HTTP/1.1 409"), "{path}: {r}");
+            assert_eq!(json_of(&r)["error"], refused);
+        }
+        // What was tried and didn't happen is not a refusal.
+        *srv.remote.refuse.lock().unwrap() = Some(Declined::Failed("Kitchen didn’t answer.".into()));
+        let r = post_json(srv.port, "/api/select", r#"{"id":"kitchen"}"#);
+        assert!(r.starts_with("HTTP/1.1 500"), "{r}");
+        assert_eq!(json_of(&r)["error"], "Kitchen didn’t answer.");
+        assert!(srv.picked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn switching_works_as_before_without_the_phone_pages_app() {
+        let picked = Arc::new(Mutex::new(Vec::new()));
+        let picked2 = picked.clone();
+        let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), StreamHub::new());
+        cfg.web_access = Some(WebAccess::with_secret(crate::web_access::WebSecret::parse(KEY).unwrap()));
+        cfg.speaker_select = Some(Arc::new(move |id: &str| {
+            picked2.lock().unwrap().push(id.to_string());
+            if id == "office" { Err("Office didn’t answer.".into()) } else { Ok(()) }
+        }));
+        let (port, _server) = start(cfg);
+        assert!(post_json(port, "/api/select", r#"{"id":"kitchen"}"#).starts_with("HTTP/1.1 200"));
+        assert!(post_json(port, "/api/select", r#"{"id":"office"}"#).starts_with("HTTP/1.1 500"));
+        assert_eq!(*picked.lock().unwrap(), ["kitchen", "office"]);
+    }
+
+    #[test]
+    fn the_phone_pages_routes_need_the_key_and_refuse_other_sites() {
+        let srv = api_server();
+        for (method, path) in [("GET", "/api/status"), ("POST", "/api/volume"), ("POST", "/api/delay"), ("POST", "/api/act")] {
+            let r = exchange(
+                srv.port,
+                format!(
+                    "{method} {path} HTTP/1.1\r\nHost: localhost:5901\r\nConnection: close\r\n\
+                     Content-Type: application/json\r\nContent-Length: 14\r\n\r\n{{\"level\": 10 }}"
+                )
+                .as_bytes(),
+                65536,
+            );
+            assert!(r.starts_with("HTTP/1.1 401"), "{method} {path}: {r}");
+        }
+        for path in ["/api/volume", "/api/delay", "/api/act"] {
+            let body = r#"{"level":10}"#;
+            let r = exchange(
+                srv.port,
+                format!(
+                    "POST {path} HTTP/1.1\r\nHost: localhost:5901\r\nConnection: close\r\n{}\
+                     Origin: http://evil.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    auth(),
+                    body.len()
+                )
+                .as_bytes(),
+                65536,
+            );
+            assert!(r.starts_with("HTTP/1.1 403"), "{path}: {r}");
+        }
+        assert!(srv.remote.asked.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -3357,7 +4015,7 @@ mod tests {
         let api = get(srv.port, "/api/speakers", &auth());
         assert!(api.starts_with("HTTP/1.1 404") && api.contains("API access is off"), "{api}");
         // No web access configured at all: the same.
-        let (port, _hub) = minimal();
+        let (port, _hub, _server) = minimal();
         assert!(get(port, &format!("/r/{KEY}/"), "").starts_with("HTTP/1.1 404"));
         assert!(get(port, "/api/speakers", &auth()).starts_with("HTTP/1.1 404"));
     }
@@ -3547,5 +4205,130 @@ mod tests {
         assert_eq!(row["id"], "uuid:x');alert(1);//\"><script>alert(2)</script>");
         assert_eq!(row["name"], "<img src=x onerror=alert(3)>");
         assert_eq!(row["active"], true);
+    }
+
+    // ---- the stream port ----------------------------------------------
+
+    /// A bind that refuses the ports in `refused` with `kind` and binds any
+    /// other on loopback (wherever the system puts it), and every port it
+    /// was asked for, in order.
+    fn refusing_bind(
+        refused: &'static [u16],
+        kind: std::io::ErrorKind,
+    ) -> (impl Fn(SocketAddr) -> std::io::Result<TcpListener>, Arc<Mutex<Vec<u16>>>) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let bind = move |addr: SocketAddr| {
+            seen.lock().unwrap().push(addr.port());
+            if refused.contains(&addr.port()) {
+                Err(std::io::Error::from(kind))
+            } else {
+                TcpListener::bind("127.0.0.1:0")
+            }
+        };
+        (bind, asked)
+    }
+
+    fn any_ip(port: u16) -> SocketAddr {
+        SocketAddr::from(([0, 0, 0, 0], port))
+    }
+
+    #[test]
+    fn without_a_port_asked_for_the_server_takes_the_next_free_one() {
+        let nobody = |_: u16| None::<String>;
+        // The default in use: the next one, the same at every start, and
+        // why the default wasn't had, with the program when it is known.
+        let (bind, asked) = refusing_bind(&[5901], std::io::ErrorKind::AddrInUse);
+        let vnc = |port: u16| (port == 5901).then(|| "vncserver.exe (process 3120)".to_string());
+        let (_, refused) = bind_stream_listener(any_ip(DEFAULT_PORT), false, &bind, &vnc).unwrap();
+        assert_eq!(*asked.lock().unwrap(), [5901, 5902]);
+        assert_eq!(refused, Some((5901, PortRefused::InUse(Some("vncserver.exe (process 3120)".into())))));
+        // Ports Windows keeps for other uses are passed over the same way.
+        let (bind, asked) = refusing_bind(&[5901, 5902, 5903], std::io::ErrorKind::PermissionDenied);
+        let (_, refused) = bind_stream_listener(any_ip(DEFAULT_PORT), false, &bind, &nobody).unwrap();
+        assert_eq!(*asked.lock().unwrap(), [5901, 5902, 5903, 5904]);
+        assert_eq!(refused, Some((5901, PortRefused::Kept)));
+        // Free: nothing to say.
+        let (bind, _) = refusing_bind(&[], std::io::ErrorKind::AddrInUse);
+        assert_eq!(bind_stream_listener(any_ip(DEFAULT_PORT), false, &bind, &nobody).unwrap().1, None);
+        // All of them taken: one the system picks.
+        const ALL: &[u16] = &[5901, 5902, 5903, 5904, 5905, 5906, 5907, 5908, 5909, 5910];
+        let (bind, asked) = refusing_bind(ALL, std::io::ErrorKind::AddrInUse);
+        assert!(bind_stream_listener(any_ip(DEFAULT_PORT), false, &bind, &nobody).is_ok());
+        let tried = asked.lock().unwrap().clone();
+        assert_eq!(tried, ALL.iter().copied().chain([0]).collect::<Vec<_>>());
+        assert_eq!(default_ports().collect::<Vec<_>>(), ALL);
+    }
+
+    #[test]
+    fn a_port_asked_for_is_used_or_the_app_says_what_has_it() {
+        let (bind, asked) = refusing_bind(&[5901], std::io::ErrorKind::AddrInUse);
+        let vnc = |port: u16| (port == 5901).then(|| "vncserver.exe (process 3120)".to_string());
+        let said = bind_stream_listener(any_ip(5901), true, &bind, &vnc).unwrap_err().to_string();
+        assert_eq!(*asked.lock().unwrap(), [5901], "no other port is tried");
+        assert!(
+            said.starts_with(
+                "Port 5901, which --port asks for, is in use by vncserver.exe (process 3120). Close that \
+                 program, or choose another port with --port. Details: "
+            ),
+            "{said}"
+        );
+        // When Windows doesn't say which program has it.
+        let said = bind_stream_listener(any_ip(5901), true, &bind, &|_| None).unwrap_err().to_string();
+        assert!(said.starts_with("Port 5901, which --port asks for, is in use by another program."), "{said}");
+        // A port Windows keeps for other uses.
+        let (bind, _) = refusing_bind(&[5950], std::io::ErrorKind::PermissionDenied);
+        let said = bind_stream_listener(any_ip(5950), true, &bind, &|_| None).unwrap_err().to_string();
+        assert!(
+            said.starts_with("Port 5950, which --port asks for, can't be used: Windows keeps it for other uses"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn a_port_the_app_cant_have_is_said_in_its_couldnt_start_window_as_here() {
+        use crate::watcher::{start_failure, StartFailure};
+        // The error as the app's start meets it.
+        let failure = |err: anyhow::Error| start_failure(&err.context("starting the stream server"));
+        let (bind, _) = refusing_bind(&[5901], std::io::ErrorKind::AddrInUse);
+        let vnc = |port: u16| (port == 5901).then(|| "vncserver.exe (process 3120)".to_string());
+        let err = bind_stream_listener(any_ip(5901), true, &bind, &vnc).unwrap_err();
+        assert!(err.to_string().ends_with(&format!("Details: {}", std::io::Error::from(std::io::ErrorKind::AddrInUse))), "{err}");
+        assert_eq!(
+            failure(err),
+            StartFailure::Port {
+                port: 5901,
+                said: "Port 5901, which --port asks for, is in use by vncserver.exe (process 3120). Close that \
+                       program, or choose another port with --port."
+                    .into()
+            }
+        );
+        let err = bind_stream_listener(any_ip(5901), true, &bind, &|_| None).unwrap_err();
+        assert_eq!(
+            failure(err),
+            StartFailure::Port {
+                port: 5901,
+                said: "Port 5901, which --port asks for, is in use by another program. Close that program, or \
+                       choose another port with --port."
+                    .into()
+            }
+        );
+        let (bind, _) = refusing_bind(&[5950], std::io::ErrorKind::PermissionDenied);
+        let err = bind_stream_listener(any_ip(5950), true, &bind, &|_| None).unwrap_err();
+        let StartFailure::Port { port: 5950, said } = failure(err) else { panic!("a kept port reads as a port") };
+        assert!(said.starts_with("Port 5950, which --port asks for, can't be used: Windows keeps it"), "{said}");
+        // Anything else is told in the details.
+        let (bind, _) = refusing_bind(&[5901], std::io::ErrorKind::AddrNotAvailable);
+        let err = bind_stream_listener(SocketAddr::from(([192, 0, 2, 7], 5901)), false, &bind, &|_| None).unwrap_err();
+        assert_eq!(failure(err), StartFailure::Other);
+    }
+
+    #[test]
+    fn an_address_this_pc_lacks_is_no_reason_to_try_other_ports() {
+        let (bind, asked) = refusing_bind(&[5901], std::io::ErrorKind::AddrNotAvailable);
+        let at = SocketAddr::from(([192, 0, 2, 7], 5901));
+        let said = bind_stream_listener(at, false, &bind, &|_| None).unwrap_err().to_string();
+        assert_eq!(*asked.lock().unwrap(), [5901]);
+        assert!(said.starts_with("HTTP server bind 192.0.2.7:5901 failed"), "{said}");
     }
 }

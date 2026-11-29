@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     model::{
-        panel::{Act, Fold, ListPart, Mark, OutputRow, PcRow, Row, RowIcon},
+        panel::{Act, ListPart, Mark, OutputRow, PcRow, Row, RowIcon},
         Command,
     },
     ui::{
@@ -16,14 +16,45 @@ use crate::{
 };
 use egui::{vec2, Id, Key, Pos2, Rect, Response, Sense, Ui, WidgetInfo, WidgetType};
 
-pub(super) fn height(list: &ListPart, open: bool) -> f32 {
-    let more = list
-        .more
-        .as_ref()
-        .map_or(0, |f| 1 + if open { f.rows.len() } else { 0 });
-    2.0 * TIGHT
-        + ROW * (1 + list.rows.len() + more) as f32
-        + SHORT_ROW * (list.this_pc.outputs.len() + usize::from(list.search.is_some())) as f32
+pub(super) fn height(list: &ListPart) -> f32 {
+    2.0 * TIGHT + ROW + under_pc(list).sum::<f32>()
+}
+
+/// The heights of what scrolls under This PC's row, in order.
+fn under_pc(list: &ListPart) -> impl Iterator<Item = f32> + '_ {
+    let outputs = list.this_pc.outputs.iter().map(|_| SHORT_ROW);
+    let rows = list.rows.iter().map(|_| ROW);
+    outputs.chain(rows).chain(list.search.iter().map(|_| SHORT_ROW))
+}
+
+/// The least the list part takes where it scrolls: This PC and two rows
+/// and a half under it.
+pub(super) fn least() -> f32 {
+    ROW + MIN_SCROLL + 2.0 * TIGHT
+}
+
+/// The least the list part keeps beside the notice line: This PC and three
+/// rows. Where that doesn't fit, the notice line waits.
+pub(super) fn least_beside_a_notice() -> f32 {
+    2.0 * TIGHT + 4.0 * ROW
+}
+
+/// The list part's height in `room`: all of it where it fits; otherwise
+/// This PC and as many whole rows under it as fit, so that where the list
+/// scrolls it opens on no row cut in half.
+pub(super) fn fit(list: &ListPart, room: f32) -> f32 {
+    let full = height(list);
+    if full <= room {
+        return full;
+    }
+    let mut used = 2.0 * TIGHT + ROW;
+    for h in under_pc(list) {
+        if used + h > room {
+            break;
+        }
+        used += h;
+    }
+    used
 }
 fn icon(kind: RowIcon) -> Icon {
     match kind {
@@ -51,14 +82,12 @@ enum Entry<'a> {
     Pc(&'a PcRow),
     Output(&'a OutputRow),
     Speaker(&'a Row),
-    Fold(&'a Fold),
 }
 
 impl Entry<'_> {
     fn id(self, list: Id) -> Id {
         match self {
             Self::Pc(_) => list.with("pc"),
-            Self::Fold(_) => list.with("fold"),
             Self::Speaker(r) => list.with(("speaker", &r.place)),
             Self::Output(o) => match &o.command {
                 Command::SwitchOutput(id) => list.with(("output", id)),
@@ -71,7 +100,12 @@ impl Entry<'_> {
             Self::Pc(r) => &r.name,
             Self::Output(r) => &r.name,
             Self::Speaker(r) => &r.name,
-            Self::Fold(f) => &f.label,
+        }
+    }
+    fn height(&self) -> f32 {
+        match self {
+            Self::Output(_) => SHORT_ROW,
+            _ => ROW,
         }
     }
     fn marked(&self) -> bool {
@@ -87,12 +121,17 @@ impl Entry<'_> {
 pub(super) struct Keyboard {
     last: Option<Id>,
     focus_place: bool,
+    /// Scroll the list to the place's row.
+    pub(super) reveal: bool,
     prefix: String,
     typed_at: f64,
+    /// How far the rows under This PC were scrolled in the last frame.
+    offset: f32,
 }
 impl Keyboard {
     pub(super) fn focus_place(&mut self) {
         self.focus_place = true;
+        self.reveal = true;
         self.prefix.clear();
     }
 
@@ -216,16 +255,8 @@ struct Item<'a> {
     command: Option<&'a Command>,
 }
 impl Item<'_> {
-    fn plate(
-        &self,
-        ui: &mut Ui,
-        r: Rect,
-        focus: RowFocus,
-        fold: bool,
-        t: &Theme,
-        out: &mut Drawn,
-    ) -> bool {
-        let active = self.command.is_some() || fold;
+    fn plate(&self, ui: &mut Ui, r: Rect, focus: RowFocus, t: &Theme, out: &mut Drawn) -> bool {
+        let active = self.command.is_some();
         let resp = focus.hit(ui, r, active);
         resp.widget_info(|| {
             WidgetInfo::selected(
@@ -324,8 +355,7 @@ fn plate(origin: Pos2, h: f32) -> Rect {
 }
 impl PlaceRow<'_> {
     fn draw(self, ui: &mut Ui, origin: Pos2, focus: RowFocus, t: &Theme, out: &mut Drawn) {
-        self.item
-            .plate(ui, plate(origin, ROW), focus, false, t, out);
+        self.item.plate(ui, plate(origin, ROW), focus, t, out);
         let cy = ROW / 2.0;
         icon(self.kind).paint_flyout(
             ui.painter(),
@@ -430,7 +460,6 @@ fn rows(
     list_id: Id,
     tab: Id,
     search: Option<&crate::model::panel::SearchLine>,
-    state: &mut PanelUi,
     t: &Theme,
     out: &mut Drawn,
 ) {
@@ -486,38 +515,6 @@ fn rows(
                 );
                 out.record(ui, &resp, &row.name, true, Some(&row.command));
                 resp.on_hover_text(&row.tooltip);
-            }),
-            Entry::Fold(f) => next(ROW, &mut |u, o| {
-                let open = state.more_open;
-                let it = Item {
-                    label: &f.label,
-                    spoken: &f.label,
-                    marked: false,
-                    command: None,
-                    tooltip: None,
-                };
-                let cy = ROW / 2.0;
-                if it.plate(u, plate(o, ROW), focus, true, t, out) {
-                    state.more_open = !open;
-                    u.ctx().request_repaint();
-                }
-                Icon::Group.paint_flyout(
-                    u.painter(),
-                    square(o + vec2(ICON, cy), GLYPH),
-                    t.c.text_secondary,
-                );
-                label(
-                    u,
-                    line(o, TEXT, END, cy, BODY_LINE),
-                    &f.label,
-                    t.font(BODY),
-                    t.c.text,
-                );
-                arrow(open).paint(
-                    u.painter(),
-                    square(o + vec2(ACTION, cy), MARK),
-                    t.c.text_secondary,
-                );
             }),
         }
     }
@@ -593,7 +590,7 @@ impl ChimePicker {
             question(ui, &failure.speaker);
         }
         let tab = (!rows.is_empty()).then(|| self.keyboard.tab_row(ui, &entries));
-        let mut out = Drawn { commands: Vec::new(), controls: Vec::new(), parts: [Rect::NOTHING; 4], natural_height: 0.0 };
+        let mut out = Drawn { commands: Vec::new(), controls: Vec::new(), parts: [Rect::NOTHING; 5], natural_height: 0.0 };
         for ((row, entry), speaker) in rows.iter().zip(entries).zip(&scene.speakers) {
             let id = entry.id(ui.id());
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
@@ -613,11 +610,54 @@ impl ChimePicker {
     }
 }
 
+/// Where the list scrolls to so that the row of `place` stays whole above
+/// the list's lower edge, after that edge moved up by `grew` points while
+/// the list was scrolled to `offset`: the least scroll that does it. `None`
+/// where that row stays in view anyway, or wasn't in view before.
+fn keep_offset(entries: &[Entry<'_>], place: &crate::model::state::Place, offset: f32, viewport: f32, grew: f32) -> Option<f32> {
+    let mut top = 0.0;
+    for e in entries {
+        let bottom = top + e.height();
+        if matches!(e, Entry::Speaker(r) if r.place == *place) {
+            let was_in_view = top >= offset - 0.5 && top < offset + viewport + grew;
+            return (was_in_view && bottom > offset + viewport + 0.5).then_some(bottom - viewport);
+        }
+        top = bottom;
+    }
+    None
+}
+
+/// Where the list opens scrolled to so that the place's row is in view,
+/// with the row after it: from the top of a row, so that no row is cut in
+/// half at either edge of `viewport` points. `None` while it is in view
+/// unscrolled.
+fn reveal_offset(entries: &[Entry<'_>], viewport: f32) -> Option<f32> {
+    let tops: Vec<f32> = entries
+        .iter()
+        .scan(0.0, |y, e| {
+            let top = *y;
+            *y += e.height();
+            Some(top)
+        })
+        .collect();
+    let i = entries.iter().position(Entry::marked)?;
+    let end = tops[i] + entries[i..].iter().take(2).map(Entry::height).sum::<f32>();
+    if end <= viewport + 0.5 {
+        return None;
+    }
+    tops.iter().copied().find(|top| end - top <= viewport + 0.5).or(Some(tops[i]))
+}
+
+/// The list part in `r`. `keep`: a row to keep in view, the list's lower
+/// edge having just moved up by that many points.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw(
     ui: &mut Ui,
     r: Rect,
     list: &ListPart,
     state: &mut PanelUi,
+    reveal: bool,
+    keep: Option<&(crate::model::state::Place, f32)>,
     t: &Theme,
     out: &mut Drawn,
 ) {
@@ -625,12 +665,6 @@ pub(super) fn draw(
     let mut entries = vec![Entry::Pc(&list.this_pc)];
     entries.extend(list.this_pc.outputs.iter().map(Entry::Output));
     entries.extend(list.rows.iter().map(Entry::Speaker));
-    if let Some(fold) = &list.more {
-        entries.push(Entry::Fold(fold));
-        if state.more_open {
-            entries.extend(fold.rows.iter().map(Entry::Speaker));
-        }
-    }
     let tab = state.keyboard.tab_row(ui, &entries);
     let pc_id = entries[0].id(list_id);
     PlaceRow::from(&list.this_pc).draw(
@@ -643,7 +677,7 @@ pub(super) fn draw(
         t,
         out,
     );
-    let content_h = height(list, state.more_open) - ROW - 2.0 * TIGHT;
+    let content_h = height(list) - ROW - 2.0 * TIGHT;
     let viewport = rect(
         r.min,
         0.0,
@@ -652,6 +686,7 @@ pub(super) fn draw(
         r.height() - ROW - 2.0 * TIGHT,
     );
     if content_h <= viewport.height() {
+        state.keyboard.offset = 0.0;
         rows(
             ui,
             viewport.min,
@@ -659,7 +694,6 @@ pub(super) fn draw(
             list_id,
             tab,
             list.search.as_ref(),
-            state,
             t,
             out,
         );
@@ -671,51 +705,67 @@ pub(super) fn draw(
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
     scroll.set_clip_rect(ui.clip_rect().intersect(viewport));
-    let area = egui::ScrollArea::vertical()
+    let mut area = egui::ScrollArea::vertical()
         .id_salt("speaker-scroll")
         .max_height(viewport.height())
         .auto_shrink([false, false])
         .drag_to_scroll(false)
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-        .show_viewport(&mut scroll, |u, visible| {
-            // The pan gesture and scrollbar leave keyboard focus on the row.
-            let pan = u.interact(
-                viewport,
-                u.id().with("pan"),
-                Sense {
-                    focusable: false,
-                    ..Sense::drag()
-                },
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+    if reveal {
+        area = area.vertical_scroll_offset(reveal_offset(&entries[1..], viewport.height()).unwrap_or(0.0));
+    } else if let Some(to) = keep.and_then(|(place, grew)| {
+        keep_offset(&entries[1..], place, state.keyboard.offset, viewport.height(), *grew)
+    }) {
+        area = area.vertical_scroll_offset(to);
+    }
+    let area = area.show_viewport(&mut scroll, |u, visible| {
+        // The pan gesture and scrollbar leave keyboard focus on the row.
+        let pan = u.interact(
+            viewport,
+            u.id().with("pan"),
+            Sense {
+                focusable: false,
+                ..Sense::drag()
+            },
+        );
+        if pan.dragged() {
+            u.scroll_with_delta_animation(
+                pan.drag_delta(),
+                egui::style::ScrollAnimation::none(),
             );
-            if pan.dragged() {
-                u.scroll_with_delta_animation(
-                    pan.drag_delta(),
-                    egui::style::ScrollAnimation::none(),
-                );
-            }
-            let (body, _) = u.allocate_exact_size(vec2(WIDTH, content_h), Sense::hover());
-            rows(
-                u,
-                body.min,
-                &entries[1..],
-                list_id,
-                tab,
-                list.search.as_ref(),
-                state,
-                t,
-                out,
-            );
-            scroll_bar(u, viewport, content_h, visible.top(), t);
-        });
-    if area.state.offset.y > 0.0 {
-        for i in 0..TIGHT as u8 {
-            let alpha = 0.08 * (1.0 - f32::from(i) / TIGHT);
+        }
+        let (body, _) = u.allocate_exact_size(vec2(WIDTH, content_h), Sense::hover());
+        rows(
+            u,
+            body.min,
+            &entries[1..],
+            list_id,
+            tab,
+            list.search.as_ref(),
+            t,
+            out,
+        );
+        scroll_bar(u, viewport, content_h, visible.top(), t);
+    });
+    // A soft shadow under This PC's row while rows are scrolled under it,
+    // and at the list's end, against the part under it, while more rows
+    // are below.
+    let offset = area.state.offset.y;
+    state.keyboard.offset = offset;
+    for i in 0..TIGHT as u8 {
+        let alpha = 0.08 * (1.0 - f32::from(i) / TIGHT);
+        let line = |y: f32| {
             ui.painter().rect_filled(
-                ui.painter()
-                    .round_rect_to_pixels(rect(viewport.min, 0.0, i.into(), WIDTH, RULE)),
+                ui.painter().round_rect_to_pixels(rect(r.min, 0.0, y, WIDTH, RULE)),
                 0.0,
                 crate::ui::theme::translucent(0, alpha),
             );
+        };
+        if offset > 0.0 {
+            line(TIGHT + ROW + f32::from(i));
+        }
+        if offset + viewport.height() < content_h - 0.5 {
+            line(r.height() - RULE - f32::from(i));
         }
     }
 }

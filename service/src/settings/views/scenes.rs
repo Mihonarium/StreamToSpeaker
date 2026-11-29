@@ -25,25 +25,34 @@ const WIDTH: f32 = crate::surface::panel::WIDTH;
 pub fn scenes() -> Vec<Scene> {
     let s = |name, h: f32, draw| Scene { name, size: [WIDTH + 2.0 * MARGIN, h], draw };
     vec![
-        s("view-speaker-sonos-playing", 1180.0, speaker_kitchen),
+        s("view-speaker-sonos-playing", 1360.0, speaker_kitchen),
         s("view-speaker-office", 1220.0, speaker_office),
         s("view-speaker-office-sonos", 1220.0, speaker_office_short),
         s("view-speaker-needs-code", 1080.0, speaker_needs_code),
         s("view-speaker-needs-password", 1220.0, speaker_needs_password),
         s("view-speaker-not-found", 1120.0, speaker_garage),
         s("view-speaker-homepod-pair", 1220.0, speaker_bedroom),
+        s("view-speaker-pair-waiting", 1100.0, speaker_bedroom_waiting),
+        s("view-speaker-sonos-group", 1260.0, speaker_living),
         s("view-speaker-fixed-delay", 1180.0, speaker_den),
         s("view-speaker-sendspin", 1100.0, speaker_desk),
-        s("view-speaker-all-bands", 1700.0, speaker_bands),
+        s("view-speaker-all-bands", 1800.0, speaker_bands),
         s("view-speaker-details", 1500.0, speaker_details),
-        s("view-speaker-amount", 1180.0, speaker_exact_delay),
-        s("view-speaker-busy-chime", 1320.0, speaker_busy),
-        s("view-speaker-long-name", 1300.0, speaker_long),
-        s("view-speaker-chinese-name", 1300.0, speaker_chinese),
+        s("view-speaker-amount", 1400.0, speaker_exact_delay),
+        s("view-speaker-busy-chime", 1510.0, speaker_busy),
+        s("view-speaker-long-name", 1490.0, speaker_long),
+        s("view-speaker-chinese-name", 1440.0, speaker_chinese),
         s("view-settings-all-off", 1040.0, settings_start),
         s("view-settings-all-on", 1590.0, settings_open),
         s("view-speaker-refused", 1380.0, speaker_kitchen),
-        s("view-settings-update-ready", 1080.0, settings_update),
+        s("view-speaker-allowed", 1600.0, speaker_allowed),
+        s("view-settings-update-offered", 1080.0, settings_update),
+        s("view-settings-update-ready", 1080.0, |ui, _| settings_view(ui, "settings-update-ready", |s| {
+            starting(s);
+            s.about.updates.installs_here = true;
+            s.about.updates.speaker = Some("Kitchen".into());
+            s.about.updates.state = UpdateState::ReadyToInstall { version: "0.2.1".into() };
+        })),
         s("view-settings-shortcut-taken", 1080.0, settings_taken),
         s("apps-settings", 0.0, apps_settings),
         s("apps-settings-rejected-keys", 0.0, apps_rejected_keys),
@@ -57,6 +66,7 @@ pub fn scenes() -> Vec<Scene> {
         s("view-missing-nothing", 800.0, missing_nothing),
         s("view-missing-by-hand", 900.0, missing_by_hand),
         s("view-missing-hidden", 980.0, missing_hidden),
+        s("view-missing-pair-waiting", 720.0, missing_pair_waiting),
         s("view-check-step-by-step", 860.0, check),
         s("view-check-step-by-step-public", 860.0, check_public),
         s("view-cant-hear-all-good", 860.0, cant_hear_good),
@@ -78,7 +88,11 @@ pub fn scenes() -> Vec<Scene> {
         s("view-cant-hear-input-lost", 560.0, cant_hear_input_lost),
         s("view-cant-hear-music-assistant", 700.0, cant_hear_music_assistant),
         s("view-cant-hear-music-assistant-not-connected", 640.0, cant_hear_music_assistant_away),
-        s("view-cant-hear-refused", 760.0, cant_hear_refused),
+        s("view-cant-hear-refused", 860.0, cant_hear_refused),
+        s("view-cant-hear-allowed", 860.0, cant_hear_allowed),
+        s("view-cant-hear-refused-while-playing", 900.0, cant_hear_refused_while_playing),
+        s("view-cant-hear-allowed-while-playing", 900.0, cant_hear_allowed_while_playing),
+        s("view-cant-hear-refused-several", 1100.0, cant_hear_refused_several),
         s("view-cant-hear-paused", 760.0, cant_hear_paused),
         s("view-cant-hear-volume-zero", 760.0, cant_hear_zero),
         s("view-cant-hear-driver-again-running", 900.0, cant_hear_driver_running),
@@ -91,8 +105,24 @@ pub fn scenes() -> Vec<Scene> {
         s("view-music-assistant-done", 1100.0, ma_done),
         s("view-music-assistant-not-connected", 1100.0, ma_not_connected),
         s("view-music-assistant-public-network", 1100.0, ma_public_network),
+        s("view-music-assistant-elsewhere", 1300.0, ma_elsewhere),
+        s("view-music-assistant-elsewhere-port-in-use", 1400.0, ma_elsewhere_port_in_use),
         s("view-about", 880.0, about),
         s("view-about-up-to-date", 760.0, about_latest),
+        s("view-about-update-offered", 900.0, about_update_offered),
+        s("view-about-update-downloading", 820.0, about_update_downloading),
+        s("view-about-update-checking", 820.0, |ui, _| about_update(ui, "about-update-checking", |s| {
+            s.about.updates.state = UpdateState::CheckingSignature { version: "0.2.1".into() };
+        })),
+        s("view-about-update-starting", 820.0, |ui, _| about_update(ui, "about-update-starting", |s| {
+            s.about.updates.state = UpdateState::Starting { version: "0.2.1".into() };
+        })),
+        s("view-about-update-ready", 900.0, about_update_ready),
+        s("view-about-update-ready-on-this-pc", 880.0, about_update_ready_pc),
+        s("view-about-update-setup-open", 860.0, about_update_setup_open),
+        s("view-about-update-setup-cancelled", 940.0, about_update_cancelled),
+        s("view-about-update-broke-off", 860.0, about_update_broke_off),
+        s("view-about-update-not-signed", 820.0, about_update_not_signed),
         s("view-lab", 1300.0, lab),
     ]
 }
@@ -181,6 +211,10 @@ fn speaker_kitchen(ui: &mut Ui, _: &mut Stage) {
     speaker_view(ui, "kitchen", "kitchen-playing", Names::Usual, "kitchen", |_| (), |v| v);
 }
 
+fn speaker_living(ui: &mut Ui, _: &mut Stage) {
+    speaker_view(ui, "living", "kitchen-playing", Names::Usual, "living", |_| (), |v| v);
+}
+
 fn speaker_office(ui: &mut Ui, _: &mut Stage) {
     speaker_view(ui, "office", "kitchen-playing", Names::Usual, "office", |s| s.general.shortcuts.as_mut().unwrap().on = false, |v| v);
 }
@@ -205,6 +239,10 @@ fn speaker_garage(ui: &mut Ui, _: &mut Stage) {
 
 fn speaker_bedroom(ui: &mut Ui, _: &mut Stage) {
     speaker_view(ui, "bedroom", "kitchen-playing", Names::Usual, "bedroom", |_| (), |v| v);
+}
+
+fn speaker_bedroom_waiting(ui: &mut Ui, _: &mut Stage) {
+    speaker_view(ui, "bedroom-waiting", "kitchen-pairs", Names::Usual, "bedroom", |_| (), |v| v);
 }
 
 fn speaker_den(ui: &mut Ui, _: &mut Stage) {
@@ -282,7 +320,11 @@ fn settings_open(ui: &mut Ui, _: &mut Stage) {
 }
 
 fn settings_update(ui: &mut Ui, _: &mut Stage) {
-    settings_view(ui, "settings-update", starting);
+    settings_view(ui, "settings-update", |s| {
+        starting(s);
+        s.about.updates.installs_here = true;
+        s.about.updates.speaker = Some("Kitchen".into());
+    });
 }
 
 fn settings_taken(ui: &mut Ui, _: &mut Stage) {
@@ -356,6 +398,15 @@ fn missing_view(ui: &mut Ui, key: &str, f: impl FnOnce(&mut State), tune: impl F
     // state to show is set after.
     scripted.set(f);
     frame(ui, key, &mut v, &snap("kitchen-playing"));
+}
+
+/// A HomePod pair waits for one of its HomePods.
+fn missing_pair_waiting(ui: &mut Ui, _: &mut Stage) {
+    let scripted = Arc::new(ScriptedSettings::with_names(Names::Usual));
+    let p: Arc<dyn SettingsPort> = scripted.clone();
+    let mut v = MissingView::new(p);
+    scripted.set(no_hidden);
+    frame(ui, "missing-pair-waiting", &mut v, &snap("kitchen-pairs"));
 }
 
 fn no_hidden(s: &mut State) {
@@ -621,12 +672,76 @@ fn cant_hear_music_assistant(ui: &mut Ui, _: &mut Stage) {
     });
 }
 
+/// Kitchen Sub, which asked for the sound at 20:40 and was refused.
+fn kitchen_sub(allowed: bool) -> TurnedAway {
+    TurnedAway { device: Some("Kitchen Sub".into()), address: "192.168.1.51".into(), at: Seen::Today(LocalTime::new(20, 40)), allowed }
+}
+
+/// Kitchen accepted the connection and nothing fetches the sound; Kitchen
+/// Sub asked for it and was refused (`allowed`: and was allowed since).
+fn not_asking_refused(s: &mut State, allowed: bool) {
+    s.playback.taking = Some(Err(Taking::NotAsking { two_ways: false }));
+    s.playback.turned_away = vec![kitchen_sub(allowed)];
+    s.playback.volume = None;
+    if allowed {
+        s.pages[0].allowed.push(Allowed { name: Some("Kitchen Sub".into()), address: "192.168.1.51".into() });
+    }
+}
+
+/// Before the click: who asked, when, why it was refused, what allowing
+/// does, and the button.
 fn cant_hear_refused(ui: &mut Ui, _: &mut Stage) {
-    cant_hear(ui, "cant-hear-refused", "kitchen-playing", |s| {
-        s.playback.taking = Some(Err(Taking::NotAsking { two_ways: false }));
-        s.playback.turned_away = Some(TurnedAway { device: Some("Kitchen Sub".into()), address: "192.168.1.51".into() });
-        s.playback.volume = None;
+    cant_hear(ui, "cant-hear-refused", "kitchen-playing", |s| not_asking_refused(s, false));
+}
+
+/// After the click, in the same place: allowed, what to do if it stays
+/// silent, and the way to take it back.
+fn cant_hear_allowed(ui: &mut Ui, _: &mut Stage) {
+    cant_hear(ui, "cant-hear-allowed", "kitchen-playing", |s| not_asking_refused(s, true));
+}
+
+/// Kitchen takes the sound, and its sub, which asked for it too, was
+/// refused: it stays silent.
+fn cant_hear_refused_while_playing(ui: &mut Ui, _: &mut Stage) {
+    cant_hear(ui, "cant-hear-refused-playing", "kitchen-playing", |s| s.playback.turned_away = vec![kitchen_sub(false)]);
+}
+
+/// The same after the click: with no button of the step's own, the line
+/// offers to try Kitchen again.
+fn cant_hear_allowed_while_playing(ui: &mut Ui, _: &mut Stage) {
+    cant_hear(ui, "cant-hear-allowed-playing", "kitchen-playing", |s| {
+        s.playback.turned_away = vec![kitchen_sub(true)];
+        s.pages[0].allowed.push(Allowed { name: Some("Kitchen Sub".into()), address: "192.168.1.51".into() });
     });
+}
+
+/// Several devices turned away today during one connection, each with its
+/// line and button, newest first: one the search doesn't know, and Kitchen
+/// Sub, allowed since.
+fn cant_hear_refused_several(ui: &mut Ui, _: &mut Stage) {
+    cant_hear(ui, "cant-hear-refused-several", "kitchen-playing", |s| {
+        not_asking_refused(s, true);
+        s.playback.turned_away.insert(0, TurnedAway {
+            device: None,
+            address: "192.168.1.77".into(),
+            at: Seen::Today(LocalTime::new(21, 12)),
+            allowed: false,
+        });
+    });
+}
+
+/// Kitchen's page with Kitchen Sub allowed, and a device that was refused
+/// yesterday.
+fn speaker_allowed(ui: &mut Ui, _: &mut Stage) {
+    speaker_view(ui, "allowed", "kitchen-playing", Names::Usual, "kitchen", |s| {
+        s.pages[0].allowed.push(Allowed { name: Some("Kitchen Sub".into()), address: "192.168.1.51".into() });
+        s.privacy.refused.as_mut().unwrap().push(Refused {
+            name: None,
+            address: "192.168.1.53".into(),
+            at: Seen::Yesterday(LocalTime::new(22, 10)),
+            group_of: Some(("kitchen".into(), "Kitchen".into())),
+        });
+    }, |v| v);
 }
 
 fn cant_hear_paused(ui: &mut Ui, _: &mut Stage) {
@@ -691,6 +806,35 @@ fn ma_not_connected(ui: &mut Ui, _: &mut Stage) {
     });
 }
 
+/// Not found yet, with what a Music Assistant on another network needs
+/// open.
+fn ma_elsewhere(ui: &mut Ui, _: &mut Stage) {
+    let mut v = MusicAssistantView::new(port(Names::Usual, |s| {
+        s.ma.found_by = None;
+        s.ma.code = None;
+    }))
+    .with_elsewhere_open();
+    frame(ui, "ma-elsewhere", &mut v, &snap("kitchen-playing"));
+}
+
+/// The same once paired, with the usual port taken by another program and
+/// two network adapters.
+fn ma_elsewhere_port_in_use(ui: &mut Ui, _: &mut Stage) {
+    let mut v = MusicAssistantView::new(port(Names::Usual, |s| {
+        s.ma.found_by = None;
+        s.ma.code = None;
+        s.ma.paired_with = vec!["Music Assistant (Home)".into()];
+        s.ma_elsewhere = Some(Elsewhere {
+            addresses: vec!["192.168.1.23".into(), "10.0.0.5".into()],
+            port: 50123,
+            wanted: 8928,
+            refused: Some(crate::sendspin::source::PortRefusal::InUse),
+        });
+    }))
+    .with_elsewhere_open();
+    frame(ui, "ma-elsewhere-port-in-use", &mut v, &snap("kitchen-playing"));
+}
+
 fn about(ui: &mut Ui, _: &mut Stage) {
     let mut v = super::AboutView::new(port(Names::Usual, |_| ()));
     frame(ui, "about", &mut v, &snap("kitchen-playing"));
@@ -702,6 +846,54 @@ fn about_latest(ui: &mut Ui, _: &mut Stage) {
         s.about.updates.state = UpdateState::UpToDate { at: Seen::Today(LocalTime::new(9, 12)) };
     }));
     frame(ui, "about-latest", &mut v, &snap("kitchen-playing"));
+}
+
+/// About on an app that updates in place, in the state `f` sets.
+fn about_update(ui: &mut Ui, key: &str, f: impl FnOnce(&mut State)) {
+    let mut v = super::AboutView::new(port(Names::Usual, |s| {
+        s.about.updates.installs_here = true;
+        f(s);
+    }));
+    frame(ui, key, &mut v, &snap("kitchen-playing"));
+}
+
+fn about_update_offered(ui: &mut Ui, _: &mut Stage) {
+    about_update(ui, "about-update-offered", |_| ());
+}
+
+fn about_update_downloading(ui: &mut Ui, _: &mut Stage) {
+    about_update(ui, "about-update-downloading", |s| s.about.updates.state = UpdateState::Downloading { version: Some("0.2.1".into()), received: 1_200_000, size: Some(5_400_000) });
+}
+
+fn about_update_ready(ui: &mut Ui, _: &mut Stage) {
+    about_update(ui, "about-update-ready", |s| {
+        s.about.updates.speaker = Some("Kitchen".into());
+            s.about.updates.state = UpdateState::ReadyToInstall { version: "0.2.1".into() }
+    });
+}
+
+fn about_update_ready_pc(ui: &mut Ui, _: &mut Stage) {
+    about_update(ui, "about-update-ready-pc", |s| s.about.updates.state = UpdateState::ReadyToInstall { version: "0.2.1".into() });
+}
+
+fn about_update_setup_open(ui: &mut Ui, _: &mut Stage) {
+    about_update(ui, "about-update-setup-open", |s| s.about.updates.state = UpdateState::SetupOpen { version: "0.2.1".into() });
+}
+
+fn about_update_cancelled(ui: &mut Ui, _: &mut Stage) {
+    about_update(ui, "about-update-cancelled", |s| {
+        s.about.updates.speaker = Some("Kitchen".into());
+            s.about.updates.state = UpdateState::ReadyToInstall { version: "0.2.1".into() };
+        s.about.updates.stopped = Some(UpdateStopped::SetupCancelled);
+    });
+}
+
+fn about_update_broke_off(ui: &mut Ui, _: &mut Stage) {
+    about_update(ui, "about-update-broke-off", |s| s.about.updates.stopped = Some(UpdateStopped::BrokeOff));
+}
+
+fn about_update_not_signed(ui: &mut Ui, _: &mut Stage) {
+    about_update(ui, "about-update-not-signed", |s| s.about.updates.state = UpdateState::NotSigned { version: "0.2.1".into() });
 }
 
 fn lab(ui: &mut Ui, _: &mut Stage) {

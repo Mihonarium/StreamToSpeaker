@@ -10,6 +10,7 @@
 
 mod about;
 mod cant_hear;
+mod devices;
 mod first_run;
 pub(crate) use first_run::FirstRunPage;
 mod missing;
@@ -29,6 +30,7 @@ use crate::model::command::Open;
 use crate::model::Snapshot;
 use crate::shell::{Ask, ViewContent, Views};
 
+pub(crate) use about::update_words;
 pub use about::{AboutView, LabView};
 pub use cant_hear::CantHearView;
 pub use missing::{CheckView, MissingView};
@@ -59,7 +61,8 @@ impl Views for SettingsViews {
             Open::AddByAddress => Box::new(MissingView::new(port).to_add()),
             Open::CantHear(target) => Box::new(CantHearView::for_speaker(port, target.clone())),
             Open::MusicAssistantSettings | Open::MusicAssistantHowTo => Box::new(MusicAssistantView::new(port)),
-            Open::WhatsNew => Box::new(AboutView::new(port)),
+            // About follows the download, checks and Setup.
+            Open::Update | Open::InstallUpdate => Box::new(AboutView::new(port)),
             _ => return None,
         })
     }

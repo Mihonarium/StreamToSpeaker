@@ -43,6 +43,17 @@
 ;      administrator rights, which it can when it asked for those rights
 ;      itself; started with them ("Run as administrator", an elevated
 ;      prompt), it starts nothing and says to use the Start menu.
+; An update the app starts itself (its "Update now" runs Setup with
+; /APPUPDATE and /DIR= naming the folder the app is in) goes straight to
+; installing: it shows none of the pages before that, and asks nothing the
+; person answered in the app already (it still asks before it closes a copy
+; that runs in another account). There is no tasks page, so start at
+; sign-in stays as the app has it, the driver isn't installed again where
+; it is the one already installed, and the desktop shortcut is kept only
+; if it is still there. Setup starts the app again when it's done, and
+; shows its last page only when that has something to say: a restart, a
+; step that didn't work, Windows playing to another output, or an app it
+; can't start.
 ; Uninstall closes the app, moves Windows off the app's sound output where
 ; the PC has another output that works, removes the device, the driver
 ; packages, the test certificates, the firewall rules and the
@@ -238,6 +249,7 @@ StartYourself=Start Stream To Speaker from the Start menu. Setup was started as 
 StartYourselfUnknown=Start Stream To Speaker from the Start menu. Setup couldn't tell which Windows account started it, so it doesn't start the app itself.
 SignInNotSet=Setup didn't set Stream To Speaker to start when you sign in, because it runs in another Windows account than yours. Turn that on in the app instead.
 SignInNotSetUnknown=Setup didn't set Stream To Speaker to start when you sign in, because it couldn't tell which Windows account started it. Turn that on in the app instead.
+UpdateStartsAgain=Stream To Speaker starts again when Setup closes.
 RestartNow=Restart now?
 UninstallLeft=The uninstall couldn't remove everything Stream To Speaker put on this PC. Still there:%n%n%1
 UninstallSkipped=The uninstall couldn't check some of the app's files. It left this work unfinished.%n%n%1
@@ -329,14 +341,16 @@ Root: HKLM64; Subkey: "SOFTWARE\StreamToSpeaker\Setup"; ValueType: string; Value
 ; carries the app's AppUserModelID, which Windows needs to show the app's
 ; notifications under its name.
 Name: "{group}\{#MyAppName}";         Filename: "{app}\{#MyAppExeName}"; AppUserModelID: "{#MyAppUserModelID}"
-Name: "{commondesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; AppUserModelID: "{#MyAppUserModelID}"; Tasks: desktopicon
+Name: "{commondesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; AppUserModelID: "{#MyAppUserModelID}"; Tasks: desktopicon; Check: DesktopIconWanted
 
 [Run]
 ; The driver, the firewall rules and start-at-sign-in are set up in [Code]
 ; (CurStepChanged, ssPostInstall), which reads back whether each step
 ; worked; [Run] entries can't.
+; An update the app started has no box for it: Setup starts the app again
+; itself then (CurStepChanged, ssDone).
 Filename: "{app}\{#MyAppExeName}"; Description: "Start {#MyAppName}"; \
-    Flags: nowait postinstall skipifsilent
+    Flags: nowait postinstall skipifsilent; Check: StartBoxOffered
 
 [UninstallRun]
 ; Only CurUninstallStepChanged runs installed tools. Supersede each command
@@ -392,6 +406,9 @@ var
   Moving: Boolean;
   // The files are in place (Setup can no longer roll back).
   Installed: Boolean;
+  // The app started this Setup to update itself (/APPUPDATE): the person
+  // chose the update there. ReadyPassed: Setup has clicked Install for them.
+  UpdatingFromApp, ReadyPassed: Boolean;
   // Setup's documents that are the person's files in the install folder
   // ('|name|...|', in lower case), the same for the earlier install's
   // folder as recorded, the documents decided so far, and the folder they
@@ -487,6 +504,28 @@ end;
 // task, or /MERGETASKS naming autostart. Only then does a silent run
 // change it, and only then does an update's tasks page keep the box as the
 // switch set it rather than show the entry as it is.
+// Setup shows no tasks page: a silent run, and an update the app started.
+// The tasks then are the earlier install's, which say nothing of what the
+// person wants now.
+function NoTasksPage(): Boolean;
+begin
+  Result := WizardSilent or UpdatingFromApp;
+end;
+
+// The box on the last page that starts the app ([Run]).
+function StartBoxOffered(): Boolean;
+begin
+  Result := not UpdatingFromApp;
+end;
+
+// The desktop shortcut on an update the app started: the earlier install's
+// choice stands only while the shortcut is still there (the person may
+// have deleted it since, and has no tasks page to say so).
+function DesktopIconWanted(): Boolean;
+begin
+  Result := not UpdatingFromApp or FileExists(ExpandConstant('{commondesktop}\{#MyAppName}.lnk'));
+end;
+
 function SignInNamed(): Boolean;
 begin
   Result := HasSwitch('TASKS') or SwitchNamesTask('autostart') or SwitchNamesTask('!autostart');
@@ -1043,6 +1082,9 @@ begin
     EarlierDir := RemoveBackslashUnlessRoot(EarlierDir);
   if EarlierDir <> '' then
     Log('The earlier install is in ' + EarlierDir);
+  UpdatingFromApp := HasSwitch('APPUPDATE');
+  if UpdatingFromApp then
+    Log('Started by Stream To Speaker to update it (/APPUPDATE).');
 end;
 
 // Setup starts the app again: it closed the person's own copy, and can
@@ -1143,6 +1185,32 @@ begin
   Result := Result + ExtraLines();
 end;
 
+// An update the app started ended with nothing to say: the app is updated
+// and starts again, the driver step worked without installing the driver
+// again, Windows plays where it played, and no restart is due.
+function QuietEnd(): Boolean;
+begin
+  Result := UpdatingFromApp and Upgrading and StartsAgain() and not DriverRestart and
+    (DriverOutcome = 'ok') and not DriverReinstalled and
+    not (DriverWasDefault and not DriverIsDefault) and (ExtraLines() = '');
+end;
+
+// An update the app started goes straight to installing: the person chose
+// it in the app, it goes to the folder the app is in (/DIR=), and there is
+// nothing to choose. Its last page shows only when it has something to say.
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := False;
+  if not UpdatingFromApp then
+    Exit;
+  case PageID of
+    wpWelcome, wpLicense, wpSelectDir, wpSelectProgramGroup, wpSelectTasks, wpReady:
+      Result := True;
+    wpFinished:
+      Result := QuietEnd();
+  end;
+end;
+
 procedure UpdateFinishedPage();
 var
   Text: String;
@@ -1192,7 +1260,9 @@ begin
         Text := Text + #13#10#13#10 + CustomMessage('StartYourself')
       else
         Text := Text + #13#10#13#10 + CustomMessage('StartYourselfUnknown');
-    end;
+    end else if UpdatingFromApp and StartsAgain() then
+      // No box to tick here: the app comes back by itself.
+      Text := Text + #13#10#13#10 + CustomMessage('UpdateStartsAgain');
     Text := Text + #13#10#13#10 + SetupMessage(msgClickFinish);
   end;
   WizardForm.FinishedLabel.Caption := Text;
@@ -1219,13 +1289,20 @@ begin
       else
         WizardSelectTasks('!autostart');
     end;
+  end else if (CurPageID = wpReady) and UpdatingFromApp and not ReadyPassed then begin
+    // Inno Setup shows this page all the same where it would be the first
+    // one shown: Setup clicks Install for the person, once. If they then
+    // say no to closing another account's copy, the page stays for them.
+    ReadyPassed := True;
+    PostMessage(WizardForm.Handle, $0111, 0, WizardForm.NextButton.Handle); // WM_COMMAND, BN_CLICKED
   end else if CurPageID = wpFinished then
     UpdateFinishedPage();
 end;
 
 // The question comes once the person has clicked Install, never before
 // they have chosen to install; Cancel keeps them on this page with
-// Stream To Speaker running. Silent installs don't ask.
+// Stream To Speaker running. Silent installs don't ask, and an update the
+// app started asks only when a copy runs in another account too.
 function NextButtonClick(CurPageID: Integer): Boolean;
 var
   Body: String;
@@ -1235,6 +1312,10 @@ begin
     Exit;
   FindCopies(False);
   if CopiesMine + CopiesOther = 0 then
+    Exit;
+  // An update the app started: the person chose it in their own copy, which
+  // said that it closes. Setup asks only for a copy in another account.
+  if UpdatingFromApp and (CopiesOther = 0) then
     Exit;
   // "Another account" only when Setup could tell whose copies they are;
   // "starts it again" only when it can.
@@ -1299,6 +1380,13 @@ begin
     Log('Setup stops: ' + Result);
     Exit;
   end;
+  // An update the app started: the person's copy ran when they chose the
+  // update, so it starts again afterwards also when it had ended by itself
+  // before Setup looked.
+  if UpdatingFromApp and not ClosedMine then begin
+    Log('No copy of the person''s ran any more; Stream To Speaker starts again after the update all the same.');
+    ClosedMine := True;
+  end;
   // Before anything can lose it, the earlier build's test certificate.
   RecordCertificate(AddBackslash(EarlierAppDir()) + 'driver\StreamToSpeaker.cer');
 end;
@@ -1316,12 +1404,12 @@ begin
 end;
 
 // Installing the sound driver again was asked for: ticked on the tasks
-// page, or named by /TASKS or /MERGETASKS in a silent run (a silent run
+// page, or named by /TASKS or /MERGETASKS in a run without that page (which
 // would otherwise take the last run's tasks again).
 function ReinstallAsked(): Boolean;
 begin
   Result := Upgrading and WizardIsTaskSelected('reinstalldriver') and
-    (not WizardSilent or SwitchNamesTask('reinstalldriver'));
+    (not NoTasksPage() or SwitchNamesTask('reinstalldriver'));
 end;
 
 // No copy of the app runs after Setup: the one it closed belonged to
@@ -1425,10 +1513,11 @@ end;
 // "Start at sign-in" belongs to the account that ran Setup, so it is
 // written as that account (an elevated Setup's own HKCU can be the
 // administrator's). An interactive Setup does what the box on the tasks
-// page says; a silent one only when its command line speaks of it
-// (SignInNamed: /TASKS, or /MERGETASKS naming autostart), and leaves the
-// setting as it is otherwise: /MERGETASKS=reinstalldriver changes nothing
-// the app may have set since the last Setup run.
+// page says; one without that page (a silent run, an update the app
+// started) only when its command line speaks of it (SignInNamed: /TASKS,
+// or /MERGETASKS naming autostart), and leaves the setting as it is
+// otherwise: /MERGETASKS=reinstalldriver changes nothing the app may have
+// set since the last Setup run.
 // When what Setup runs doesn't act on the person's account (started with
 // "Run as administrator" from another account, or the person couldn't be
 // told), it leaves the setting alone and says so. When the look for running
@@ -1443,7 +1532,7 @@ var
 begin
   if RunningAsSystem() then
     Exit;
-  if WizardSilent and not SignInNamed() then
+  if NoTasksPage() and not SignInNamed() then
     Exit;
   Wanted := WizardIsTaskSelected('autostart');
   if not CanActAsPerson then begin
@@ -1478,13 +1567,20 @@ begin
     'add "' + RunOnceKey + '" /v "{#MyAppName}" /t REG_SZ /d "\"' + ExpandConstant('{app}\{#MyAppExeName}') + '\" --startup" /f')));
 end;
 
-// Starts the person's copy of the app in Dir again, as the person.
+// Starts the person's copy of the app in Dir again, as the person:
+// quietly, as at sign-in, where Setup closed a copy that ran in the
+// background; with its window after an update the person started in that
+// window.
 procedure StartAppAgain(const Dir: String);
 var
   Code: Integer;
+  Params: String;
 begin
+  Params := '--startup';
+  if UpdatingFromApp then
+    Params := '';
   try
-    if ExecAsOriginalUser(AddBackslash(Dir) + '{#MyAppExeName}', '--startup', Dir,
+    if ExecAsOriginalUser(AddBackslash(Dir) + '{#MyAppExeName}', Params, Dir,
                           SW_SHOWNORMAL, ewNoWait, Code) then
       Log('Started Stream To Speaker again.')
     else
@@ -1515,11 +1611,12 @@ begin
     ScheduleAfterRestart();
   end else if CurStep = ssDone then begin
     // The person's copy that Setup closed starts again: after a silent
-    // install, and after an interactive one that needs a restart (which has
-    // no box for it on its last page); an interactive one without a restart
-    // offers the box.
+    // install, after an update the app started, and after an interactive
+    // install that needs a restart (which has no box for it on its last
+    // page) unless the person restarts now; an interactive one without a
+    // restart offers the box.
     if StartsAgain() then begin
-      if WizardSilent then
+      if WizardSilent or (UpdatingFromApp and not DriverRestart) then
         StartAppAgain(AppDir())
       else if DriverRestart and not WizardForm.YesRadio.Checked then
         StartAppAgain(AppDir());

@@ -83,8 +83,12 @@ fn every_surface_word_is_used() {
     USED.with(|used| used.borrow_mut().clear());
     super::scene_tests::check_all_scenes();
     crate::settings::views::tests::draw_welcome_words();
-    for sample in samples::all() { view(sample.scene, Some(&samples::kitchen()), false, 1); }
+    for sample in samples::all() { super::phone::status(&view(sample.scene, Some(&samples::kitchen()), false, 1)); }
+    super::phone::page_words(Lang::English, "Laptop");
+    super::phone::act_gone(Lang::English);
     device_name_not_running(Lang::English);
+    window_cant_draw_lines(Lang::English, true);
+    crate::watcher::tests::say_everything();
     for pc in [None, Some("Laptop")] { busy_reply(Lang::English, "Kitchen", pc); }
     let mut scene = samples::named("kitchen-playing");
     let k = samples::kitchen();
@@ -106,7 +110,8 @@ fn every_surface_word_is_used() {
         }
     }
     for kind in [super::facts::SpeakerKind::HomePod, super::facts::SpeakerKind::HomePodPair, super::facts::SpeakerKind::AppleTv,
-        super::facts::SpeakerKind::SonosGroup, super::facts::SpeakerKind::Other { maker: None }, super::facts::SpeakerKind::Sendspin] {
+        super::facts::SpeakerKind::SonosGroup, super::facts::SpeakerKind::SonosPair, super::facts::SpeakerKind::Other { maker: None },
+        super::facts::SpeakerKind::Sendspin] {
         crate::settings::words::kind_short(Lang::English, &kind);
     }
     let unused: Vec<_> = USED.with(|used| Key::ALL.iter()

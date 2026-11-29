@@ -846,4 +846,38 @@ mod tests {
         let names: Vec<_> = v.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, ["Alpha", "zeta", "Bluetooth"]);
     }
+
+    /// Whether the mDNS daemons' parser takes `datagram`, if it answers
+    /// within `limit`: on a thread of its own, so a parser that never
+    /// returns fails the test instead of hanging it.
+    fn mdns_parses(datagram: &'static [u8], limit: std::time::Duration) -> Option<Result<(), String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let parsed = std::panic::catch_unwind(|| mdns_sd::check_datagram(datagram).map_err(|e| e.to_string()));
+            let _ = tx.send(parsed.unwrap_or_else(|_| Err("the parser panicked".to_string())));
+        });
+        rx.recv_timeout(limit).ok()
+    }
+
+    #[test]
+    fn the_mdns_daemons_refuse_the_messages_that_stopped_them() {
+        let limit = std::time::Duration::from_secs(10);
+        // The id and flags read as the label "a" and a pointer back to it,
+        // and the question's name points there: the parser went round for
+        // ever, the name growing by "a." each time.
+        const LOOPING: &[u8] =
+            &[0x01, b'a', 0xC0, 0x00, 0, 1, 0, 0, 0, 0, 0, 0, 0xC0, 0x00, 0x00, 0x01, 0x00, 0x01];
+        match mdns_parses(LOOPING, limit) {
+            Some(Err(why)) => assert!(why.contains("compression"), "{why}"),
+            other => panic!("a name whose pointers go round: {other:?}"),
+        }
+        // One answer, a host-info record with no RDATA, ending the message:
+        // the parser read the missing length byte past the end, a panic.
+        const CUT_SHORT: &[u8] =
+            &[0, 0, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, b'h', 0, 0, 13, 0, 1, 0, 0, 0, 120, 0, 0];
+        match mdns_parses(CUT_SHORT, limit) {
+            Some(Err(why)) => assert!(!why.contains("panicked"), "{why}"),
+            other => panic!("a host-info record cut short: {other:?}"),
+        }
+    }
 }
