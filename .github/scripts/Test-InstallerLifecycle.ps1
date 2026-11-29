@@ -1348,10 +1348,34 @@ function Write-SetupApiSince([long]$offset, [string]$name) {
 # restart Windows asks for comes from the app or from the sound.
 # One run of the app's --reinstall-driver with no app running: Windows' log
 # of it saved as $name, the exit code returned.
+# What Windows itself recorded while it refused to take a device away: its
+# Plug and Play and sound logs since $since. Printed for whoever reads the
+# run; nothing is checked against it.
+function Write-RefusalRecords([datetime]$since) {
+    Write-Host "  Windows' own records since $($since.ToString('HH:mm:ss')):"
+    foreach ($log in 'System', 'Microsoft-Windows-Kernel-PnP/Configuration', 'Microsoft-Windows-Kernel-PnP/Device Management', 'Microsoft-Windows-Audio/Operational') {
+        try {
+            $events = @(Get-WinEvent -FilterHashtable @{ LogName = $log; StartTime = $since } -ErrorAction Stop |
+                Where-Object { $log -ne 'System' -or $_.ProviderName -match 'PnP|Audio' } | Sort-Object TimeCreated)
+        } catch {
+            Write-Host "    ${log}: $("$($_.Exception.Message)".Trim())"
+            continue
+        }
+        Write-Host "    ${log}: $($events.Count) record(s)"
+        foreach ($e in @($events | Select-Object -First 12)) {
+            $text = "$($e.Message)" -replace '\s+', ' '
+            if ($text.Length -gt 260) { $text = $text.Substring(0, 260) }
+            Write-Host "      $($e.TimeCreated.ToString('HH:mm:ss.fff')) $($e.ProviderName) $($e.Id): $text"
+        }
+    }
+}
+
 function Invoke-ReinstallWithoutApp([string]$name) {
     $at = Get-SetupApiLength
+    $since = Get-Date
     $run = Invoke-AppElevated "--reinstall-driver" "reinstall-driver"
     Write-SetupApiSince $at $name
+    if ((Read-Text (Join-Path $LogDir $name)) -match 'vetoed') { Write-RefusalRecords $since }
     # Windows refusing to restart the device shows above; the driver step
     # then tries once more, and its log says so.
     if ($run.log -match "couldn't restart the device just now") { Write-Host "  the driver step tried the device a second time" }
