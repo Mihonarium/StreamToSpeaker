@@ -3,29 +3,43 @@
     Checks the app's watcher on a hosted Windows machine (watcher.yml).
 
 .DESCRIPTION
-    Starts the app as the sign-in entry does and ends it the ways a crash
-    does, then checks what its watcher (the same program, started by the
-    app with --watch) did:
+    Starts the app as the sign-in entry does, ends it in the ways its
+    watcher (the same program, started by the app with --watch) must tell
+    apart, and checks what the watcher did. The app is a build with debug
+    assertions, which alone has the made panic: it panics, through its own
+    panic hook, when the file named by STREAM_TO_SPEAKER_TEST_PANIC appears.
 
-      1. A kill: the watcher starts the app again, a copy with --restarted
-         and --startup, and that copy starts as one after a crash.
-      2. A second kill within a minute of that start: the watcher starts
-         nothing, gives Windows the PC's own output, keeps the record that
-         the next start begins on this PC (gave_up), and shows its window,
-         "Stream To Speaker stopped". A picture of it, closed and with its
-         details open, goes to -Out.
+      1. A panic: the watcher reads it as a crash and starts the app again,
+         a copy with --restarted and --startup that starts as one after a
+         crash, reads the panic's record and says it runs. The exit code the
+         panic left is written to the summary, and it must be one Windows
+         ends a failing program with, so that a crash whose record is lost
+         still isn't read as a kill.
+      2. A panic of that copy within a minute of its start: the watcher
+         starts nothing, keeps the record that the next start begins on this
+         PC (gave_up, with the panic's message), and shows its window with
+         exactly the sentences the app has for it: "Stream To Speaker
+         stopped because of an error." and the one for where the watcher
+         says it put the sound. The details name the panic, where it was and
+         on which thread, and its stack as offsets into the program.
+         Pictures of the window go to -Out.
       3. The window's "Start it again": a copy starts as a person's start
          does (no --startup), begins on this PC, and the record goes.
-      4. A kill of the app and its watcher in the same moment (as Setup or
-         a task manager ends both): nothing is started.
-      5. An end the app announces (Windows ending the session, as the
-         Restart Manager tells it), then a kill: nothing is started.
+      4. A kill, by Stop-Process and then by taskkill /F: the watcher reads
+         it as a kill, starts nothing, shows no window, gives the sound back
+         and keeps the record that the next start begins on this PC, as after
+         Quit. The exit codes go to the summary.
+      5. A kill of the app and its watcher in the same moment: nothing runs
+         afterwards.
+      6. An end the app announces (Windows ending the session, as the
+         Restart Manager tells it), then a panic: the watcher leaves and
+         nothing is started.
 
-    Where Windows' output was the app's before the give-up, it must be
-    another output after it. A runner without the app's sound output, or
-    without any other output, can't show that: the summary says so. A
-    runner with no sound output at all must get the panel's sentence for
-    that, "This PC has nothing to play on right now."
+    Hosted machines have no output of the app's (it comes with the driver)
+    and no other sound output: moving Windows off the app's output and its
+    not-running name are checked only where the machine has that output;
+    elsewhere the summary says they weren't shown. So is whether the app's
+    own hook gave the sound back after the announced end.
 
     The window's buttons are pressed as an assistive tool presses them:
     UI Automation's Invoke (on the element with the button's name, or the
@@ -54,6 +68,12 @@ $Record = Join-Path $LogDir "ended.json"
 $SettingsDir = Join-Path $env:APPDATA "StreamToSpeaker"
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
 $RigLog = Join-Path $Out "rig.log"
+# The made panic's switch: every copy started from here on, and every copy
+# its watcher starts, has it.
+$PanicFile = Join-Path ([IO.Path]::GetTempPath()) "stream-to-speaker-panic-now"
+$env:STREAM_TO_SPEAKER_TEST_PANIC = $PanicFile
+# The app's typographic apostrophe, in an ASCII file.
+$Apos = [string][char]0x2019
 
 $script:Results = New-Object System.Collections.Generic.List[object]
 function Say([string]$msg) {
@@ -122,6 +142,7 @@ namespace WatcherRig {
         [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
         [DllImport("user32.dll")] static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
         [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+        [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
 
         // Screen coordinates in pixels, as UI Automation gives them.
         public static bool BecomeDpiAware() { return SetProcessDpiAwarenessContext((IntPtr)(-4)); }
@@ -178,6 +199,7 @@ function Get-Copies {
 }
 function Get-Apps { @(Get-Copies | Where-Object { -not $_.Watcher }) }
 function Get-Watchers { @(Get-Copies | Where-Object { $_.Watcher }) }
+function Test-Running([int]$id) { [bool](Get-Process -Id $id -ErrorAction SilentlyContinue) }
 
 function Wait-For([scriptblock]$Condition, [int]$Seconds) {
     $deadline = (Get-Date).AddSeconds($Seconds)
@@ -190,20 +212,26 @@ function Wait-For([scriptblock]$Condition, [int]$Seconds) {
 }
 
 function Read-Log {
-    if (Test-Path -LiteralPath $AppLog) { "$(Get-Content -LiteralPath $AppLog -Raw)" } else { "" }
+    if (Test-Path -LiteralPath $AppLog) { "$(Get-Content -LiteralPath $AppLog -Raw -Encoding UTF8)" } else { "" }
 }
 # The number of times $text is in the app's log.
 function Count-InLog([string]$text) { [regex]::Matches((Read-Log), [regex]::Escape($text)).Count }
+# The log from the first line that has $text on; "" when none has.
+function Read-LogFrom([string]$text) {
+    $log = Read-Log
+    $at = $log.IndexOf($text)
+    if ($at -lt 0) { "" } else { $log.Substring($at) }
+}
 
 function Read-Record {
     if (-not (Test-Path -LiteralPath $Record)) { return $null }
-    try { Get-Content -LiteralPath $Record -Raw | ConvertFrom-Json } catch { $null }
+    try { Get-Content -LiteralPath $Record -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $null }
 }
 
-# End every copy, watchers first.
+# End every copy, watchers first, so that ending the app starts nothing.
 function Stop-All {
     foreach ($c in (Get-Watchers)) { Stop-Process -Id $c.Id -Force -ErrorAction SilentlyContinue }
-    Start-Sleep -Milliseconds 300
+    $null = Wait-For { -not (Get-Watchers) } 10
     foreach ($c in (Get-Apps)) { Stop-Process -Id $c.Id -Force -ErrorAction SilentlyContinue }
     $null = Wait-For { -not (Get-Copies) } 15
 }
@@ -213,18 +241,96 @@ $AppArgs = @("--source", "sine", "--bind", "127.0.0.1", "--no-discovery", "--no-
 $env:GALLIUM_DRIVER = "llvmpipe"
 
 # Start the app as the sign-in entry does; wait until it runs (its engine
-# started) and its watcher is there. Returns both.
+# started, whichever way) and its watcher is there. Returns both.
 function Start-Watched([string]$label) {
-    $starts = Count-InLog "engine: start Normal"
+    if (Test-Path -LiteralPath $PanicFile) { Remove-Item -LiteralPath $PanicFile -Force }
+    $starts = Count-InLog "engine: start "
     $p = Start-Process -FilePath $Exe -ArgumentList $AppArgs -PassThru
     Say "Started the app ($label): pid $($p.Id)"
     $w = Wait-For { Get-Watchers | Where-Object { $_.Parent -eq $p.Id } | Select-Object -First 1 } 30
-    $up = Wait-For { (Count-InLog "engine: start Normal") -gt $starts } 60
+    $up = Wait-For { (Count-InLog "engine: start ") -gt $starts } 60
     if (-not $w -or -not $up) { throw "the app ($label) didn't come up with its watcher (watcher: $([bool]$w), engine started: $([bool]$up))" }
     Say "Its watcher: pid $($w.Id): $($w.Line)"
     # The shell's windows come up after the engine.
     Start-Sleep -Seconds 3
     @{ App = $p.Id; Watcher = $w.Id }
+}
+
+# Make the copy $id panic through the switch, and wait until it has ended.
+function Invoke-Panic([int]$id, [string]$label) {
+    Set-Content -LiteralPath $PanicFile -Value "now" -Encoding ASCII
+    $ended = Wait-For { -not (Test-Running $id) } 20
+    if (-not $ended) { throw "$label (pid $id) didn't panic when asked: is the app a build with debug assertions?" }
+    Say "Made $label panic (pid $id)"
+}
+
+# The watcher's line for an end of $id it wasn't told of: "process <id>
+# ended without saying so, exit code <code>: <what> (<how it read it>)".
+function Get-EndLine([int]$id) {
+    $m = [regex]::Match((Read-Log), "process $id ended without saying so, exit code [^\r\n]*")
+    if ($m.Success) { $m.Value.Trim() } else { $null }
+}
+# The exit code in such a line, as a number; $null when it has none.
+function Get-ExitCode([string]$line) {
+    $m = [regex]::Match("$line", 'exit code (0x[0-9A-F]{8}|\d+)')
+    if (-not $m.Success) { return $null }
+    $v = $m.Groups[1].Value
+    if ($v.StartsWith("0x")) { [Convert]::ToInt64($v.Substring(2), 16) } else { [int64]$v }
+}
+# An error status of Windows' own (its top bits 110), not Ctrl+C's
+# 0xC000013A: what Windows ends a failing program with.
+function Test-FailureStatus($code) {
+    if ($null -eq $code) { return $false }
+    (([int64]$code -band [int64]3758096384) -eq [int64]3221225472) -and ([int64]$code -ne [int64]3221225786)
+}
+
+# The sentence the watcher's window has for where the sound is, from the
+# watcher's own line "gave the sound back: <where>"; $null for a line it
+# can't read.
+function Get-SoundSentence([string]$gave) {
+    if ($gave -eq "NoOutput") { return "This PC has nothing to play on right now." }
+    if ($gave -eq "MayBeOnApp") {
+        return "This PC${Apos}s sound may still be going to Stream To Speaker. Start it again, or choose another output in Windows${Apos} sound settings."
+    }
+    $m = [regex]::Match($gave, '^On \{ output: "(.*)", moved: (true|false) \}$')
+    if ($m.Success) { return "This PC${Apos}s sound is on $($m.Groups[1].Value)." }
+    $null
+}
+
+# Until the watcher $id ends or $seconds pass: whether it ended, and any
+# window it showed meanwhile.
+function Watch-Watcher([int]$id, [int]$seconds) {
+    $deadline = (Get-Date).AddSeconds($seconds)
+    $window = $null
+    while ((Get-Date) -lt $deadline) {
+        if (-not $window) { $window = Find-Window $id }
+        if (-not (Test-Running $id)) { return @{ Ended = $true; Window = $window } }
+        Start-Sleep -Milliseconds 250
+    }
+    @{ Ended = $false; Window = $window }
+}
+
+# A kill the watcher must read as one: nothing started, no window, the
+# sound given back, the record that the next start begins on this PC.
+function Test-Kill([string]$how, [scriptblock]$kill) {
+    $k = Start-Watched "the kill by $how"
+    & $kill $k.App
+    Say "Killed the app by $how (pid $($k.App))"
+    $line = Wait-For { Get-EndLine $k.App } 15
+    Check "the watcher reads a kill by $how as a kill" ("$line".EndsWith("(Killed)")) "$line"
+    $code = Get-ExitCode $line
+    if ($null -ne $code) { Note ("a kill by {0} leaves exit code 0x{1:X8}" -f $how, $code) }
+    $seen = Watch-Watcher $k.Watcher 20
+    Check "after a kill by $how the watcher shows no window and ends" ($seen.Ended -and -not $seen.Window) "ended: $($seen.Ended); window: $(if ($seen.Window) { "'$($seen.Window.Title)'" } else { 'none' })"
+    Start-Sleep -Seconds 1
+    $apps = @(Get-Apps)
+    Check "and starts nothing" ($apps.Count -eq 0) "copies of the app: $($apps.Count)"
+    $after = if ($line) { Read-LogFrom $line } else { "" }
+    $gave = [regex]::Match($after, 'gave the sound back: ([^\r\n]*)')
+    Check "it gives the sound back as Quit does" ($after.Contains("ended by a person or another program") -and $gave.Success) "$(if ($gave.Success) { $gave.Value.Trim() } else { 'no hand-back after the end' })"
+    $rec = Read-Record
+    Check "the record says the next start begins on this PC" ([bool]($rec -and $rec.gave_up)) "$(if ($rec) { $rec | ConvertTo-Json -Compress } else { 'no record' })"
+    Stop-All
 }
 
 # ---------------------------------------------------------------------------
@@ -370,51 +476,67 @@ $failedEarly = $null
 try {
     Stop-All
     foreach ($d in $LogDir, $SettingsDir) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force } }
-    Say "Outputs: $(@(Get-Outputs | ForEach-Object { "$($_.Name) active=$($_.Active)" }) -join '; ')"
+    $outputs = @(Get-Outputs)
+    Say "Outputs: $(@($outputs | ForEach-Object { "$($_.Name) active=$($_.Active)" }) -join '; ')"
+    $hasOurs = [bool]($outputs | Where-Object { $_.Ours })
 
-    # 1. A kill: started again.
+    # 1. A panic: started again.
     $first = Start-Watched "the run"
     Check "the watcher is a child of the app" ((Get-Watchers | Where-Object { $_.Id -eq $first.Watcher }).Parent -eq $first.App) "watcher $($first.Watcher), app $($first.App)"
     $before = Get-DefaultOutput
-    Stop-Process -Id $first.App -Force
-    Say "Killed the app (pid $($first.App))"
+    Invoke-Panic $first.App "the app"
+    $line = Wait-For { Get-EndLine $first.App } 15
+    Check "the watcher reads a panic as a crash" ("$line".EndsWith("(Stopped)") -and "$line".Contains("a check asked for this panic")) "$line"
+    $code = Get-ExitCode $line
+    Note ("a panic in this build (the release profile, with debug assertions) ends the program with exit code {0}" -f $(if ($null -ne $code) { "0x{0:X8}" -f $code } else { "unknown" }))
+    Check "a panic's exit code is one Windows ends a failing program with, so a crash reads as one even without its record" (Test-FailureStatus $code) "$line"
     $again = Wait-For { Get-Apps | Where-Object { $_.Line -like '* --restarted *' } | Select-Object -First 1 } 20
-    Check "after a kill the watcher starts the app again" ([bool]$again) $(if ($again) { "pid $($again.Id): $($again.Line)" } else { "no copy with --restarted within 20 s" })
+    Check "after a panic the watcher starts the app again" ([bool]$again) $(if ($again) { "pid $($again.Id): $($again.Line)" } else { "no copy with --restarted within 20 s" })
     if ($again) {
         Check "the copy started again is the watcher's child and starts in the tray" (($again.Parent -eq $first.Watcher) -and ($again.Line -like '* --startup *')) $again.Line
         $crashStart = Wait-For { (Count-InLog "engine: start AfterCrash") -gt 0 } 60
         Check "it starts as a copy after a crash" ([bool]$crashStart) "engine: start AfterCrash in the log"
-        Check "the same watcher watches it" ([bool](Get-Watchers | Where-Object { $_.Id -eq $first.Watcher })) "watcher $($first.Watcher)"
+        $read = [regex]::Match((Read-Log), "the last run ended: Panic of process $($first.App) [^\r\n]*")
+        Check "it reads the panic's record, written by the panic hook" ($read.Success -and $read.Value.Contains("a check asked for this panic") -and $read.Value.Contains("in thread stream-to-speaker-test-panic")) $(if ($read.Success) { $read.Value.Trim() } else { "no such line" })
+        $runs = Wait-For { (Read-Log).Contains("process $($again.Id) runs") } 25
+        Check "it says it runs, and its watcher hears it" ([bool]$runs) "process $($again.Id) runs, in the log"
+        Check "the same watcher watches it" ((Test-Running $first.Watcher)) "watcher $($first.Watcher)"
         Start-Sleep -Seconds 3
 
         # 2. Again within a minute: the watcher gives up.
-        Stop-Process -Id $again.Id -Force
-        Say "Killed the copy started again (pid $($again.Id)), within a minute of its start"
+        Invoke-Panic $again.Id "the copy started again"
         $win = Wait-For { Find-Window $first.Watcher } 30
-        Check "a second kill within a minute brings the watcher's window" ([bool]$win) $(if ($win) { "'$($win.Title)'" } else { "no window within 30 s" })
+        Check "a second panic within a minute brings the watcher's window" ([bool]$win) $(if ($win) { "'$($win.Title)'" } else { "no window within 30 s" })
         $third = @(Get-Apps)
         Check "and starts nothing" ($third.Count -eq 0) "copies of the app: $($third.Count)"
         $rec = Read-Record
-        Check "the record says the next start begins on this PC" ([bool]($rec -and $rec.gave_up)) "$(if ($rec) { $rec | ConvertTo-Json -Compress } else { 'no record' })"
+        Check "the record says the next start begins on this PC, and keeps the panic" ([bool]($rec -and $rec.gave_up -and $rec.kind -eq "Panic" -and $rec.message -eq "a check asked for this panic")) "$(if ($rec) { $rec | ConvertTo-Json -Compress } else { 'no record' })"
         if ($rec) { $rec | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Out "record-after-give-up.json") -Encoding UTF8 }
-        $gave = [regex]::Match((Read-Log), 'gave the sound back: (.*)')
-        Note "the watcher said: gave the sound back: $($gave.Groups[1].Value.Trim())"
+        $gave = [regex]::Match((Read-LogFrom "giving up: "), 'gave the sound back: ([^\r\n]*)')
+        $where = $gave.Groups[1].Value.Trim()
+        Note "the watcher said: gave the sound back: $where"
         $after = Get-DefaultOutput
         if ($before -and $before.Ours) {
             Check "Windows is on the PC's own output after the give-up" ([bool]($after -and -not $after.Ours)) "before: $($before.Name); after: $(if ($after) { $after.Name } else { 'none' })"
         } else {
             Note "Windows' output before the give-up wasn't the app's ($(if ($before) { $before.Name } else { 'no output' })): moving it off the app's output isn't shown on this runner"
         }
+        if ($hasOurs) {
+            Check "the app's output has its not-running name" ([bool](Get-Outputs | Where-Object { $_.Name -like "*(not running)*" })) "$(@(Get-Outputs | ForEach-Object { $_.Name }) -join '; ')"
+        } else {
+            Note "this runner has no output of the app's: its not-running name isn't shown here"
+        }
         if ($win) {
             Check "its title" ($win.Title -eq "Stream To Speaker stopped") "'$($win.Title)'"
+            Note "the window opened in front: $([WatcherRig.Native]::GetForegroundWindow() -eq $win.Handle)"
             $texts = Get-Texts $win
             Set-Content -LiteralPath (Join-Path $Out "window-texts.txt") -Value $texts -Encoding UTF8
             Check "it says what happened" ($texts -contains "Stream To Speaker stopped because of an error.") ($texts -join " | ")
+            $sentence = Get-SoundSentence $where
             if (@(Get-Outputs).Count -eq 0) {
-                Check "on a PC with no sound output, it says there is nothing to play on" ($texts -contains "This PC has nothing to play on right now.") ($texts -join " | ")
-            } else {
-                Check "it says where the sound is" ([bool]($texts | Where-Object { $_ -like "This PC*sound*" })) ($texts -join " | ")
+                Check "on a PC with no sound output, the watcher says so" ($where -eq "NoOutput") $where
             }
+            Check "it says where the sound is, in the watcher's own words for it" ([bool]$sentence -and ($texts -contains $sentence)) "expected: $sentence; seen: $($texts -join ' | ')"
             Check "it offers to start it again, and to close" (($texts -contains "Start it again") -and ($texts -contains "Close")) ($texts -join " | ")
             Save-Picture $win "window"
             Save-Tree $win "window-tree.txt"
@@ -426,8 +548,10 @@ try {
                     Save-Picture $open "window-details"
                     Save-Tree $open "window-details-tree.txt"
                 }
-                $details = Get-Texts $open
-                Check "its details name the ends it saw" ([bool]($details | Where-Object { $_ -like "*Exit code*" })) ($details -join " | ")
+                $details = @(Get-Texts $open)
+                $all = $details -join " | "
+                Check "its details name the panic, where it was and on which thread" ($all.Contains("a check asked for this panic (at ") -and $all.Contains("in thread stream-to-speaker-test-panic")) $all
+                Check "and its stack as offsets into the program" ($all -match "Stack, as offsets into the program: 0x[0-9a-f]+") $all
             } catch {
                 Check "its details open" $false "$_"
             }
@@ -441,7 +565,7 @@ try {
             Check "that start begins on this PC" ([bool]$onPc) "engine: start AfterGivingUp in the log"
             $gone = Wait-For { -not (Test-Path -LiteralPath $Record) } 20
             Check "and the record goes once it has" ([bool]$gone) $Record
-            $oldWatcher = Wait-For { -not (Get-Watchers | Where-Object { $_.Id -eq $first.Watcher }) } 10
+            $oldWatcher = Wait-For { -not (Test-Running $first.Watcher) } 10
             Check "the watcher that gave up ends" ([bool]$oldWatcher) "watcher $($first.Watcher)"
             $freshWatcher = Wait-For { Get-Watchers | Where-Object { $fresh -and $_.Parent -eq $fresh.Id } | Select-Object -First 1 } 20
             Check "the new copy has a watcher of its own" ([bool]$freshWatcher) $(if ($freshWatcher) { "pid $($freshWatcher.Id)" } else { "none" })
@@ -449,7 +573,11 @@ try {
     }
     Stop-All
 
-    # 4. The app and its watcher ended in the same moment.
+    # 4. A kill is not a crash: nothing is started, and nothing is said.
+    Test-Kill "Stop-Process" { param($id) Stop-Process -Id $id -Force }
+    Test-Kill "taskkill /F" { param($id) & (Join-Path $env:SystemRoot "System32\taskkill.exe") /F /PID $id | Out-Null }
+
+    # 5. The app and its watcher ended in the same moment.
     $both = Start-Watched "the kill of both"
     Stop-Process -Id $both.App, $both.Watcher -Force
     Say "Killed the app (pid $($both.App)) and its watcher (pid $($both.Watcher)) together"
@@ -458,19 +586,22 @@ try {
     Check "a kill of the app and its watcher together leaves nothing running" ($left.Count -eq 0) "$(@($left | ForEach-Object { "$($_.Id): $($_.Line)" }) -join '; ')"
     Stop-All
 
-    # 5. An announced end, then a kill: nothing is started.
+    # 6. An announced end, then a panic: nothing is started.
     $told = Start-Watched "the announced end"
     $session = [WatcherRig.Native]::Of([uint32]$told.App) | Where-Object { $_.Class -eq "StreamToSpeakerSession" } | Select-Object -First 1
     if ($session) {
+        $announced = Count-InLog "this end is announced (SessionEnd)"
         [WatcherRig.Native]::EndSession($session.Handle)
-        Start-Sleep -Seconds 2
-        Stop-Process -Id $told.App -Force -ErrorAction SilentlyContinue
-        Say "Told the app the session ends, then killed it (pid $($told.App))"
-        $ended = Wait-For { -not (Get-Watchers | Where-Object { $_.Id -eq $told.Watcher }) } 15
-        Check "after an announced end the watcher ends" ([bool]$ended) "watcher $($told.Watcher)"
+        $heard = Wait-For { (Count-InLog "this end is announced (SessionEnd)") -gt $announced } 10
+        Check "the app announces the end when Windows ends the session" ([bool]$heard) "this end is announced (SessionEnd), in the log"
+        Invoke-Panic $told.App "the app, after it announced its end,"
+        $seen = Watch-Watcher $told.Watcher 15
+        Check "after an announced end and a panic the watcher ends, without a window" ($seen.Ended -and -not $seen.Window) "ended: $($seen.Ended); window: $(if ($seen.Window) { "'$($seen.Window.Title)'" } else { 'none' })"
+        Check "it took the end as announced" ((Read-Log).Contains("process $($told.App) ended as it said it would")) "process $($told.App) ended as it said it would, in the log"
         Start-Sleep -Seconds 4
         $left = @(Get-Apps)
         Check "and nothing is started" ($left.Count -eq 0) "copies of the app: $($left.Count)"
+        Note "whether the app's own hook gave the sound back after the announced end isn't shown on a runner without the app's output"
     } else {
         Check "the app has its window for sign-out and shutdown" $false "no StreamToSpeakerSession window in pid $($told.App)"
     }
@@ -479,6 +610,7 @@ try {
     Say "The check stopped: $failedEarly"
 } finally {
     Stop-All
+    if (Test-Path -LiteralPath $PanicFile) { Remove-Item -LiteralPath $PanicFile -Force }
     if (Test-Path -LiteralPath $AppLog) { Copy-Item -LiteralPath $AppLog (Join-Path $Out "app-stream-to-speaker.log") -Force }
 }
 

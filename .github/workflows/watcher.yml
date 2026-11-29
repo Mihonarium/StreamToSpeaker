@@ -1,11 +1,15 @@
 name: Watcher
 
-# Starts the app on a hosted Windows machine and ends it the ways a crash
-# does, to see its watcher start it again, give up when it stops again
-# within a minute of that (Windows on the PC's own output, its window
-# shown), start it as a person does from that window, and start nothing
-# after a kill of the app and the watcher together or after an end the app
-# announced. The checks are in .github/scripts/Test-Watcher.ps1.
+# Starts the app on a hosted Windows machine, a build with debug
+# assertions, and makes it panic, to see its watcher start it again, give
+# up when the copy started again panics within a minute (its window, with
+# the record that the next start begins on this PC), and start it as a
+# person does from that window. It also kills the app, which the watcher
+# must not take for a crash (nothing started, no window), kills the app and
+# the watcher together, and makes the app panic after an end it announced;
+# neither may be followed by a start. Hosted machines have no output of the
+# app's: what the watcher does to Windows' output is shown only where one
+# exists. The checks are in .github/scripts/Test-Watcher.ps1.
 #
 # It runs in two ways, and in no other: started by hand
 # (workflow_dispatch), or on a push to a branch whose name starts with
@@ -62,6 +66,12 @@ jobs:
       - name: Build the app
         shell: pwsh
         working-directory: service
+        env:
+          # The check's made panic (service/src/main.rs) exists only in a
+          # build with debug assertions. Otherwise the release profile is
+          # the one Setup ships (panic = "abort": a panic ends the program as
+          # it does there).
+          CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "true"
         run: |
           cargo build --release --locked
           if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
@@ -84,7 +94,7 @@ jobs:
 
       # Windows PowerShell: it has UI Automation, with which the check reads
       # the watcher's window and presses its buttons.
-      - name: End the app as a crash does and see what its watcher does
+      - name: Make the app panic, kill it, and see what its watcher does
         shell: powershell
         run: .github/scripts/Test-Watcher.ps1 -Exe $env:APP_EXE -Out (Join-Path $env:RUNNER_TEMP "watcher")
 

@@ -616,8 +616,8 @@ class PanelClick(unittest.TestCase):
 
 @unittest.skipUnless(HAVE_WORKFLOWS, "the workflow files are not checked out next to this script")
 class Watcher(unittest.TestCase):
-    # watcher.yml runs the app on a hosted Windows machine and ends it as a
-    # crash does. It runs by hand or on a push to a rig/ branch, reads the
+    # watcher.yml runs the app on a hosted Windows machine, makes it panic
+    # and kills it. It runs by hand or on a push to a rig/ branch, reads the
     # repository only, uses no secrets and saves no cache.
     NAME = "watcher.yml"
 
@@ -656,7 +656,7 @@ class Watcher(unittest.TestCase):
         names = [step_field(step, "name") for step in steps]
         parse = names.index("Parse the check's PowerShell (Windows PowerShell)")
         build = names.index("Build the app")
-        check = names.index("End the app as a crash does and see what its watcher does")
+        check = names.index("Make the app panic, kill it, and see what its watcher does")
         kept = names.index("Keep the pictures and logs")
         self.assertTrue(parse < build < check < kept)
         self.assertEqual(step_field(steps[parse], "shell"), "powershell")
@@ -664,6 +664,21 @@ class Watcher(unittest.TestCase):
         self.assertEqual(step_field(steps[check], "shell"), "powershell")
         self.assertEqual(expression(step_field(steps[kept], "if")), "always()")
         self.assertEqual(step_with(steps[kept], "retention-days"), "14")
+
+    def test_the_app_is_built_with_the_made_panic_that_only_such_a_build_has(self):
+        # The check makes the app panic through a switch that exists only
+        # with debug assertions; the build turns them on, and the check sets
+        # the switch for every copy it starts.
+        steps = jobs_steps(self.NAME)["watcher"]
+        build = [s for s in steps if step_field(s, "name") == "Build the app"]
+        self.assertEqual(len(build), 1)
+        self.assertIn('CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "true"', step_text(build[0]))
+        with open(os.path.join(GITHUB_DIR, "..", "service", "src", "main.rs"), encoding="utf-8") as fh:
+            main = fh.read()
+        self.assertRegex(main, r"#\[cfg\(debug_assertions\)\]\nfn panic_when_asked\(\)")
+        self.assertIn('"STREAM_TO_SPEAKER_TEST_PANIC"', main)
+        with open(os.path.join(GITHUB_DIR, "scripts", "Test-Watcher.ps1"), encoding="utf-8") as fh:
+            self.assertIn("$env:STREAM_TO_SPEAKER_TEST_PANIC = $PanicFile", fh.read())
 
 
 @unittest.skipUnless(HAVE_WORKFLOWS, "the workflow files are not checked out next to this script")
