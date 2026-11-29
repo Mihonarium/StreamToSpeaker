@@ -45,6 +45,13 @@ fn default_privacy_mode() -> bool {
     listening_privacy(ANY_DEVICE_LISTENS_BY_DEFAULT, None, false)
 }
 
+fn save_recent_pairs<S: serde::Serializer>(
+    pairs: &std::collections::BTreeMap<String, crate::airplay::discovery::RememberedPair>, serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let now = crate::watcher::unix_now();
+    serializer.collect_map(pairs.iter().filter(|(_, pair)| pair.members.len() == 2 && pair.recent(now)))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UserConfig {
     /// Only the picked speaker and devices allowed beside it may fetch sound.
@@ -161,8 +168,8 @@ pub struct UserConfig {
     /// HomePod stereo pairs seen: each pair's group id and its HomePods'
     /// identities, so that a pair with a HomePod missing is known as one
     /// after a restart.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub homepod_pairs: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    #[serde(default, serialize_with = "save_recent_pairs", skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub homepod_pairs: std::collections::BTreeMap<String, crate::airplay::discovery::RememberedPair>,
     /// Persistent per-install HomeKit controller identity (pairing id +
     /// Ed25519 seed, hex), minted by the first PIN ceremony and reused
     /// for every later pair-setup: HAP accessories key stored pairings on

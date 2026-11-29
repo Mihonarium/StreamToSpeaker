@@ -394,6 +394,16 @@ fn state_line(scene: &Scene) -> StateLine {
         Doing::NothingToPlayOn if sit.place_speaker().is_none() => {
             line(Sign::Warn, t!(lang, NothingToPlayOn))
         }
+        Doing::OutputWontPlay if sit.place_speaker().is_none() => {
+            let output = match &sit.spot {
+                Spot::ThisPc(id) => scene.output(id.as_ref()),
+                Spot::Speaker(_) => None,
+            };
+            match output {
+                Some(output) => line(Sign::Warn, t!(lang, OutputWontPlay, output = &scene.output_label(output))),
+                None => line(Sign::Warn, t!(lang, NothingToPlayOn)),
+            }
+        }
         _ => line(Sign::Still, t!(lang, NothingPlaying)),
     }
 }

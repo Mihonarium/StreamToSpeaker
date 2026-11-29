@@ -2244,40 +2244,18 @@ unsafe fn public_window_callback_inner(
             // win32 doesn't provide an `UnadjustWindowRectEx` function to get the client rect from
             // the outer rect, so we instead adjust the window rect to get the decoration margins
             // and remove them from the outer size.
-            let margin_left: i32;
-            let margin_top: i32;
-            // let margin_right: i32;
-            // let margin_bottom: i32;
-            {
-                let adjusted_rect =
-                    window_flags.adjust_rect(window, suggested_rect).unwrap_or(suggested_rect);
-                margin_left = suggested_rect.left - adjusted_rect.left;
-                margin_top = suggested_rect.top - adjusted_rect.top;
-                // margin_right = adjusted_rect.right - suggested_rect.right;
-                // margin_bottom = adjusted_rect.bottom - suggested_rect.bottom;
-            }
+            let adjusted_rect = window_flags.adjust_rect(window, suggested_rect).unwrap_or(suggested_rect);
+            let margin_left = suggested_rect.left - adjusted_rect.left;
+            let margin_top = suggested_rect.top - adjusted_rect.top;
 
-            let Ok(old_physical_inner_rect) = util::WindowArea::Inner.get_rect(window) else {
-                // The display may have disappeared during the DPI transition.
-                return;
-            };
-            let old_physical_inner_size = PhysicalSize::new(
-                (old_physical_inner_rect.right - old_physical_inner_rect.left) as u32,
-                (old_physical_inner_rect.bottom - old_physical_inner_rect.top) as u32,
+            let old_inner = util::WindowArea::Inner.get_rect(window).ok().map(|r| {
+                PhysicalSize::new((r.right - r.left) as u32, (r.bottom - r.top) as u32)
+            });
+            let proposed = dpi_inner_size(
+                old_inner, suggested_rect, adjusted_rect, allow_resize, old_scale_factor, new_scale_factor,
             );
 
-            // `allow_resize` prevents us from re-applying DPI adjustment to the restored size after
-            // exiting fullscreen (the restored size is already DPI adjusted).
-            let new_physical_inner_size = match allow_resize {
-                // We calculate our own size because the default suggested rect doesn't do a great
-                // job of preserving the window's logical size.
-                true => old_physical_inner_size
-                    .to_logical::<f64>(old_scale_factor)
-                    .to_physical::<u32>(new_scale_factor),
-                false => old_physical_inner_size,
-            };
-
-            let new_inner_size = Arc::new(Mutex::new(new_physical_inner_size));
+            let new_inner_size = Arc::new(Mutex::new(proposed));
             userdata.send_event(Event::WindowEvent {
                 window_id: RootWindowId(WindowId(window)),
                 event: ScaleFactorChanged {
@@ -2296,15 +2274,16 @@ unsafe fn public_window_callback_inner(
                 dragging_window =
                     window_state.window_flags().contains(WindowFlags::MARKER_IN_SIZE_MOVE);
                 // Unset maximized if we're changing the window's size.
-                if new_physical_inner_size != old_physical_inner_size {
+                if new_physical_inner_size != old_inner.unwrap_or(proposed) {
                     WindowState::set_window_flags(window_state, window, |f| {
                         f.set(WindowFlags::MAXIMIZED, false)
                     });
                 }
             }
 
-            let new_outer_rect: RECT;
-            {
+            let new_outer_rect = if old_inner.is_none() && new_physical_inner_size == proposed {
+                suggested_rect
+            } else {
                 let suggested_ul =
                     (suggested_rect.left + margin_left, suggested_rect.top + margin_top);
 
@@ -2347,7 +2326,7 @@ unsafe fn public_window_callback_inner(
                 let new_dpi_monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONULL) };
                 let conservative_rect_monitor =
                     unsafe { MonitorFromRect(&conservative_rect, MONITOR_DEFAULTTONULL) };
-                new_outer_rect = if conservative_rect_monitor == new_dpi_monitor {
+                if conservative_rect_monitor == new_dpi_monitor {
                     conservative_rect
                 } else {
                     let get_monitor_rect = |monitor| {
@@ -2400,8 +2379,8 @@ unsafe fn public_window_callback_inner(
                     }
 
                     conservative_rect
-                };
-            }
+                }
+            };
 
             unsafe {
                 SetWindowPos(
@@ -2671,4 +2650,43 @@ fn get_pointer_move_kind(
     } else {
         PointerMoveKind::None
     }
+}
+
+/// The suggested outer rectangle is already at the new DPI. Remove its
+/// decorations when Windows can no longer describe the old client area.
+fn dpi_inner_size(
+    old: Option<PhysicalSize<u32>>,
+    suggested: RECT,
+    adjusted: RECT,
+    allow_resize: bool,
+    old_scale: f64,
+    new_scale: f64,
+) -> PhysicalSize<u32> {
+    if let Some(old) = old {
+        return if allow_resize {
+            old.to_logical::<f64>(old_scale).to_physical(new_scale)
+        } else {
+            old
+        };
+    }
+    let client_side = |lo: i32, hi: i32, adjusted_lo: i32, adjusted_hi: i32| {
+        let size = i64::from(hi) - i64::from(lo);
+        let with_decorations = i64::from(adjusted_hi) - i64::from(adjusted_lo);
+        (2 * size - with_decorations).clamp(0, u32::MAX as i64) as u32
+    };
+    PhysicalSize::new(
+        client_side(suggested.left, suggested.right, adjusted.left, adjusted.right),
+        client_side(suggested.top, suggested.bottom, adjusted.top, adjusted.bottom),
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn missing_client_rect_uses_the_suggested_size_at_its_new_dpi() {
+    let suggested = RECT { left: -600, top: 20, right: -100, bottom: 420 };
+    let adjusted = RECT { left: -608, top: -10, right: -92, bottom: 428 };
+    assert_eq!(
+        dpi_inner_size(None, suggested, adjusted, true, 1.0, 1.5),
+        PhysicalSize::new(484, 362)
+    );
 }

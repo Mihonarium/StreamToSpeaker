@@ -6,6 +6,7 @@ use crate::{
 };
 use std::ptr;
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use windows::Win32::Foundation;
 use windows::Win32::Foundation::HANDLE;
@@ -13,6 +14,26 @@ use windows::Win32::Foundation::WAIT_OBJECT_0;
 use windows::Win32::Media::Audio;
 use windows::Win32::System::SystemServices;
 use windows::Win32::System::Threading;
+
+/// Owner of one auto-reset event created for a WASAPI stream.
+pub(super) struct Event(HANDLE);
+
+impl Event {
+    pub(super) fn new() -> windows::core::Result<Self> {
+        unsafe { Threading::CreateEventA(None, false, false, windows::core::PCSTR(ptr::null())) }.map(Self)
+    }
+
+    pub(super) fn register(self, set: impl FnOnce(HANDLE) -> windows::core::Result<()>) -> windows::core::Result<Self> {
+        set(self.0)?;
+        Ok(self)
+    }
+}
+
+impl Drop for Event {
+    fn drop(&mut self) {
+        unsafe { let _ = Foundation::CloseHandle(self.0); }
+    }
+}
 
 pub struct Stream {
     /// The high-priority audio processing thread calling callbacks.
@@ -28,16 +49,15 @@ pub struct Stream {
 
     // This event is signalled after a new entry is added to `commands`, so that the `run()`
     // method can be notified.
-    pending_scheduled_event: Foundation::HANDLE,
+    pending_scheduled_event: Arc<Event>,
 }
 
 struct RunContext {
     // Streams that have been created in this event loop.
     stream: StreamInner,
 
-    // Handles corresponding to the `event` field of each element of `voices`. Must always be in
-    // sync with `voices`, except that the first element is always `pending_scheduled_event`.
-    handles: Vec<Foundation::HANDLE>,
+    // The worker holds both events for as long as it can wait on them.
+    pending: Arc<Event>,
 
     commands: Receiver<Command>,
 }
@@ -65,7 +85,7 @@ pub struct StreamInner {
     pub audio_clock: Audio::IAudioClock,
     pub client_flow: AudioClientFlow,
     // Event that is signalled by WASAPI whenever audio data must be written.
-    pub event: Foundation::HANDLE,
+    pub(super) event: Event,
     // True if the stream is currently playing. False if paused.
     pub playing: bool,
     // Number of frames of audio data in the underlying buffer allocated by WASAPI.
@@ -88,12 +108,9 @@ impl Stream {
         D: FnMut(&Data, &InputCallbackInfo) + Send + 'static,
         E: FnMut(StreamError) + Send + 'static,
     {
-        let event = unsafe {
-            Threading::CreateEventA(None, false, false, windows::core::PCSTR(ptr::null()))
-        };
-        Self::start_input(event, |pending, commands| {
+        Self::start(Event::new(), "input", |pending, commands| {
             let run_context = RunContext {
-                handles: vec![pending, stream_inner.event],
+                pending,
                 stream: stream_inner,
                 commands,
             };
@@ -103,19 +120,15 @@ impl Stream {
         })
     }
 
-    fn start_input(
-        event: windows::core::Result<HANDLE>,
-        spawn: impl FnOnce(HANDLE, Receiver<Command>) -> std::io::Result<JoinHandle<()>>,
+    fn start(
+        event: windows::core::Result<Event>,
+        direction: &str,
+        spawn: impl FnOnce(Arc<Event>, Receiver<Command>) -> std::io::Result<JoinHandle<()>>,
     ) -> Result<Stream, BuildStreamError> {
-        let pending_scheduled_event = event.map_err(windows_err_to_cpal_err::<BuildStreamError>)?;
+        let pending_scheduled_event = Arc::new(event.map_err(windows_err_to_cpal_err::<BuildStreamError>)?);
         let (commands, rx) = channel();
-        let thread = spawn(pending_scheduled_event, rx).map_err(|err| {
-            unsafe {
-                let _ = Foundation::CloseHandle(pending_scheduled_event);
-            }
-            BackendSpecificError {
-                description: format!("could not start WASAPI input thread: {}", err),
-            }
+        let thread = spawn(pending_scheduled_event.clone(), rx).map_err(|err| BackendSpecificError {
+            description: format!("could not start WASAPI {} thread: {}", direction, err),
         })?;
         Ok(Stream {
             thread: Some(thread),
@@ -128,50 +141,40 @@ impl Stream {
         stream_inner: StreamInner,
         mut data_callback: D,
         mut error_callback: E,
-    ) -> Stream
+    ) -> Result<Stream, BuildStreamError>
     where
         D: FnMut(&mut Data, &OutputCallbackInfo) + Send + 'static,
         E: FnMut(StreamError) + Send + 'static,
     {
-        let pending_scheduled_event = unsafe {
-            Threading::CreateEventA(None, false, false, windows::core::PCSTR(ptr::null()))
-        }
-        .expect("cpal: could not create output stream event");
-        let (tx, rx) = channel();
-
-        let run_context = RunContext {
-            handles: vec![pending_scheduled_event, stream_inner.event],
-            stream: stream_inner,
-            commands: rx,
-        };
-
-        let thread = thread::Builder::new()
-            .name("cpal_wasapi_out".to_owned())
-            .spawn(move || run_output(run_context, &mut data_callback, &mut error_callback))
-            .unwrap();
-
-        Stream {
-            thread: Some(thread),
-            commands: tx,
-            pending_scheduled_event,
-        }
+        Self::start(Event::new(), "output", |pending, commands| {
+            let run_context = RunContext {
+                pending,
+                stream: stream_inner,
+                commands,
+            };
+            thread::Builder::new()
+                .name("cpal_wasapi_out".to_owned())
+                .spawn(move || run_output(run_context, &mut data_callback, &mut error_callback))
+        })
     }
 
     #[inline]
     fn push_command(&self, command: Command) -> Result<(), ()> {
         self.commands.send(command).map_err(|_| ())?;
-        unsafe { Threading::SetEvent(self.pending_scheduled_event).map_err(|_| ()) }
+        unsafe { Threading::SetEvent(self.pending_scheduled_event.0).map_err(|_| ()) }
     }
 }
 
 impl Drop for Stream {
     #[inline]
     fn drop(&mut self) {
-        if self.push_command(Command::Terminate).is_ok() {
-            if let Some(thread) = self.thread.take() { let _ = thread.join(); }
-        }
-        unsafe {
-            let _ = Foundation::CloseHandle(self.pending_scheduled_event);
+        let _ = self.push_command(Command::Terminate);
+        if let Some(thread) = self.thread.take() {
+            // A callback can drop its own stream. In that case the worker
+            // completes this callback and handles Terminate on its next poll.
+            if thread.thread().id() != thread::current().id() {
+                let _ = thread.join();
+            }
         }
     }
 }
@@ -186,15 +189,6 @@ impl StreamTrait for Stream {
         self.push_command(Command::PauseStream)
             .map_err(|_| crate::error::PauseStreamError::DeviceNotAvailable)?;
         Ok(())
-    }
-}
-
-impl Drop for StreamInner {
-    #[inline]
-    fn drop(&mut self) {
-        unsafe {
-            let _ = Foundation::CloseHandle(self.event);
-        }
     }
 }
 
@@ -240,16 +234,19 @@ fn process_commands(run_context: &mut RunContext) -> Result<bool, StreamError> {
 // This is called when the `run` thread is ready to wait for the next event. The
 // next event might be some command submitted by the user (the first handle) or
 // might indicate that one of the streams is ready to deliver or receive audio.
-fn wait_for_handle_signal(handles: &[Foundation::HANDLE]) -> Result<usize, BackendSpecificError> {
+fn wait_for_handle_signal(handles: &[Foundation::HANDLE]) -> Result<Option<usize>, BackendSpecificError> {
     debug_assert!(handles.len() <= SystemServices::MAXIMUM_WAIT_OBJECTS as usize);
     let result = unsafe {
         Threading::WaitForMultipleObjectsEx(
             handles,
             false,               // Don't wait for all, just wait for the first
-            Threading::INFINITE, // TODO: allow setting a timeout
+            250,                 // Recheck commands even when SetEvent failed.
             false,               // irrelevant parameter here
         )
     };
+    if result == Foundation::WAIT_TIMEOUT {
+        return Ok(None);
+    }
     if result == Foundation::WAIT_FAILED {
         let err = unsafe { Foundation::GetLastError() };
         let description = format!("`WaitForMultipleObjectsEx failed: {:?}", err);
@@ -258,7 +255,7 @@ fn wait_for_handle_signal(handles: &[Foundation::HANDLE]) -> Result<usize, Backe
     }
     // Notifying the corresponding task handler.
     let handle_idx = (result.0 - WAIT_OBJECT_0.0) as usize;
-    Ok(handle_idx)
+    Ok(Some(handle_idx))
 }
 
 // Get the number of available frames that are available for writing/reading.
@@ -363,8 +360,9 @@ fn process_commands_and_await_signal(
     };
 
     // Wait for any of the handles to be signalled.
-    let handle_idx = match wait_for_handle_signal(&run_context.handles) {
-        Ok(idx) => idx,
+    let handle_idx = match wait_for_handle_signal(&[run_context.pending.0, run_context.stream.event.0]) {
+        Ok(Some(idx)) => idx,
+        Ok(None) => return Some(ControlFlow::Continue),
         Err(err) => {
             error_callback(err.into());
             return Some(ControlFlow::Break);
@@ -629,15 +627,45 @@ mod tests {
     #[test]
     fn input_event_and_thread_allocation_failures_return_build_errors() {
         let refused = Err(windows::core::Error::from(Foundation::E_OUTOFMEMORY));
-        assert!(Stream::start_input(refused, |_, _| panic!("no event to wait on")).is_err());
+        assert!(Stream::start(refused, "input", |_, _| panic!("no event to wait on")).is_err());
         let pending = event();
         assert!(
-            Stream::start_input(Ok(pending), |_, _| Err(std::io::Error::new(
+            Stream::start(Ok(Event(pending)), "input", |_, _| Err(std::io::Error::new(
                 std::io::ErrorKind::Other,
                 "thread refused"
             )))
             .is_err()
         );
+        assert!(closed(pending));
+    }
+
+    #[test]
+    fn refused_event_registration_closes_the_new_event() {
+        let event = Event::new().unwrap();
+        let raw = event.0;
+        assert!(event.register(|_| Err(Foundation::E_FAIL.into())).is_err());
+        assert!(closed(raw));
+    }
+
+    #[test]
+    fn a_refused_wake_still_joins_the_worker_before_closing_its_wait_handle() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let finished = Arc::new(AtomicBool::new(false));
+        // This handle permits waiting but Windows refuses SetEvent on it.
+        let pending = unsafe {
+            Threading::CreateEventExW(None, None, Threading::CREATE_EVENT(0), Threading::SYNCHRONIZATION_SYNCHRONIZE.0)
+        }.unwrap();
+        let worker_finished = finished.clone();
+        let stream = Stream::start(Ok(Event(pending)), "input", move |handle, commands| {
+            thread::Builder::new().spawn(move || {
+                assert_eq!(wait_for_handle_signal(&[handle.0]).unwrap(), None);
+                assert!(matches!(commands.recv().unwrap(), Command::Terminate));
+                assert!(!closed(handle.0));
+                worker_finished.store(true, Ordering::SeqCst);
+            })
+        }).unwrap();
+        drop(stream);
+        assert!(finished.load(Ordering::SeqCst));
         assert!(closed(pending));
     }
 
@@ -649,7 +677,7 @@ mod tests {
         drop(Stream {
             thread: None,
             commands,
-            pending_scheduled_event: pending,
+            pending_scheduled_event: Arc::new(Event(pending)),
         });
         assert!(closed(pending));
     }

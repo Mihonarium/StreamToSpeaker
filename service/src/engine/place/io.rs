@@ -206,6 +206,8 @@ pub enum Event {
     RepairApproved(u64),
     RepairExited(u64, crate::platform::RepairExit),
     TurnOnFailed,
+    PassOpened { output: PcOutputId, opened: bool },
+    OutputsChanged,
     /// A connection the core asked for ended.
     Connected { gen: u64, ended: Ended },
     /// A switch released this place's session before another choice took effect.

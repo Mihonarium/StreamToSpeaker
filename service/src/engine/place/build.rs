@@ -18,6 +18,8 @@ impl Core {
         let at_speaker = self.sent_to_speaker(now);
         let doing = match &spot {
             Spot::ThisPc(None) => Doing::NothingToPlayOn,
+            Spot::ThisPc(Some(id)) if self.pass.as_ref() == Some(id)
+                && self.pass_failure.as_ref().is_some_and(|f| now.mono_ms >= f.visible_at) => Doing::OutputWontPlay,
             Spot::Speaker(_) => match self.stream {
                 Stream::Trying(_) => Doing::Trying,
                 Stream::Connecting { .. } | Stream::WaitNet { .. } => Doing::Connecting,

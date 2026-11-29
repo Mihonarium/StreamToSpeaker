@@ -179,6 +179,24 @@ impl PlaceDriver {
                 self.event(e, w, now);
             }
         }
+        // Only the most recent request owns a receiver. A slow open or replay
+        // superseded by another output cannot change this one's retry state.
+        if let Some(result) = &self.pass_result {
+            let opened = match result.try_recv() {
+                Ok(opened) => Some(opened),
+                Err(crossbeam_channel::TryRecvError::Disconnected) => Some(false),
+                Err(crossbeam_channel::TryRecvError::Empty) => None,
+            };
+            if let Some(opened) = opened {
+                self.pass_result = None;
+                if let Some(output) = self.passing.clone() {
+                    self.event(Event::PassOpened { output, opened }, w, now);
+                }
+            }
+        }
+        if matches!(system, Some(SystemEvent::OutputsChanged | SystemEvent::DefaultOutputChanged)) {
+            self.event(Event::OutputsChanged, w, now);
+        }
         let power = match system {
             Some(SystemEvent::Suspending) => Some(PowerEvent::Suspending),
             Some(SystemEvent::Resumed) => Some(PowerEvent::Resumed),

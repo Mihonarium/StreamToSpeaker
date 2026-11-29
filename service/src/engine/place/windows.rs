@@ -23,6 +23,12 @@ impl PcReturn {
     pub(super) fn due(&self) -> u64 { self.started + PC_RETURN_AT_MS[self.attempt] }
 }
 
+pub(super) struct PassFailure {
+    pub visible_at: u64,
+    pub retry_at: Option<u64>,
+    delay_ms: u64,
+}
+
 impl Core {
     pub(super) fn follow_routing_mode(&mut self, w: &World, out: &mut Vec<Do>) {
         let some = w.settings.only_some_apps;
@@ -679,6 +685,19 @@ impl Core {
         }
     }
 
+    pub(super) fn pass_opened(&mut self, output: &PcOutputId, opened: bool, now: Clock) {
+        if self.pass.as_ref() != Some(output) { return; }
+        if opened {
+            self.pass_failure = None;
+        } else {
+            let failure = self.pass_failure.get_or_insert(PassFailure {
+                visible_at: now.mono_ms + 5_000, retry_at: None, delay_ms: 1_000,
+            });
+            failure.retry_at = Some(now.mono_ms + failure.delay_ms);
+            failure.delay_ms = (2 * failure.delay_ms).min(30_000);
+        }
+    }
+
     /// What arrives at the app's device plays on the PC's own output while
     /// This PC is the place (and while sound is heard there because the
     /// place's speaker can't play it), and on the output Windows was on
@@ -694,8 +713,14 @@ impl Core {
             None
         };
         if wanted != self.pass {
+            self.pass_failure = None;
             self.pass = wanted.clone();
             out.push(Do::PassThrough(wanted));
+        } else if let Some(failure) = &mut self.pass_failure {
+            if failure.retry_at.is_some_and(|at| at <= self.now.mono_ms) {
+                failure.retry_at = None;
+                out.push(Do::PassThrough(wanted));
+            }
         }
     }
 }

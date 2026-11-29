@@ -9,6 +9,8 @@
 //! were, the level meter, the volume Windows shows and the apps on each
 //! output would stay wrong until the app restarts.
 
+use std::collections::HashMap;
+use std::hash::Hash;
 use std::time::{Duration, Instant};
 
 /// An output whose objects failed or weren't all made is opened again
@@ -29,9 +31,40 @@ pub(crate) fn reopen_due(opened: Instant, now: Instant, failed: bool, missing: b
     age >= REOPEN_EVERY || ((failed || missing) && age >= RETRY_AFTER)
 }
 
-/// Publish an inventory only when Windows identified every endpoint in it.
-pub(crate) fn complete_inventory<T>(count: u32, read: impl FnMut(u32) -> Option<T>) -> Option<Vec<T>> {
-    (0..count).map(read).collect()
+/// Each successful Item and GetId is evidence, even when a sibling fails.
+pub(super) struct Inventory<K, V> {
+    pub items: HashMap<K, V>,
+    pub complete: bool,
+}
+
+impl<K: Eq + Hash, V> Inventory<K, V> {
+    pub fn read(count: Option<u32>, mut item: impl FnMut(u32) -> Option<(K, V)>) -> Self {
+        let mut list = Self { items: HashMap::new(), complete: count.is_some() };
+        for i in 0..count.unwrap_or(0) {
+            if let Some((id, value)) = item(i) {
+                list.items.insert(id, value);
+            } else {
+                list.complete = false;
+            }
+        }
+        list
+    }
+
+    pub fn remove_absent<T>(&self, known: &mut HashMap<K, T>) {
+        if self.complete { known.retain(|id, _| self.items.contains_key(id)); }
+    }
+
+    /// An identified match wins. Only retain the previous match if this read
+    /// left its presence or its identity unknown.
+    pub fn identified(self, previous: Option<K>, mut matches: impl FnMut(&K) -> Option<bool>) -> Option<K> {
+        let mut keep = !self.complete;
+        for id in self.items.into_keys() {
+            let ours = matches(&id);
+            if ours == Some(true) { return Some(id); }
+            if previous.as_ref() == Some(&id) { keep = ours.is_none(); }
+        }
+        previous.filter(|_| keep)
+    }
 }
 
 #[cfg(test)]
@@ -39,14 +72,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn app_keeps_outputs_until_a_complete_inventory_confirms_removal() {
-        let mut published = vec![7, 8];
-        for observation in [complete_inventory(2, |i| (i == 0).then_some(7)), None] {
-            if let Some(devices) = observation { published = devices; }
-            assert_eq!(published, [7, 8]);
-        }
-        assert_eq!(complete_inventory(2, |i| Some(7 + i)), Some(published));
-        assert_eq!(complete_inventory(0, |_| None::<u32>), Some(vec![]));
+    fn active_and_disabled_inventories_keep_independent_successes() {
+        let read = || Inventory::read(Some(3), |i| [Some((7, ())), None, Some((9, ()))][i as usize]);
+        let mut active = HashMap::from([(7, ()), (8, ())]);
+        let partial = read();
+        partial.remove_absent(&mut active);
+        active.extend(partial.items);
+        assert_eq!(active.len(), 3);
+        assert_eq!(read().identified(None, |i| Some(*i == 9)), Some(9));
+        assert_eq!(read().identified(Some(8), |_| Some(false)), Some(8));
+        assert_eq!(read().identified(Some(7), |_| Some(false)), None);
+        let complete = || Inventory::read(Some(1), |_| Some((9, ())));
+        assert_eq!(complete().identified(Some(9), |_| None), Some(9));
+        assert_eq!(complete().identified(Some(8), |_| None), None);
+        complete().remove_absent(&mut active);
+        assert_eq!(active, HashMap::from([(9, ())]));
     }
 
     #[test]

@@ -405,7 +405,8 @@ impl Worker {
                     let _ = reply.send(r);
                 }
                 Ok(Job::TurnOn(reply)) => {
-                    let disabled = self.disabled_output();
+                    let previous = shared.seen.lock().unwrap().disabled_ours.clone();
+                    let disabled = self.disabled_output(previous);
                     let result = disabled.ok_or_else(|| "No disabled Stream To Speaker endpoint".to_string())
                         .and_then(|id| crate::endpoint_name::turn_on_endpoint(id.as_str()).map_err(|e| e.to_string()));
                     self.look(shared);
@@ -438,40 +439,41 @@ impl Worker {
 
     /// Look at Windows and keep what was seen.
     fn look(&mut self, shared: &Shared) {
-        let mut seen = Seen::default();
+        let mut seen = shared.seen.lock().unwrap().clone();
+        seen.ours = None;
+        seen.outputs.clear();
         // SAFETY: calls on Core Audio objects this thread created.
         unsafe {
             // An enumerator that can't list the outputs any more is made
             // again (Windows' audio services restarted under it).
-            let active = match self.try_render_ids(DEVICE_STATE_ACTIVE) {
-                Some(active) => active,
-                None => {
-                    self.renew_enumerator();
-                    match self.try_render_ids(DEVICE_STATE_ACTIVE) {
-                        Some(active) => active,
-                        None => return, // Keep the last complete observation.
-                    }
+            let mut active = self.render_ids(DEVICE_STATE_ACTIVE);
+            if !active.complete && active.items.is_empty() {
+                self.renew_enumerator();
+                active = self.render_ids(DEVICE_STATE_ACTIVE);
+            }
+            active.remove_absent(&mut self.endpoints);
+            let default = |role, previous: Option<PcOutputId>| {
+                let known = previous.filter(|id| !active.complete || active.items.contains_key(id));
+                match self.enumerator.GetDefaultAudioEndpoint(eRender, role) {
+                    Ok(device) => device_id(&device).or(known),
+                    Err(e) if e.code() == windows::Win32::Foundation::ERROR_NOT_FOUND.to_hresult() => None,
+                    Err(_) => known,
                 }
             };
-            seen.default = self
-                .enumerator
-                .GetDefaultAudioEndpoint(eRender, eConsole)
-                .ok()
-                .and_then(|d| device_id(&d));
-            seen.multimedia = self.enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia).ok().and_then(|d| device_id(&d));
-            seen.calls = self.enumerator.GetDefaultAudioEndpoint(eRender, eCommunications).ok().and_then(|d| device_id(&d));
-            self.endpoints.retain(|id, _| active.iter().any(|(a, _)| a == id));
-            let looking_for_ours = !self.endpoints.values().any(|e| e.ours);
+            seen.default = default(eConsole, seen.default);
+            seen.multimedia = default(eMultimedia, seen.multimedia);
+            seen.calls = default(eCommunications, seen.calls);
+            let looking_for_ours = !active.items.keys().any(|id| self.endpoints.get(id).is_some_and(|e| e.ours));
             let now = Instant::now();
-            for (id, device) in active {
+            for (id, device) in &active.items {
                 let kept = self
                     .endpoints
-                    .get_mut(&id)
+                    .get_mut(id)
                     .filter(|e| !endpoint_refresh::reopen_due(e.opened, now, e.failed, e.missing()));
                 if let Some(endpoint) = kept {
                     // The PnP parent can appear after Core Audio first lists the endpoint.
                     if looking_for_ours {
-                        if let Some(info) = endpoint_info(&id, &device) { endpoint.info = info; }
+                        if let Some(info) = endpoint_info(id, device) { endpoint.info = info; }
                         endpoint.ours = is_ours(&endpoint.info).unwrap_or(endpoint.ours);
                     }
                     if endpoint.ours && endpoint.volume.is_none() {
@@ -479,26 +481,42 @@ impl Worker {
                     }
                     continue;
                 }
-                let known_ours = self.endpoints.get(&id).is_some_and(|e| e.ours);
-                match open_endpoint(&id, &device, known_ours) {
+                let known_ours = self.endpoints.get(id).is_some_and(|e| e.ours);
+                match open_endpoint(id, device, known_ours) {
                     Some(endpoint) => {
-                        self.endpoints.insert(id, endpoint);
+                        self.endpoints.insert(id.clone(), endpoint);
                     }
                     // Listed but not described this time: what was kept
                     // stays until the next try.
                     None => {
-                        if let Some(e) = self.endpoints.get_mut(&id) {
+                        if let Some(e) = self.endpoints.get_mut(id) {
                             e.opened = now;
                             e.failed = false;
                         }
                     }
                 }
             }
+            // A disabled endpoint can be positively identified even when the
+            // active list could not confirm that it left.
+            seen.ours = active.items.keys().find(|id| self.endpoints.get(*id).is_some_and(|e| e.ours)).cloned();
+            seen.disabled_ours = if seen.ours.is_some() { None } else {
+                self.disabled_output(seen.disabled_ours.take().filter(|id| !active.items.contains_key(id)))
+            };
+            if let Some(disabled) = &seen.disabled_ours {
+                if !active.items.contains_key(disabled) { self.endpoints.remove(disabled); }
+            }
+            // Keep the last readings only for endpoints this partial list
+            // could neither identify nor remove. Sample the readable ones anew.
+            let unread = |id: &PcOutputId| !active.items.contains_key(id) && self.endpoints.contains_key(id);
+            seen.levels.retain(|id, _| unread(id));
+            seen.peaks.retain(|id, _| unread(id));
+            seen.sessions.retain(|s| unread(&s.output));
             for (id, e) in self.endpoints.iter_mut() {
                 seen.outputs.push(e.info.clone());
-                if e.ours {
+                if e.ours && seen.ours.is_none() && seen.disabled_ours.is_none() {
                     seen.ours = Some(id.clone());
                 }
+                if !active.items.contains_key(id) { continue; }
                 if let Some(v) = &e.volume {
                     let muted = v.GetMute();
                     let level = if e.ours {
@@ -519,20 +537,14 @@ impl Worker {
                     seen.peaks.insert(id.clone(), peak.unwrap_or(0.0));
                 }
             }
-            if seen.ours.is_none() {
-                seen.disabled_ours = self.disabled_output();
-            }
-            let managers: Vec<(PcOutputId, IAudioSessionManager2)> =
-                self.endpoints.iter().filter_map(|(id, e)| e.sessions.clone().map(|m| (id.clone(), m))).collect();
-            let mut sessions = Vec::new();
+            let managers: Vec<_> = active.items.keys().filter_map(|id| {
+                Some((id.clone(), self.endpoints.get(id)?.sessions.clone()?))
+            }).collect();
             for (id, manager) in &managers {
-                if !self.sessions_on(id, manager, &mut sessions) {
-                    if let Some(e) = self.endpoints.get_mut(id) {
-                        e.failed = true;
-                    }
+                if !self.sessions_on(id, manager, &mut seen.sessions) {
+                    if let Some(e) = self.endpoints.get_mut(id) { e.failed = true; }
                 }
             }
-            seen.sessions = sessions;
         }
         seen.outputs.sort_by(|a, b| a.friendly.to_lowercase().cmp(&b.friendly.to_lowercase()));
         let (default_changed, outputs_changed) = {
@@ -555,29 +567,20 @@ impl Worker {
         }
     }
 
-    fn disabled_output(&self) -> Option<PcOutputId> {
+    fn disabled_output(&self, previous: Option<PcOutputId>) -> Option<PcOutputId> {
         // SAFETY: only the audio worker uses its enumerator.
-        unsafe { self.render_ids(DEVICE_STATE_DISABLED) }.into_iter()
-            .map(|(id, _)| id).find(|id| pnp::endpoint_parent(id.as_str()).is_ok_and(|p| p.is_some()))
+        unsafe { self.render_ids(DEVICE_STATE_DISABLED) }.identified(previous, |id| {
+            pnp::endpoint_parent(id.as_str()).ok().map(|parent| parent.is_some())
+        })
     }
 
-    /// Render endpoints in the requested Windows device state.
-    ///
     /// # Safety
     /// On this worker's thread only.
-    unsafe fn render_ids(&self, state: DEVICE_STATE) -> Vec<(PcOutputId, IMMDevice)> {
-        self.try_render_ids(state).unwrap_or_default()
-    }
-
-    /// [`Self::render_ids`], or `None` when the enumerator can't list them.
-    ///
-    /// # Safety
-    /// On this worker's thread only.
-    unsafe fn try_render_ids(&self, state: DEVICE_STATE) -> Option<Vec<(PcOutputId, IMMDevice)>> {
-        let all = self.enumerator.EnumAudioEndpoints(eRender, state).ok()?;
-        let count = all.GetCount().ok()?;
-        endpoint_refresh::complete_inventory(count, |i| {
-            let device = all.Item(i).ok()?;
+    unsafe fn render_ids(&self, state: DEVICE_STATE) -> endpoint_refresh::Inventory<PcOutputId, IMMDevice> {
+        let all = self.enumerator.EnumAudioEndpoints(eRender, state).ok();
+        let count = all.as_ref().and_then(|list| list.GetCount().ok());
+        endpoint_refresh::Inventory::read(count, |i| {
+            let device = all.as_ref()?.Item(i).ok()?;
             Some((device_id(&device)?, device))
         })
     }

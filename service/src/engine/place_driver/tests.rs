@@ -337,6 +337,26 @@ fn named_loopback_can_only_pass_or_replay_to_another_output() {
     assert_eq!(tap.take(100, &speakers), [3, 4]);
 }
 
+#[test]
+fn a_refused_pc_open_recovers_on_an_output_notice_without_changing_the_choice() {
+    // Playback and observation use separate fakes so the chosen output stays listed.
+    let listed = FakePlatform::new();
+    let playback = FakePlatform::new();
+    playback.set_output_on(SPEAKERS, false);
+    let mut platform = listed.platform();
+    platform.pass = playback.clone();
+    let mut r = Rig::with_platform(App::for_tests(), listed, platform);
+    r.settle();
+    r.driver.look();
+    assert!(playback.passing_to().is_none());
+    playback.set_output_on(SPEAKERS, true);
+    r.driver.input(PlaceInput::System(SystemEvent::OutputsChanged));
+    r.settle();
+    r.driver.look();
+    assert_eq!(playback.passing_to(), Some(output(SPEAKERS)));
+    assert_ne!(r.driver.situation().doing, Doing::OutputWontPlay);
+}
+
 struct ObservedPass {
     windows: Arc<FakePlatform>,
     delay: Duration,

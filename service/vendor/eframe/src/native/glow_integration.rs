@@ -77,8 +77,8 @@ use crate::{
 use super::{
     epi_integration, event_loop_context,
     gl_recovery::{
-        needs_drawing, queue_textures, ready_commands, repaint_delay, Attempt, BlankFrame, DrawHealth,
-        InjectedFailures, Report,
+        needs_drawing, queue_textures, ready_commands, repaint_delay, upload_pending, Attempt, BlankFrame, DrawHealth,
+        InjectedFailures, Report, StartupRetry,
     },
     winit_integration::{create_egui_context, EventResult, UserEvent, WinitApp},
 };
@@ -92,6 +92,7 @@ pub struct GlowWinitApp<'app> {
     native_options: NativeOptions,
     starting: Option<Starting>,
     setup_health: DrawHealth,
+    startup_retry: Option<StartupRetry<crate::Error>>,
     #[cfg(debug_assertions)]
     refuse_first_setup: bool,
     root_builder: Option<ViewportBuilder>,
@@ -381,6 +382,17 @@ impl Viewport {
             Attempt::Wait { until } => return Err(until),
             Attempt::Draw { fresh_surface } => fresh_surface,
         };
+        self.prepare_surface(viewport_id, gl, gl_config, fresh_surface)
+            .map_err(|(what, err)| self.failed(viewport_id, now, what, &err))
+    }
+
+    fn prepare_surface(
+        &mut self,
+        viewport_id: ViewportId,
+        gl: &mut GlState,
+        gl_config: &glutin::config::Config,
+        fresh_surface: bool,
+    ) -> Result<(), (&'static str, glutin::error::Error)> {
         if fresh_surface || self.gl_surface.is_none() {
             gl.release(viewport_id);
             self.gl_surface = None;
@@ -391,12 +403,9 @@ impl Viewport {
                 #[cfg(debug_assertions)]
                 if std::mem::take(&mut gl.refuse_first_surface) {
                     log::warn!("EFRAME_FAIL_FIRST_GL_SURFACE: refused the first window surface");
-                    return Err(self.failed(viewport_id, now, SURFACE_FAILED, &glutin::error::ErrorKind::BadSurface));
+                    return Err((SURFACE_FAILED, glutin::error::ErrorKind::BadSurface.into()));
                 }
-                match create_surface(gl_config, window) {
-                    Ok(gl_surface) => self.gl_surface = Some(gl_surface),
-                    Err(err) => return Err(self.failed(viewport_id, now, SURFACE_FAILED, &err)),
-                }
+                self.gl_surface = Some(create_surface(gl_config, window).map_err(|err| (SURFACE_FAILED, err))?);
             }
         }
         let switched = match &self.gl_surface {
@@ -411,7 +420,7 @@ impl Viewport {
                 }
             }
         }
-        switched.map_err(|err| self.failed(viewport_id, now, SWITCH_FAILED, &err))
+        switched.map_err(|err| (SWITCH_FAILED, err))
     }
 
     /// After a frame was drawn: whether it reached the window (`shown`), and
@@ -479,7 +488,7 @@ impl Viewport {
 fn create_surface(
     gl_config: &glutin::config::Config,
     window: &Window,
-) -> Result<glutin::surface::Surface<glutin::surface::WindowSurface>> {
+) -> glutin::error::Result<glutin::surface::Surface<glutin::surface::WindowSurface>> {
     let [width_px, height_px] = inner_size(window);
     let width_px = NonZeroU32::new(width_px).unwrap_or(NonZeroU32::MIN);
     let height_px = NonZeroU32::new(height_px).unwrap_or(NonZeroU32::MIN);
@@ -495,11 +504,7 @@ fn create_surface(
     };
 
     log::trace!("creating surface with attributes: {surface_attributes:?}");
-    Ok(unsafe {
-        gl_config
-            .display()
-            .create_window_surface(gl_config, &surface_attributes)?
-    })
+    unsafe { gl_config.display().create_window_surface(gl_config, &surface_attributes) }
 }
 
 /// How long egui expects a frame of the current viewport to take.
@@ -645,6 +650,7 @@ impl<'app> GlowWinitApp<'app> {
             native_options,
             starting: None,
             setup_health: DrawHealth::default(),
+            startup_retry: None,
             #[cfg(debug_assertions)]
             refuse_first_setup: std::env::var("EFRAME_FAIL_FIRST_GL_SETUP").as_deref() == Ok("1"),
             root_builder: None,
@@ -703,12 +709,14 @@ impl<'app> GlowWinitApp<'app> {
         Ok(Starting { glutin, storage })
     }
 
-    fn retry_setup(&mut self, err: &dyn std::fmt::Display) -> EventResult {
-        let (until, report) = self.setup_health.failed(Instant::now());
+    fn retry_setup(&mut self, err: crate::Error) -> Result<EventResult> {
+        let now = Instant::now();
+        let (until, report) = self.setup_health.failed(now);
         if !matches!(report, Report::Again) {
             log::warn!("The display is unavailable during OpenGL setup. Retrying: {err}");
         }
-        EventResult::RetryStartAt(until)
+        StartupRetry::failed(&mut self.startup_retry, err, now, until, self.native_options.startup_patience)
+            .map(EventResult::RetryStartAt)
     }
 
     #[allow(unsafe_code)]
@@ -716,35 +724,52 @@ impl<'app> GlowWinitApp<'app> {
         if self.native_options.startup_cancelled.as_ref().is_some_and(|cancelled| cancelled()) {
             return Ok(EventResult::Exit);
         }
+        if let Some(at) = StartupRetry::wait(&mut self.startup_retry, Instant::now())? {
+            return Ok(EventResult::RetryStartAt(at));
+        }
         let mut starting = match self.starting.take() {
             Some(starting) => starting,
             None => match self.start(event_loop) {
                 Ok(starting) => starting,
-                Err(err) => return Ok(self.retry_setup(&err)),
+                Err(err) => return self.retry_setup(err),
             },
         };
         let glutin = &mut starting.glutin;
         let id = ViewportId::ROOT;
         let now = Instant::now();
         let root = glutin.viewports.get_mut(&id).expect("root viewport");
-        if let Err(until) = root.begin_frame(id, &mut glutin.gl, &glutin.gl_config, now) {
-            self.starting = Some(starting);
-            return Ok(EventResult::RetryStartAt(until));
+        match root.draw.attempt(now) {
+            Attempt::Wait { until } => {
+                self.starting = Some(starting);
+                return Ok(EventResult::RetryStartAt(until));
+            }
+            Attempt::Draw { fresh_surface } => {
+                if let Err((what, err)) = root.prepare_surface(id, &mut glutin.gl, &glutin.gl_config, fresh_surface) {
+                    let now = Instant::now();
+                    let until = root.failed(id, now, what, &err);
+                    self.starting = Some(starting);
+                    return StartupRetry::failed(&mut self.startup_retry, err.into(), now, until, self.native_options.startup_patience)
+                        .map(EventResult::RetryStartAt);
+                }
+            }
         }
 
         let Starting { mut glutin, storage } = starting;
         glutin.viewports.get_mut(&id).unwrap().draw.worked(now);
         let egui_ctx = glutin.egui_ctx.clone();
-        let gl = match unsafe { glow::Context::try_from_loader_function_cstr(|name| glutin.get_proc_address(name)) } {
-            Ok(gl) => gl,
-            Err(err) => return Ok(self.retry_setup(&err)),
+        let gl = unsafe {
+            glow::Context::try_from_loader_function_with_version_check(
+                |name| glutin.get_proc_address(name), egui_glow::PainterError::check_version,
+            )
         };
-        let painter = match egui_glow::Painter::new(
+        let painter = match gl.and_then(|gl| egui_glow::Painter::new(
             Arc::new(gl), "", self.native_options.shader_version, self.native_options.dithering,
-        ) {
+        )) {
             Ok(painter) => painter,
-            Err(err) => return Ok(self.retry_setup(&err)),
+            Err(err) if err.unsupported_display() => return Err(err.into()),
+            Err(err) => return self.retry_setup(err.into()),
         };
+        self.startup_retry = None;
         let gl = painter.gl().clone();
 
         let max_texture_side = painter.max_texture_side();
@@ -1203,7 +1228,7 @@ impl<'app> GlowWinitRunning<'app> {
             // We may need to switch contexts again, because of immediate viewports:
             frame_timer.pause();
             let ready = viewport.begin_frame(viewport_id, gl, gl_config, now).and_then(|()| {
-                painter.prepare_textures(pending_textures)
+                upload_pending(pending_textures, |id, image| painter.try_set_texture(id, image))
                     .map_err(|err| viewport.failed(viewport_id, now, TEXTURE_FAILED, &err))
             });
             frame_timer.resume();
@@ -1215,13 +1240,10 @@ impl<'app> GlowWinitRunning<'app> {
                         painter.clear(screen_size_in_pixels, clear_color);
                     }
 
-                    let textures = std::mem::take(pending_textures);
-                    painter.paint_and_update_textures(
-                        screen_size_in_pixels,
-                        pixels_per_point,
-                        &clipped_primitives,
-                        &textures,
-                    );
+                    painter.paint_primitives(screen_size_in_pixels, pixels_per_point, &clipped_primitives);
+                    for id in pending_textures.free.drain(..) {
+                        painter.free_texture(id);
+                    }
 
                     if let Some(egui_winit) = viewport.egui_winit.as_mut() {
                         for action in viewport.actions_requested.drain() {
@@ -2030,7 +2052,7 @@ fn render_immediate_viewport(
 
             if is_drawable(screen_size_in_pixels) {
                 let ready = viewport.begin_frame(viewport_id, gl, gl_config, now).and_then(|()| {
-                    painter.borrow_mut().prepare_textures(pending_textures)
+                    upload_pending(pending_textures, |id, image| painter.borrow_mut().try_set_texture(id, image))
                         .map_err(|err| viewport.failed(viewport_id, now, TEXTURE_FAILED, &err))
                 });
                 match ready {
@@ -2043,13 +2065,10 @@ fn render_immediate_viewport(
                             [0.0, 0.0, 0.0, 0.0],
                         );
 
-                        let textures = std::mem::take(pending_textures);
-                        painter.paint_and_update_textures(
-                            screen_size_in_pixels,
-                            pixels_per_point,
-                            &clipped_primitives,
-                            &textures,
-                        );
+                        painter.paint_primitives(screen_size_in_pixels, pixels_per_point, &clipped_primitives);
+                        for id in pending_textures.free.drain(..) {
+                            painter.free_texture(id);
+                        }
 
                         let shown = match viewport.gl_surface.as_ref() {
                             Some(gl_surface) => gl.swap(gl_surface),
