@@ -491,7 +491,10 @@ keys! {
     WatchStopped,
     WatchSoundOn,
     WatchSoundMayBeOnApp,
+    WatchSoundMayBeOnAppChoose,
     WatchStartAgain,
+    WatchStartAgainQuestion,
+    WatchNotReady,
     WatchCouldntStart,
     WatchPortInUse,
     WatchPortRefused,
@@ -1249,7 +1252,12 @@ pub fn english(key: Key) -> Template {
         WatchSoundMayBeOnApp => text(
             "This PC’s sound may still be going to Stream To Speaker. Start it again, or choose another output in Windows’ sound settings.",
         ),
+        WatchSoundMayBeOnAppChoose => text(
+            "This PC’s sound may still be going to Stream To Speaker. Choose another output in Windows’ sound settings.",
+        ),
         WatchStartAgain => text("Start it again"),
+        WatchStartAgainQuestion => text("Start Stream To Speaker again?"),
+        WatchNotReady => text("It didn’t finish starting within {seconds} seconds."),
         WatchCouldntStart => text("Stream To Speaker couldn’t start."),
         WatchPortInUse => text("Another program is using network port {port}, which Stream To Speaker needs."),
         WatchPortRefused => text("Windows doesn’t let Stream To Speaker use network port {port}, which it needs."),

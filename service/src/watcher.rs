@@ -1,9 +1,11 @@
 //! The app's watcher: a second process of this program that starts the app
-//! again when it ends without having said it would (a crash, an error exit,
-//! a kill), and that, when it can't keep the app running, pauses what plays
-//! into the app's output, gives Windows the PC's own output, gives the app's
-//! output its not-running name and says what happened in a window of its
-//! own, drawn by Windows rather than by the app.
+//! again when it ends without having said it would (a crash, an error exit),
+//! and that, when it can't keep the app running, gives the sound back as
+//! Quit does (Windows gets the PC's own output, the app's output its
+//! not-running name, and nothing is paused) and says what happened in a
+//! window of its own, drawn by Windows rather than by the app. After a kill
+//! (Task Manager's End task, `taskkill /F`) it gives the sound back the same
+//! way, and says nothing.
 //!
 //! The copy a person starts (from the Start menu, at sign-in, from a
 //! shortcut) starts its watcher (`--watch`) once it is sure to run: after
@@ -17,15 +19,20 @@
 //! An end is announced through an event the watcher holds a handle to:
 //! [`announce`] at Quit, when Windows ends the session or the Restart
 //! Manager closes the app, when another copy runs, and
-//! [`closing_for_update`] when the app closes for an update. Any other end
-//! counts as unannounced. What happened (a panic's message and place, a
-//! start that failed and why) is written by the ending copy to a small
-//! file, [`RECORD_FILE`], for the watcher's window and the next start's log.
+//! [`closing_for_update`] when the app closes for an update, until
+//! [`withdraw_announced_end`]. Any other end counts as unannounced. What
+//! happened (a panic's message and place, a start that failed and why) is
+//! written by the ending copy to a small file, [`RECORD_FILE`], for the
+//! watcher's window and the next start's log. A copy the watcher started
+//! again says when it runs ([`ready`]); one that doesn't within
+//! [`READY_WITHIN`] is ended, so that it can't hold Windows on the app's
+//! output.
 //!
 //! The watcher acts [`GRACE`] after an unannounced end: an installer or a
 //! task manager that ends the app and its watcher together ends the watcher
-//! within that time, so nothing is started again. Installers end the
-//! watcher first anyway (they find it by `--watch` on its command line).
+//! within that time, so nothing is done. The watcher tells a kill from a
+//! crash: a kill leaves no record, and its exit code is not one Windows ends
+//! a failing program with ([`failure_status`]).
 //!
 //! The decisions are the plain functions [`decide`], [`restart_args`] and
 //! [`window_text`]; the loop is [`watch`] over the small [`Host`] trait,
@@ -48,8 +55,8 @@ mod win;
 #[cfg(windows)]
 pub use win::{run_watcher, show_couldnt_start, start_watcher};
 
-/// The first argument of the watcher's command line. Installers look for
-/// it to end the watcher before the app.
+/// The first argument of the watcher's command line. Installers can look
+/// for it to end the watcher before the app.
 pub const WATCH_FLAG: &str = "--watch";
 
 /// The option a copy the watcher started again gets, with the watcher's
@@ -67,6 +74,19 @@ pub const STOPS_AGAIN_WITHIN: Duration = Duration::from_secs(60);
 
 /// What the ending copy wrote, in the app's local folder.
 pub const RECORD_FILE: &str = "ended.json";
+
+/// A copy started again that hasn't said it runs within this time (its
+/// engine started) is ended, and the watcher gives up: until then Windows
+/// stays on the app's output.
+pub const READY_WITHIN: Duration = Duration::from_secs(20);
+
+/// The watcher also gives up after this many ends it wasn't told of within
+/// [`ENDS_WITHIN`], however long each copy ran.
+pub const ENDS_TO_GIVE_UP: usize = 3;
+pub const ENDS_WITHIN: Duration = Duration::from_secs(600);
+
+/// The details list at most this many ends, the latest.
+pub const ENDS_IN_DETAILS: usize = 6;
 
 // ---------------------------------------------------------------------------
 // The app's side: announcing an end, recording one
@@ -87,22 +107,61 @@ pub enum Announced {
     NotStarted,
 }
 
-/// An error ended this run: an announcement after it (the quit that
-/// follows an error) must not hide the error from the watcher.
-static FAILED: AtomicBool = AtomicBool::new(false);
+/// What this copy has told its watcher about its end.
+pub(crate) struct EndNotice {
+    /// An end is announced (and not withdrawn).
+    announced: AtomicBool,
+    /// An error ended this run: an announcement after it (the quit that
+    /// follows an error) must not hide the error from the watcher.
+    failed: AtomicBool,
+}
 
-/// This end is announced: the app is closing for an update. Call it once
-/// the update is certain to happen (its installer has started), right
-/// before the app quits: the watcher then doesn't start the app again, and
-/// the installer starts it once the update is in.
+impl EndNotice {
+    pub(crate) const fn new() -> Self {
+        EndNotice { announced: AtomicBool::new(false), failed: AtomicBool::new(false) }
+    }
+
+    /// Whether the announcement stands now (never after an error).
+    pub(crate) fn announce(&self) -> bool {
+        if self.failed.load(Ordering::Acquire) {
+            return false;
+        }
+        self.announced.store(true, Ordering::Release);
+        true
+    }
+
+    /// Whether an announcement stood and is taken back now.
+    pub(crate) fn withdraw(&self) -> bool {
+        self.announced.swap(false, Ordering::AcqRel)
+    }
+
+    pub(crate) fn fail(&self) {
+        self.failed.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn announced(&self) -> bool {
+        self.announced.load(Ordering::Acquire)
+    }
+}
+
+static NOTICE: EndNotice = EndNotice::new();
+
+/// The end that comes next is the update's: Setup is about to close the app.
+/// The watcher then doesn't start the old program again while Setup replaces
+/// it (Setup ends the watcher before the app, so this matters only where an
+/// end comes first), and a crash of this copy from now on gives the sound
+/// back itself. If the update doesn't happen after all (the approval
+/// declined, Setup cancelled or failed), call [`withdraw_announced_end`]:
+/// until then nothing starts the app again after a crash.
 pub fn closing_for_update() {
     announce(Announced::Update);
 }
 
 /// Tell this copy's watcher, if it has one, that the end that follows is
-/// announced, so that it doesn't start the app again. Returns at once.
+/// announced, so that it doesn't start the app again. From then on a crash
+/// of this copy hands the sound back itself. Returns at once.
 pub fn announce(how: Announced) {
-    if FAILED.load(Ordering::Acquire) {
+    if !NOTICE.announce() {
         return;
     }
     log::info!("watcher: this end is announced ({how:?})");
@@ -112,40 +171,53 @@ pub fn announce(how: Announced) {
     let _ = how;
 }
 
+/// The end announced earlier isn't coming after all (an update whose
+/// installer was cancelled, or ended while the app still runs): from now
+/// on the watcher starts the app again after an end it isn't told of, as
+/// before the announcement.
+pub fn withdraw_announced_end() {
+    // The watcher's event first: until both are back, a crash is both
+    // handed back by this copy and followed by a start, never neither.
+    #[cfg(windows)]
+    win::withdraw();
+    if NOTICE.withdraw() {
+        log::info!("watcher: the announced end is withdrawn");
+    }
+}
+
+/// This copy runs: its engine has started. A copy the watcher started again
+/// that doesn't say so within [`READY_WITHIN`] is ended and given up on.
+pub fn ready() {
+    #[cfg(windows)]
+    win::ready();
+}
+
 /// A copy the watcher started again: from now on its ends are told to that
-/// watcher (`--restarted <event> <watcher>`, the handles it inherited).
-pub fn adopt(event: usize, watcher: usize) {
+/// watcher (`--restarted <event> <watcher> <ready>`, the handles it
+/// inherited).
+pub fn adopt(event: usize, watcher: usize, ready: usize) {
     #[cfg(windows)]
-    win::adopt(event, watcher);
+    win::adopt(event, watcher, ready);
     #[cfg(not(windows))]
-    let _ = (event, watcher);
+    let _ = (event, watcher, ready);
 }
 
-/// This copy has a watcher (it started one, or one started it).
-pub fn watched() -> bool {
+/// After an unannounced end, the watcher decides what happens to Windows'
+/// output and says what happened: it keeps Windows on the app's output for
+/// the copy it starts again, or gives it the PC's own output. Only while it
+/// runs and no end is announced (after an announced end the watcher leaves,
+/// so a crash then must hand the sound back itself); otherwise this copy
+/// hands the sound back and says what happened itself.
+pub fn watcher_takes_over() -> bool {
     #[cfg(windows)]
-    {
-        win::watched()
-    }
+    let alive = win::watcher_alive();
     #[cfg(not(windows))]
-    {
-        false
-    }
+    let alive = false;
+    takes_over(alive, NOTICE.announced())
 }
 
-/// After a crash, the watcher decides what happens to Windows' output: it
-/// keeps Windows on the app's output for the copy it starts again, or gives
-/// it the PC's own output when it gives up. Only while the watcher runs; a
-/// copy without one hands the sound back itself.
-pub fn takes_over_after_a_crash() -> bool {
-    #[cfg(windows)]
-    {
-        win::watcher_alive()
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+pub(crate) fn takes_over(watcher_alive: bool, announced: bool) -> bool {
+    watcher_alive && !announced
 }
 
 /// The panic hook: what happened, where the watcher and the next start read
@@ -174,14 +246,14 @@ pub fn stack_offsets() -> Option<String> {
 
 /// The app couldn't start (`why`; `error` is what went wrong, in full).
 pub fn record_couldnt_start(why: StartFailure, error: &str) {
-    FAILED.store(true, Ordering::Release);
+    NOTICE.fail();
     write_record(EndRecord::now(EndKind::CouldntStart(why), error, None));
 }
 
 /// The app stops because of an error it can't go on after (its windows
 /// ended with one): the quit that follows is not announced.
 pub fn record_error(error: &str) {
-    FAILED.store(true, Ordering::Release);
+    NOTICE.fail();
     write_record(EndRecord::now(EndKind::Error, error, None));
 }
 
@@ -192,6 +264,8 @@ pub enum StartFailure {
     PortInUse { port: u16 },
     /// Windows refuses the app that port (reserved, or held exclusively).
     PortRefused { port: u16 },
+    /// A copy started again didn't say it runs within [`READY_WITHIN`].
+    NotReady,
     /// Anything else: the details say what.
     Other,
 }
@@ -344,10 +418,13 @@ pub fn forget_last_end() {
 }
 
 pub(crate) fn previous_from(restarted: bool, record: Option<&EndRecord>) -> Previous {
-    if restarted {
-        Previous::Restarted
-    } else if record.is_some_and(|r| r.gave_up) {
+    // A give-up that no start has acted on wins over everything: a start
+    // after it that ended early, and was started again, still begins on
+    // this PC.
+    if record.is_some_and(|r| r.gave_up) {
         Previous::GaveUp
+    } else if restarted {
+        Previous::Restarted
     } else {
         Previous::Ordinary
     }
@@ -392,7 +469,7 @@ fn without_switch(first: &[OsString]) -> Vec<OsString> {
             continue;
         }
         if a == RESTARTED_FLAG {
-            skip = 2;
+            skip = 3;
             continue;
         }
         if starts_with(a, "--player=") || starts_with(a, "--restarted=") {
@@ -451,6 +528,9 @@ pub(crate) struct Ending {
     pub pid: u32,
     /// It announced the end.
     pub announced: bool,
+    /// The watcher ended it: a copy started again that didn't say it runs
+    /// within [`READY_WITHIN`].
+    pub not_ready: bool,
     /// Its exit code, where Windows gave it.
     pub exit_code: Option<u32>,
     /// What it wrote about its end, if it did.
@@ -463,8 +543,12 @@ pub(crate) enum Ended {
     Announced,
     /// It couldn't start, for this reason.
     CouldntStart(StartFailure),
-    /// Anything else: a panic, an error it couldn't go on after, a kill, a
-    /// fault Windows ended it for.
+    /// Ended on purpose by a person or another program (Task Manager's End
+    /// task, `taskkill /F`, Stop-Process): it wrote nothing, and its exit
+    /// code isn't a status Windows ends a failing program with.
+    Killed,
+    /// A panic, an error it couldn't go on after, or a fault Windows ended
+    /// it for.
     Stopped,
 }
 
@@ -473,11 +557,27 @@ impl Ending {
         if self.announced {
             return Ended::Announced;
         }
+        if self.not_ready {
+            return Ended::CouldntStart(StartFailure::NotReady);
+        }
         match self.record.as_ref().map(|r| r.kind) {
             Some(EndKind::CouldntStart(why)) => Ended::CouldntStart(why),
-            _ => Ended::Stopped,
+            Some(EndKind::Panic | EndKind::Error) => Ended::Stopped,
+            None if self.exit_code.is_some_and(failure_status) => Ended::Stopped,
+            None => Ended::Killed,
         }
     }
+}
+
+/// An exit code Windows gives a program it ended for a fault: an error
+/// status of Windows' own (its top three bits 110: severity "error", not a
+/// customer code), such as an access violation (0xC0000005), a stack
+/// overflow (0xC00000FD), or the fail-fast with which a Rust program aborts
+/// after a panic (0xC0000409). Not Ctrl+C or a closing console
+/// (0xC000013A), and not what a kill leaves: 1 (Task Manager, `taskkill
+/// /F`), 0xFFFFFFFF (Stop-Process), or any other the killer chose.
+pub(crate) fn failure_status(code: u32) -> bool {
+    code & 0xE000_0000 == 0xC000_0000 && code != 0xC000_013A
 }
 
 /// What the watcher knows once [`GRACE`] has passed after an end.
@@ -492,6 +592,9 @@ pub(crate) struct Facts {
     /// The copy that ended was one this watcher started again, this long
     /// before it ended.
     pub since_restart: Option<Duration>,
+    /// How many ends the watcher wasn't told of within [`ENDS_WITHIN`],
+    /// this one included.
+    pub recent_ends: usize,
 }
 
 /// What the watcher does next.
@@ -501,10 +604,20 @@ pub(crate) enum Step {
     /// copy runs.
     Leave,
     StartAgain,
-    /// Pause what plays into the app's output, give Windows the PC's own
-    /// output, say so, and stop.
-    GiveUp,
+    /// A kill: give the sound back as Quit does (the next start begins on
+    /// this PC), say nothing, and stop.
+    HandBack,
+    /// Give the sound back as Quit does, keep that the next start begins on
+    /// this PC, show `Say`, and stop.
+    GiveUp(Say),
     /// The copy a person started couldn't start: say why, and stop.
+    CouldntStart(StartFailure),
+}
+
+/// The window of a give-up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Say {
+    Stopped,
     CouldntStart(StartFailure),
 }
 
@@ -513,10 +626,15 @@ pub(crate) fn decide(f: &Facts) -> Step {
         return Step::Leave;
     }
     match (f.ended, f.since_restart) {
+        (Ended::Killed, _) => Step::HandBack,
+        // A copy started again that never said it runs.
+        (Ended::CouldntStart(StartFailure::NotReady), _) => Step::GiveUp(Say::CouldntStart(StartFailure::NotReady)),
         // A copy started again that couldn't start, or stopped again soon.
-        (Ended::CouldntStart(_), Some(_)) => Step::GiveUp,
-        (_, Some(ran)) if ran < STOPS_AGAIN_WITHIN => Step::GiveUp,
+        (Ended::CouldntStart(_), Some(_)) => Step::GiveUp(Say::Stopped),
+        (Ended::Stopped, Some(ran)) if ran < STOPS_AGAIN_WITHIN => Step::GiveUp(Say::Stopped),
         (Ended::CouldntStart(why), None) => Step::CouldntStart(why),
+        // Stops that come back now and then: not for ever.
+        (Ended::Stopped, _) if f.recent_ends >= ENDS_TO_GIVE_UP => Step::GiveUp(Say::Stopped),
         _ => Step::StartAgain,
     }
 }
@@ -556,14 +674,18 @@ pub enum Choice {
     Close,
 }
 
-/// Every word of a window, and its buttons in order (the first is the
-/// default).
+/// Every word of a window, and its buttons in order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowText {
     pub title: String,
     pub main: String,
     pub content: String,
     pub buttons: Vec<(Choice, String)>,
+    /// The button Enter presses.
+    pub default: Choice,
+    /// Where the window can't offer its buttons (a plain message box): the
+    /// question whose Yes starts the app again, if the window offers that.
+    pub start_again_question: Option<String>,
     pub show_details: String,
     pub hide_details: String,
     /// The details, as they are copied.
@@ -584,10 +706,12 @@ pub(crate) fn window_text(lang: Lang, window: &Window, details: String) -> Windo
         // The panel's sentence for a PC without outputs.
         SoundAfter::NoOutput => t!(lang, NothingToPlayOn),
     };
-    let common = |title, main, content, buttons, copy_link| WindowText {
+    let common = |title, main, content, buttons: Vec<(Choice, String)>, copy_link: Option<String>| WindowText {
         title,
         main,
         content,
+        default: if buttons.iter().any(|(c, _)| *c == Choice::StartAgain) { Choice::StartAgain } else { Choice::Close },
+        start_again_question: buttons.iter().any(|(c, _)| *c == Choice::StartAgain).then(|| t!(lang, WatchStartAgainQuestion)),
         buttons,
         show_details: t!(lang, WatchShowDetails),
         hide_details: t!(lang, WatchHideDetails),
@@ -608,11 +732,15 @@ pub(crate) fn window_text(lang: Lang, window: &Window, details: String) -> Windo
             let reason = match why {
                 StartFailure::PortInUse { port } => t!(lang, WatchPortInUse, port = *port),
                 StartFailure::PortRefused { port } => t!(lang, WatchPortRefused, port = *port),
+                StartFailure::NotReady => t!(lang, WatchNotReady, seconds = READY_WITHIN.as_secs()),
                 StartFailure::Other => t!(lang, WatchReasonInDetails),
             };
             // Where the sound is, only where the watcher had to see to it.
+            // This window has no Start it again: its own sentence for
+            // Windows still on the app's output.
             let content = match s {
                 SoundAfter::On { moved: false, .. } | SoundAfter::NoOutput => reason,
+                SoundAfter::MayBeOnApp => format!("{reason} {}", t!(lang, WatchSoundMayBeOnAppChoose)),
                 s => format!("{reason} {}", sound(s)),
             };
             common(
@@ -642,12 +770,16 @@ pub(crate) enum What {
     Exit(Option<u32>),
     /// The watcher couldn't start it again.
     NotStarted(String),
+    /// Started again, it didn't say it runs in time, and the watcher ended
+    /// it.
+    NotReady,
 }
 
 impl What {
     pub(crate) fn of(ending: &Ending) -> What {
         match &ending.record {
             Some(r) => What::Record(r.clone()),
+            None if ending.not_ready => What::NotReady,
             None => What::Exit(ending.exit_code),
         }
     }
@@ -660,6 +792,7 @@ impl What {
             },
             What::Exit(code) => t!(lang, WatchDetailsExitCode, code = &exit_code_text(*code)),
             What::NotStarted(why) => t!(lang, WatchDetailsNotStarted, why = why),
+            What::NotReady => t!(lang, WatchNotReady, seconds = READY_WITHIN.as_secs()),
         }
     }
 }
@@ -734,7 +867,8 @@ pub(crate) fn gave_up_record(lang: Lang, last: &SeenEnd, pid: u32, time: u64) ->
 
 /// What the watcher asks of Windows.
 pub(crate) trait Host {
-    /// Wait until the copy being watched ends.
+    /// Wait until the copy being watched ends; a copy started again that
+    /// doesn't say it runs within [`READY_WITHIN`] is ended (`not_ready`).
     fn wait_for_end(&mut self) -> Ending;
     fn pause(&mut self, d: Duration);
     /// Time since the watcher started.
@@ -745,9 +879,11 @@ pub(crate) trait Host {
     fn another_copy_runs(&self) -> bool;
     /// Start a copy again and watch it from now on; why it couldn't be.
     fn start_again(&mut self) -> Result<(), String>;
-    /// Pause what plays into the app's output, give Windows the PC's own
-    /// output and the app's output its not-running name.
-    fn hand_back(&mut self) -> SoundAfter;
+    /// Give the sound back as Quit does: Windows gets the PC's own output
+    /// and the app's output its not-running name; nothing is paused.
+    /// `None`, having changed nothing more, once a copy of the app runs
+    /// again (a person started one meanwhile).
+    fn hand_back(&mut self) -> Option<SoundAfter>;
     /// Keep the record of the give-up for the next start.
     fn keep(&mut self, record: &EndRecord);
     /// Show the window until a person closes it; what they chose.
@@ -757,10 +893,12 @@ pub(crate) trait Host {
     fn log(&mut self, line: &str);
 }
 
-/// Watch the app until an announced end, a give-up or a failed start.
+/// Watch the app until an announced end, a kill, a give-up or a failed
+/// start.
 pub(crate) fn watch(host: &mut dyn Host, lang: Lang) {
     let mut restarted_at: Option<Duration> = None;
     let mut seen: Vec<SeenEnd> = Vec::new();
+    let mut ends: Vec<Duration> = Vec::new();
     loop {
         let ending = host.wait_for_end();
         let at = host.now();
@@ -770,14 +908,26 @@ pub(crate) fn watch(host: &mut dyn Host, lang: Lang) {
             return;
         }
         let what = What::of(&ending);
-        host.log(&format!("process {} ended without saying so: {}", ending.pid, what.text(lang)));
+        host.log(&format!(
+            "process {} ended without saying so, exit code {}: {} ({:?})",
+            ending.pid,
+            exit_code_text(ending.exit_code),
+            what.text(lang),
+            ended
+        ));
         seen.push(SeenEnd { time: host.local_time(), what });
+        if seen.len() > ENDS_IN_DETAILS {
+            seen.remove(0);
+        }
+        ends.retain(|t| at.saturating_sub(*t) < ENDS_WITHIN);
+        ends.push(at);
         host.pause(GRACE);
         let facts = Facts {
             ended,
             session_ending: host.session_ending(),
             another_copy: host.another_copy_runs(),
             since_restart: restarted_at.map(|t| at.saturating_sub(t)),
+            recent_ends: ends.len(),
         };
         match decide(&facts) {
             Step::Leave => {
@@ -793,17 +943,27 @@ pub(crate) fn watch(host: &mut dyn Host, lang: Lang) {
                 Err(why) => {
                     host.log(&format!("couldn't start the app again: {why}"));
                     seen.push(SeenEnd { time: host.local_time(), what: What::NotStarted(why) });
-                    give_up(host, lang, &seen, ending.pid);
+                    give_up(host, lang, &seen, ending.pid, Say::Stopped);
                     return;
                 }
             },
-            Step::GiveUp => {
-                host.log("it stopped again within a minute of being started again: giving up");
-                give_up(host, lang, &seen, ending.pid);
+            Step::HandBack => {
+                host.log("ended by a person or another program: not starting it again, giving the sound back as Quit does");
+                if hand_back_and_keep(host, lang, &seen, ending.pid).is_none() {
+                    host.log("another copy of the app runs now: leaving the sound to it");
+                }
+                return;
+            }
+            Step::GiveUp(say) => {
+                host.log("giving up: it couldn't be kept running");
+                give_up(host, lang, &seen, ending.pid, say);
                 return;
             }
             Step::CouldntStart(why) => {
-                let sound = host.hand_back();
+                let Some(sound) = host.hand_back() else {
+                    host.log("another copy of the app runs now: leaving the sound to it");
+                    return;
+                };
                 let text = window_text(lang, &Window::CouldntStart { why, sound }, details(lang, &seen));
                 host.show(&text);
                 return;
@@ -812,12 +972,29 @@ pub(crate) fn watch(host: &mut dyn Host, lang: Lang) {
     }
 }
 
-fn give_up(host: &mut dyn Host, lang: Lang, seen: &[SeenEnd], pid: u32) {
-    let sound = host.hand_back();
+/// Give the sound back and keep that the next start begins on this PC;
+/// `None`, having kept nothing, once a copy of the app runs again.
+fn hand_back_and_keep(host: &mut dyn Host, lang: Lang, seen: &[SeenEnd], pid: u32) -> Option<SoundAfter> {
+    let sound = host.hand_back()?;
+    if host.another_copy_runs() {
+        return None;
+    }
     if let Some(last) = seen.last() {
         host.keep(&gave_up_record(lang, last, pid, unix_now()));
     }
-    let text = window_text(lang, &Window::Stopped { sound }, details(lang, seen));
+    Some(sound)
+}
+
+fn give_up(host: &mut dyn Host, lang: Lang, seen: &[SeenEnd], pid: u32, say: Say) {
+    let Some(sound) = hand_back_and_keep(host, lang, seen, pid) else {
+        host.log("another copy of the app runs now: leaving the sound to it, and saying nothing");
+        return;
+    };
+    let window = match say {
+        Say::Stopped => Window::Stopped { sound },
+        Say::CouldntStart(why) => Window::CouldntStart { why, sound },
+    };
+    let text = window_text(lang, &window, details(lang, seen));
     if host.show(&text) == Choice::StartAgain {
         host.log("a person chose to start it again");
         host.start_fresh();

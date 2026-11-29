@@ -947,7 +947,7 @@ fn install_crash_handback(windows: &Windows) {
         windows.prepare(&super::HandbackPlan::before_driver(windows));
         let earlier = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            if !crate::watcher::takes_over_after_a_crash() {
+            if !crate::watcher::watcher_takes_over() {
                 hand_back_now();
             }
             earlier(info);
@@ -955,25 +955,37 @@ fn install_crash_handback(windows: &Windows) {
     });
 }
 
-/// What the watcher does when it gives up, in its own process, after the
-/// app has ended (by a panic, a fault, a kill: nothing is expected of the
-/// app): pause the players that play into the app's output, give each of
-/// Windows' defaults that is the app's output the PC's own output (the one
-/// Windows used last, `used_last` most recent first, else by kind), and
-/// name the app's output `name`. Returns where Windows plays afterwards.
-pub(crate) fn hand_back_for_watcher(used_last: &[PcOutputId], name: &str) -> crate::watcher::SoundAfter {
+/// What the watcher does when it gives the sound back, in its own process,
+/// after the app has ended (by a panic, a fault, a kill: nothing is
+/// expected of the app), as Quit does: give each of Windows' defaults that
+/// is the app's output the PC's own output (the one Windows used last,
+/// `used_last` most recent first, else by kind), and name the app's output
+/// `name`. Nothing is paused. Returns where Windows plays afterwards;
+/// `None`, having changed nothing more, once `alone` says a copy of the app
+/// runs again (a person started one meanwhile: the sound is that copy's).
+pub(crate) fn hand_back_for_watcher(used_last: &[PcOutputId], name: &str, alone: &dyn Fn() -> bool) -> Option<crate::watcher::SoundAfter> {
     use crate::watcher::SoundAfter;
-    let Some(shared) = Shared::start() else { return SoundAfter::MayBeOnApp };
+    let Some(shared) = Shared::start() else { return Some(SoundAfter::MayBeOnApp) };
+    // Shared::start waits for the worker's first look only so long: until
+    // it is done, nothing the worker read means anything.
+    let until = std::time::Instant::now() + FIRST_LOOK_WITHIN;
+    while shared.jobs.get().is_none() && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if shared.jobs.get().is_none() {
+        warn!("watcher: Windows' outputs couldn't be read");
+        return Some(SoundAfter::MayBeOnApp);
+    }
     let w = Windows(shared);
     let ours = w.our_output();
     let held: Vec<Role> = match &ours {
         Some(ours) => super::ALL_ROLES.iter().copied().filter(|r| w.default_for(*r).as_ref() == Some(ours)).collect(),
         None => Vec::new(),
     };
+    if !alone() {
+        return None;
+    }
     if let (Some(ours), false) = (&ours, held.is_empty()) {
-        let everything = held.iter().any(|r| *r != Role::Communications);
-        let paused = pause_players_on(&w, ours, everything);
-        info!("watcher: paused {} player(s) that played into the app's output: {}", paused.len(), paused.join(", "));
         let active: Vec<crate::engine::place::OutputWorld> = w
             .list()
             .into_iter()
@@ -987,18 +999,22 @@ pub(crate) fn hand_back_for_watcher(used_last: &[PcOutputId], name: &str) -> cra
             .or_else(|| playback.clone());
         return_roles(&super::HandbackPlan { our_output: Some(ours.clone()), playback, calls, name: name.to_string() });
     }
+    if !alone() {
+        return None;
+    }
     if let Err(e) = crate::endpoint_name::rename_endpoint_now(name) {
         debug!("watcher: the app's output wasn't renamed: {e:#}");
     }
-    // The worker looks every quarter second: read Windows' default after
-    // its next look.
+    // The worker looks every quarter second: read Windows' outputs again
+    // after its next look.
     std::thread::sleep(LOOK_EVERY * 2);
     let outputs = w.list();
     if outputs.is_empty() {
         // Not even the app's output: nothing plays anywhere.
-        return SoundAfter::NoOutput;
+        return Some(SoundAfter::NoOutput);
     }
-    match w.default_output() {
+    let ours = w.our_output().or(ours);
+    Some(match w.default_output() {
         Some(id) if Some(&id) != ours.as_ref() => match outputs.iter().find(|o| o.id == id) {
             Some(o) => {
                 let models: Vec<_> = outputs.iter().map(OutputInfo::to_model).collect();
@@ -1007,45 +1023,12 @@ pub(crate) fn hand_back_for_watcher(used_last: &[PcOutputId], name: &str) -> cra
             None => SoundAfter::MayBeOnApp,
         },
         _ => SoundAfter::MayBeOnApp,
-    }
+    })
 }
 
-/// Pause the players that play into the app's output `ours`: those whose
-/// app has sound there, and, while Windows sends everything there
-/// (`everything`), every player that plays and isn't heard elsewhere.
-/// Returns the names of those it paused.
-fn pause_players_on(w: &Windows, ours: &PcOutputId, everything: bool) -> Vec<String> {
-    use super::{PlayerStatus, Players as _};
-    let sessions = w.sessions();
-    let on = |output: &dyn Fn(&PcOutputId) -> bool| -> std::collections::HashSet<String> {
-        sessions.iter().filter(|s| !s.key.is_empty() && output(&s.output)).map(|s| s.key.clone()).collect()
-    };
-    let there = on(&|o| o == ours);
-    let elsewhere = on(&|o| o != ours);
-    let players = players::players();
-    // The players' worker reads Windows' media sessions on its own thread.
-    let until = std::time::Instant::now() + Duration::from_millis(1500);
-    let mut list = players.list();
-    while list.is_empty() && std::time::Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(100));
-        list = players.list();
-    }
-    let mut paused = Vec::new();
-    for p in list.iter().filter(|p| p.status == PlayerStatus::Playing) {
-        let plays_there = match &p.app {
-            Some(key) => there.contains(key) || (everything && !elsewhere.contains(key)),
-            None => everything,
-        };
-        if plays_there {
-            let name = p.name.clone().unwrap_or_else(|| p.id.clone());
-            match players.pause(&p.id) {
-                Ok(()) => paused.push(name),
-                Err(e) => warn!("watcher: couldn't pause {name}: {e}"),
-            }
-        }
-    }
-    paused
-}
+/// How long the watcher waits for the first look at Windows' outputs when
+/// it gives the sound back.
+const FIRST_LOOK_WITHIN: Duration = Duration::from_secs(4);
 
 /// A hidden top-level window on its own thread: Windows sends it the
 /// power and session messages every top-level window gets.

@@ -210,7 +210,7 @@ struct Cli {
 
     /// Started again by the app's watcher after an end it wasn't told of:
     /// the handles it passed on (internal).
-    #[arg(long, hide = true, num_args = 2, value_names = ["EVENT", "WATCHER"])]
+    #[arg(long, hide = true, num_args = 3, value_names = ["EVENT", "WATCHER", "READY"])]
     restarted: Option<Vec<usize>>,
 }
 
@@ -341,8 +341,8 @@ fn main() {
     };
     // A copy its watcher started again: its ends are told to that watcher
     // from here on, before anything can end it.
-    if let Some([event, watcher]) = cli.restarted.as_deref() {
-        stream_to_speaker::watcher::adopt(*event, *watcher);
+    if let Some([event, watcher, ready]) = cli.restarted.as_deref() {
+        stream_to_speaker::watcher::adopt(*event, *watcher, *ready);
     }
 
     // Console programs (--headless, --list-speakers, --web-link): attach to
@@ -491,6 +491,10 @@ fn main() {
     if !cli.console() && cli.restarted.is_none() {
         stream_to_speaker::watcher::start_watcher(&std::env::args_os().skip(1).collect::<Vec<_>>());
     }
+    #[cfg(debug_assertions)]
+    if !cli.console() {
+        panic_when_asked();
+    }
 
     match run(cli) {
         Ok(Ran::Through) => {}
@@ -503,13 +507,28 @@ fn main() {
                 let why = stream_to_speaker::watcher::start_failure(&e);
                 stream_to_speaker::watcher::record_couldnt_start(why, &text);
                 #[cfg(windows)]
-                if !stream_to_speaker::watcher::watched() {
+                if !stream_to_speaker::watcher::watcher_takes_over() {
                     stream_to_speaker::watcher::show_couldnt_start(why, &text);
                 }
             }
             std::process::exit(1);
         }
     }
+}
+
+/// A build with debug assertions (the hosted checks build one) panics when
+/// the file named by `STREAM_TO_SPEAKER_TEST_PANIC` appears, removing it
+/// first: a real panic, through the real hook, whenever a check wants one.
+/// Release builds have no such switch.
+#[cfg(debug_assertions)]
+fn panic_when_asked() {
+    let Some(path) = std::env::var_os("STREAM_TO_SPEAKER_TEST_PANIC").map(std::path::PathBuf::from) else { return };
+    let _ = thread::Builder::new().name("stream-to-speaker-test-panic".into()).spawn(move || loop {
+        if std::fs::remove_file(&path).is_ok() {
+            panic!("a check asked for this panic");
+        }
+        thread::sleep(Duration::from_millis(200));
+    });
 }
 
 /// How a run ended that started.
@@ -869,6 +888,9 @@ fn run(cli: Cli) -> Result<Ran> {
         previous,
     )?;
     stream_to_speaker::watcher::forget_last_end();
+    // This copy runs: a watcher that started it again no longer ends it
+    // for not coming up.
+    stream_to_speaker::watcher::ready();
     let quitting = engine.clone();
     let headless = cli.headless;
     app.on_quit_from(move |from| {
@@ -928,12 +950,17 @@ fn run_gui_mode(app: Arc<App>, engine: Arc<stream_to_speaker::engine::Engine>, c
     };
     let failed = stream_to_speaker::shell::run_app(app.clone(), engine, options).err().map(|e| {
         warn!("GUI exited with error: {:#}", e);
-        // On record first: the quit that follows is then not announced, so
+        // On record first: the end that follows is then not announced, so
         // the watcher starts the app again, or says what happened.
         let text = format!("its windows ended with an error: {e:#}");
         stream_to_speaker::watcher::record_error(&text);
         text
     });
+    if failed.is_some() && stream_to_speaker::watcher::watcher_takes_over() {
+        // As a crash does: the sound stays where it is, for the copy the
+        // watcher starts again (or the watcher gives it back).
+        return Ok(Ran::IntoAnError);
+    }
 
     // Tell the audio loop to stop. Its reader thread is deliberately not
     // joined: it waits inside the driver's read for the next packet,
@@ -943,9 +970,7 @@ fn run_gui_mode(app: Arc<App>, engine: Arc<stream_to_speaker::engine::Engine>, c
     app.shut_down();
     let Some(text) = failed else { return Ok(Ran::Through) };
     // Without a watcher, this copy says it, once the sound is back.
-    if !stream_to_speaker::watcher::watched() {
-        stream_to_speaker::watcher::show_couldnt_start(stream_to_speaker::watcher::StartFailure::Other, &text);
-    }
+    stream_to_speaker::watcher::show_couldnt_start(stream_to_speaker::watcher::StartFailure::Other, &text);
     Ok(Ran::IntoAnError)
 }
 

@@ -25,17 +25,19 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetCurrentProcessId,
-    GetExitCodeProcess, GetProcessId, GetProcessTimes, InitializeProcThreadAttributeList, OpenProcess, SetEvent,
-    UpdateProcThreadAttribute, WaitForSingleObject, EXTENDED_STARTUPINFO_PRESENT, INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    STARTUPINFOEXW,
+    GetExitCodeProcess, GetProcessId, GetProcessTimes, InitializeProcThreadAttributeList, OpenProcess, ResetEvent, SetEvent,
+    TerminateProcess, UpdateProcThreadAttribute, WaitForMultipleObjects, WaitForSingleObject, EXTENDED_STARTUPINFO_PRESENT,
+    INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTUPINFOEXW,
 };
 use windows_sys::Win32::UI::Controls::{
     TASKDIALOGCONFIG, TASKDIALOGCONFIG_0, TASKDIALOG_BUTTON, TASKDIALOG_NOTIFICATIONS, TDE_CONTENT,
     TDE_EXPANDED_INFORMATION, TDF_ALLOW_DIALOG_CANCELLATION, TDF_ENABLE_HYPERLINKS, TDM_ENABLE_BUTTON,
-    TDM_SET_ELEMENT_TEXT, TDN_BUTTON_CLICKED, TDN_HYPERLINK_CLICKED, TD_ERROR_ICON,
+    TDM_SET_ELEMENT_TEXT, TDN_BUTTON_CLICKED, TDN_CREATED, TDN_HYPERLINK_CLICKED, TD_ERROR_ICON,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, SendMessageW, MB_ICONERROR, MB_OK, MB_SETFOREGROUND};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    MessageBoxW, SendMessageW, IDYES, MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_YESNO,
+};
 
 use super::{Choice, EndRecord, Ending, Host, SoundAfter, StartFailure, WindowText};
 use crate::model::text::Lang;
@@ -56,6 +58,8 @@ struct Link {
     event: Kept,
     /// The watcher's process.
     watcher: Kept,
+    /// Set once this copy runs (a copy the watcher started again only).
+    ready: Option<Kept>,
 }
 
 static LINK: OnceLock<Link> = OnceLock::new();
@@ -67,8 +71,18 @@ pub(super) fn announce() {
     }
 }
 
-pub(super) fn watched() -> bool {
-    LINK.get().is_some()
+pub(super) fn withdraw() {
+    if let Some(link) = LINK.get() {
+        // SAFETY: the event handle stays open for the life of this process.
+        unsafe { ResetEvent(link.event.handle()) };
+    }
+}
+
+pub(super) fn ready() {
+    if let Some(ready) = LINK.get().and_then(|l| l.ready) {
+        // SAFETY: the event handle stays open for the life of this process.
+        unsafe { SetEvent(ready.handle()) };
+    }
 }
 
 pub(super) fn watcher_alive() -> bool {
@@ -78,13 +92,25 @@ pub(super) fn watcher_alive() -> bool {
 }
 
 /// A copy the watcher started: the handles it inherited (`--restarted`).
-pub(super) fn adopt(event: usize, watcher: usize) {
-    for h in [event, watcher] {
+/// Handles that aren't what they should be (an event that can be waited on,
+/// a process) are not taken: the copy then runs as one without a watcher.
+pub(super) fn adopt(event: usize, watcher: usize, ready: usize) {
+    // SAFETY: zero waits and a process query only read the handles' state;
+    // a handle that isn't valid fails them.
+    let fine = unsafe {
+        let waitable = |h: usize| matches!(WaitForSingleObject(h as HANDLE, 0), WAIT_OBJECT_0 | WAIT_TIMEOUT);
+        waitable(event) && waitable(ready) && waitable(watcher) && GetProcessId(watcher as HANDLE) != 0
+    };
+    if !fine {
+        log::warn!("watcher: the handles this copy was given aren't usable; it runs without its watcher");
+        return;
+    }
+    for h in [event, watcher, ready] {
         // Not handed on to the processes this copy starts.
         // SAFETY: a failure only leaves the flag as it was.
         unsafe { SetHandleInformation(h as HANDLE, HANDLE_FLAG_INHERIT, 0) };
     }
-    if LINK.set(Link { event: Kept(event), watcher: Kept(watcher) }).is_ok() {
+    if LINK.set(Link { event: Kept(event), watcher: Kept(watcher), ready: Some(Kept(ready)) }).is_ok() {
         log::info!("watcher: this copy was started again by its watcher");
     }
 }
@@ -130,7 +156,7 @@ pub fn start_watcher(args: &[OsString]) {
         CloseHandle(event_copy);
         match spawned {
             Ok(child) => {
-                let _ = LINK.set(Link { event: Kept(event as usize), watcher: Kept(child.process as usize) });
+                let _ = LINK.set(Link { event: Kept(event as usize), watcher: Kept(child.process as usize), ready: None });
                 log::info!("watcher: started (process {})", child.pid);
             }
             Err(e) => {
@@ -263,6 +289,9 @@ struct Watched {
     pid: u32,
     /// Set by the copy when it announces its end.
     event: HANDLE,
+    /// For a copy the watcher started again: set by the copy once it runs,
+    /// and when it was started.
+    ready: Option<(HANDLE, Instant)>,
     /// When it was started, in seconds since 1970.
     started: u64,
 }
@@ -298,8 +327,15 @@ pub fn run_watcher(args: Vec<OsString>) -> ! {
         process: process as HANDLE,
         pid: pid as u32,
         event: event as HANDLE,
+        ready: None,
         started: started_unix(process as HANDLE),
     };
+    // What the watcher's own steps log (the hand-back) goes to the app's
+    // log too.
+    static NOTE_LOG: NoteLog = NoteLog;
+    if log::set_logger(&NOTE_LOG).is_ok() {
+        log::set_max_level(log::LevelFilter::Info);
+    }
     let mut host = WindowsHost { exe, first: args[3..].to_vec(), current, began: Instant::now() };
     host.log(&format!("watching process {pid}"));
     super::watch(&mut host, Lang::English);
@@ -329,13 +365,73 @@ fn started_unix(process: HANDLE) -> u64 {
     (ticks / 10_000_000).saturating_sub(11_644_473_600)
 }
 
+/// The app's log, for what the watcher's own steps log.
+struct NoteLog;
+
+impl log::Log for NoteLog {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= log::Level::Info
+    }
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) {
+            note(&format!("{}", record.args()));
+        }
+    }
+    fn flush(&self) {}
+}
+
+impl WindowsHost {
+    /// Wait for the copy to end; a copy started again that doesn't say it
+    /// runs within the time is ended here. Whether it was.
+    fn wait(&self) -> Result<bool, String> {
+        let w = &self.current;
+        const WAIT_FAILED: u32 = 0xFFFF_FFFF;
+        // SAFETY: the handles are live for as long as `current` holds them.
+        unsafe {
+            if let Some((ready, started)) = w.ready {
+                let left = super::READY_WITHIN.saturating_sub(started.elapsed());
+                let handles = [w.process, ready];
+                let woke = WaitForMultipleObjects(2, handles.as_ptr(), 0, left.as_millis() as u32);
+                match woke {
+                    // It ended.
+                    WAIT_OBJECT_0 => return Ok(false),
+                    // It runs: wait for its end as for any.
+                    r if r == WAIT_OBJECT_0 + 1 => note(&format!("process {} runs", w.pid)),
+                    // It announced its end meanwhile (a person quit): wait
+                    // for that end.
+                    WAIT_TIMEOUT if WaitForSingleObject(w.event, 0) == WAIT_OBJECT_0 => {}
+                    WAIT_TIMEOUT => {
+                        // Ended here: it can't take the sound back later.
+                        TerminateProcess(w.process, 1);
+                        let _ = WaitForSingleObject(w.process, 10_000);
+                        return Ok(true);
+                    }
+                    r if r == WAIT_FAILED => return Err(format!("waiting failed ({})", GetLastError())),
+                    r => return Err(format!("waiting ended unexpectedly ({r})")),
+                }
+            }
+            match WaitForSingleObject(w.process, INFINITE) {
+                WAIT_OBJECT_0 => Ok(false),
+                r => Err(format!("waiting failed ({r}, {})", GetLastError())),
+            }
+        }
+    }
+}
+
 impl Host for WindowsHost {
     fn wait_for_end(&mut self) -> Ending {
+        let not_ready = match self.wait() {
+            Ok(not_ready) => not_ready,
+            Err(why) => {
+                // Nothing can be known of this copy's end: leave it.
+                note(&format!("can't watch process {} any more: {why}", self.current.pid));
+                std::process::exit(0);
+            }
+        };
         let w = &self.current;
         let mut code = 0u32;
         // SAFETY: both handles are live for as long as `current` holds them.
         let (exit_code, announced) = unsafe {
-            WaitForSingleObject(w.process, INFINITE);
             let exit_code = (GetExitCodeProcess(w.process, &mut code) != 0).then_some(code);
             (exit_code, WaitForSingleObject(w.event, 0) == WAIT_OBJECT_0)
         };
@@ -343,7 +439,7 @@ impl Host for WindowsHost {
         let record = super::record_path()
             .and_then(|p| super::read_record_at(&p))
             .filter(|r| r.pid == w.pid && r.time + 1 >= w.started);
-        Ending { pid: w.pid, announced, exit_code, record }
+        Ending { pid: w.pid, announced, not_ready, exit_code, record }
     }
 
     fn pause(&mut self, d: Duration) {
@@ -372,46 +468,71 @@ impl Host for WindowsHost {
         // SAFETY: every handle made here is kept in `current` or closed.
         unsafe {
             let event = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
-            if event.is_null() {
-                return Err(format!("no event ({})", GetLastError()));
+            let ready = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+            if event.is_null() || ready.is_null() {
+                let e = GetLastError();
+                for h in [event, ready] {
+                    if !h.is_null() {
+                        CloseHandle(h);
+                    }
+                }
+                return Err(format!("no event ({e})"));
             }
-            let Some(event_copy) = inheritable_copy(event) else {
-                CloseHandle(event);
-                return Err("the event can't be passed on".into());
+            let event_copy = inheritable_copy(event);
+            let ready_copy = inheritable_copy(ready);
+            // The copy checks that this is a process (`adopt`).
+            let me = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 1, GetCurrentProcessId());
+            let (Some(event_copy), Some(ready_copy), false) = (event_copy, ready_copy, me.is_null()) else {
+                for h in [event_copy, ready_copy, Some(me)].into_iter().flatten().chain([event, ready]) {
+                    if !h.is_null() {
+                        CloseHandle(h);
+                    }
+                }
+                return Err("the watcher's handles can't be passed on".into());
             };
-            let me = OpenProcess(PROCESS_SYNCHRONIZE, 1, GetCurrentProcessId());
-            if me.is_null() {
-                CloseHandle(event_copy);
-                CloseHandle(event);
-                return Err("the watcher can't pass itself on".into());
-            }
             let mut args = super::restart_args(&self.first);
             args.push(super::RESTARTED_FLAG.into());
-            args.push((event_copy as usize).to_string().into());
-            args.push((me as usize).to_string().into());
-            let spawned = spawn(&self.exe, &args, &[event_copy, me]);
-            CloseHandle(me);
-            CloseHandle(event_copy);
+            for h in [event_copy, me, ready_copy] {
+                args.push((h as usize).to_string().into());
+            }
+            let spawned = spawn(&self.exe, &args, &[event_copy, me, ready_copy]);
+            for h in [me, event_copy, ready_copy] {
+                CloseHandle(h);
+            }
             match spawned {
                 Ok(child) => {
                     CloseHandle(self.current.process);
                     CloseHandle(self.current.event);
-                    self.current = Watched { process: child.process, pid: child.pid, event, started: started_unix(child.process) };
+                    if let Some((old, _)) = self.current.ready {
+                        CloseHandle(old);
+                    }
+                    self.current = Watched {
+                        process: child.process,
+                        pid: child.pid,
+                        event,
+                        ready: Some((ready, Instant::now())),
+                        started: started_unix(child.process),
+                    };
                     self.log(&format!("watching process {}", child.pid));
                     Ok(())
                 }
                 Err(e) => {
                     CloseHandle(event);
+                    CloseHandle(ready);
                     Err(e.to_string())
                 }
             }
         }
     }
 
-    fn hand_back(&mut self) -> SoundAfter {
+    fn hand_back(&mut self) -> Option<SoundAfter> {
         let name = crate::model::view::device_name_not_running(Lang::English);
-        let sound = crate::platform::win::hand_back_for_watcher(&used_last(), &name);
-        self.log(&format!("gave the sound back: {sound:?}"));
+        let alone = || !crate::single_instance::session_copy_runs();
+        let sound = crate::platform::win::hand_back_for_watcher(&used_last(), &name, &alone);
+        match &sound {
+            Some(sound) => self.log(&format!("gave the sound back: {sound:?}")),
+            None => self.log("a copy of the app runs again: the sound is left to it"),
+        }
         sound
     }
 
@@ -518,10 +639,7 @@ fn show_window(text: &WindowText) -> Choice {
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     match task_dialog(text) {
         Some(choice) => choice,
-        None => {
-            message_box(text);
-            Choice::Close
-        }
+        None => message_box(text),
     }
 }
 
@@ -683,7 +801,8 @@ fn task_dialog(text: &WindowText) -> Option<Choice> {
         config.pszContent = content.as_ptr();
         config.cButtons = buttons.len() as u32;
         config.pButtons = buttons.as_ptr();
-        config.nDefaultButton = buttons.first().map_or(0, |b| b.nButtonID);
+        // Enter: Start it again where the window offers it, else Close.
+        config.nDefaultButton = id_of(text.default);
         config.pszExpandedInformation = expanded.as_ptr();
         config.pszExpandedControlText = hide.as_ptr();
         config.pszCollapsedControlText = show.as_ptr();
@@ -711,6 +830,10 @@ fn task_dialog(text: &WindowText) -> Option<Choice> {
 unsafe extern "system" fn on_dialog(hwnd: HWND, msg: TASKDIALOG_NOTIFICATIONS, wparam: WPARAM, lparam: LPARAM, data: isize) -> HRESULT {
     let state = &*(data as *const DialogState);
     match msg {
+        TDN_CREATED => {
+            bring_to_view(hwnd);
+            S_OK
+        }
         TDN_HYPERLINK_CLICKED => {
             let href = text_at(lparam as PCWSTR);
             if href == "copy" {
@@ -735,6 +858,31 @@ unsafe extern "system" fn on_dialog(hwnd: HWND, msg: TASKDIALOG_NOTIFICATIONS, w
             S_FALSE
         }
         _ => S_OK,
+    }
+}
+
+/// Make the window seen as it opens, within Windows' rules: on top of the
+/// other windows once (not for ever), in front where Windows lets a program
+/// in the background come to the front, and else with its taskbar button
+/// flashing until a person brings it there.
+unsafe fn bring_to_view(hwnd: HWND) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FlashWindowEx, GetForegroundWindow, SetForegroundWindow, SetWindowPos, FLASHWINFO, FLASHW_ALL, FLASHW_TIMERNOFG,
+        HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    };
+    let keep = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, keep);
+    SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, keep);
+    SetForegroundWindow(hwnd);
+    if GetForegroundWindow() != hwnd {
+        let flash = FLASHWINFO {
+            cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+            hwnd,
+            dwFlags: FLASHW_ALL | FLASHW_TIMERNOFG,
+            uCount: 0,
+            dwTimeout: 0,
+        };
+        FlashWindowEx(&flash);
     }
 }
 
@@ -783,10 +931,23 @@ fn copy_text(owner: HWND, text: &[u16]) -> bool {
 }
 
 /// Where no task dialog can be shown: a message box with the same words
-/// and the details (which Ctrl+C copies from it).
-fn message_box(text: &WindowText) {
-    let body = wide(&format!("{}\n\n{}\n\n{}", text.main, text.content, text.details));
+/// and the details (which Ctrl+C copies from it); where the window offers
+/// to start the app again, it asks that, and Yes (Enter) does it.
+fn message_box(text: &WindowText) -> Choice {
+    let question = text.start_again_question.as_deref();
+    let mut body = format!("{}\n\n{}\n\n{}", text.main, text.content, text.details);
+    if let Some(q) = question {
+        body.push_str("\n\n");
+        body.push_str(q);
+    }
+    let body = wide(&body);
     let title = wide(&text.title);
+    let buttons = if question.is_some() { MB_YESNO } else { MB_OK };
     // SAFETY: both strings are NUL-terminated and outlive the call.
-    unsafe { MessageBoxW(std::ptr::null_mut(), body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR | MB_SETFOREGROUND) };
+    let pressed = unsafe { MessageBoxW(std::ptr::null_mut(), body.as_ptr(), title.as_ptr(), buttons | MB_ICONERROR | MB_SETFOREGROUND) };
+    if question.is_some() && pressed == IDYES {
+        Choice::StartAgain
+    } else {
+        Choice::Close
+    }
 }

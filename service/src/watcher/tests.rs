@@ -5,10 +5,11 @@ fn os(args: &[&str]) -> Vec<OsString> {
 }
 
 fn facts(ended: Ended, since_restart: Option<u64>) -> Facts {
-    Facts { ended, session_ending: false, another_copy: false, since_restart: since_restart.map(Duration::from_secs) }
+    Facts { ended, session_ending: false, another_copy: false, since_restart: since_restart.map(Duration::from_secs), recent_ends: 1 }
 }
 
 const PORT: StartFailure = StartFailure::PortInUse { port: 5901 };
+const STOPPED: Step = Step::GiveUp(Say::Stopped);
 
 #[test]
 fn an_announced_end_is_never_followed_by_a_start() {
@@ -18,7 +19,7 @@ fn an_announced_end_is_never_followed_by_a_start() {
 }
 
 #[test]
-fn a_first_unannounced_end_starts_the_app_again() {
+fn a_first_unannounced_crash_starts_the_app_again() {
     assert_eq!(decide(&facts(Ended::Stopped, None)), Step::StartAgain);
     // A copy started again that ran for more than a minute is started
     // again too.
@@ -29,7 +30,23 @@ fn a_first_unannounced_end_starts_the_app_again() {
 #[test]
 fn a_copy_that_stops_again_within_a_minute_of_its_restart_is_given_up() {
     for s in [0, 1, 30, 59] {
-        assert_eq!(decide(&facts(Ended::Stopped, Some(s))), Step::GiveUp, "{s} s");
+        assert_eq!(decide(&facts(Ended::Stopped, Some(s))), STOPPED, "{s} s");
+    }
+}
+
+#[test]
+fn crashes_that_come_back_now_and_then_are_given_up_on_the_third_within_ten_minutes() {
+    let mut f = facts(Ended::Stopped, Some(70));
+    f.recent_ends = 2;
+    assert_eq!(decide(&f), Step::StartAgain);
+    f.recent_ends = 3;
+    assert_eq!(decide(&f), STOPPED);
+}
+
+#[test]
+fn a_kill_is_not_an_error_and_is_never_followed_by_a_start() {
+    for since in [None, Some(5), Some(500)] {
+        assert_eq!(decide(&facts(Ended::Killed, since)), Step::HandBack);
     }
 }
 
@@ -38,13 +55,18 @@ fn a_start_that_fails_is_never_tried_again() {
     // The person's own start: the window says why.
     assert_eq!(decide(&facts(Ended::CouldntStart(PORT), None)), Step::CouldntStart(PORT));
     // A copy the watcher started: it gives up, however long since.
-    assert_eq!(decide(&facts(Ended::CouldntStart(PORT), Some(5))), Step::GiveUp);
-    assert_eq!(decide(&facts(Ended::CouldntStart(StartFailure::Other), Some(500))), Step::GiveUp);
+    assert_eq!(decide(&facts(Ended::CouldntStart(PORT), Some(5))), STOPPED);
+    assert_eq!(decide(&facts(Ended::CouldntStart(StartFailure::Other), Some(500))), STOPPED);
+    // One that never said it runs: the couldn't-start window.
+    assert_eq!(
+        decide(&facts(Ended::CouldntStart(StartFailure::NotReady), Some(20))),
+        Step::GiveUp(Say::CouldntStart(StartFailure::NotReady))
+    );
 }
 
 #[test]
 fn nothing_is_started_while_windows_ends_the_session_or_another_copy_runs() {
-    for ended in [Ended::Stopped, Ended::CouldntStart(PORT)] {
+    for ended in [Ended::Stopped, Ended::CouldntStart(PORT), Ended::Killed] {
         let mut f = facts(ended, None);
         f.session_ending = true;
         assert_eq!(decide(&f), Step::Leave);
@@ -54,16 +76,61 @@ fn nothing_is_started_while_windows_ends_the_session_or_another_copy_runs() {
     }
 }
 
+fn record(kind: EndKind) -> EndRecord {
+    EndRecord { pid: 7, kind, message: "m".into(), at: None, version: "1".into(), commit: None, stack: None, time: 1, gave_up: false }
+}
+
+fn ending(announced: bool, exit_code: Option<u32>, record: Option<EndRecord>) -> Ending {
+    Ending { pid: 7, announced, not_ready: false, exit_code, record }
+}
+
 #[test]
-fn an_end_is_told_by_the_event_or_by_what_the_copy_wrote() {
-    let record = |kind| EndRecord { pid: 7, kind, message: "m".into(), at: None, version: "1".into(), commit: None, stack: None, time: 1, gave_up: false };
-    let ending = |announced, record| Ending { pid: 7, announced, exit_code: Some(1), record };
-    assert_eq!(ending(true, Some(record(EndKind::Panic))).kind(), Ended::Announced);
-    assert_eq!(ending(false, Some(record(EndKind::Panic))).kind(), Ended::Stopped);
-    assert_eq!(ending(false, Some(record(EndKind::Error))).kind(), Ended::Stopped);
-    assert_eq!(ending(false, Some(record(EndKind::CouldntStart(PORT)))).kind(), Ended::CouldntStart(PORT));
-    // A kill, a fault Windows ended it for: nothing written.
-    assert_eq!(ending(false, None).kind(), Ended::Stopped);
+fn an_end_is_told_by_the_event_what_the_copy_wrote_and_how_windows_ended_it() {
+    assert_eq!(ending(true, Some(0xC000_0409), Some(record(EndKind::Panic))).kind(), Ended::Announced);
+    assert_eq!(ending(false, Some(0xC000_0409), Some(record(EndKind::Panic))).kind(), Ended::Stopped);
+    assert_eq!(ending(false, Some(1), Some(record(EndKind::Error))).kind(), Ended::Stopped);
+    assert_eq!(ending(false, Some(1), Some(record(EndKind::CouldntStart(PORT)))).kind(), Ended::CouldntStart(PORT));
+    // A fault Windows ended it for, without a record.
+    for code in [0xC000_0005, 0xC000_00FD, 0xC000_0409, 0xC000_0374] {
+        assert_eq!(ending(false, Some(code), None).kind(), Ended::Stopped, "{code:#x}");
+    }
+    // What Task Manager, taskkill /F and Stop-Process leave, and Ctrl+C.
+    for code in [1, 0xFFFF_FFFF, 0, 0xC000_013A, 0x4001_0004] {
+        assert_eq!(ending(false, Some(code), None).kind(), Ended::Killed, "{code:#x}");
+    }
+    assert_eq!(ending(false, None, None).kind(), Ended::Killed);
+    let mut late = ending(false, Some(1), None);
+    late.not_ready = true;
+    assert_eq!(late.kind(), Ended::CouldntStart(StartFailure::NotReady));
+}
+
+#[test]
+fn only_windows_own_error_statuses_count_as_faults() {
+    assert!(failure_status(0xC000_0005));
+    assert!(failure_status(0xC000_0409));
+    assert!(!failure_status(0xFFFF_FFFF), "a customer code: Stop-Process");
+    assert!(!failure_status(0xE000_0001), "a customer code");
+    assert!(!failure_status(1));
+    assert!(!failure_status(0x8000_0003), "a warning");
+    assert!(!failure_status(0xC000_013A), "Ctrl+C or a closing console");
+}
+
+#[test]
+fn an_announced_end_makes_a_crash_hand_the_sound_back_itself_until_withdrawn() {
+    assert!(takes_over(true, false));
+    assert!(!takes_over(true, true), "the watcher leaves after an announced end");
+    assert!(!takes_over(false, false), "no watcher alive");
+    let notice = EndNotice::new();
+    assert!(!notice.announced());
+    assert!(notice.announce());
+    assert!(notice.announced());
+    assert!(notice.withdraw(), "an update that didn't happen takes it back");
+    assert!(!notice.announced());
+    assert!(!notice.withdraw(), "nothing to withdraw");
+    // After an error, an announcement can't hide it.
+    notice.fail();
+    assert!(!notice.announce());
+    assert!(!notice.announced());
 }
 
 #[test]
@@ -75,7 +142,7 @@ fn a_copy_started_again_keeps_the_place_and_starts_in_the_tray() {
         os(&["--port", "5902", "--no-tray", "--web", "--startup"])
     );
     // A copy started again is never told to switch, nor given old handles.
-    assert_eq!(restart_args(&os(&["--restarted", "12", "34", "--source", "sine"])), os(&["--source", "sine", "--startup"]));
+    assert_eq!(restart_args(&os(&["--restarted", "12", "34", "56", "--source", "sine"])), os(&["--source", "sine", "--startup"]));
 }
 
 #[test]
@@ -118,6 +185,8 @@ fn the_window_after_a_give_up_says_what_the_design_says() {
     assert_eq!(w.main, "Stream To Speaker stopped because of an error.");
     assert_eq!(w.content, "This PC’s sound is on Speakers.");
     assert_eq!(w.buttons, vec![(Choice::StartAgain, "Start it again".to_string()), (Choice::Close, "Close".to_string())]);
+    assert_eq!(w.default, Choice::StartAgain, "Enter starts it again");
+    assert_eq!(w.start_again_question.as_deref(), Some("Start Stream To Speaker again?"));
     assert_eq!((w.show_details.as_str(), w.hide_details.as_str()), ("Show details", "Hide details"));
     assert_eq!(w.copy_link.as_deref(), Some("Copy details"));
     assert_eq!(w.log_folder, "Open the log folder");
@@ -137,13 +206,23 @@ fn the_window_after_a_failed_start_says_why_and_where_the_sound_is_only_when_it_
     assert_eq!(w.main, "Stream To Speaker couldn’t start.");
     assert_eq!(w.content, "Another program is using network port 5901, which Stream To Speaker needs.");
     assert_eq!(w.buttons, vec![(Choice::CopyDetails, "Copy details".to_string()), (Choice::Close, "Close".to_string())]);
+    assert_eq!(w.default, Choice::Close, "Enter closes it: Copy details may be off once used");
+    assert_eq!(w.start_again_question, None);
     assert_eq!(w.copy_link, None, "the button copies");
     let w = window_text(en, &Window::CouldntStart { why: StartFailure::PortRefused { port: 80 }, sound: on("Headphones", true) }, String::new());
     assert_eq!(w.content, "Windows doesn’t let Stream To Speaker use network port 80, which it needs. This PC’s sound is on Headphones.");
+    // Its own sentence for Windows still on the app's output: the window
+    // has no Start it again.
     let w = window_text(en, &Window::CouldntStart { why: StartFailure::Other, sound: SoundAfter::MayBeOnApp }, String::new());
-    assert!(w.content.starts_with("The details say what went wrong. This PC’s sound may still be going"), "{}", w.content);
+    assert_eq!(
+        w.content,
+        "The details say what went wrong. This PC’s sound may still be going to Stream To Speaker. Choose another output in Windows’ sound settings."
+    );
+    assert!(!w.content.contains("Start it again"));
     let w = window_text(en, &Window::CouldntStart { why: PORT, sound: SoundAfter::NoOutput }, String::new());
     assert_eq!(w.content, "Another program is using network port 5901, which Stream To Speaker needs.");
+    let w = window_text(en, &Window::CouldntStart { why: StartFailure::NotReady, sound: on("Speakers", true) }, String::new());
+    assert_eq!(w.content, "It didn’t finish starting within 20 seconds. This PC’s sound is on Speakers.");
 }
 
 #[test]
@@ -208,12 +287,16 @@ fn exit_codes_read_as_windows_writes_them() {
 }
 
 #[test]
-fn the_next_start_begins_on_this_pc_only_after_a_give_up() {
-    let r = |gave_up| EndRecord { pid: 1, kind: EndKind::Panic, message: String::new(), at: None, version: String::new(), commit: None, stack: None, time: 0, gave_up };
+fn the_next_start_begins_on_this_pc_after_a_give_up_even_when_started_again() {
+    let r = |gave_up| EndRecord { gave_up, ..record(EndKind::Panic) };
     assert_eq!(previous_from(false, None), Previous::Ordinary);
     assert_eq!(previous_from(false, Some(&r(false))), Previous::Ordinary);
     assert_eq!(previous_from(false, Some(&r(true))), Previous::GaveUp);
     assert_eq!(previous_from(true, None), Previous::Restarted);
+    assert_eq!(previous_from(true, Some(&r(false))), Previous::Restarted);
+    // A start after a give-up that ended before acting on it, and was
+    // started again: still on this PC.
+    assert_eq!(previous_from(true, Some(&r(true))), Previous::GaveUp);
 }
 
 fn temp(name: &str) -> PathBuf {
@@ -225,7 +308,7 @@ fn temp(name: &str) -> PathBuf {
 #[test]
 fn a_give_up_stays_on_record_until_a_start_has_acted_on_it() {
     let path = temp("carry");
-    let base = EndRecord { pid: 1, kind: EndKind::Panic, message: "first".into(), at: None, version: "v".into(), commit: None, stack: None, time: 5, gave_up: true };
+    let base = EndRecord { gave_up: true, ..record(EndKind::Panic) };
     write_record_at(&path, base.clone());
     assert_eq!(read_record_at(&path), Some(base.clone()));
     // A start after the give-up that couldn't start writes its own end,
@@ -268,6 +351,8 @@ struct FakeWindows {
     clock: Duration,
     session_ending: bool,
     another_copy: bool,
+    /// A copy of the app starts while the sound is being handed back.
+    copy_starts_during_hand_back: bool,
     start_fails: bool,
     sound: Option<SoundAfter>,
     choice: Option<Choice>,
@@ -284,16 +369,33 @@ impl FakeWindows {
 }
 
 fn crash(pid: u32) -> Ending {
-    Ending { pid, announced: false, exit_code: Some(0xC000_0409), record: None }
+    Ending { pid, announced: false, not_ready: false, exit_code: Some(0xC000_0409), record: None }
+}
+
+fn panic_end(pid: u32) -> Ending {
+    Ending { record: Some(EndRecord { pid, ..record(EndKind::Panic) }), ..crash(pid) }
+}
+
+fn kill(pid: u32) -> Ending {
+    Ending { pid, announced: false, not_ready: false, exit_code: Some(1), record: None }
 }
 
 fn quit(pid: u32) -> Ending {
-    Ending { pid, announced: true, exit_code: Some(0), record: None }
+    Ending { pid, announced: true, not_ready: false, exit_code: Some(0), record: None }
+}
+
+fn not_ready(pid: u32) -> Ending {
+    Ending { pid, announced: false, not_ready: true, exit_code: Some(1), record: None }
 }
 
 fn couldnt_start(pid: u32) -> Ending {
-    let record = EndRecord { pid, kind: EndKind::CouldntStart(PORT), message: "HTTP server bind 0.0.0.0:5901 failed".into(), at: None, version: "v".into(), commit: None, stack: None, time: 1, gave_up: false };
-    Ending { pid, announced: false, exit_code: Some(1), record: Some(record) }
+    let record = EndRecord {
+        pid,
+        kind: EndKind::CouldntStart(PORT),
+        message: "HTTP server bind 0.0.0.0:5901 failed".into(),
+        ..record(EndKind::Panic)
+    };
+    Ending { pid, announced: false, not_ready: false, exit_code: Some(1), record: Some(record) }
 }
 
 impl Host for FakeWindows {
@@ -324,9 +426,13 @@ impl Host for FakeWindows {
         self.did.push("start again".into());
         if self.start_fails { Err("the program file is missing".into()) } else { Ok(()) }
     }
-    fn hand_back(&mut self) -> SoundAfter {
+    fn hand_back(&mut self) -> Option<SoundAfter> {
         self.did.push("hand back".into());
-        self.sound.clone().unwrap_or(SoundAfter::On { output: "Speakers".into(), moved: true })
+        if self.copy_starts_during_hand_back {
+            self.another_copy = true;
+            return None;
+        }
+        Some(self.sound.clone().unwrap_or(SoundAfter::On { output: "Speakers".into(), moved: true }))
     }
     fn keep(&mut self, record: &EndRecord) {
         self.did.push("keep".into());
@@ -348,6 +454,9 @@ fn run(fake: &mut FakeWindows) -> Vec<String> {
     fake.did.clone()
 }
 
+const SHOW_STOPPED: &str = "show Stream To Speaker stopped because of an error.";
+const SHOW_COULDNT: &str = "show Stream To Speaker couldn’t start.";
+
 #[test]
 fn quitting_ends_the_watcher_without_a_start() {
     let mut w = FakeWindows::with_ends(vec![(300, quit(1))]);
@@ -356,9 +465,9 @@ fn quitting_ends_the_watcher_without_a_start() {
 
 #[test]
 fn a_crash_starts_the_app_again_after_the_grace_and_a_second_soon_after_gives_up() {
-    let mut w = FakeWindows::with_ends(vec![(300, crash(1)), (20, crash(2))]);
+    let mut w = FakeWindows::with_ends(vec![(300, panic_end(1)), (20, crash(2))]);
     let did = run(&mut w);
-    assert_eq!(did, ["end 1", "pause 2", "start again", "end 2", "pause 2", "hand back", "keep", "show Stream To Speaker stopped because of an error."]);
+    assert_eq!(did, ["end 1", "pause 2", "start again", "end 2", "pause 2", "hand back", "keep", SHOW_STOPPED]);
     assert_eq!(w.shown[0].content, "This PC’s sound is on Speakers.");
     // The next start begins on this PC.
     assert!(w.kept[0].gave_up && w.kept[0].pid == 2);
@@ -367,13 +476,30 @@ fn a_crash_starts_the_app_again_after_the_grace_and_a_second_soon_after_gives_up
 }
 
 #[test]
-fn the_minute_runs_from_the_restart_and_holds_across_restarts() {
-    // Crashes 90 s after each restart: started again each time; then one
-    // within the minute ends it.
-    let mut w = FakeWindows::with_ends(vec![(10, crash(1)), (90, crash(2)), (90, crash(3)), (59, crash(4))]);
+fn a_kill_gives_the_sound_back_quietly_and_starts_nothing() {
+    let mut w = FakeWindows::with_ends(vec![(300, kill(1))]);
     let did = run(&mut w);
-    assert_eq!(did.iter().filter(|d| *d == "start again").count(), 3);
-    assert_eq!(did.last().unwrap(), "show Stream To Speaker stopped because of an error.");
+    assert_eq!(did, ["end 1", "pause 2", "hand back", "keep"]);
+    assert!(w.shown.is_empty(), "no window for an end a person made");
+    assert!(w.kept[0].gave_up, "the next start begins on this PC, as after Quit");
+    // Also a copy that the watcher had started again.
+    let mut w = FakeWindows::with_ends(vec![(300, crash(1)), (10, kill(2))]);
+    assert_eq!(&run(&mut w)[3..], ["end 2", "pause 2", "hand back", "keep"]);
+}
+
+#[test]
+fn the_minute_runs_from_the_restart_and_holds_across_restarts() {
+    // Crashes 90 s after each restart: started again, until the third end
+    // within ten minutes.
+    let mut w = FakeWindows::with_ends(vec![(10, crash(1)), (90, crash(2)), (90, crash(3))]);
+    let did = run(&mut w);
+    assert_eq!(did.iter().filter(|d| *d == "start again").count(), 2);
+    assert_eq!(did.last().unwrap(), SHOW_STOPPED);
+    // Far enough apart, they go on being started again.
+    let mut w = FakeWindows::with_ends(vec![(10, crash(1)), (400, crash(2)), (400, crash(3)), (400, crash(4)), (1, quit(5))]);
+    let did = run(&mut w);
+    assert_eq!(did.iter().filter(|d| *d == "start again").count(), 4);
+    assert_eq!(did.last().unwrap(), "end 5");
     // The grace counts toward the restart's minute only from the start on.
     let mut w = FakeWindows::with_ends(vec![(10, crash(1)), (61, crash(2)), (1, quit(3))]);
     let did = run(&mut w);
@@ -382,11 +508,21 @@ fn the_minute_runs_from_the_restart_and_holds_across_restarts() {
 }
 
 #[test]
+fn the_details_keep_only_the_latest_ends() {
+    let mut ends: Vec<(u64, Ending)> = (1..=10).map(|pid| (700, crash(pid))).collect();
+    ends.push((5, crash(11)));
+    let mut w = FakeWindows::with_ends(ends);
+    run(&mut w);
+    // The version line and the latest ends.
+    assert_eq!(w.shown[0].details.lines().count(), 1 + ENDS_IN_DETAILS, "{}", w.shown[0].details);
+}
+
+#[test]
 fn a_persons_start_that_fails_says_why_and_is_not_tried_again() {
     let mut w = FakeWindows::with_ends(vec![(0, couldnt_start(1))]);
     w.sound = Some(SoundAfter::On { output: "Speakers".into(), moved: false });
     let did = run(&mut w);
-    assert_eq!(did, ["end 1", "pause 2", "hand back", "show Stream To Speaker couldn’t start."]);
+    assert_eq!(did, ["end 1", "pause 2", "hand back", SHOW_COULDNT]);
     assert!(w.kept.is_empty(), "the place stays as it was");
     assert_eq!(w.shown[0].content, "Another program is using network port 5901, which Stream To Speaker needs.");
 }
@@ -395,7 +531,17 @@ fn a_persons_start_that_fails_says_why_and_is_not_tried_again() {
 fn a_copy_started_again_that_cant_start_gives_up() {
     let mut w = FakeWindows::with_ends(vec![(400, crash(1)), (600, couldnt_start(2))]);
     let did = run(&mut w);
-    assert_eq!(&did[did.len() - 3..], ["hand back", "keep", "show Stream To Speaker stopped because of an error."]);
+    assert_eq!(&did[did.len() - 3..], ["hand back", "keep", SHOW_STOPPED]);
+}
+
+#[test]
+fn a_copy_started_again_that_never_says_it_runs_is_given_up_with_the_couldnt_start_window() {
+    let mut w = FakeWindows::with_ends(vec![(400, crash(1)), (20, not_ready(2))]);
+    let did = run(&mut w);
+    assert_eq!(&did[did.len() - 3..], ["hand back", "keep", SHOW_COULDNT]);
+    assert_eq!(w.shown[0].content, "It didn’t finish starting within 20 seconds. This PC’s sound is on Speakers.");
+    // The details say the watcher ended it, not an exit code.
+    assert!(w.shown[0].details.ends_with("· It didn’t finish starting within 20 seconds."), "{}", w.shown[0].details);
 }
 
 #[test]
@@ -403,7 +549,7 @@ fn an_app_that_cant_be_started_again_gives_up_and_says_why() {
     let mut w = FakeWindows::with_ends(vec![(400, crash(1))]);
     w.start_fails = true;
     let did = run(&mut w);
-    assert_eq!(did, ["end 1", "pause 2", "start again", "hand back", "keep", "show Stream To Speaker stopped because of an error."]);
+    assert_eq!(did, ["end 1", "pause 2", "start again", "hand back", "keep", SHOW_STOPPED]);
     assert!(w.shown[0].details.contains("Couldn’t be started again: the program file is missing"), "{}", w.shown[0].details);
 }
 
@@ -415,6 +561,17 @@ fn nothing_happens_when_the_session_ends_or_another_copy_took_over() {
     let mut w = FakeWindows::with_ends(vec![(400, crash(1))]);
     w.another_copy = true;
     assert_eq!(run(&mut w), ["end 1", "pause 2"]);
+}
+
+#[test]
+fn a_copy_a_person_starts_during_the_give_up_keeps_its_sound_and_sees_no_window() {
+    for ends in [vec![(400, crash(1)), (5, crash(2))], vec![(300, kill(1))], vec![(0, couldnt_start(1))]] {
+        let mut w = FakeWindows::with_ends(ends);
+        w.copy_starts_during_hand_back = true;
+        let did = run(&mut w);
+        assert_eq!(did.last().unwrap(), "hand back", "{did:?}");
+        assert!(w.kept.is_empty() && w.shown.is_empty());
+    }
 }
 
 #[test]
@@ -441,11 +598,11 @@ pub(crate) fn say_everything() {
     let en = Lang::English;
     for sound in [SoundAfter::On { output: "Speakers".into(), moved: true }, SoundAfter::MayBeOnApp, SoundAfter::NoOutput] {
         window_text(en, &Window::Stopped { sound: sound.clone() }, String::new());
-        for why in [PORT, StartFailure::PortRefused { port: 1 }, StartFailure::Other] {
+        for why in [PORT, StartFailure::PortRefused { port: 1 }, StartFailure::NotReady, StartFailure::Other] {
             window_text(en, &Window::CouldntStart { why, sound: sound.clone() }, String::new());
         }
     }
-    let record = EndRecord { pid: 1, kind: EndKind::Panic, message: "m".into(), at: Some("a".into()), version: "v".into(), commit: None, stack: Some("0x10".into()), time: 0, gave_up: false };
+    let record = EndRecord { at: Some("a".into()), stack: Some("0x10".into()), ..record(EndKind::Panic) };
     let seen = [
         SeenEnd { time: "t".into(), what: What::Record(record) },
         SeenEnd { time: "t".into(), what: What::Exit(Some(1)) },
