@@ -1223,7 +1223,9 @@ mod tests {
             files.lock().unwrap().get(audio).unwrap().send(Ok(sound())).unwrap();
             wait_for_sound(&hub);
 
+            assert_eq!(files.lock().unwrap().open_files(), 3);
             files.lock().unwrap().notice(Notice::QueryRemove);
+            assert_eq!(files.lock().unwrap().open_files(), 0, "every file is let go of at once");
             assert!(event_reader.recv_timeout(PATIENCE).unwrap_err().is_disconnected());
             assert!(volume_reader.recv_timeout(PATIENCE).unwrap_err().is_disconnected());
             assert!(files.lock().unwrap().get(audio).is_err());
