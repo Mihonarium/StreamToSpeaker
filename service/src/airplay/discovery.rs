@@ -66,7 +66,7 @@
 use anyhow::Result;
 use log::{debug, info, warn};
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo, TxtProperties};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -275,7 +275,7 @@ pub struct StereoPair {
     pub tsid: String,
     /// Members currently discovered, leader first.
     pub members: Vec<AirPlayRenderer>,
-    /// Members known to belong to the pair (seen this run).
+    /// Number of remembered members, including any currently offline.
     pub expected: usize,
 }
 
@@ -595,6 +595,49 @@ pub fn is_instance_id(id: &str) -> bool {
         .is_some_and(|(mac, instance)| !mac.is_empty() && !mac.contains(':') && !instance.is_empty())
 }
 
+/// A remembered pair none of whose HomePods was on the network for this
+/// long is forgotten.
+const PAIR_RETENTION_SECS: u64 = 90 * DAY_SECS;
+const DAY_SECS: u64 = 24 * 60 * 60;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(from = "StoredPair")]
+pub struct RememberedPair {
+    pub members: BTreeSet<String>,
+    pub last_seen: u64,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum StoredPair {
+    Dated { members: BTreeSet<String>, last_seen: u64 },
+    Members(BTreeSet<String>),
+}
+
+impl From<StoredPair> for RememberedPair {
+    fn from(value: StoredPair) -> Self {
+        match value {
+            StoredPair::Dated { members, last_seen } => Self { members, last_seen },
+            StoredPair::Members(members) => Self { members, last_seen: crate::watcher::unix_now() },
+        }
+    }
+}
+
+impl RememberedPair {
+    pub(crate) fn recent(&self, now: u64) -> bool {
+        now.saturating_sub(self.last_seen) < PAIR_RETENTION_SECS
+    }
+
+    /// One of the pair's HomePods is on the network now. The date moves
+    /// once a day: it is saved with the settings, which are then not
+    /// written at every announcement of a HomePod.
+    fn seen(&mut self, now: u64) {
+        if self.last_seen / DAY_SECS != now / DAY_SECS {
+            self.last_seen = now;
+        }
+    }
+}
+
 /// Shared discovery state. Mirrors `ssdp::DiscoveryState` semantics.
 #[derive(Default)]
 pub struct AirPlayDiscoveryState {
@@ -611,9 +654,8 @@ pub struct AirPlayDiscoveryState {
     /// `_airplay._tcp` instance fullname → MAC, so a removal (which only
     /// names the instance) can evict the right record.
     airplay_names: Mutex<HashMap<String, String>>,
-    /// tsid → MACs seen advertising it this run. Two or more make a pair;
-    /// remembering them keeps the pair listed while a member is offline.
-    pair_members: Mutex<HashMap<String, BTreeSet<String>>>,
+    /// The two admitted identities survive a goodbye and a restart.
+    pair_members: Mutex<BTreeMap<String, RememberedPair>>,
 }
 
 impl AirPlayDiscoveryState {
@@ -624,7 +666,7 @@ impl AirPlayDiscoveryState {
     /// Snapshot of currently-known receivers, sorted by friendly name.
     /// Stereo-pair members are folded into one entry per pair.
     pub fn renderers(&self) -> Vec<AirPlayRenderer> {
-        let singles = {
+        let (singles, memory) = {
             let lan = self.lan.get();
             let working = self.working.lock().unwrap().clone();
             let raop = self.raop.lock().unwrap();
@@ -637,28 +679,17 @@ impl AirPlayDiscoveryState {
             let mut macs: BTreeSet<String> = BTreeSet::new();
             macs.extend(by_mac.keys().map(|m| m.to_string()));
             macs.extend(airplay.keys().cloned());
-            macs.into_iter()
+            let singles = macs.into_iter()
                 .flat_map(|mac| {
                     let claims = by_mac.get(mac.as_str()).cloned().unwrap_or_default();
                     entries_for(&mac, &claims, airplay.get(&mac), working.get(&mac).copied(), &lan)
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (singles, self.pair_members.lock().unwrap().clone())
         };
-        let memory = self.pair_members.lock().unwrap().clone();
         let mut v = fold_pairs(singles, &memory);
         v.sort_by(|a, b| a.friendly_name.cmp(&b.friendly_name));
         v
-    }
-
-    /// The entries for one MAC: one, or one per instance while several
-    /// claim it (see [`entries_for`]).
-    fn entries_for_mac(&self, mac: &str) -> Vec<AirPlayRenderer> {
-        let lan = self.lan.get();
-        let working = self.working.lock().unwrap().get(mac).copied();
-        let raop = self.raop.lock().unwrap();
-        let airplay = self.airplay.lock().unwrap();
-        let claims: Vec<&RaopInfo> = raop.values().filter(|r| r.mac == mac).collect();
-        entries_for(mac, &claims, airplay.get(mac), working, &lan)
     }
 
     /// Find by our public `stable_id()` (i.e. with the `airplay:` prefix).
@@ -668,27 +699,29 @@ impl AirPlayDiscoveryState {
     /// `airplay:<MAC>/<instance>` the instance it names, also once the
     /// conflict is over.
     pub fn find_by_id(&self, id: &str) -> Option<AirPlayRenderer> {
-        if id.starts_with(PAIR_ID_PREFIX) {
-            return self.renderers().into_iter().find(|r| r.stable_id() == id);
-        }
         let rest = id.strip_prefix("airplay:")?;
-        if let Some((mac, instance)) = rest.split_once('/') {
+        let lan = self.lan.get();
+        let working = self.working.lock().unwrap();
+        let raop = self.raop.lock().unwrap();
+        let airplay = self.airplay.lock().unwrap();
+        let entries = |mac: &str| {
+            let claims = raop.values().filter(|r| r.mac == mac).collect::<Vec<_>>();
+            entries_for(mac, &claims, airplay.get(mac), working.get(mac).copied(), &lan)
+        };
+        let memory = self.pair_members.lock().unwrap();
+        let pair = if let Some(tsid) = id.strip_prefix(PAIR_ID_PREFIX) {
+            Some(memory.get_key_value(tsid).filter(|(_, p)| p.members.len() == 2)?)
+        } else if let Some((mac, instance)) = rest.split_once('/') {
             let instance = instance.to_ascii_lowercase();
-            return self.entries_for_mac(mac).into_iter().find(|r| r.raop.instance.as_deref() == Some(instance.as_str()));
+            return entries(mac).into_iter().find(|r| r.raop.instance.as_deref() == Some(instance.as_str()));
+        } else {
+            memory.iter().find(|(_, p)| p.members.len() == 2 && p.members.contains(rest))
+        };
+        let incumbent = |mac: &str| entries(mac).into_iter().find(|r| !r.is_newcomer());
+        match pair {
+            Some((tsid, p)) => pair_renderer(tsid.clone(), p.members.iter().filter_map(|mac| incumbent(mac)).collect()),
+            None => incumbent(rest),
         }
-        let mac = rest.to_string();
-        let tsid = self
-            .pair_members
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(_, macs)| macs.len() == 2 && macs.contains(&mac))
-            .map(|(tsid, _)| tsid.clone());
-        if let Some(tsid) = tsid {
-            let pair_id = format!("{}{}", PAIR_ID_PREFIX, tsid);
-            return self.renderers().into_iter().find(|r| r.stable_id() == pair_id);
-        }
-        self.entries_for_mac(&mac).into_iter().find(|r| !r.raop.newcomer)
     }
 
     /// A session to `r` came up (RECORD answered, any password
@@ -726,20 +759,33 @@ impl AirPlayDiscoveryState {
 
     /// The stereo pairs seen: each pair's group id and the identities of
     /// its HomePods (only pairs of two).
-    pub fn pair_memory(&self) -> std::collections::BTreeMap<String, BTreeSet<String>> {
-        let memory = self.pair_members.lock().unwrap();
-        memory.iter().filter(|(_, macs)| macs.len() == 2).map(|(tsid, macs)| (tsid.clone(), macs.clone())).collect()
+    pub fn pair_memory(&self) -> BTreeMap<String, RememberedPair> {
+        let raop = self.raop.lock().unwrap();
+        let airplay = self.airplay.lock().unwrap();
+        let now = crate::watcher::unix_now();
+        let mut memory = self.pair_members.lock().unwrap();
+        let before = memory.len();
+        memory.retain(|_, pair| {
+            // A live record can be renewed without a new resolution event.
+            if pair.last_seen / DAY_SECS != now / DAY_SECS && pair.members.iter().any(|id|
+                airplay.contains_key(id) || raop.values().any(|r| r.mac == *id)) {
+                pair.seen(now);
+            }
+            pair.recent(now)
+        });
+        if memory.len() != before {
+            drop(memory);
+            self.reconcile_pairs(&raop, &airplay, None);
+            memory = self.pair_members.lock().unwrap();
+        }
+        memory.iter().filter(|(_, p)| p.members.len() == 2).map(|(id, p)| (id.clone(), p.clone())).collect()
     }
 
-    /// Pairs seen in an earlier run (see [`Self::pair_memory`]): a pair
-    /// whose other HomePod hasn't announced itself yet is still a pair.
-    pub fn remember_pairs(&self, pairs: &std::collections::BTreeMap<String, BTreeSet<String>>) {
+    pub fn remember_pairs(&self, pairs: &BTreeMap<String, RememberedPair>) {
+        let now = crate::watcher::unix_now();
         let mut memory = self.pair_members.lock().unwrap();
-        for (tsid, macs) in pairs {
-            if macs.len() == 2 {
-                memory.insert(tsid.clone(), macs.clone());
-            }
-        }
+        memory.extend(pairs.iter().filter(|(_, p)| p.members.len() == 2 && p.recent(now))
+            .map(|(id, p)| (id.clone(), p.clone())));
     }
 
     /// Launch reconnect for a saved stereo pair (or a saved id of one of
@@ -788,58 +834,80 @@ impl AirPlayDiscoveryState {
             }
         }
         info.first_seen = known.unwrap_or_else(|| self.resolved.fetch_add(1, Ordering::Relaxed));
+        let mac = info.mac.clone();
         raop.insert(info.fullname.clone(), info);
+        self.reconcile_pairs(&raop, &self.airplay.lock().unwrap(), Some(&mac));
     }
 
     fn upsert_airplay(&self, mac: String, fullname: &str, info: AirPlayInfo) {
-        {
-            let airplay = self.airplay.lock().unwrap();
-            if !airplay.contains_key(&mac) && airplay.len() >= MAX_AIRPLAY_RECORDS {
-                let name = crate::discovery_net::shown(fullname);
-                self.reported.once(&format!("airplay2-full:{}", fullname), || {
-                    format!("AirPlay: not listing {}: too many AirPlay 2 receivers announced", name)
-                });
-                return;
-            }
+        let raop = self.raop.lock().unwrap();
+        let mut names = self.airplay_names.lock().unwrap();
+        let mut airplay = self.airplay.lock().unwrap();
+        if !airplay.contains_key(&mac) && airplay.len() >= MAX_AIRPLAY_RECORDS {
+            let name = crate::discovery_net::shown(fullname);
+            self.reported.once(&format!("airplay2-full:{}", fullname), || {
+                format!("AirPlay: not listing {}: too many AirPlay 2 receivers announced", name)
+            });
+            return;
         }
-        {
-            let mut memory = self.pair_members.lock().unwrap();
-            // A device that left a pair (or changed groups) is forgotten
-            // under its old tsid.
-            for (tsid, macs) in memory.iter_mut() {
-                if info.group.as_ref().map(|g| &g.tsid) != Some(tsid) {
-                    macs.remove(&mac);
-                }
-            }
-            memory.retain(|_, macs| !macs.is_empty());
-            // Only HomePods are folded into pairs; other receivers keep
-            // their own entries whatever group keys they advertise.
-            let homepod = info.model.as_deref().is_some_and(|m| m.starts_with("AudioAccessory"));
-            if let Some(g) = info.group.as_ref().filter(|_| homepod) {
-                let members = memory.entry(g.tsid.clone()).or_default();
-                if members.len() < 2 {
-                    members.insert(mac.clone());
-                }
-            }
-        }
-        {
-            // One instance name per device: a device that re-advertises
-            // under a new name forgets the old one, so a late removal of
-            // the old name can't evict the current record.
-            let mut names = self.airplay_names.lock().unwrap();
-            names.retain(|n, m| *m != mac || n == fullname);
-            names.insert(fullname.to_string(), mac.clone());
-        }
-        self.airplay.lock().unwrap().insert(mac, info);
+        names.retain(|n, m| *m != mac || n == fullname);
+        names.insert(fullname.to_string(), mac.clone());
+        airplay.insert(mac.clone(), info);
+        self.reconcile_pairs(&raop, &airplay, Some(&mac));
     }
 
-    /// Forget every receiver (the browse is being restarted on a
-    /// different set of interfaces).
+    /// Reconsider current claims when either service appears or goes away.
+    /// A RAOP announcement also proves its incumbent is still on the network.
+    fn reconcile_pairs(&self, raop: &HashMap<String, RaopInfo>, airplay: &HashMap<String, AirPlayInfo>, seen: Option<&str>) {
+        let now = crate::watcher::unix_now();
+        let mut memory = self.pair_members.lock().unwrap();
+        let present: BTreeSet<&str> = raop.values().map(|r| r.mac.as_str()).chain(airplay.keys().map(String::as_str)).collect();
+        let claims: BTreeMap<&str, &str> = airplay.iter().filter_map(|(mac, info)| {
+            if !info.model.as_deref()?.starts_with("AudioAccessory") { return None; }
+            Some((mac.as_str(), info.group.as_ref()?.tsid.as_str()))
+        }).collect();
+        memory.retain(|tsid, pair| {
+            if seen.is_some_and(|mac| pair.members.contains(mac)) { pair.seen(now); }
+            pair.members.retain(|mac| !airplay.contains_key(mac) || claims.get(mac.as_str()) == Some(&tsid.as_str()));
+            !pair.members.is_empty() && (pair.members.len() == 2 || pair.members.iter().any(|m| present.contains(m.as_str())))
+        });
+        for (mac, tsid) in claims {
+            let pair = memory.entry(tsid.to_owned()).or_default();
+            if pair.members.contains(mac) { continue; }
+            if pair.members.len() == 2 {
+                let mut missing = pair.members.iter().filter(|m| !present.contains(m.as_str()));
+                match (missing.next(), missing.next()) {
+                    (Some(old), None) => { let old = old.clone(); pair.members.remove(&old); }
+                    _ => {
+                        if seen == Some(mac) {
+                            self.reported.once(&format!("pair-full:{tsid}:{mac}"), || {
+                                format!("AirPlay: {} stays outside stereo pair {}", crate::discovery_net::shown(mac), crate::discovery_net::shown(tsid))
+                            });
+                        }
+                        continue;
+                    }
+                }
+            }
+            pair.members.insert(mac.to_owned());
+            pair.seen(now);
+        }
+    }
+
+    /// Forget live announcements when changing interfaces.
     pub fn clear(&self) {
-        self.raop.lock().unwrap().clear();
-        self.airplay_names.lock().unwrap().clear();
-        self.pair_members.lock().unwrap().retain(|_, members| members.len() == 2);
-        self.airplay.lock().unwrap().clear();
+        let mut raop = self.raop.lock().unwrap();
+        let mut names = self.airplay_names.lock().unwrap();
+        let mut airplay = self.airplay.lock().unwrap();
+        let now = crate::watcher::unix_now();
+        self.pair_members.lock().unwrap().retain(|_, p| {
+            if p.members.iter().any(|m| airplay.contains_key(m) || raop.values().any(|r| r.mac == *m)) {
+                p.seen(now);
+            }
+            p.members.len() == 2
+        });
+        raop.clear();
+        names.clear();
+        airplay.clear();
         self.reported.clear();
     }
 
@@ -848,15 +916,17 @@ impl AirPlayDiscoveryState {
     /// record, and a device announcing someone else's MAC can't remove
     /// theirs.
     fn remove_raop_instance(&self, fullname: &str) {
-        self.raop.lock().unwrap().remove(&fullname.to_ascii_lowercase());
+        let mut raop = self.raop.lock().unwrap();
+        if let Some(old) = raop.remove(&fullname.to_ascii_lowercase()) {
+            self.reconcile_pairs(&raop, &self.airplay.lock().unwrap(), Some(&old.mac));
+        }
     }
 
     /// Evict the `_airplay._tcp` record named `fullname` — HomePods only,
     /// where it tells which stereo-pair member is offline. Other receivers
-    /// keep their record (and so their routing) until re-resolved. A pair's
-    /// two HomePods stay its members; one that only claimed the pair is
-    /// forgotten with its record.
+    /// keep their record (and so their routing) until re-resolved.
     fn remove_airplay_instance(&self, fullname: &str) {
+        let raop = self.raop.lock().unwrap();
         let mut names = self.airplay_names.lock().unwrap();
         let Some(mac) = names.get(fullname).cloned() else { return };
         let mut airplay = self.airplay.lock().unwrap();
@@ -867,7 +937,7 @@ impl AirPlayDiscoveryState {
         if homepod {
             names.remove(fullname);
             airplay.remove(&mac);
-            self.pair_members.lock().unwrap().retain(|_, members| members.len() == 2 || !members.contains(&mac));
+            self.reconcile_pairs(&raop, &airplay, Some(&mac));
         }
     }
 }
@@ -900,19 +970,14 @@ fn pair_launch_step(id: &str, found: Option<&AirPlayRenderer>) -> PairLaunch {
 /// with one pair entry. The entry copies its leader's record (`igl=1`,
 /// else the lowest MAC present) and is named by `gpn`, else the leader's
 /// name. Pairs with no member present are omitted.
-fn fold_pairs(singles: Vec<AirPlayRenderer>, memory: &HashMap<String, BTreeSet<String>>) -> Vec<AirPlayRenderer> {
-    let pairs: HashMap<&String, &BTreeSet<String>> =
-        memory.iter().filter(|(_, macs)| macs.len() == 2).collect();
+fn fold_pairs(singles: Vec<AirPlayRenderer>, memory: &BTreeMap<String, RememberedPair>) -> Vec<AirPlayRenderer> {
     // A newcomer claiming a member's MAC is never folded in: it stays an
     // entry of its own.
     let pair_of = |r: &AirPlayRenderer| -> Option<String> {
         if r.is_newcomer() {
             return None;
         }
-        pairs
-            .iter()
-            .find(|(_, macs)| macs.contains(&r.mac_id))
-            .map(|(tsid, _)| (*tsid).clone())
+        memory.iter().find(|(_, p)| p.members.len() == 2 && p.members.contains(&r.mac_id)).map(|(tsid, _)| tsid.clone())
     };
     let mut out = Vec::new();
     let mut grouped: HashMap<String, Vec<AirPlayRenderer>> = HashMap::new();
@@ -922,24 +987,21 @@ fn fold_pairs(singles: Vec<AirPlayRenderer>, memory: &HashMap<String, BTreeSet<S
             None => out.push(r),
         }
     }
-    for (tsid, mut members) in grouped {
-        members.sort_by(|a, b| {
-            let lead = |r: &AirPlayRenderer| !r.group.as_ref().map(|g| g.leader).unwrap_or(false);
-            lead(a).cmp(&lead(b)).then_with(|| a.mac_id.cmp(&b.mac_id))
-        });
-        let leader = members[0].clone();
-        let name = members
-            .iter()
-            .find_map(|m| m.group.as_ref().and_then(|g| g.name.clone()))
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| leader.friendly_name.clone());
-        let expected = pairs.get(&tsid).map(|m| m.len()).unwrap_or(2);
-        let mut entry = leader;
-        entry.friendly_name = name;
-        entry.pair = Some(StereoPair { tsid, members, expected });
-        out.push(entry);
-    }
+    out.extend(grouped.into_iter().filter_map(|(tsid, members)| pair_renderer(tsid, members)));
     out
+}
+
+fn pair_renderer(tsid: String, mut members: Vec<AirPlayRenderer>) -> Option<AirPlayRenderer> {
+    members.sort_by(|a, b| {
+        let lead = |r: &AirPlayRenderer| !r.group.as_ref().is_some_and(|g| g.leader);
+        lead(a).cmp(&lead(b)).then_with(|| a.mac_id.cmp(&b.mac_id))
+    });
+    let mut entry = members.first()?.clone();
+    if let Some(name) = members.iter().find_map(|m| m.group.as_ref()?.name.as_ref()).filter(|n| !n.is_empty()) {
+        entry.friendly_name = name.clone();
+    }
+    entry.pair = Some(StereoPair { tsid, members, expected: 2 });
+    Some(entry)
 }
 
 /// The entries for one MAC. One `_raop._tcp` instance (or none) makes one
@@ -1056,7 +1118,7 @@ pub fn spawn_airplay_discovery_on(
 
     for service in [RAOP_SERVICE, AIRPLAY_SERVICE] {
         let receiver = daemon
-            .browse(service)
+            .browse_with_txt(service, service == AIRPLAY_SERVICE)
             .map_err(|e| anyhow::anyhow!("mdns browse {}: {}", service, e))?;
         let state = state.clone();
         // Each consumer holds its own clone of the daemon handle so the
@@ -1355,10 +1417,10 @@ mod tests {
         r
     }
 
-    fn memory(entries: &[(&str, &[&str])]) -> HashMap<String, BTreeSet<String>> {
+    fn memory(entries: &[(&str, &[&str])]) -> BTreeMap<String, RememberedPair> {
         entries
             .iter()
-            .map(|(t, macs)| (t.to_ascii_lowercase(), macs.iter().map(|m| m.to_string()).collect()))
+            .map(|(t, macs)| (t.to_ascii_lowercase(), RememberedPair { members: macs.iter().map(|m| m.to_string()).collect(), last_seen: crate::watcher::unix_now() }))
             .collect()
     }
 
@@ -1421,8 +1483,7 @@ mod tests {
     #[test]
     fn a_pair_seen_before_is_a_pair_while_a_homepod_is_away() {
         let state = AirPlayDiscoveryState::with_lan(LanTargets::from_networks([("10.0.0.1".parse().unwrap(), 24)]));
-        let earlier: std::collections::BTreeMap<String, BTreeSet<String>> =
-            [("t1".to_string(), ["AA".to_string(), "BB".to_string()].into_iter().collect())].into_iter().collect();
+        let earlier = memory(&[("t1", &["AA", "BB"])]);
         state.remember_pairs(&earlier);
         let info = AirPlayInfo {
             friendly_name: "x".into(),
@@ -1439,7 +1500,67 @@ mod tests {
         assert_eq!(v.len(), 1);
         let p = v[0].pair.as_ref().expect("still a pair");
         assert_eq!((p.members.len(), p.expected), (1, 2));
-        assert_eq!(state.pair_memory(), earlier);
+        assert_eq!(state.pair_memory()["t1"].members, earlier["t1"].members);
+    }
+
+    #[test]
+    fn a_replacement_needs_one_present_member_and_keeps_its_place_after_restart() {
+        let state = AirPlayDiscoveryState::with_lan(home_lan());
+        state.remember_pairs(&memory(&[("pair", &["AA", "BB"])]));
+        let announce = |state: &AirPlayDiscoveryState, mac: &str| {
+            state.upsert_airplay(mac.into(), mac, AirPlayInfo {
+                friendly_name: mac.into(), addresses: vec![ip("192.168.1.5")], port: 7000,
+                features: Some(HOMEPOD_FT), model: Some("AudioAccessory5,1".into()),
+                group: group_txt(Some("pair"), Some("Bedroom".into()), false), ..Default::default()
+            });
+        };
+        announce(&state, "CC");
+        assert!(state.find_by_id("airplay:pair:pair").is_none());
+        assert!(state.find_by_id("airplay:CC").unwrap().pair.is_none());
+        announce(&state, "AA");
+        let pair = state.find_by_id("airplay:CC").unwrap();
+        assert_eq!(pair.stable_id(), "airplay:pair:pair");
+        assert!(pair.pair.unwrap().is_complete());
+        let saved = state.pair_memory();
+        let next = AirPlayDiscoveryState::with_lan(home_lan());
+        next.remember_pairs(&saved);
+        announce(&next, "AA");
+        announce(&next, "CC");
+        announce(&next, "BB");
+        assert_eq!(next.pair_memory()["pair"].members, saved["pair"].members);
+        assert_eq!(next.renderers().len(), 2);
+        assert!(next.find_by_id("airplay:BB").unwrap().pair.is_none());
+        let still_here = raop_info("AA@Pod", "192.168.1.5", &[]);
+        ingest_resolution(&next, RAOP_SERVICE, &still_here);
+        next.remove_airplay_instance("AA");
+        assert!(next.find_by_id("airplay:BB").unwrap().pair.is_none());
+        ingest_removal(&next, RAOP_SERVICE, still_here.get_fullname());
+        assert_eq!(next.find_by_id("airplay:BB").unwrap().stable_id(), "airplay:pair:pair");
+
+        next.clear();
+        announce(&next, "DD");
+        announce(&next, "EE");
+        assert!(next.find_by_id("airplay:pair:pair").is_none());
+        next.pair_members.lock().unwrap().get_mut("pair").unwrap().last_seen = crate::watcher::unix_now() - PAIR_RETENTION_SECS;
+        let current = next.pair_memory();
+        assert_eq!(current["pair"].members.iter().map(String::as_str).collect::<Vec<_>>(), ["DD", "EE"]);
+    }
+
+    #[test]
+    fn saving_settings_dates_legacy_pairs_and_drops_pairs_unseen_for_ninety_days() {
+        let mut cfg: crate::user_config::UserConfig = serde_json::from_value(serde_json::json!({
+            "homepod_pairs": { "room": ["AA", "BB"], "gone": ["CC", "DD"] }
+        })).unwrap();
+        let now = crate::watcher::unix_now();
+        let gone = cfg.homepod_pairs.get_mut("gone").unwrap();
+        gone.last_seen = now - PAIR_RETENTION_SECS;
+        assert!(gone.recent(now - 1));
+        assert!(!gone.recent(now));
+        let saved = serde_json::to_value(&cfg).unwrap();
+        assert!(saved["homepod_pairs"].get("gone").is_none());
+        let restored: crate::user_config::UserConfig = serde_json::from_value(saved).unwrap();
+        assert_eq!(restored.homepod_pairs["room"], cfg.homepod_pairs["room"]);
+        assert!(restored.homepod_pairs["room"].recent(now));
     }
 
     #[test]
