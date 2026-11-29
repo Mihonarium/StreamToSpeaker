@@ -2583,10 +2583,11 @@ mod tests {
             }
             assert!(
                 t.elapsed() < STREAM_WRITE_TIMEOUT / 4,
-                "{} of {} listeners served, {} stalled",
+                "{} of {} listeners served, {} stalled ({} threads refused)",
                 hub.subscriber_count(),
                 hogs.len(),
-                no_room.load(Ordering::Relaxed)
+                no_room.load(Ordering::Relaxed),
+                refusals() - refused_before
             );
             thread::sleep(Duration::from_millis(10));
         }
