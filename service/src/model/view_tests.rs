@@ -87,6 +87,7 @@ fn every_surface_word_is_used() {
     super::phone::page_words(Lang::English, "Laptop");
     super::phone::act_gone(Lang::English);
     device_name_not_running(Lang::English);
+    window_cant_draw_lines(Lang::English, true);
     crate::watcher::tests::say_everything();
     for pc in [None, Some("Laptop")] { busy_reply(Lang::English, "Kitchen", pc); }
     let mut scene = samples::named("kitchen-playing");

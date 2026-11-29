@@ -71,10 +71,15 @@ pub(crate) enum Attempt {
 
 impl DrawHealth {
     /// Discard actions meant for the old picture, including a button or key
-    /// held before the first refusal. Keep focus, time and viewport events.
+    /// held before the first refusal. Keep focus, time and viewport events,
+    /// and where the pointer is: that is no action, and the first frame shown
+    /// again must light up what is under the pointer, not what was.
     pub(crate) fn filter_input(&self, ctx: &egui::Context, input: &mut egui::RawInput, has_size: bool) {
         if self.failures > 0 || !has_size {
-            input.events.retain(|e| matches!(e, egui::Event::WindowFocused(_)));
+            use egui::Event::{PointerGone, PointerMoved, WindowFocused};
+            let moved = input.events.iter().rev().find(|e| matches!(e, PointerMoved(_) | PointerGone)).cloned();
+            let known = ctx.input_for(input.viewport_id, |state| state.pointer.latest_pos());
+            input.events.retain(|e| matches!(e, WindowFocused(_)));
             input.modifiers = Default::default();
             input.hovered_files.clear();
             input.dropped_files.clear();
@@ -82,6 +87,7 @@ impl DrawHealth {
                 state.pointer = Default::default();
                 state.keys_down.clear();
             });
+            input.events.extend(moved.or(known.map(PointerMoved)));
         }
     }
 
@@ -371,9 +377,27 @@ mod tests {
         health.failed(now);
         input.modifiers = Modifiers::CTRL;
         health.filter_input(&ctx, &mut input, true);
-        assert!(input.events.is_empty());
+        // The press and the key are gone; where the pointer was stays known.
+        assert_eq!(input.events, [Event::PointerMoved(Pos2::ZERO)]);
         assert_eq!(input.modifiers, Modifiers::NONE);
         assert!(ctx.input_for(id, |i| !i.pointer.any_down() && !i.key_down(Key::Enter)));
+        // A move made while nothing is drawn is where the pointer is when a
+        // frame is shown again; a click made meanwhile is not carried along.
+        let there = Pos2::new(40.0, 90.0);
+        input.events = vec![
+            Event::PointerMoved(Pos2::new(1.0, 2.0)),
+            Event::PointerButton { pos: Pos2::new(1.0, 2.0), button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+            Event::PointerMoved(there),
+        ];
+        health.filter_input(&ctx, &mut input, true);
+        assert_eq!(input.events, [Event::PointerMoved(there)]);
+        let _ = ctx.run(input.clone(), |_| {});
+        assert!(ctx.input_for(id, |i| i.pointer.latest_pos() == Some(there) && !i.pointer.any_down()));
+        input.events = vec![Event::PointerGone];
+        health.filter_input(&ctx, &mut input, true);
+        assert_eq!(input.events, [Event::PointerGone]);
+        let _ = ctx.run(input.clone(), |_| {});
+        input.events.clear();
         health.worked(now);
         input.events.push(Event::Text("a".into()));
         health.filter_input(&ctx, &mut input, true);

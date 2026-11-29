@@ -86,6 +86,12 @@ pub fn device_name_not_running(lang: Lang) -> String {
     t!(lang, DeviceNotRunning)
 }
 
+/// What the tray menu adds above Quit while Windows won't draw the app's
+/// windows: what is wrong, and the way out when the app can be started again.
+pub fn window_cant_draw_lines(lang: Lang, can_restart: bool) -> (String, Option<String>) {
+    (t!(lang, WindowCantDraw), can_restart.then(|| t!(lang, RestartApp)))
+}
+
 /// Never a signed number.
 pub fn change_text(lang: Lang, change_ms: i32) -> Option<String> {
     match change_ms {

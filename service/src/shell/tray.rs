@@ -9,7 +9,7 @@ use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use super::icons;
-use crate::model::text::{t, Lang};
+use crate::model::text::Lang;
 
 use super::placement::PxRect;
 use crate::model::command::Command;
@@ -65,9 +65,10 @@ fn build_menu(entries: &[MenuEntry], stalled: Option<(Lang, bool)>) -> Result<(M
     for e in entries {
         if e.command == Some(Command::Quit) {
             if let Some((lang, can_restart)) = stalled {
-                menu.append(&MenuItem::new(t!(lang, WindowCantDraw), false, None))?;
-                if can_restart {
-                    menu.append(&MenuItem::with_id(RESTART_ITEM, t!(lang, RestartApp), true, None))?;
+                let (status, restart) = crate::model::view::window_cant_draw_lines(lang, can_restart);
+                menu.append(&MenuItem::new(menu_text(&status), false, None))?;
+                if let Some(restart) = restart {
+                    menu.append(&MenuItem::with_id(RESTART_ITEM, menu_text(&restart), true, None))?;
                 }
             }
         }
@@ -189,6 +190,7 @@ impl Tray {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::text::t;
     use crate::model::{fake::ScriptedEngine, Port};
     use tray_icon::menu::MenuItemKind;
     #[test]

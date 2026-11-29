@@ -646,6 +646,9 @@ pub(crate) fn say_everything() {
             window_text(en, &Window::CouldntStart { why, sound: sound.clone() }, String::new());
         }
     }
+    for closing in [false, true] {
+        window_text(en, &Window::InstanceBusy { closing }, String::new());
+    }
     let record = EndRecord { at: Some("a".into()), stack: Some("0x10".into()), ..record(EndKind::Panic) };
     let seen = [
         SeenEnd { time: "t".into(), what: What::Record(record) },
