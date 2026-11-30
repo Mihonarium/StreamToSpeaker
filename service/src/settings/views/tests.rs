@@ -407,7 +407,7 @@ fn tone_name_and_speaker_commands() {
     assert_eq!(h.acts(), vec![Act::Tone("kitchen".into(), ToneAct::Flat)]);
     h.click("More tone controls…"); assert!(h.has("31 Hz"));
     h.click("Allow Kitchen Sub");
-    assert_eq!(h.acts(), vec![Act::Allow { address: "192.168.1.51".into(), speaker: "kitchen".into() }]);
+    assert_eq!(h.acts(), vec![Act::Allow { address: "192.168.1.51".into(), speaker: "kitchen".into(), until_close: false }]);
     h.click("Stop allowing Kitchen Sub");
     assert_eq!(h.acts(), vec![Act::StopAllowing { address: "192.168.1.51".into(), speaker: "kitchen".into() }]);
     h.flip("Show song titles on Kitchen");
@@ -433,7 +433,7 @@ fn a_speakers_page_lists_its_refused_and_allowed_devices_in_the_checks_words() {
     assert!(!h.shows("192.168.1.77"));
     let place = h.find(REFUSED_SUB).unwrap().top();
     h.click("Allow Kitchen Sub");
-    assert_eq!(h.acts(), vec![Act::Allow { address: "192.168.1.51".into(), speaker: "kitchen".into() }]);
+    assert_eq!(h.acts(), vec![Act::Allow { address: "192.168.1.51".into(), speaker: "kitchen".into(), until_close: false }]);
     // Allowed: listed so, in the same place, with the way to take it back.
     assert!(h.has(ALLOWED_SUB) && !h.has(REFUSED_SUB));
     assert!((h.find(ALLOWED_SUB).unwrap().top() - place).abs() < 1.0);
@@ -484,7 +484,7 @@ fn allowing_a_room_names_the_device_and_the_room_that_leads_its_group() {
     for mut h in [speaker_in("living", "living-room-playing", set), check] {
         assert!(h.shows("Allow it only if you recognize it as part of Living Room,") && h.shows("whenever Living Room plays."));
         h.click("Allow Dining Room");
-        assert_eq!(h.acts(), [Act::Allow { address: "192.168.1.53".into(), speaker: "living".into() }]);
+        assert_eq!(h.acts(), [Act::Allow { address: "192.168.1.53".into(), speaker: "living".into(), until_close: false }]);
         assert!(h.has("Dining Room (192.168.1.53) is allowed: it gets this PC’s sound whenever Living Room plays."));
     }
 }
@@ -633,7 +633,7 @@ fn a_press_on_a_refused_row_keeps_its_address_when_another_name_arrives() {
     });
     h.run(vec![button(false)]);
     h.settle();
-    assert_eq!(h.acts(), [Act::Allow { speaker: "kitchen".into(), address: "192.168.1.51".into() }]);
+    assert_eq!(h.acts(), [Act::Allow { speaker: "kitchen".into(), address: "192.168.1.51".into(), until_close: false }]);
     assert!(h.has("Allow 192.168.1.90"));
 }
 
@@ -698,6 +698,44 @@ fn replacing_the_scripts_key_explains_the_effect_before_and_afterwards() {
     h.click("Make a new key");
     assert_eq!(port.privacy().api.unwrap().key, current);
     assert!(h.has("The key couldn’t be replaced. Your scripts can still use the current key."));
+}
+
+/// Access closed that couldn't be saved, and scripts turned on with a key
+/// that can't be read: each says what follows and has its one way out.
+#[test]
+fn unsaved_closings_and_an_unreadable_scripts_key_say_so_with_their_way_out() {
+    let page = |set: fn(&mut State)| {
+        let port = scripted(set);
+        H::new(port.clone(), Box::new(SettingsView::new(port)), snap("pc-plain"))
+    };
+    let mut h = page(|s| s.privacy.only_playing_unsaved = true);
+    assert!(h.shows("Only the speaker that plays gets this PC’s sound now, but this change couldn’t be saved"));
+    h.click("Save again");
+    assert_eq!(h.acts(), vec![Act::SaveAgain]);
+    assert!(!h.shows("but this change couldn’t be saved"));
+    let mut h = page(|s| {
+        let p = s.privacy.phone.as_mut().unwrap();
+        (p.on, p.link, p.off_unsaved) = (false, None, true);
+    });
+    assert!(h.shows("Control from your phone is off now, but this change couldn’t be saved: after a restart, the phone link would work again."));
+    h.click("Save again");
+    assert_eq!(h.acts(), vec![Act::SaveAgain]);
+    let mut h = page(|s| {
+        let p = s.privacy.phone.as_mut().unwrap();
+        (p.moved, p.moved_unsaved) = (Some("This link is new: the app listens on another port now.".into()), true);
+    });
+    h.click("Save again");
+    assert_eq!(h.acts(), vec![Act::SaveAgain]);
+    let mut h = page(|s| {
+        let a = s.privacy.api.as_mut().unwrap();
+        (a.on, a.key) = (true, None);
+    });
+    assert!(h.shows("Scripts can’t control this app now: the key saved for them can’t be read. Make a new key, then put it in your scripts."));
+    assert!(!h.has("Copy key"));
+    h.click("Make a new key");
+    assert_eq!(h.acts(), vec![Act::NewKey]);
+    assert!(h.has("Copy key") && h.has("Copy the new key into your scripts. The old key no longer works."));
+    assert!(!h.shows("Scripts can’t control this app now"));
 }
 
 #[test]
@@ -1260,7 +1298,7 @@ fn cant_hear_allows_a_refused_device_for_the_speaker_and_says_so_in_place() {
     assert!(h.find(REFUSED_SUB).unwrap().top() < h.find("Try Kitchen again").unwrap().top());
     let line = h.find(REFUSED_SUB).unwrap();
     h.click("Allow Kitchen Sub");
-    assert_eq!(h.acts(), vec![Act::Allow { address: "192.168.1.51".into(), speaker: "kitchen".into() }]);
+    assert_eq!(h.acts(), vec![Act::Allow { address: "192.168.1.51".into(), speaker: "kitchen".into(), until_close: false }]);
     assert_eq!(h.asks(), vec![]);
     // At once, in the same place: that it is allowed and what that does,
     // what to do if it stays silent, and how to take it back.
@@ -1289,7 +1327,7 @@ fn cant_hear_allows_a_refused_device_for_the_speaker_and_says_so_in_place() {
     let mut h = H::new(port.clone(), Box::new(CantHearView::new(port)), snap("kitchen-playing"));
     assert!(h.has("A device at 192.168.1.77 asked for the sound at 21:12 and didn’t get it."));
     h.click("Allow 192.168.1.77");
-    assert_eq!(h.acts(), vec![Act::Allow { address: "192.168.1.77".into(), speaker: "kitchen".into() }]);
+    assert_eq!(h.acts(), vec![Act::Allow { address: "192.168.1.77".into(), speaker: "kitchen".into(), until_close: false }]);
     assert!(h.has("The device at 192.168.1.77 is allowed: it gets this PC’s sound whenever Kitchen plays.") && h.has("Stop allowing 192.168.1.77"));
 
     // Without one, the step has nothing to say about privacy.
@@ -1313,7 +1351,7 @@ fn cant_hear_says_a_refused_device_while_the_speaker_takes_the_sound() {
     assert!(h.find(REFUSED_SUB).unwrap().top() < h.find("Kitchen’s volume.").unwrap().top());
     assert!(!h.shows("Everything this PC can check looks right.") && !h.shows("first broken step"));
     h.click("Allow Kitchen Sub");
-    assert_eq!(h.acts(), vec![Act::Allow { address: "192.168.1.51".into(), speaker: "kitchen".into() }]);
+    assert_eq!(h.acts(), vec![Act::Allow { address: "192.168.1.51".into(), speaker: "kitchen".into(), until_close: false }]);
     // Allowed: the step has no button to try Kitchen again, so the line
     // has it, beside the way back, on one line.
     assert!(h.has(ALLOWED_SUB));
@@ -1353,7 +1391,7 @@ fn cant_hear_gives_each_refused_device_its_own_line_and_button() {
     assert!(top(&h, newest) < top(&h, second) && top(&h, second) < top(&h, REFUSED_SUB));
     let place = top(&h, second);
     h.click("Allow 192.168.1.77");
-    assert_eq!(h.acts(), vec![Act::Allow { address: "192.168.1.77".into(), speaker: "kitchen".into() }]);
+    assert_eq!(h.acts(), vec![Act::Allow { address: "192.168.1.77".into(), speaker: "kitchen".into(), until_close: false }]);
     let allowed = "The device at 192.168.1.77 is allowed: it gets this PC’s sound whenever Kitchen plays.";
     assert!(h.has(newest) && h.has(allowed) && h.has(REFUSED_SUB) && !h.has(second));
     assert!((top(&h, allowed) - place).abs() < 1.0);
@@ -1985,6 +2023,7 @@ pub(in crate::settings) fn say_everything() -> Vec<String> {
     quitting_explains_the_silence_only_for_chosen_apps();
     the_playback_check_shows_only_chosen_apps_after_the_roles_return();
     replacing_the_scripts_key_explains_the_effect_before_and_afterwards();
+    unsaved_closings_and_an_unreadable_scripts_key_say_so_with_their_way_out();
     advanced_reset_restores_every_value_and_expires_on_edit_or_close();
     recording_keeps_shift_for_the_large_step();
     reset_and_remove_only_act_after_confirmation();

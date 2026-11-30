@@ -52,10 +52,12 @@ impl Remote for AppRemote {
         } else { self.0.command_and_wait(Surface::Api, cmd) }
     }
 
-    fn act(&self, act: &str) -> Result<(), Declined> {
+    fn act(&self, act: &str, from_phone: bool) -> Result<(), Declined> {
         let view = self.0.engine_view().ok_or_else(not_running)?;
+        // Sent as what it came from: the engine decides what each may do.
+        let from = if from_phone { Surface::Phone } else { Surface::Api };
         match phone::act(&view, act) {
-            Some(command) => self.0.command_and_wait(Surface::Phone, command),
+            Some(command) => self.0.command_and_wait(from, command),
             None => Err(Declined::Refused(phone::act_gone(view.lang))),
         }
     }
@@ -111,27 +113,31 @@ mod tests {
         view(samples::named(sample), Some(&samples::kitchen()), false, 1)
     }
 
+    /// The paused-speaker button goes to the engine from where it was
+    /// pressed: the phone page as the phone, a script as a script.
     #[test]
-    fn the_phone_page_sends_its_paused_speaker_button_from_the_phone() {
+    fn the_paused_speaker_button_is_sent_from_where_it_was_pressed() {
         use crate::model::{command::ticket, Effect, Outcome, PortCore, situation::Standing};
-        let mut scene = samples::named("kitchen-playing");
-        let kitchen = samples::kitchen();
-        scene.situation.standing.push(Standing::PausedAtSpeaker { speaker: kitchen.clone() });
-        let port = Arc::new(PortCore::new(view(scene, None, false, 1)));
-        let app = App::for_tests();
-        assert!(app.engine_port.set(Arc::downgrade(&port)).is_ok());
-        let snapshot = port.snapshot();
-        app.set_command_sink(Box::new(move |from, cmd| {
-            assert_eq!((from, cmd), (Surface::Phone, Command::PlayOnSpeaker(kitchen.clone())));
-            let (reply, ticket) = ticket();
-            reply.send(Outcome { result: Ok(Effect::Done), snapshot: snapshot.clone() });
-            ticket
-        }));
-        let page = for_app(app);
-        let buttons = page.status().unwrap().message.unwrap().offers.buttons;
-        assert_eq!(buttons.len(), 1);
-        assert_eq!(buttons[0].label, "Play on Kitchen");
-        page.act(&buttons[0].act).unwrap();
+        for (from_phone, surface) in [(true, Surface::Phone), (false, Surface::Api)] {
+            let mut scene = samples::named("kitchen-playing");
+            let kitchen = samples::kitchen();
+            scene.situation.standing.push(Standing::PausedAtSpeaker { speaker: kitchen.clone() });
+            let port = Arc::new(PortCore::new(view(scene, None, false, 1)));
+            let app = App::for_tests();
+            assert!(app.engine_port.set(Arc::downgrade(&port)).is_ok());
+            let snapshot = port.snapshot();
+            app.set_command_sink(Box::new(move |from, cmd| {
+                assert_eq!((from, cmd), (surface, Command::PlayOnSpeaker(kitchen.clone())));
+                let (reply, ticket) = ticket();
+                reply.send(Outcome { result: Ok(Effect::Done), snapshot: snapshot.clone() });
+                ticket
+            }));
+            let page = for_app(app);
+            let buttons = page.status().unwrap().message.unwrap().offers.buttons;
+            assert_eq!(buttons.len(), 1);
+            assert_eq!(buttons[0].label, "Play on Kitchen");
+            page.act(&buttons[0].act, from_phone).unwrap();
+        }
     }
 
     #[test]

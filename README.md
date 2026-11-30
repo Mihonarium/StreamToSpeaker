@@ -252,7 +252,10 @@ and **25 ms more delay**, how this PC sends sound to the speaker where there's a
 choice, and an exact delay to type in; or what the app has to say instead,
 with its buttons, such as **Cancel** while a speaker connects. Below that, tap
 a speaker or a PC output device to move the sound there. The page keeps itself up to date and
-says when it can't reach the PC. For what only the PC does, such as
+says when it can't reach the PC. When its link stops working (**Control from your phone** turned
+off, or a new link made), it says where to get the link, tries again every half minute and has
+**Reload**. A page left open while the app updated from version 0.2.0 or earlier says its link
+no longer works: reload it in the browser. For what only the PC does, such as
 answering the app's questions, pairing and Settings, it says what to choose
 there.
 

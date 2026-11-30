@@ -124,13 +124,13 @@ impl ViewContent for SettingsView {
             if k.on { self.shortcuts(ui, lang, k); }
             gap(ui);
         }
-        super::devices::listening_switch(ui, self.port.as_ref(), p.only_playing, false);
+        super::devices::listening_switch(ui, self.port.as_ref(), p.only_playing, p.only_playing_unsaved, false);
         for r in super::devices::refused_now(&p) {
             // One that asked while no speaker played is listed beside none.
             let (id, name) = r.group_of.as_ref().map_or(("", ""), |(id, name)| (id.as_str(), name.as_str()));
             let device = super::devices::device(r.name.as_deref(), &r.address, id, false, &p, snap);
             if super::devices::refused(ui, lang, device, r.at, name, page_button) {
-                self.port.act(Act::Allow { address: r.address.clone(), speaker: id.into() });
+                self.port.act(Act::Allow { address: r.address.clone(), speaker: id.into(), until_close: super::devices::until_close(&device, id) });
             }
         }
         for a in &p.permissions {
@@ -149,8 +149,15 @@ impl ViewContent for SettingsView {
                 self.show_phone_link = on;
             }
             if let Some(why) = &phone.problem { marked(ui, Mark::Error, Tone::Red, why, &[]); }
+            if phone.off_unsaved && !phone.on {
+                super::devices::save_again(ui, self.port.as_ref(), &w!(lang, SetPhoneOffUnsaved));
+            }
             if let (true, Some(link)) = (phone.on, &phone.link) {
-                if let Some(why) = &phone.moved { marked(ui, Mark::Warning, Tone::Amber, why, &[]); }
+                match &phone.moved {
+                    Some(why) if phone.moved_unsaved => super::devices::save_again(ui, self.port.as_ref(), why),
+                    Some(why) => { marked(ui, Mark::Warning, Tone::Amber, why, &[]); }
+                    None => {}
+                }
                 if self.show_phone_link || phone.moved.is_some() {
                     crate::settings::phone_qr::show(ui, link);
                     ui.add(egui::Label::new(link.as_str()).selectable(true).wrap());
@@ -231,8 +238,21 @@ impl ViewContent for SettingsView {
                 self.key_replaced = None;
                 self.port.act(Act::Api(on));
             }
-            if let (true, Some(key)) = (api.on, &api.key) {
-                if let Some(why) = &api.moved { marked(ui, Mark::Warning, Tone::Amber, why, &[]); }
+            if api.on && !api.usable {
+                // On, and no key scripts can use: the one saved for them
+                // can't be read here. The way out is a new one.
+                marked(ui, Mark::Error, Tone::Red, &w!(lang, SetApiNoKey), &[]);
+                if page_button(&w!(lang, SetNewKey)).show(ui).clicked() {
+                    self.port.act(Act::NewKey);
+                    self.key_replaced = self.port.privacy().api.filter(|a| a.usable).map(|_| true);
+                    self.st.copied = None;
+                }
+            } else if let (true, Some(key)) = (api.on, &api.key) {
+                match &api.moved {
+                    Some(why) if api.moved_unsaved => super::devices::save_again(ui, self.port.as_ref(), why),
+                    Some(why) => { marked(ui, Mark::Warning, Tone::Amber, why, &[]); }
+                    None => {}
+                }
                 // The port isn't always 5901: scripts are given the one in use.
                 plain(ui, &w!(lang, ApiAddress, address = &api.address));
                 super::parts::buttons(ui, |ui| {

@@ -294,7 +294,7 @@ impl SpeakerOptions {
         for r in &refused {
             let device = devices::device(r.name.as_deref(), &r.address, &self.id, false, &privacy, snap);
             if devices::refused(ui, lang, device, r.at, name, page_button) {
-                self.port.act(Act::Allow { address: r.address.clone(), speaker: self.id.clone() });
+                self.port.act(Act::Allow { address: r.address.clone(), speaker: self.id.clone(), until_close: devices::until_close(&device, &self.id) });
             }
         }
         for a in allowed {
@@ -309,7 +309,7 @@ impl SpeakerOptions {
             }
         }
         let here = snap.scene.situation.place_speaker().is_some_and(|id| id.as_str() == self.id);
-        if here { devices::listening_switch(ui, self.port.as_ref(), privacy.only_playing, true); }
+        if here { devices::listening_switch(ui, self.port.as_ref(), privacy.only_playing, privacy.only_playing_unsaved, true); }
         if here || !refused.is_empty() || !allowed.is_empty() {
             gap(ui);
         }

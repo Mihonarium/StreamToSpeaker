@@ -325,9 +325,14 @@ impl PlaceDriver {
 
     fn session_events(&mut self, now: Clock) -> Vec<Event> {
         let app = &self.app;
+        // An event on another session's subscription (the speaker played
+        // before a switch) is that session's, not the bound one's.
+        let of = |bound: Option<&String>, change: Option<(Option<String>, crate::gena::TransportChange)>| {
+            change.filter(|(sid, _)| sid.as_ref().is_none_or(|sid| Some(sid) == bound)).map(|(_, c)| c)
+        };
         let change = app.take_transport_change();
         let groups = app.take_topology();
-        if change.as_ref().and_then(|c| c.state.as_deref()).is_some_and(|s| s.eq_ignore_ascii_case("TRANSITIONING")) {
+        if of(app.bound_transport_sid().as_ref(), change.clone()).as_ref().and_then(|c| c.state.as_deref()).is_some_and(|s| s.eq_ignore_ascii_case("TRANSITIONING")) {
             app.delay.catch_up().speaker_rebuffered();
         }
         let mut events = Vec::new();
@@ -346,7 +351,7 @@ impl PlaceDriver {
             }
         }
         let app = &self.app;
-        let (id, number, dead, ended, fault, busy, upnp) = {
+        let (id, number, dead, ended, fault, busy, upnp, transport) = {
             let guard = app.session.lock().unwrap();
             let Some(s) = guard.as_ref() else { return events };
             let id = s.stable_id();
@@ -368,8 +373,13 @@ impl PlaceDriver {
                 )),
                 _ => None,
             };
-            (id, number, s.is_dead(), s.ended_by_speaker(), s.final_fault(), s.reports_busy(), upnp)
+            let transport = match s {
+                ActiveSession::Upnp(r) => r.transport.as_ref().and_then(|t| t.sid()),
+                _ => None,
+            };
+            (id, number, s.is_dead(), s.ended_by_speaker(), s.final_fault(), s.reports_busy(), upnp, transport)
         };
+        let change = of(transport.as_ref(), change);
         if self.session.number != number {
             self.session = SessionWatch { number, ..Default::default() };
         }

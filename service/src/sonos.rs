@@ -438,15 +438,29 @@ pub(crate) fn name_members(r: &mut Renderer, g: &ZoneGroup) {
     }
 }
 
+/// What following a group's event changed (see [`follow_group`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Followed {
+    /// The group's rooms are others now.
+    pub renamed: bool,
+    /// Addresses admitted for streaming whose units left the group.
+    pub departed: Vec<std::net::IpAddr>,
+}
+
 /// The group `g` that `r` coordinates, as an event from `r` gives it now:
 /// its rooms' names and ids, and the addresses of its units for the list.
-/// True when its rooms changed. The addresses admitted for streaming stay
-/// those `r` named when it was chosen.
-pub(crate) fn follow_group(r: &mut Renderer, g: &ZoneGroup) -> bool {
+/// Of the addresses admitted for streaming, those `r` named when it was
+/// chosen and confirmed then, a unit that left the group loses its own;
+/// one that joined isn't admitted on this event's word.
+pub(crate) fn follow_group(r: &mut Renderer, g: &ZoneGroup) -> Followed {
     remember_members(r, g);
     let before = r.group_members.clone();
     name_members(r, g);
-    r.group_members != before
+    let still = confirmed_addresses(r, g);
+    let own: Vec<std::net::IpAddr> = std::iter::once(r.ip).chain(r.host_addrs.iter().copied()).collect();
+    let departed: Vec<_> = r.group_member_addrs.iter().copied().filter(|ip| !still.contains(ip) && !own.contains(ip)).collect();
+    r.group_member_addrs.retain(|ip| !departed.contains(ip));
+    Followed { renamed: r.group_members != before, departed }
 }
 
 /// The address in a topology `Location` when it is a literal one; no name

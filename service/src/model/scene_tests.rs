@@ -48,9 +48,17 @@ fn view(s: &Scene) -> Panel {
                 }
                 _ => None,
             });
-            assert!(paused.is_some() && (Some(words) == paused.as_deref() || words == "Paused on the speaker" ||
+            // A player its pause stopped, while the speaker plays again.
+            let player = s.situation.standing.iter().find_map(|v| match v {
+                Standing::PausedPlayer { app, .. } => Some(format!("{app} is paused on this PC")),
+                _ => None,
+            });
+            let said_of_player = player.as_ref().is_some_and(|line| {
+                words == line || words == format!("Stream To Speaker – {} · {line}", p.place.name)
+            });
+            assert!(said_of_player || (paused.is_some() && (Some(words) == paused.as_deref() || words == "Paused on the speaker" ||
                 words == format!("Stream To Speaker – {} · Paused on the speaker", p.place.name) ||
-                words == "It was paused with its own buttons or app, so this PC’s sound isn’t heard there."), "{words}");
+                words == "It was paused with its own buttons or app, so this PC’s sound isn’t heard there.")), "{words}");
         }
     };
     let optional = |word: &Option<String>| {
@@ -1175,6 +1183,18 @@ fn delay_limits_fixed_progress_and_dimmed_states() {
         assert!(d.dimmed && d.rows.iter().all(|r| !r.enabled));
         assert!(way_lines(&s).iter().all(|l| l.command.is_none()));
     }
+}
+
+#[test]
+fn a_paused_speaker_and_a_paused_player_are_each_said_as_what_they_are() {
+    let kitchen = crate::model::samples::kitchen();
+    let mut s = named("kitchen-playing");
+    s.situation.standing.push(Standing::PausedAtSpeaker { speaker: kitchen.clone() });
+    s.situation.standing.push(Standing::PausedPlayer { speaker: kitchen.clone(), app: "Spotify".into() });
+    assert_eq!(view(&s).place.state.text, "Paused on the speaker");
+    // The speaker plays again; the player its pause stopped doesn't yet.
+    s.situation.standing.retain(|v| !matches!(v, Standing::PausedAtSpeaker { .. }));
+    assert_eq!(view(&s).place.state.text, "Spotify is paused on this PC");
 }
 
 #[test]

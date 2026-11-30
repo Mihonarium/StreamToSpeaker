@@ -1,7 +1,7 @@
 //! One cancellable worker for each connection the core asks for.
 
 use super::*;
-use crate::app::{TakenOff, CODE_WINDOW_CLOSED, SUPERSEDED};
+use crate::app::{HeldStream, TakenOff, CODE_WINDOW_CLOSED, SUPERSEDED};
 use crate::delay::{DelayChoice, Progress};
 use crate::engine::{cancel, driver};
 
@@ -171,9 +171,24 @@ impl Worker {
         }
         if job.purpose == Purpose::Resume {
             if let Some((_, number)) = own.as_ref().filter(|(id, _)| id == target) {
-                if app.play_held_stream(*number) {
-                    return Ok(Ended::Ready);
+                match app.play_held_stream(*number) {
+                    HeldStream::Played => return Ok(Ended::Ready),
+                    // Someone started something else there meanwhile: the
+                    // button that plays the paused speaker again never takes
+                    // it from them.
+                    HeldStream::OtherSource { who } => return Ok(Ended::Busy { who }),
+                    HeldStream::NotPlayed => {}
                 }
+            }
+            // What follows connects again, which would replace whatever
+            // plays there: it doesn't, whatever the switch rules say.
+            if !job.look_first {
+                if let Some(who) = driver::busy(app, target) {
+                    return Ok(Ended::Busy { who });
+                }
+            }
+            if cancel::cancelled() {
+                return Err(SUPERSEDED.into());
             }
         }
         if job.purpose == Purpose::Chime {

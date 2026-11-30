@@ -378,6 +378,81 @@ fn resuming_a_speaker_keeps_the_level_and_names_the_player_until_it_plays() {
 }
 
 #[test]
+fn the_button_that_plays_the_paused_speaker_stays_until_it_plays_or_its_stream_ends() {
+    let mut r = Rig::playing_on_kitchen();
+    r.sound(GAME);
+    r.wait(4_000);
+    r.speaker(K, SpeakerSignal::PausedAtSpeaker);
+    let paused = vec![Standing::PausedAtSpeaker { speaker: id(K) }];
+    // The game goes quiet, then sounds again: Kitchen is still paused, and
+    // the button stays.
+    r.silence(GAME);
+    r.wait(6_000);
+    assert_eq!(r.sit().standing, paused);
+    r.sound(GAME);
+    r.wait(4_000);
+    assert_eq!(r.sit().standing, paused);
+    r.take();
+    assert!(r.cmd(Command::PlayOnSpeaker(id(K))).is_ok());
+    assert!(connects(&r.take(), Purpose::Resume));
+    r.end(Purpose::Resume, Ended::Ready);
+    assert!(!r.sit().standing.contains(&paused[0]));
+    // Played again on the speaker itself: the same.
+    let mut r = Rig::playing_on_kitchen();
+    r.sound(GAME);
+    r.wait(4_000);
+    r.speaker(K, SpeakerSignal::PausedAtSpeaker);
+    r.silence(GAME);
+    r.wait(6_000);
+    r.speaker(K, SpeakerSignal::PlayingOurStream);
+    // Spotify, which its pause stopped, is another matter: named as itself.
+    assert_eq!(r.sit().standing, vec![Standing::PausedPlayer { speaker: id(K), app: SPOTIFY.into() }]);
+    // Its session ends: nothing is paused at a speaker that doesn't play.
+    let mut r = Rig::playing_on_kitchen();
+    r.sound(GAME);
+    r.wait(4_000);
+    r.speaker(K, SpeakerSignal::PausedAtSpeaker);
+    r.cmd(Command::Switch { place: Place::ThisPc, way: None }).unwrap();
+    assert!(!r.sit().standing.iter().any(|s| matches!(s, Standing::PausedAtSpeaker { .. })));
+}
+
+#[test]
+fn a_script_may_play_the_paused_speaker_again_as_the_phone_may() {
+    for from in [Surface::Api, Surface::Phone, Surface::Panel] {
+        let mut r = Rig::playing_on_kitchen();
+        r.sound(GAME);
+        r.wait(4_000);
+        r.speaker(K, SpeakerSignal::PausedAtSpeaker);
+        r.take();
+        assert_eq!(r.cmd_from(from, Command::PlayOnSpeaker(id(K))), Ok(Effect::Done), "{from:?}");
+        assert!(connects(&r.take(), Purpose::Resume), "{from:?}");
+    }
+    // Nowhere else: the tray and the shortcuts don't offer it.
+    let mut r = Rig::playing_on_kitchen();
+    r.sound(GAME);
+    r.wait(4_000);
+    r.speaker(K, SpeakerSignal::PausedAtSpeaker);
+    assert_eq!(r.cmd_from(Surface::Shortcut, Command::PlayOnSpeaker(id(K))), Err(Refusal::WindowOnly));
+}
+
+#[test]
+fn play_on_a_paused_speaker_that_plays_something_else_now_takes_nothing_from_it() {
+    let mut r = Rig::playing_on_kitchen();
+    r.sound(GAME);
+    r.wait(4_000);
+    r.speaker(K, SpeakerSignal::PausedAtSpeaker);
+    r.cmd(Command::PlayOnSpeaker(id(K))).unwrap();
+    r.take();
+    r.end(Purpose::Resume, Ended::Busy { who: None });
+    let dos = r.take();
+    assert!(!dos.iter().any(|d| matches!(d, Do::Connect(_))), "no other try takes it: {dos:?}");
+    // As the speaker's own word would: the sound goes on from this PC, and
+    // the note says why.
+    assert_eq!(r.sit().spot, this_pc());
+    assert!(matches!(cause(&r), Some(Cause::PlayingElse { .. })));
+}
+
+#[test]
 fn the_speakers_own_pause_and_play_are_passed_on() {
     run(&[
         Row {
@@ -436,7 +511,7 @@ fn the_speakers_own_pause_and_play_are_passed_on() {
             },
         },
         Row {
-            name: "… until that sound ends",
+            name: "… and while it is quiet a moment: the speaker is still paused",
             given: || {
                 let mut r = Rig::playing_on_kitchen();
                 r.sound(GAME);
@@ -448,7 +523,7 @@ fn the_speakers_own_pause_and_play_are_passed_on() {
                 r.silence(GAME);
                 r.wait(6_000);
             },
-            then: |r, _| assert!(r.sit().standing.iter().any(|s| matches!(s, Standing::PausedPlayer { speaker, .. } if *speaker == id(K)))),
+            then: |r, _| assert_eq!(r.sit().standing, vec![Standing::PausedAtSpeaker { speaker: id(K) }]),
         },
         Row {
             name: "play pressed on the speaker starts the players its pause stopped only where that is counted on",

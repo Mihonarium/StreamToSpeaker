@@ -486,6 +486,11 @@ impl Core {
                 return;
             }
             Ended::Ready => return self.take_effect(s, w, now, out),
+            // The paused speaker plays something else now: the app takes it
+            // as the speaker's own word that it does.
+            Ended::Busy { who } if s.resuming && self.place.as_ref() == Some(&s.speaker) => {
+                return self.speaker_said(s.speaker, SpeakerSignal::PlayingElse { who }, w, now, out);
+            }
             Ended::Busy { who } if self.ask_before_taking => {
                 self.rec(&s.speaker).busy = Some(who.clone());
                 if s.who.from != SwitchFrom::Remote {

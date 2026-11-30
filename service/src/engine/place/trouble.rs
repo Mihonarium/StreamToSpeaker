@@ -583,9 +583,11 @@ impl Core {
 
     /// Pause (or stop) was pressed on the place's speaker itself: the app
     /// passes it on to the players whose sound was playing there, as a
-    /// pause pressed in them would, and does nothing more. Sound that no
-    /// player's pause stops goes on, sent and not heard: the situation says
-    /// so while it lasts.
+    /// pause pressed in them would, and does nothing more. The speaker
+    /// stays paused until it plays again or its stream ends, whatever
+    /// sounds on this PC meanwhile: the situation says so, with the way to
+    /// play it again. Where nothing of this PC's played there, nothing
+    /// changes.
     fn pause_from_speaker(&mut self, w: &World, now: Clock, out: &mut Vec<Do>) {
         let mut players: Vec<PlayerId> = Vec::new();
         let mut other = false;
@@ -599,7 +601,10 @@ impl Core {
             }
             players.extend(playing.into_iter().map(|p| p.id.clone()));
         }
-        self.paused_at_speaker = other;
+        if players.is_empty() && !other {
+            return;
+        }
+        self.paused_at_speaker = true;
         if players.is_empty() {
             return;
         }
@@ -638,8 +643,10 @@ impl Core {
             self.after_break = false;
             self.joined = None;
         }
+        // The speaker stays paused through a quiet moment: only its stream
+        // ending ends that.
         let on_speaker = !self.device_missing && matches!(self.stream, Stream::On { .. });
-        if !on_speaker || (self.was_real && !real) {
+        if !on_speaker {
             self.paused_at_speaker = false;
         }
         self.was_real = real;

@@ -315,6 +315,9 @@ pub struct PrivacyView {
     pub permissions: Vec<ListeningPermission>,
     /// `true`: only the speaker you're playing on.
     pub only_playing: bool,
+    /// It was turned on (any device's access closed), and that couldn't be
+    /// saved: after a restart any device could get the sound again.
+    pub only_playing_unsaved: bool,
     /// Devices in the order they first asked.
     pub refused: Option<Vec<Refused>>,
     pub phone: Option<Phone>,
@@ -353,6 +356,12 @@ pub struct Phone {
     pub problem: Option<String>,
     /// The link is new because this app listens on another port now: why.
     pub moved: Option<String>,
+    /// That new link couldn't be saved: the old one could work again
+    /// after a restart.
+    pub moved_unsaved: bool,
+    /// It was turned off, and that couldn't be saved: the link would work
+    /// again after a restart.
+    pub off_unsaved: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -362,8 +371,15 @@ pub struct Api {
     pub address: String,
     pub on: bool,
     pub key: Option<String>,
+    /// Scripts can use the app now: on, with a key it can read. Off while
+    /// on when the key saved for scripts can't be read (sealed under
+    /// another Windows account, say).
+    pub usable: bool,
     /// The key is new because this app listens on another port now: why.
     pub moved: Option<String>,
+    /// That new key couldn't be saved: the old one could work again after
+    /// a restart.
+    pub moved_unsaved: bool,
 }
 
 // -------------------------------------------------------------------------
@@ -844,11 +860,14 @@ pub enum Act {
     // Privacy & remote
     OnlyPlaying(bool),
     /// Let a refused device get the sound whenever `speaker` (the id of
-    /// the page that lists it) plays; from Settings’ list of devices refused
-    /// beside no speaker (`speaker` empty), for the rest of this run.
+    /// the page that lists it) plays, or until this app closes where its
+    /// line said so (`until_close`); from Settings’ list of devices refused
+    /// beside no speaker (`speaker` empty), for the rest of this run. When
+    /// the line would say otherwise now, it is offered again instead.
     Allow {
         address: String,
         speaker: String,
+        until_close: bool,
     },
     /// Refuse a device allowed for `speaker` again.
     StopAllowing {
@@ -856,6 +875,8 @@ pub enum Act {
         speaker: String,
     },
     Phone(bool),
+    /// Save the settings again, for a change that couldn't be saved.
+    SaveAgain,
     NewLink,
     Api(bool),
     NewKey,

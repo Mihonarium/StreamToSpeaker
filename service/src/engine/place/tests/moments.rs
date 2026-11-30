@@ -725,8 +725,10 @@ fn pause_is_pressed_on_the_speaker_itself() {
     rig.wait(6_000);
     let s = rig.sit();
     assert_eq!((s.spot.clone(), s.doing), (Spot::Speaker(id(K)), Doing::NothingPlaying));
+    // Kitchen is paused, which the situation says until it plays again,
+    // with the way to play it.
     assert_eq!((s.note.clone(), popup(&rig), s.standing.clone()),
-        (None, None, vec![Standing::PausedPlayer { speaker: id(K), app: SPOTIFY.into() }]));
+        (None, None, vec![Standing::PausedAtSpeaker { speaker: id(K) }]));
 
     // The player starts again by the usual routes, and plays on Kitchen.
     rig.take();

@@ -95,6 +95,10 @@ fn every_surface_word_is_used() {
     for pc in [None, Some("Laptop")] { busy_reply(Lang::English, "Kitchen", pc); }
     let mut scene = samples::named("kitchen-playing");
     let k = samples::kitchen();
+    // A player the speaker's pause stopped, once the speaker plays again.
+    let mut player_paused = scene.clone();
+    player_paused.situation.standing.push(super::situation::Standing::PausedPlayer { speaker: k.clone(), app: "Spotify".into() });
+    super::panel::panel(&player_paused);
     for progress in [Progress::Settled, Progress::Live { to_go_ms: -25 }, Progress::Live { to_go_ms: 25 }, Progress::ReconnectPending] {
         scene.progress = progress;
         for limit in [0, 100] {

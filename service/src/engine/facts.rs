@@ -73,12 +73,7 @@ pub(crate) fn speaker_list(app: &App) -> Vec<SpeakerFacts> {
                 continue;
             }
             let usable = r.transport().is_some();
-            // One UPnP entry at the same address is the same speaker; it
-            // plays with less delay. More than one, or a receiver claiming
-            // another's identity: unsure, so separate rows.
-            let twin = (usable && r.pair.is_none() && !r.is_newcomer() && upnp_at.get(&r.ip) == Some(&1))
-                .then(|| upnp_id_at.get(&r.ip).cloned())
-                .flatten();
+            let twin = twin_of(&r, &upnp_at, &upnp_id_at);
             let (kind, presence) = match &r.pair {
                 Some(pair) if pair.is_complete() => (SpeakerKind::HomePodPair, Presence::Found),
                 Some(pair) => {
@@ -121,6 +116,45 @@ pub(crate) fn speaker_list(app: &App) -> Vec<SpeakerFacts> {
         out.push(row(m.id(), m.display_name(), kind, m.address_label(), Presence::Found));
     }
     out
+}
+
+/// The UPnP speaker that AirPlay receiver `r` is another way to: one UPnP
+/// entry at the same address is the same speaker, which plays with less
+/// delay. More than one, or a receiver claiming another's identity: unsure,
+/// so separate rows. `upnp_at` counts the UPnP entries at each address,
+/// `upnp_id_at` names one.
+fn twin_of(
+    r: &crate::airplay::AirPlayRenderer,
+    upnp_at: &HashMap<IpAddr, usize>,
+    upnp_id_at: &HashMap<IpAddr, SpeakerId>,
+) -> Option<SpeakerId> {
+    let usable = r.transport().is_some();
+    (usable && r.pair.is_none() && !r.is_newcomer() && upnp_at.get(&r.ip) == Some(&1))
+        .then(|| upnp_id_at.get(&r.ip).cloned())
+        .flatten()
+}
+
+/// The ids of the speaker `id` names, by each way of reaching it that the
+/// list shows as one row: `id` first, then its twin (see [`speaker_list`]).
+/// Asks only the searches, so it can be called with the session locked.
+pub(crate) fn ways_of(app: &App, id: &str) -> Vec<String> {
+    let mut ids = vec![id.to_owned()];
+    let (Some(upnp), Some(airplay)) = (app.discovery.as_ref(), app.airplay_discovery.as_ref()) else { return ids };
+    let mut upnp_at: HashMap<IpAddr, usize> = HashMap::new();
+    let mut upnp_id_at: HashMap<IpAddr, SpeakerId> = HashMap::new();
+    for r in upnp.renderers() {
+        *upnp_at.entry(r.ip).or_default() += 1;
+        upnp_id_at.insert(r.ip, SpeakerId::new(&r.stable_id()));
+    }
+    for r in airplay.renderers() {
+        let Some(twin) = twin_of(&r, &upnp_at, &upnp_id_at) else { continue };
+        let own = r.stable_id();
+        let other = if twin.as_str() == id { own } else if own == id { twin.as_str().to_owned() } else { continue };
+        if !ids.contains(&other) {
+            ids.push(other);
+        }
+    }
+    ids
 }
 
 /// Each Sonos room that plays as part of another room's group in the list,

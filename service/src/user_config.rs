@@ -217,6 +217,12 @@ pub struct UserConfig {
     /// What loading found that the person should be told once.
     #[serde(skip)]
     load_notice: LoadNotice,
+    /// The settings came from a file this app or an earlier version saved
+    /// (`config.json` or its backup) when they were loaded, before this run
+    /// saved anything: the app was used here before, whatever the file
+    /// holds.
+    #[serde(skip)]
+    pub(crate) found_on_disk: bool,
     /// Whether saves reach the file (shared with every clone).
     #[serde(skip)]
     save_health: SaveHealth,
@@ -462,17 +468,36 @@ pub enum ListeningScope {
 
 impl DeviceIdentity {
     pub fn known(&self) -> bool { self.discovery_id.is_some() || self.hardware.is_some() }
+    /// Whether what is known about the device at the address `now` shows
+    /// another device there: another device ID, or another hardware
+    /// address.
+    pub fn contradicted_by(&self, now: &Self) -> bool {
+        let differs = |saved: &Option<String>, seen: &Option<String>| matches!((saved, seen), (Some(saved), Some(seen)) if saved != seen);
+        differs(&self.discovery_id, &now.discovery_id) || differs(&self.hardware, &now.hardware)
+    }
     /// Whether what is known about the device at the address `now` fits the
-    /// device that was allowed. Only evidence of another device speaks
-    /// against it: a search that hasn't found the device again yet (right
-    /// after the app starts) or a neighbour entry Windows has dropped says
-    /// nothing, and must not cut off a device that plays.
+    /// device that was allowed, for a device that already gets the sound.
+    /// Only evidence of another device speaks against it: a search that
+    /// hasn't found the device again yet or a neighbour entry Windows has
+    /// dropped says nothing, and must not cut off a device that plays.
     pub fn matches(&self, now: &Self) -> bool {
-        let fits = |saved: &Option<String>, seen: &Option<String>| match (saved, seen) {
-            (Some(saved), Some(seen)) => saved == seen,
-            _ => true,
-        };
-        self.known() && fits(&self.discovery_id, &now.discovery_id) && fits(&self.hardware, &now.hardware)
+        self.known() && !self.contradicted_by(now)
+    }
+    /// Whether `now` shows the device that was allowed at the address: at
+    /// least one thing known about it is seen there again, and nothing
+    /// shows another device. Only this lets a new request in: whoever has
+    /// the address next (another device given it while the app was
+    /// closed, one discovery has no ID for) is not taken for it.
+    pub fn confirmed_by(&self, now: &Self) -> bool {
+        let same = |saved: &Option<String>, seen: &Option<String>| matches!((saved, seen), (Some(saved), Some(seen)) if saved == seen);
+        (same(&self.discovery_id, &now.discovery_id) || same(&self.hardware, &now.hardware)) && !self.contradicted_by(now)
+    }
+    /// The two put together, `None` when they show two devices.
+    pub fn merged(&self, now: &Self) -> Option<Self> {
+        (!self.contradicted_by(now)).then(|| Self {
+            discovery_id: self.discovery_id.clone().or_else(|| now.discovery_id.clone()),
+            hardware: self.hardware.clone().or_else(|| now.hardware.clone()),
+        })
     }
 }
 
@@ -840,6 +865,7 @@ impl UserConfig {
         }
         config.locked_secrets = report.locked;
         config.load_notice = notice;
+        config.found_on_disk = true;
         if let Some(problem) = keep {
             config.saves = Saves::KeepFile;
             config.save_health = SaveHealth::with(Some(problem));
@@ -3044,6 +3070,23 @@ mod tests {
         assert!(!saved.matches(&id(None, Some("020000000099"))));
         // An allowance that never had an identity isn't one that can be matched.
         assert!(!id(None, None).matches(&id(None, None)));
+    }
+
+    #[test]
+    fn a_new_request_needs_the_allowed_device_seen_again() {
+        let id = |d: Option<&str>, h: Option<&str>| DeviceIdentity { discovery_id: d.map(Into::into), hardware: h.map(Into::into) };
+        let saved = id(Some("uuid:sub"), None);
+        assert!(saved.confirmed_by(&id(Some("uuid:sub"), Some("020000000051"))));
+        // The next holder of the address that discovery has no ID for, or
+        // nothing known at the address at all: not the allowed device yet.
+        assert!(!saved.confirmed_by(&id(None, Some("020000000099"))));
+        assert!(!saved.confirmed_by(&id(None, None)));
+        let both = id(Some("uuid:sub"), Some("020000000051"));
+        assert!(both.confirmed_by(&id(None, Some("020000000051"))));
+        assert!(!both.confirmed_by(&id(Some("uuid:guest"), Some("020000000051"))));
+        assert!(!id(None, None).confirmed_by(&id(None, None)));
+        assert_eq!(saved.merged(&id(None, Some("020000000051"))), Some(both.clone()));
+        assert_eq!(both.merged(&id(Some("uuid:guest"), None)), None);
     }
 
     #[test]

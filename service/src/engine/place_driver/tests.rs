@@ -229,6 +229,27 @@ fn upgrading_with_reconnect_off_keeps_the_speaker_available_and_starts_on_this_p
 }
 
 #[test]
+fn upgrading_keeps_a_speaker_set_never_to_connect_by_itself_as_the_remembered_one_on_this_pc() {
+    let fake = FakeRenderer::start(answer);
+    let mut cfg = UserConfig::in_memory();
+    cfg.last_speaker_id = Some(DEN.into());
+    cfg.auto_reconnect_on_launch = true;
+    cfg.speaker_settings.entry(DEN.into()).or_default().auto_connect = crate::user_config::AutoConnect::Never;
+    let mut r = Rig::new(&fake, cfg);
+    assert_eq!(r.driver.core.kept().place, None);
+    assert_eq!(r.driver.core.kept().named, Some(id()));
+    // Sound starts: it stays on this PC, and nothing is sent to Den.
+    r.windows.app_plays("Music", OURS, Some(0.5));
+    r.windows.player("Music", Some(Status::Playing));
+    r.advance(3_500);
+    r.settle();
+    assert_eq!(r.driver.situation().place_speaker(), None);
+    assert!(!fake.soap_actions().iter().any(|a| a == "SetAVTransportURI"), "{:?}", fake.soap_actions());
+    // It is still the speaker the app remembers.
+    assert_eq!(r.driver.core.kept().named, Some(id()));
+}
+
+#[test]
 fn panel_switch_moves_windows_only_when_ready_and_keeps_both_settings() {
     let (fake, reached, go) = held_renderer("Play");
     let mut r = Rig::new(&fake, UserConfig::in_memory());
@@ -1268,16 +1289,16 @@ fn a_device_allowed_from_the_playback_check_gets_the_sound_whenever_its_speaker_
     // Only a device that was refused can be allowed, and only for the
     // speaker it asked beside: not for another, nor for this run from
     // Settings’ list of devices refused beside no speaker.
-    settings.act(Act::Allow { address: "192.0.2.99".into(), speaker: DEN.into() });
+    settings.act(Act::Allow { address: "192.0.2.99".into(), speaker: DEN.into(), until_close: true });
     assert!(!r.app.is_speaker_peer("192.0.2.99".parse().unwrap()));
-    settings.act(Act::Allow { address: "192.0.2.77".into(), speaker: "uuid:another".into() });
-    settings.act(Act::Allow { address: "192.0.2.77".into(), speaker: String::new() });
+    settings.act(Act::Allow { address: "192.0.2.77".into(), speaker: "uuid:another".into(), until_close: true });
+    settings.act(Act::Allow { address: "192.0.2.77".into(), speaker: String::new(), until_close: true });
     assert!(!r.app.is_speaker_peer(other));
     assert_eq!(found(), said(&[("192.0.2.77", false)]));
     // Allowed for Den, it may fetch the sound at once. The step says it is
     // allowed, in its place; Den's page lists it, kept with Den's
     // settings, and the list of refused devices no longer does.
-    settings.act(Act::Allow { address: "192.0.2.77".into(), speaker: DEN.into() });
+    settings.act(Act::Allow { address: "192.0.2.77".into(), speaker: DEN.into(), until_close: true });
     assert!(r.app.is_speaker_peer(other) && r.app.check_stream_client(other).is_ok());
     assert_eq!(found(), said(&[("192.0.2.77", true)]));
     assert_eq!(settings.speaker(DEN).unwrap().allowed, vec![Allowed { name: None, address: "192.0.2.77".into() }]);
@@ -1321,7 +1342,7 @@ fn a_device_allowed_from_the_playback_check_gets_the_sound_whenever_its_speaker_
     assert!(r.app.allowed_for(DEN).is_empty());
     // Den's settings reset while it plays: a device allowed for it is
     // refused at once too, as its page no longer lists it.
-    settings.act(Act::Allow { address: "192.0.2.77".into(), speaker: DEN.into() });
+    settings.act(Act::Allow { address: "192.0.2.77".into(), speaker: DEN.into(), until_close: true });
     assert!(r.app.is_speaker_peer(other));
     r.send(Command::ResetSpeaker(id()));
     r.settle();
@@ -1418,7 +1439,7 @@ fn a_standalone_speakers_notice_stays_with_one_device_through_allow_undo_and_clo
     r.send(any.close.unwrap().command);
     let next = panel(&r.driver.scene()).notice.unwrap();
     assert!(next.text.contains("192.0.2.72"));
-    assert!(matches!(next.link.unwrap().command, Command::Listening { address, action: ListeningAction::Allow, .. } if address == b.into()));
+    assert!(matches!(next.link.unwrap().command, Command::Listening { address, action: ListeningAction::Allow { .. }, .. } if address == b.into()));
 }
 
 #[test]
@@ -1603,6 +1624,30 @@ fn delay_keys_do_nothing_while_the_speaker_is_paused() {
     assert!(r.windows.press_keys(&add));
     r.driver.input(r.rx.recv_timeout(WAIT).unwrap());
     assert_eq!(r.app.delay_status_of(DEN).change_ms, 25);
+}
+
+/// A speaker's event counts for the session whose subscription it came
+/// on: one on a subscription of the speaker played before (accepted just
+/// before a switch, read after it) is not this session's.
+#[test]
+fn a_transport_event_counts_only_for_the_session_whose_subscription_it_came_on() {
+    let fake = FakeRenderer::start(answer);
+    let mut r = Rig::new(&fake, UserConfig::in_memory());
+    r.pick();
+    r.settle();
+    r.windows.app_plays("Game", OURS, Some(0.5));
+    r.driver.look();
+    for _ in 0..4 { r.advance(250); }
+    let paused = || crate::gena::TransportChange { state: Some("PAUSED_PLAYBACK".into()), uri: None, title: None };
+    let from: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    let standing = |r: &mut Rig| r.driver.situation().standing.contains(&Standing::PausedAtSpeaker { speaker: id() });
+    crate::gena::delivering("uuid:an-earlier-session", from, || r.app.note_transport(paused()));
+    r.driver.look();
+    assert!(!standing(&mut r), "another session's pause");
+    let sid = r.app.bound_transport_sid().expect("Den's transport subscription");
+    crate::gena::delivering(&sid, from, || r.app.note_transport(paused()));
+    r.driver.look();
+    assert!(standing(&mut r), "Den's own");
 }
 
 #[test]
@@ -1837,8 +1882,40 @@ fn a_late_call_move_keeps_the_headset_until_calls_return() {
 }
 
 #[test]
+fn play_on_the_paused_speaker_leaves_a_source_started_there_meanwhile() {
+    const ELSE: &str = "x-sonos-spotify:spotify%3atrack%3a1";
+    let fake = FakeRenderer::start(|req| match req.soap_action() {
+        Some("GetMediaInfo") => Reply::soap_ok(AV_TRANSPORT, "GetMediaInfo", &[("CurrentURI", ELSE)]),
+        _ => answer(req),
+    });
+    let mut r = Rig::new(&fake, UserConfig::in_memory());
+    r.pick();
+    r.settle();
+    r.windows.app_plays("Game", OURS, Some(0.5));
+    r.driver.look();
+    for _ in 0..4 { r.advance(250); }
+    // Paused at Den, and someone starts another source there before the
+    // app has heard of it.
+    r.app.note_transport(crate::gena::TransportChange { state: Some("PAUSED_PLAYBACK".into()), uri: None, title: None });
+    r.driver.look();
+    assert!(r.driver.situation().standing.contains(&Standing::PausedAtSpeaker { speaker: id() }));
+    let before = fake.soap_actions().len();
+    r.driver.command(Surface::Panel, &Command::PlayOnSpeaker(id())).unwrap();
+    r.settle();
+    let actions = fake.soap_actions();
+    let after = &actions[before..];
+    assert!(after.iter().any(|a| a == "GetMediaInfo"), "{after:?}");
+    assert!(!after.iter().any(|a| ["SetAVTransportURI", "Play", "Stop"].contains(&a.as_str())), "the other source is left as it is: {after:?}");
+    // As when Den says it plays something else: the sound goes on from this
+    // PC, and the note says why.
+    let sit = r.driver.situation();
+    assert_eq!(sit.place_speaker(), None);
+    assert!(matches!(sit.note.map(|n| n.cause), Some(Cause::PlayingElse { .. })));
+}
+
+#[test]
 fn play_on_the_paused_speaker_resumes_our_uri_and_reconnects_when_needed() {
-    for (owns, refuse_play, reconnects) in [(true, false, false), (false, false, true), (true, true, true)] {
+    for (owns, refuse_play, reconnects) in [(true, false, false), (true, true, true)] {
         let uri = Mutex::new(String::new());
         let refuse = Arc::new(AtomicBool::new(false));
         let refusal = refuse.clone();

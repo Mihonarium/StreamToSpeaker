@@ -54,10 +54,15 @@ pub(super) fn refused_now(p: &crate::settings::port::PrivacyView) -> impl Iterat
     p.refused.iter().flatten().filter(|_| p.only_playing)
 }
 
-pub(super) fn listening_switch(ui: &mut Ui, port: &dyn crate::settings::SettingsPort, private: bool, speaker_page: bool) {
+/// The switch for letting any device get the sound. `unsaved`: turning it
+/// off couldn't be saved, said under it with the way to save it again.
+pub(super) fn listening_switch(ui: &mut Ui, port: &dyn crate::settings::SettingsPort, private: bool, unsaved: bool, speaker_page: bool) {
     let lang = port.lang();
     if let Some(on) = super::parts::switch_line(ui, &w!(lang, SetAnyoneListens), !private) {
         port.act(crate::settings::port::Act::OnlyPlaying(!on));
+    }
+    if private && unsaved {
+        save_again(ui, port, &w!(lang, ListeningOnlyUnsaved));
     }
     if !private {
         super::parts::marked(ui, crate::ui::text::Mark::Warning, crate::ui::text::Tone::Primary, &w!(lang, SetAnyDeviceLine), &[]);
@@ -65,6 +70,16 @@ pub(super) fn listening_switch(ui: &mut Ui, port: &dyn crate::settings::Settings
         crate::settings::widgets::note(ui, &w!(lang, ListeningOffLine));
     }
     if private || speaker_page { crate::settings::widgets::note(ui, &w!(lang, ListeningAllSpeakers)); }
+}
+
+/// A change that couldn't be saved: `why` and what follows from that, with
+/// *Save again* beside it, as a permission taken back that couldn't be
+/// saved is said.
+pub(super) fn save_again(ui: &mut Ui, port: &dyn crate::settings::SettingsPort, why: &str) {
+    let lang = port.lang();
+    if super::parts::control_line(ui, why, None, |ui| super::parts::page_button(&w!(lang, ListeningRetry)).show(ui).clicked()) {
+        port.act(crate::settings::port::Act::SaveAgain);
+    }
 }
 
 /// When a device asked, as the end of a sentence: *at 20:40*, *yesterday
@@ -76,6 +91,13 @@ pub(super) fn when(lang: Lang, at: Seen) -> String {
         Seen::Yesterday(t) => w!(lang, SetAskedYesterday, time = &words::time(lang, t)),
         Seen::On(d) => w!(lang, SetAskedOn, date = &words::date(lang, d)),
     }
+}
+
+/// Whether the line [`refused`] draws for `device`, refused beside the
+/// speaker with id `speaker` (none: beside no speaker), says allowing it
+/// lasts until this app closes: what its button then allows.
+pub(super) fn until_close(device: &Device, speaker: &str) -> bool {
+    speaker.is_empty() || device.scope == ListeningScope::UntilClose
 }
 
 /// A device privacy refused beside `speaker`: who asked and when, that the

@@ -627,6 +627,19 @@ fn the_phone_section_says_why_its_link_and_key_are_new() {
     assert_eq!(port.privacy().phone.unwrap().moved, None);
 }
 
+#[test]
+fn scripts_on_with_a_key_that_cant_be_read_say_so_and_get_a_new_one() {
+    let (app, port, _) = real();
+    // On, with the key sealed under another Windows account: none to use.
+    app.user_config.lock().unwrap().scripts_enabled = true;
+    let api = port.privacy().api.unwrap();
+    assert!(api.on && !api.usable, "{api:?}");
+    port.act(Act::NewKey);
+    let api = port.privacy().api.unwrap();
+    assert!(api.on && api.usable, "{api:?}");
+    assert!(app.web_access.bearer_ok(Some(&format!("Bearer {}", api.key.unwrap()))));
+}
+
 /// A speaker the test app lists: added by address.
 fn with_speaker(app: &crate::app::App) -> String {
     app.add_manual_speaker(crate::manual_speakers::ManualKind::AirPlay, "Garage", "192.0.2.40", "7000").unwrap()
@@ -893,12 +906,12 @@ fn the_real_app_lists_refused_devices_and_allows_one() {
     assert_eq!(refused[0].name, None, "a device discovery doesn't know has no name");
     // Only a device that asked and was refused can be allowed, from the
     // page that lists it.
-    port.act(Act::Allow { address: "192.0.2.99".into(), speaker: String::new() });
+    port.act(Act::Allow { address: "192.0.2.99".into(), speaker: String::new(), until_close: true });
     assert!(!app.is_speaker_peer("192.0.2.99".parse().unwrap()), "a device that never asked");
-    port.act(Act::Allow { address: "192.0.2.77".into(), speaker: "kitchen".into() });
+    port.act(Act::Allow { address: "192.0.2.77".into(), speaker: "kitchen".into(), until_close: true });
     assert!(!app.is_speaker_peer(peer), "it asked beside no speaker");
     assert_eq!(port.privacy().refused.unwrap().len(), 1);
-    port.act(Act::Allow { address: "192.0.2.77".into(), speaker: String::new() });
+    port.act(Act::Allow { address: "192.0.2.77".into(), speaker: String::new(), until_close: true });
     assert!(port.privacy().refused.unwrap().is_empty());
     assert!(app.check_stream_client(peer).is_err(), "nothing fetches while the place is This PC");
     assert_eq!(port.privacy().permissions[0].scope, ListeningScope::UntilClose);

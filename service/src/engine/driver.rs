@@ -65,7 +65,11 @@ impl Engine {
             let updated = std::mem::take(&mut cfg.closed_for_update);
             if updated || cfg.last_version_seen.is_none() {
                 if cfg.last_version_seen.is_none() {
-                    let used_before = cfg.last_speaker_id.is_some() || cfg.onboarding_dismissed
+                    // A settings file found at load is an earlier version's,
+                    // whatever it holds (a person who only turned the daily
+                    // update check off left nothing else in it); none is a
+                    // first start.
+                    let used_before = cfg.found_on_disk || cfg.last_speaker_id.is_some() || cfg.onboarding_dismissed
                         || !cfg.speaker_settings.is_empty() || !cfg.manual_speakers.is_empty()
                         || !cfg.airplay_passwords.is_empty() || !cfg.airplay_pairings.is_empty();
                     cfg.last_version_seen = Some(if used_before { "0.1.0" } else { crate::display_version() }.into());
@@ -403,6 +407,27 @@ mod tests {
             assert_eq!(app.updated_to(), None);
             engine.quit();
         }
+    }
+
+    #[test]
+    fn an_update_from_settings_that_only_turned_the_update_check_off_is_still_announced() {
+        let dir = std::env::temp_dir().join(format!("sts-update-seen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        // What an earlier version saved for a person who turned the daily
+        // check off and did nothing else.
+        std::fs::write(&path, br#"{"check_for_updates": false}"#).unwrap();
+        for (file, announced) in [(true, true), (false, false)] {
+            // A first start: no file, nor the backup the run before left.
+            if !file { std::fs::remove_dir_all(&dir).unwrap(); }
+            let cfg = UserConfig::load_at_path(path.clone());
+            assert!(!cfg.check_for_updates || !file);
+            let app = App::with_settings(App::test_config(), cfg, None, None);
+            let engine = Engine::start(app.clone(), FakePlatform::new().platform()).unwrap();
+            assert_eq!(engine.snapshot().scene.notices.updated_to.is_some(), announced, "a settings file at load: {file}");
+            engine.quit();
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

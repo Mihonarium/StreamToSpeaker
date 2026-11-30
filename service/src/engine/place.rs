@@ -247,8 +247,10 @@ pub struct Core {
     /// The players that a pause pressed on the speaker stopped and nobody
     /// touched since: play pressed on the speaker starts them.
     passed_pause: Vec<PlayerId>,
-    /// The speaker was paused with its own controls while sound that no
-    /// player's pause stops went on.
+    /// The place's speaker was paused with its own controls while this
+    /// PC's sound played there, and hasn't played since: until it plays
+    /// again or its stream ends. Whether a player on this PC is paused is
+    /// another fact (`passed_pause`).
     paused_at_speaker: bool,
     seq: u64,
     /// What shows by the clock, and until when.
@@ -726,7 +728,10 @@ impl Core {
                 Some(_) => app_window,
                 None => true,
             },
-            Command::PlayOnSpeaker(_) => app_window || from == Surface::Phone,
+            // The status offers it to the phone page and to scripts alike
+            // (TECHNICAL.md: `/api/act` does what a button in the status
+            // does): what it does is play the place's own paused speaker.
+            Command::PlayOnSpeaker(_) => app_window || matches!(from, Surface::Phone | Surface::Api),
             Command::PopupPointed { .. } => from == Surface::Notification,
             Command::CloseNote | Command::ClosePopup => app_window || from == Surface::Notification,
             Command::FirstRunAction(_)

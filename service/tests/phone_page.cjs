@@ -33,7 +33,7 @@ function phone(postReply) {
   document.body = element('body');
   Object.assign(document.body.dataset, {
     cantReach: 'Last update {time}', cantReachYet: 'Can’t reach Desktop.',
-    noAnswer: 'Desktop didn’t answer.', actionFailed: 'That didn’t work. Try again.', waiting: 'Waiting for Desktop…',
+    noAnswer: 'Desktop didn’t answer.', actionFailed: 'That didn’t work. Try again.', waiting: 'Waiting for Desktop…', reload: 'Reload',
   });
   document.getElementById = element;
   document.createElement = () => element(Symbol());
@@ -167,4 +167,29 @@ test('a late tap reply after a link is retired keeps the link instructions visib
   await new Promise(setImmediate);
   assert.equal(p.element('gone').hidden, false);
   assert.equal(p.element('error').hidden, true);
+});
+
+test('a link that stops working is asked again slowly, works again by itself, and can be reloaded', async () => {
+  const p = phone();
+  await p.healthy('Kitchen');
+  // Phone control turned off on the PC.
+  p.timer(1000);
+  await p.statusCode(404);
+  assert.equal(p.element('gone').hidden, false);
+  assert.equal(p.element('app').hidden, true);
+  // The page keeps asking, every half minute, not every second.
+  assert.throws(() => p.timer(1000));
+  p.timer(30000);
+  await p.statusCode(401);
+  assert.equal(p.element('gone').hidden, false);
+  // A page from before an update, or a new link: its link to the page
+  // loads it again.
+  assert.equal(p.element('reload').textContent, 'Reload');
+  // Turned on again: the page comes back by itself.
+  p.timer(30000);
+  await p.healthy('Den');
+  assert.equal(p.element('gone').hidden, true);
+  assert.equal(p.element('app').hidden, false);
+  assert.equal(p.element('controls').disabled, false);
+  p.timer(1000);
 });

@@ -52,12 +52,14 @@
   }
 
   // A 401 or 404 means the link was replaced or phone control is off.
+  // Either can end (phone control turned on again; this page from before
+  // an update, which a reload replaces): the page keeps asking, slowly.
   function isGone(r) {
     return r.status === 401 || r.status === 404;
   }
+  const GONE_RETRY_MS = 30000;
 
   async function poll() {
-    if (gone) return;
     if (polling) {
       pollAgain = true;
       return;
@@ -66,10 +68,10 @@
     clearTimeout(timer);
     try {
       const r = await call('GET', '/phone/status', undefined, 5000);
-      if (gone) return;
       if (isGone(r)) {
         showGone();
       } else if (r.status === 503) {
+        leaveGone();
         failures = 0;
         setOffline(false);
         $('controls').disabled = true;
@@ -78,6 +80,7 @@
         throw new Error('status ' + r.status);
       } else {
         const s = await r.json();
+        leaveGone();
         failures = 0;
         render(s);
         lastUpdate = new Date();
@@ -88,12 +91,11 @@
       if (!gone && (!lastUpdate || failures >= 2)) setOffline(true);
     }
     polling = false;
-    if (gone) return;
     if (pollAgain) {
       pollAgain = false;
       poll();
     } else if (!document.hidden) {
-      timer = setTimeout(poll, failures >= 2 ? 3000 : 1000);
+      timer = gone ? setTimeout(poll, GONE_RETRY_MS) : setTimeout(poll, failures >= 2 ? 3000 : 1000);
     }
   }
 
@@ -148,6 +150,13 @@
     hideError();
     setText($('gone-text'), words.linkGone);
     $('gone').hidden = false;
+  }
+
+  // The link works again: the page as it was, from the next status.
+  function leaveGone() {
+    if (!gone) return;
+    gone = false;
+    $('gone').hidden = true;
   }
 
   function showError(text) {
@@ -549,6 +558,9 @@
     }
   });
 
+  // A link to this page: it loads the page again, with the script the app
+  // serves now.
+  $('reload').textContent = words.reload;
   $('retry').textContent = words.tryAgain;
   $('retry').addEventListener('click', () => {
     failures = 1;

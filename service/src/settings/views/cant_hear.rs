@@ -326,7 +326,7 @@ impl ViewContent for CantHearView {
                     let target = || id.as_str().to_owned();
                     if !t.allowed {
                         if devices::refused(ui, lang, device, t.at, owner, standard) {
-                            self.port.act(Act::Allow { address: t.address.clone(), speaker: target() });
+                            self.port.act(Act::Allow { address: t.address.clone(), speaker: target(), until_close: devices::until_close(&device, id.as_str()) });
                         }
                     } else {
                         let detail = w!(lang, SetAllowedLine, speaker = &speaker);

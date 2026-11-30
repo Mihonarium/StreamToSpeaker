@@ -767,9 +767,13 @@ impl SettingsPort for AppSettings {
             .map(|p| (p.speaker.clone(), p.device.address.clone())).collect();
         let refused = app.recently_refused();
         let mut seen = std::collections::HashSet::new();
+        let closures = app.unsaved_closures();
+        let only_playing = app.is_privacy_mode();
+        let moved = app.link_move();
         PrivacyView {
             permissions,
-            only_playing: app.is_privacy_mode(),
+            only_playing,
+            only_playing_unsaved: only_playing && closures.contains(&crate::app::Closing::AnyDevice),
             refused: Some(
                 refused.into_iter()
                     .filter_map(|r| {
@@ -797,16 +801,21 @@ impl SettingsPort for AppSettings {
                 on,
                 link: on.then(|| app.web_link()).flatten(),
                 problem: self.inner.lock().unwrap().phone_problem.clone(),
-                moved: app.link_move().filter(|m| m.phone).map(|m| link_moved_line(self.lang(), &m)),
+                moved: moved.as_ref().filter(|m| m.phone).map(|m| link_moved_line(self.lang(), m)),
+                moved_unsaved: moved.as_ref().is_some_and(|m| m.phone && !m.saved),
+                off_unsaved: !on && closures.contains(&crate::app::Closing::Phone),
             }),
             api: Some({
-                let moved = app.link_move().filter(|m| m.scripts);
+                let moved = moved.filter(|m| m.scripts);
                 let address = format!("http://{}/api", std::net::SocketAddr::new(app.this_pc_address(), app.stream_port()));
+                let usable = app.web_access.api_enabled();
                 let cfg = app.user_config.lock().unwrap();
                 Api {
                     address,
                     on: cfg.scripts_enabled,
                     key: cfg.scripts_key.clone(),
+                    usable: cfg.scripts_enabled && usable,
+                    moved_unsaved: moved.as_ref().is_some_and(|m| !m.saved),
                     moved: moved.map(|m| if m.saved { w!(self.lang(), SetKeyMoved, old = m.old, new = m.new) } else { w!(self.lang(), SetKeyMoveUnsaved) }),
                 }
             }),
@@ -1208,10 +1217,10 @@ impl SettingsPort for AppSettings {
                 }
                 cfg.save();
             }
-            Act::Allow { address, speaker } => match address.parse::<crate::stream_gate::Peer>() {
+            Act::Allow { address, speaker, until_close } => match address.parse::<crate::stream_gate::Peer>() {
                 Ok(ip) => match self.refusal(ip, &speaker) {
                     Some(r) => {
-                        app.allow_refused(&r);
+                        app.allow_refused(&r, until_close);
                     }
                     None => log::warn!("settings: {address} wasn't refused beside {speaker:?}: not allowed"),
                 },
@@ -1266,13 +1275,11 @@ impl SettingsPort for AppSettings {
             }
             Act::OnlyPlaying(on) => app.set_privacy_mode(on),
             Act::Phone(on) => {
-                let r = app.set_web_ui_enabled(on);
-                if r.is_ok() {
-                    let mut cfg = app.user_config.lock().unwrap();
-                    cfg.phone_enabled = on;
-                    cfg.save();
-                }
+                let r = app.set_phone_enabled(on);
                 self.inner.lock().unwrap().phone_problem = r.err();
+            }
+            Act::SaveAgain => {
+                let _ = app.save_settings_again();
             }
             Act::Api(on) => {
                 if let Err(e) = app.set_scripts_access(on, false) { app.record_error(e); }

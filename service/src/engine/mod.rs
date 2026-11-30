@@ -5,7 +5,7 @@
 
 pub mod cancel;
 mod driver;
-mod facts;
+pub(crate) mod facts;
 pub mod place;
 pub(crate) mod place_driver;
 pub mod signals;

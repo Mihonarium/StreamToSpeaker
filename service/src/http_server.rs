@@ -96,9 +96,10 @@ pub trait Remote: Send + Sync {
     /// `POST /api/delay`: change the delay of `speaker`, or of the place's
     /// speaker when `None`.
     fn delay(&self, speaker: Option<&str>, _connection: Option<&str>, ask: DelayAsk) -> Result<(), Declined>;
-    /// `POST /api/act`: do what the act named `act` does, while the status
-    /// offers it.
-    fn act(&self, act: &str) -> Result<(), Declined>;
+    /// `POST /api/act` (or `/phone/act`, `phone`): do what the act named
+    /// `act` does, while the status offers it, as asked from a script or
+    /// from the phone page.
+    fn act(&self, act: &str, phone: bool) -> Result<(), Declined>;
 }
 
 /// Why the app didn't do what a request asked, in its words.
@@ -1028,7 +1029,7 @@ impl Ctx {
             "resync" => self.resync(),
             "volume" => self.volume(conn, head, body_read, phone),
             "delay" => self.delay(conn, head, body_read, phone),
-            "act" => self.act(conn, head, body_read),
+            "act" => self.act(conn, head, body_read, phone),
             "latency/adjust" => self.latency_adjust(&head.target),
             _ => Reply::text(404, "not found"),
         }
@@ -1136,7 +1137,7 @@ impl Ctx {
     }
 
     /// `POST /api/act`: `{"act": "<name>"}`, a button the status offers.
-    fn act(&self, conn: &mut Conn, head: &Head, body_read: &mut bool) -> Reply {
+    fn act(&self, conn: &mut Conn, head: &Head, body_read: &mut bool, phone: bool) -> Reply {
         #[derive(serde::Deserialize)]
         struct Body {
             act: String,
@@ -1148,7 +1149,7 @@ impl Ctx {
         let Some(remote) = &self.remote else {
             return Reply::error(503, "acts unavailable");
         };
-        Self::done(remote.act(&body.act))
+        Self::done(remote.act(&body.act, phone))
     }
 
     /// The answer to a request the app was asked to carry out.
@@ -2135,6 +2136,7 @@ fn phone_page(lang: crate::model::Lang, pc: &str) -> String {
         attribute("waiting", &w.waiting),
         attribute("try-again", &w.try_again),
         attribute("link-gone", &w.link_gone),
+        attribute("reload", &w.reload),
         attribute("close", &w.close),
     ]
     .concat();
@@ -3642,8 +3644,8 @@ mod tests {
         fn delay(&self, speaker: Option<&str>, _connection: Option<&str>, ask: DelayAsk) -> Result<(), Declined> {
             self.answer(format!("delay {speaker:?} {ask:?}"))
         }
-        fn act(&self, act: &str) -> Result<(), Declined> {
-            self.answer(format!("act {act}"))
+        fn act(&self, act: &str, phone: bool) -> Result<(), Declined> {
+            self.answer(if phone { format!("act {act}") } else { format!("script act {act}") })
         }
     }
 
@@ -3681,8 +3683,8 @@ mod tests {
             assert!(response.starts_with("HTTP/1.1 401"), "{response}");
         }
         let privacy = AppSettings::new(app.clone()).privacy();
-        assert!(privacy.phone.unwrap().moved.unwrap().contains("This link is new, and it works until the app closes"));
-        assert!(privacy.api.unwrap().moved.unwrap().contains("This key is new, and it works until the app closes"));
+        assert!(privacy.phone.unwrap().moved.unwrap().contains("But the new link couldn’t be saved: after a restart, the old link could work again."));
+        assert!(privacy.api.unwrap().moved.unwrap().contains("But the new key couldn’t be saved: after a restart, the old key could work again."));
         let key = app.web_access.secret_hex().unwrap();
         assert!(get(app.stream_port(), &format!("/r/{key}/"), "").starts_with("HTTP/1.1 200"));
     }
@@ -3796,6 +3798,9 @@ mod tests {
         assert!(page.contains("data-cant-reach=\"Can’t reach DESK&lt;TOP&gt;-7Q. Last update {time}.\""), "{page}");
         assert!(page.contains("data-try-again=\"Try DESK&lt;TOP&gt;-7Q again\""), "{page}");
         assert!(page.contains("data-link-gone=\"This link no longer works."), "{page}");
+        // With a link that loads the page again (a page from before an
+        // update has an older script).
+        assert!(page.contains(r#"<a id="reload" class="reload" href="./"></a>"#) && page.contains("data-reload=\"Reload\""), "{page}");
         assert!(page.contains("data-close=\"Close\""), "{page}");
         assert!(page.contains("<footer>Stream To Speaker · DESK&lt;TOP&gt;-7Q</footer>"), "{page}");
         assert!(page.contains(r#"role="status"><p>Connecting to DESK&lt;TOP&gt;-7Q…</p>"#));
@@ -3803,7 +3808,7 @@ mod tests {
             assert!(!page.contains(slot), "{slot} left unfilled");
         }
         // The script reads every word the page gives it.
-        for word in ["cantReach", "cantReachYet", "noAnswer", "actionFailed", "waiting", "tryAgain", "linkGone", "close"] {
+        for word in ["cantReach", "cantReachYet", "noAnswer", "actionFailed", "waiting", "tryAgain", "linkGone", "reload", "close"] {
             assert!(STATUS_PAGE_JS.contains(&format!("words.{word}")), "{word}");
         }
     }
@@ -3814,8 +3819,10 @@ mod tests {
         // It asks the app what to show about once a second, instead of
         // loading the page again.
         assert!(js.contains("call('GET', '/phone/status'") && js.contains("setTimeout(poll, failures >= 2 ? 3000 : 1000)"), "{js}");
-        // A link that was replaced, or phone control turned off.
+        // A link that was replaced, or phone control turned off: said, and
+        // asked again slowly, as either can end.
         assert!(js.contains("r.status === 401 || r.status === 404") && js.contains("showGone()"), "{js}");
+        assert!(js.contains("setTimeout(poll, GONE_RETRY_MS)") && js.contains("const GONE_RETRY_MS = 30000;"), "{js}");
         // The PC out of reach: said, with the controls frozen.
         assert!(js.contains("$('controls').disabled = on"), "{js}");
         // A refused tap shows the app's words in the page.
@@ -3871,7 +3878,7 @@ mod tests {
                 "delay None Step(Add(100))",
                 "delay None To(180)",
                 "delay Some(\"kitchen\") Default",
-                "act 0123456789abcdef",
+                "script act 0123456789abcdef",
             ]
         );
     }
@@ -4041,6 +4048,8 @@ mod tests {
         for (route, body) in [("/phone/delay", delay.as_str()), ("/phone/volume", r#"{"place":"kitchen","level":50}"#), ("/phone/act", r#"{"act":"offered"}"#)] {
             assert!(post(route, &phone, body, "http://localhost").starts_with("HTTP/1.1 200"));
         }
+        // The phone's act is the phone's, not a script's.
+        assert_eq!(srv.remote.asked.lock().unwrap().last().map(String::as_str), Some("act offered"));
     }
 
     #[test]

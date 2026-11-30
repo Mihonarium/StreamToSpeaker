@@ -147,6 +147,10 @@ body.offline main { opacity: 0.5; }
 body.offline .sign i, body.offline .sign .ring, body.offline .row.busy .row-state::after { animation: none; }
 .gone { padding: 48px 16px 24px; font-size: 18px; }
 .gone p { margin: 0; }
+.gone .reload {
+  display: inline-flex; align-items: center; min-height: 44px; margin-top: 16px; padding: 0 16px;
+  border: 1px solid var(--button-line); border-radius: 8px; background: var(--button); color: inherit; font-size: 16px; text-decoration: none;
+}
 .error {
   position: fixed; left: 12px; right: 12px; bottom: calc(12px + env(safe-area-inset-bottom)); z-index: 3;
   display: flex; align-items: center; gap: 8px; max-width: 456px; margin: 0 auto; padding: 8px 8px 8px 16px;
@@ -197,7 +201,7 @@ footer { padding: 24px 16px calc(88px + env(safe-area-inset-bottom)); color: var
   <div id="search" class="search" hidden><p id="search-text"></p><div id="search-offers" class="offers"></div></div>
 </fieldset>
 </main>
-<section id="gone" class="gone" hidden><p id="gone-text"></p></section>
+<section id="gone" class="gone" role="alert" hidden><p id="gone-text"></p><a id="reload" class="reload" href="./"></a></section>
 <div id="error" class="error" role="alert" hidden><p id="error-text"></p><button type="button" id="error-close">×</button></div>
 <footer>{footer}</footer>
 </body></html>

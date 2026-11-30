@@ -141,8 +141,16 @@ impl PlaceDriver {
                         .find(|(ids, _)| ids.has(id))
                         .map_or_else(|| SpeakerId::new(id), |(ids, _)| ids.id.clone())
                 });
+                // The earlier versions' rule at launch: the speaker used last,
+                // unless its own setting is *Never connect without a click*
+                // (under this id, or another way to the same speaker). It
+                // stays the speaker the app remembers.
+                let never = cfg.last_speaker_id.as_deref().is_some_and(|last| {
+                    let same = |key: &str| key == last || rows.iter().any(|(ids, _)| ids.has(key) && ids.has(last));
+                    cfg.speaker_settings.iter().any(|(key, s)| s.auto_connect == crate::user_config::AutoConnect::Never && same(key))
+                });
                 let mut kept = Kept {
-                    place: named.clone().filter(|_| !cfg.chose_this_pc && cfg.auto_reconnect_on_launch),
+                    place: named.clone().filter(|_| !cfg.chose_this_pc && cfg.auto_reconnect_on_launch && !never),
                     first_run_done: cfg.onboarding_dismissed || named.is_some(),
                     pc_output: cfg.pc_output.as_deref().map(PcOutputId::new),
                     named,

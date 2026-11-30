@@ -107,6 +107,10 @@ pub struct StreamGate {
     is_this_pc: fn(IpAddr) -> bool,
     /// Live grants by id. Held only for lookups and brief edits.
     grants: Mutex<HashMap<u64, Granted>>,
+    /// The speakers of grants that ended lately, newest last: a device that
+    /// asks with the address one of them offered asked for that speaker's
+    /// sound.
+    ended: Mutex<std::collections::VecDeque<(u64, String)>>,
     next_id: AtomicU64,
     /// Last time a refusal from each peer was reported (rate limit).
     refusals: Mutex<HashMap<IpAddr, Instant>>,
@@ -116,6 +120,10 @@ pub struct StreamGate {
 struct Granted {
     /// The speaker it was issued for, when it belongs to one.
     speaker: Option<String>,
+    /// The ids of the other ways of reaching that same speaker (its UPnP
+    /// and its AirPlay entry): a device allowed under one of them is
+    /// allowed for the speaker.
+    aliases: Vec<String>,
     /// The speaker's own addresses (its group's included).
     ips: Vec<IpAddr>,
     /// Devices the person allowed for that speaker.
@@ -126,7 +134,29 @@ impl Granted {
     fn admits(&self, peer: Peer) -> bool {
         (peer.scope == 0 && self.ips.contains(&peer.ip)) || self.allowed.contains(&peer)
     }
+
+    /// Whether it is a grant of the speaker `key` names, by any of its ids.
+    fn is_for(&self, key: &str) -> bool {
+        self.speaker.as_deref() == Some(key) || self.aliases.iter().any(|a| a == key)
+    }
 }
+
+/// Who a request for the stream asked beside (see [`StreamGate::offered_by`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Offer {
+    /// The connection of this speaker, with that connection's number: the
+    /// one in the request's address, live or ended lately, or the only one
+    /// live when the request named none.
+    By(String, u64),
+    /// No speaker plays, and the request named no connection.
+    NoSpeaker,
+    /// No speaker can be named: the connection in the address is unknown,
+    /// or several are live and the request named none.
+    Unknown,
+}
+
+/// How many ended grants [`StreamGate::offered_by`] still names.
+const ENDED_KEPT: usize = 32;
 
 /// Addresses admitted for as long as this value lives. Owned by the
 /// speaker session it was issued for; dropping it revokes them.
@@ -142,11 +172,28 @@ impl Grant {
     pub fn ips(&self) -> &[IpAddr] {
         &self.ips
     }
+
+    /// No longer admit `gone`, addresses of the speaker that aren't its any
+    /// more (a room that left its group); the others stay admitted.
+    pub fn withdraw(&mut self, gone: &[IpAddr]) {
+        let gone: Vec<IpAddr> = gone.iter().copied().map(canonical_ip).collect();
+        self.ips.retain(|ip| !gone.contains(ip));
+        if let Some(g) = self.gate.grants.lock().unwrap().get_mut(&self.id) {
+            g.ips.retain(|ip| !gone.contains(ip));
+        }
+    }
 }
 
 impl Drop for Grant {
     fn drop(&mut self) {
-        self.gate.grants.lock().unwrap().remove(&self.id);
+        let removed = self.gate.grants.lock().unwrap().remove(&self.id);
+        if let Some(speaker) = removed.and_then(|g| g.speaker) {
+            let mut ended = self.gate.ended.lock().unwrap();
+            ended.push_back((self.id, speaker));
+            while ended.len() > ENDED_KEPT {
+                ended.pop_front();
+            }
+        }
     }
 }
 
@@ -239,6 +286,7 @@ impl StreamGate {
             streaming,
             is_this_pc,
             grants: Mutex::new(HashMap::new()),
+            ended: Mutex::new(std::collections::VecDeque::new()),
             next_id: AtomicU64::new(1),
             refusals: Mutex::new(HashMap::new()),
         })
@@ -283,6 +331,19 @@ impl StreamGate {
         ips: impl IntoIterator<Item = IpAddr>,
         allowed: impl IntoIterator<Item = Peer>,
     ) -> Grant {
+        self.issue_for(speaker, Vec::new(), ips, allowed)
+    }
+
+    /// [`issue`](Self::issue) for a speaker that `aliases`, its other ids,
+    /// name too: what is allowed or no longer allowed under any of them
+    /// changes this grant.
+    pub fn issue_for(
+        self: &Arc<Self>,
+        speaker: Option<String>,
+        aliases: Vec<String>,
+        ips: impl IntoIterator<Item = IpAddr>,
+        allowed: impl IntoIterator<Item = Peer>,
+    ) -> Grant {
         let canonical = |ips: &mut dyn Iterator<Item = IpAddr>| {
             let mut list: Vec<IpAddr> = ips.map(canonical_ip).collect();
             list.sort();
@@ -290,28 +351,31 @@ impl StreamGate {
             list
         };
         let list = canonical(&mut ips.into_iter());
-        let allowed = allowed.into_iter().collect();
+        let mut allowed: Vec<Peer> = allowed.into_iter().collect();
+        allowed.sort();
+        allowed.dedup();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.grants.lock().unwrap().insert(id, Granted { speaker, ips: list.clone(), allowed });
+        self.grants.lock().unwrap().insert(id, Granted { speaker, aliases, ips: list.clone(), allowed });
         Grant { gate: self.clone(), id, ips: list }
     }
 
-    /// Admit `peer` beside every live grant of `speaker`, for as long as
-    /// each lives: a device the person allowed while that speaker plays.
+    /// Admit `peer` beside every live grant of `speaker` (by any of its
+    /// ids), for as long as each lives: a device the person allowed while
+    /// that speaker plays.
     pub fn allow_beside(&self, speaker: &str, peer: impl Into<Peer>) {
         let peer = peer.into();
-        for g in self.grants.lock().unwrap().values_mut().filter(|g| g.speaker.as_deref() == Some(speaker)) {
+        for g in self.grants.lock().unwrap().values_mut().filter(|g| g.is_for(speaker)) {
             if !g.allowed.contains(&peer) {
                 g.allowed.push(peer);
             }
         }
     }
 
-    /// No longer admit `peer` as a device allowed beside `speaker`. One of
-    /// the speaker's own addresses stays admitted.
+    /// No longer admit `peer` as a device allowed beside `speaker` (by any
+    /// of its ids). One of the speaker's own addresses stays admitted.
     pub fn stop_allowing_beside(&self, speaker: &str, peer: impl Into<Peer>) {
         let peer = peer.into();
-        for g in self.grants.lock().unwrap().values_mut().filter(|g| g.speaker.as_deref() == Some(speaker)) {
+        for g in self.grants.lock().unwrap().values_mut().filter(|g| g.is_for(speaker)) {
             g.allowed.retain(|a| *a != peer);
         }
     }
@@ -334,17 +398,32 @@ impl StreamGate {
         decide(peer, self.privacy(), self.streaming(), active, self.is_this_pc, granted)
     }
 
-    /// The unique connection that offered the stream, including its setup.
-    pub fn offered_by(&self, offer: Option<u64>) -> Option<(String, u64)> {
+    /// Whose stream a request asked for: the connection whose number
+    /// `offer` is (the one in the address the request used, live or ended
+    /// lately), or with none the only connection live, including its setup.
+    /// A request that names a connection no longer known, or none while
+    /// several are live, can't be put beside any speaker; one that names
+    /// none while none is live asked while no speaker played.
+    pub fn offered_by(&self, offer: Option<u64>) -> Offer {
         let grants = self.grants.lock().unwrap();
-        if let Some(id) = offer { return Some((grants.get(&id)?.speaker.clone()?, id)); }
-        let mut owners = grants.iter().filter_map(|(id,g)| Some((g.speaker.as_ref()?, *id)));
-        let (speaker, id) = owners.next()?;
-        owners.next().is_none().then(|| (speaker.clone(), id))
+        if let Some(id) = offer {
+            if let Some(g) = grants.get(&id) {
+                return g.speaker.clone().map_or(Offer::Unknown, |s| Offer::By(s, id));
+            }
+            drop(grants);
+            let ended = self.ended.lock().unwrap();
+            return ended.iter().find(|(n, _)| *n == id).map_or(Offer::Unknown, |(n, s)| Offer::By(s.clone(), *n));
+        }
+        let mut owners = grants.iter().filter_map(|(id, g)| Some((g.speaker.as_ref()?, *id)));
+        match (owners.next(), owners.next()) {
+            (None, _) => Offer::NoSpeaker,
+            (Some((speaker, id)), None) => Offer::By(speaker.clone(), id),
+            (Some(_), Some(_)) => Offer::Unknown,
+        }
     }
 
     pub fn peer_allowed_for(&self, speaker: &str, peer: Peer) -> bool {
-        self.grants.lock().unwrap().values().any(|g| g.speaker.as_deref() == Some(speaker) && g.admits(peer))
+        self.grants.lock().unwrap().values().any(|g| g.is_for(speaker) && g.admits(peer))
     }
 
     pub fn grants_peer(&self, peer: Peer) -> bool {
@@ -562,6 +641,48 @@ mod tests {
         assert!(!g.allows(sub) && g.allows(ip("192.168.1.50")));
         assert!(g.allows(ip("192.168.1.60")));
         drop((kitchen, den));
+    }
+
+    #[test]
+    fn a_room_that_left_the_group_is_no_longer_admitted() {
+        let g = gate(true, nowhere);
+        let (kitchen, dining) = (ip("192.168.1.50"), ip("192.168.1.51"));
+        let mut grant = g.grant_beside("uuid:kitchen", [kitchen, dining], []);
+        assert!(g.allows(dining));
+        grant.withdraw(&[ip("::ffff:192.168.1.51")]);
+        assert!(!g.allows(dining) && !g.snapshot().allows(dining));
+        assert!(g.allows(kitchen));
+        assert_eq!(grant.ips(), &[kitchen]);
+    }
+
+    #[test]
+    fn a_device_allowed_under_another_way_to_the_speaker_is_admitted_beside_it() {
+        let g = gate(true, nowhere);
+        let sub = ip("192.168.1.51");
+        let _airplay = g.issue_for(Some("airplay:kitchen".into()), vec!["uuid:kitchen".into()], [ip("192.168.1.50")], []);
+        g.allow_beside("uuid:kitchen", sub);
+        assert!(g.allows(sub) && g.peer_allowed_for("uuid:kitchen", sub.into()));
+        g.stop_allowing_beside("uuid:kitchen", sub);
+        assert!(!g.allows(sub));
+        g.allow_beside("uuid:den", sub);
+        assert!(!g.allows(sub), "another speaker's device");
+    }
+
+    #[test]
+    fn a_request_is_put_beside_the_speaker_whose_address_it_used() {
+        let g = gate(true, nowhere);
+        assert_eq!(g.offered_by(None), Offer::NoSpeaker);
+        assert_eq!(g.offered_by(Some(77)), Offer::Unknown, "an address no connection gave");
+        let den = g.grant_beside("uuid:den", [], []);
+        let den_id = den.id();
+        assert_eq!(g.offered_by(None), Offer::By("uuid:den".into(), den_id));
+        drop(den);
+        let kitchen = g.grant_beside("uuid:kitchen", [], []);
+        // Den's address, retried after the switch to Kitchen, asked for Den.
+        assert_eq!(g.offered_by(Some(den_id)), Offer::By("uuid:den".into(), den_id));
+        assert_eq!(g.offered_by(Some(kitchen.id())), Offer::By("uuid:kitchen".into(), kitchen.id()));
+        let _office = g.grant_beside("uuid:office", [], []);
+        assert_eq!(g.offered_by(None), Offer::Unknown, "two connections and the request named neither");
     }
 
     #[test]

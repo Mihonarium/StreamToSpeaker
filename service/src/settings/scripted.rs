@@ -160,6 +160,9 @@ impl SettingsPort for ScriptedSettings {
                 privacy.permissions.push(ListeningPermission { speaker: page.row.id.clone(), speaker_name: page.row.name.clone(), device: device.clone(), scope: if temporary { ListeningScope::UntilClose } else { ListeningScope::Remembered }, unsaved: false });
             }
         }
+        if let Some(a) = &mut privacy.api {
+            a.usable = a.on && a.key.is_some();
+        }
         privacy
     }
     fn about(&self) -> AboutView {
@@ -337,9 +340,21 @@ fn apply(s: &mut State, act: &Act) {
         Act::Unpair(server) => s.ma.paired_with.retain(|p| p != server),
         Act::AllowPairingAgain => s.ma.paused = false,
         Act::AppearsAs(n) => s.ma.appears_as = n.clone(),
-        Act::OnlyPlaying(on) => s.privacy.only_playing = *on,
+        Act::OnlyPlaying(on) => {
+            s.privacy.only_playing = *on;
+            s.privacy.only_playing_unsaved &= *on;
+        }
+        Act::SaveAgain => {
+            s.privacy.only_playing_unsaved = false;
+            if let Some(p) = &mut s.privacy.phone {
+                (p.moved_unsaved, p.off_unsaved) = (false, false);
+            }
+            if let Some(a) = &mut s.privacy.api {
+                a.moved_unsaved = false;
+            }
+        }
         // A device that asked beside no speaker can listen for this run.
-        Act::Allow { address, speaker } if speaker.is_empty() => {
+        Act::Allow { address, speaker, .. } if speaker.is_empty() => {
             if let Some(r) = &mut s.privacy.refused {
                 if let Some(row) = r.iter().find(|x| &x.address == address && x.group_of.is_none()) {
                     s.privacy.permissions.push(ListeningPermission { speaker: String::new(), speaker_name: String::new(), device: Allowed { address: address.clone(), name: row.name.clone() }, scope: ListeningScope::UntilClose, unsaved: false });
@@ -348,7 +363,7 @@ fn apply(s: &mut State, act: &Act) {
         }
         // For a speaker: on its page's list, and said allowed where it was
         // said refused.
-        Act::Allow { address, speaker } => {
+        Act::Allow { address, speaker, .. } => {
             let refused = s.privacy.refused.iter().flatten()
                 .find(|r| &r.address == address && r.group_of.as_ref().is_some_and(|(id, _)| id == speaker))
                 .map(|r| r.name.clone())
@@ -375,6 +390,7 @@ fn apply(s: &mut State, act: &Act) {
         Act::Phone(on) => {
             if let Some(p) = &mut s.privacy.phone {
                 p.on = *on;
+                p.off_unsaved &= !*on;
                 p.link = on.then(|| "http://192.168.1.23:5901/r/2f7a9c41d0b85e63a1c4f09b7d2e8a56/".into());
             }
         }
@@ -533,6 +549,7 @@ pub fn example() -> State {
         privacy: PrivacyView {
             permissions: vec![],
             only_playing: true,
+            only_playing_unsaved: false,
             refused: Some(vec![
                 Refused {
                     part_of: true, temporary: false,
@@ -543,8 +560,10 @@ pub fn example() -> State {
                 },
                 Refused { part_of: false, temporary: false, name: None, address: "192.168.1.77".into(), at: Seen::Today(LocalTime::new(21, 12)), group_of: None },
             ]),
-            phone: Some(Phone { on: true, link: Some("http://192.168.1.23:5901/r/2f7a9c41d0b85e63a1c4f09b7d2e8a56/".into()), problem: None, moved: None }),
-            api: Some(Api { address: "http://192.168.1.23:5901/api".into(), on: false, key: Some("2f7a9c41d0b85e63a1c4f09b7d2e8a56".into()), moved: None }),
+            phone: Some(Phone { on: true, link: Some("http://192.168.1.23:5901/r/2f7a9c41d0b85e63a1c4f09b7d2e8a56/".into()), problem: None, moved: None, moved_unsaved: false, off_unsaved: false }),
+            // `usable` follows `on` and `key` (see `privacy`): no key while on
+            // is a key that can't be read.
+            api: Some(Api { address: "http://192.168.1.23:5901/api".into(), on: false, key: Some("2f7a9c41d0b85e63a1c4f09b7d2e8a56".into()), usable: false, moved: None, moved_unsaved: false }),
         },
         about: AboutView {
             version: "0.2.0".into(),

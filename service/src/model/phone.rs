@@ -220,6 +220,8 @@ pub struct PageWords {
     /// *Try DESKTOP-7Q again*
     pub try_again: String,
     pub link_gone: String,
+    /// The button under it that loads the page again.
+    pub reload: String,
     /// The name of the × that closes a message or the delay's field.
     pub close: String,
 }
@@ -241,6 +243,7 @@ pub fn page_words(lang: Lang, pc: &str) -> PageWords {
         waiting: t!(lang, PhoneWaiting, pc = pc),
         try_again: t!(lang, TrySpeakerAgain, speaker = pc),
         link_gone: format!("{} {}", t!(lang, PhoneLinkGone), t!(lang, PhoneGetLink)),
+        reload: t!(lang, PhoneReload),
         close: t!(lang, Close),
     }
 }

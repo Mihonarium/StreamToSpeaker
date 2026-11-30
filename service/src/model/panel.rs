@@ -337,12 +337,16 @@ fn state_line(scene: &Scene, level: Option<super::facts::Level>) -> StateLine {
         {
             return line(Sign::Warn, t!(lang, RowCantReadSound));
         }
-        if sit
-            .standing
-            .iter()
-            .any(|s| matches!(s, Standing::PausedAtSpeaker { .. } | Standing::PausedPlayer { .. }))
-        {
+        if sit.standing.iter().any(|s| matches!(s, Standing::PausedAtSpeaker { .. })) {
             return line(Sign::Still, t!(lang, PausedOnSpeaker));
+        }
+        // The speaker plays again, and a player its pause stopped is still
+        // paused: that player, not the speaker.
+        if let Some(app) = sit.standing.iter().find_map(|s| match s {
+            Standing::PausedPlayer { app, .. } => Some(app),
+            _ => None,
+        }) {
+            return line(Sign::Still, t!(lang, PausedOnPc, app = app.as_str()));
         }
         if sit.standing.contains(&Standing::MusicAssistantNotConnected) {
             return line(Sign::Warn, t!(lang, RowNotConnected));
@@ -665,7 +669,7 @@ fn notice(scene: &Scene, place: &PlacePart, list: &ListPart, about: &About) -> O
             let label = name.map_or_else(|| t!(lang, ListeningAllowThis), |who| t!(lang, SetAllowNamed, who = who));
             let all = t!(lang, ListeningAllSpeakers);
             other_links.push(action(t!(lang, SetAnyoneListens), AllowAny));
-            (format!("{asked} {scope} {all}"), action(label, Allow))
+            (format!("{asked} {scope} {all}"), action(label, Allow { until_close: r.temporary }))
         };
         if r.more > 0 {
             other_links.push(Act::open(t!(lang, ListeningMore, count = r.more as u32), Open::SpeakerSettings(r.speaker.clone())));
