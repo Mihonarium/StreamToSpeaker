@@ -600,6 +600,9 @@ pub struct PlaybackCheck {
     /// silent until it does, and where `public_network` names what may
     /// be why.
     pub not_reached: bool,
+    /// While an AirPlay speaker is connected: what its session shows and
+    /// what its record holds for the way it is sent (see [`AirPlayCheck`]).
+    pub airplay: Option<AirPlayCheck>,
     pub volume: Link<Volume>,
     /// Routes nobody has tried on real hardware.
     pub untested: bool,
@@ -615,6 +618,20 @@ pub struct PlaybackCheck {
 /// One link of the playback check: `None` while not known (an earlier
 /// link is broken).
 pub type Link<T> = Option<Result<T, T>>;
+
+/// What the playback check knows of the AirPlay speaker it is connected
+/// to, beyond reaching this PC. None of it says that the speaker plays:
+/// only a person can say that.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AirPlayCheck {
+    /// What the session shows of the speaker's clock and of its way of
+    /// sending (see `airplay::evidence`).
+    pub evidence: crate::airplay::evidence::SessionEvidence,
+    /// The speaker's record for that way: what a person said they hear on
+    /// it, what the app saw fail, each with the firmware it was noted on
+    /// (see `airplay::record`); `None` when nothing is recorded.
+    pub record: Option<crate::airplay::record::WayRecord>,
+}
 
 /// Installing the app's sound driver again on purpose, also where Windows
 /// says it has this one and it works.

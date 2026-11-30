@@ -26,6 +26,7 @@ use crate::app::App;
 use crate::audio_source::{AudioPacket, AudioSource, LocalPlayback, PACKET_FLAG_HINT_SILENT, PACKET_FLAG_STREAM_RESTART};
 use crate::equalizer::Equalizer;
 use crate::http_server::{samples_to_wav_le_bytes, PcmFrame};
+use crate::pro_audio::ProAudio;
 use crate::silence::SilenceDetector;
 use crate::{WIRE_CHANNELS, WIRE_SAMPLE_RATE};
 
@@ -62,44 +63,6 @@ struct Timing {
 
 const TIMING: Timing = Timing { reopen_delays: REOPEN_DELAYS, back_after: BACK_AFTER };
 
-/// The loop thread's scheduling class while it runs: the "Pro Audio" class
-/// the driver read has too (the source sets that on the reader), so the
-/// processing doesn't fall behind under load as it would at normal
-/// priority. Set and reverted on the thread that runs the loop.
-struct ProAudio {
-    #[cfg(windows)]
-    handle: windows_sys::Win32::Foundation::HANDLE,
-}
-
-impl ProAudio {
-    fn for_this_thread() -> Self {
-        #[cfg(windows)]
-        {
-            use windows_sys::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
-            let task: Vec<u16> = "Pro Audio\0".encode_utf16().collect();
-            let mut task_index: u32 = 0;
-            // SAFETY: a NUL-terminated wide string and a valid u32 pointer.
-            let handle = unsafe { AvSetMmThreadCharacteristicsW(task.as_ptr(), &mut task_index) };
-            if handle.is_null() {
-                warn!("audio loop: couldn't give the loop thread the Pro Audio priority");
-            }
-            Self { handle }
-        }
-        #[cfg(not(windows))]
-        Self {}
-    }
-}
-
-impl Drop for ProAudio {
-    fn drop(&mut self) {
-        #[cfg(windows)]
-        if !self.handle.is_null() {
-            // SAFETY: obtained from AvSetMmThreadCharacteristicsW on this thread.
-            unsafe { windows_sys::Win32::System::Threading::AvRevertMmThreadCharacteristics(self.handle) };
-        }
-    }
-}
-
 /// 10 ms of silence per packet, the length the driver's stop marker has.
 const SILENCE_FRAMES: usize = WIRE_SAMPLE_RATE as usize / 100;
 
@@ -133,7 +96,11 @@ fn run_with(app: Arc<App>, source: Box<dyn AudioSource>, reopen: Reopen, timing:
         .spawn(move || read_source(&reader_app, source, reopen, timing.reopen_delays, &tx))
         .context("spawning the audio reader thread")?;
 
-    let _priority = ProAudio::for_this_thread();
+    // The loop thread's scheduling class while it runs: the "Pro Audio"
+    // class the driver read has too (the source sets that on the reader), so
+    // the processing doesn't fall behind under load as it would at normal
+    // priority.
+    let _priority = ProAudio::for_this_thread("audio loop");
     let mut rx = rx;
     let mut out = Output::new(&app);
     let mut feed = Feed::new(Instant::now());

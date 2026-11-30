@@ -3,8 +3,8 @@
 use std::borrow::Cow;
 
 use super::facts::{
-    Applies, DelayRange, DelaySteps, NetworkSeen, NoticeFacts, PcOutput, Progress, SearchFacts, SpeakerDelay,
-    SpeakerKind, VolumeFacts,
+    Applies, CutOutOffer, DelayRange, DelaySteps, NetworkSeen, NoticeFacts, PcOutput, Progress, SearchFacts,
+    SpeakerDelay, SpeakerKind, VolumeFacts,
 };
 use super::situation::{RowState, Situation, Spot, WayChoice};
 use super::state::{PcOutputId, SpeakerId};
@@ -66,6 +66,9 @@ pub struct WaySeen {
     pub delay: SpeakerDelay,
     pub range: DelayRange,
     pub applies: Applies,
+    /// What the app offers after the sound cut out on this way, until it is
+    /// taken, closed or the delay is changed.
+    pub offer: Option<CutOutOffer>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

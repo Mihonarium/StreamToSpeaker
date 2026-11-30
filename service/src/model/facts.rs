@@ -97,19 +97,61 @@ pub enum SpeakerKind {
 /// The speaker's delay as rows show it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpeakerDelay {
-    /// The speaker's own delay with nothing removed or added, in ms:
-    /// estimated, or derived from a sync check when `measured`.
+    /// The speaker's own delay with nothing removed or added, in ms: what
+    /// it plays at as far as the app knows, what its receiver adds to what
+    /// is asked included (see `from`).
     pub own_ms: u32,
-    pub measured: bool,
     /// What the person removed (negative) or added, in ms; the target when
     /// a change is still being applied.
     pub change_ms: i32,
+    /// The least it plays at whatever is removed, in ms: the floor its
+    /// receiver imposes (with what the receiver adds); 0 for none.
+    pub floor_ms: u32,
+    /// What the figure rests on.
+    pub from: DelayFrom,
+}
+
+/// What a speaker's delay figure rests on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DelayFrom {
+    /// What this PC asks the speaker for, with what its receiver is known
+    /// to add: an estimate.
+    #[default]
+    Asked,
+    /// What the speaker reported about itself: a latency of its own at or
+    /// above what this PC asks for, or a Sendspin speaker's own buffer.
+    Reported,
+    /// A sync check measured it.
+    Measured,
 }
 
 impl SpeakerDelay {
-    pub(crate) fn total_ms(self) -> i64 {
-        (i64::from(self.own_ms) + i64::from(self.change_ms)).max(0)
+    /// A delay of `own_ms` that rests on what is asked, with nothing
+    /// removed or added and no floor.
+    pub fn asked(own_ms: u32) -> Self {
+        SpeakerDelay { own_ms, change_ms: 0, floor_ms: 0, from: DelayFrom::Asked }
     }
+
+    /// The delay with the change, never below the floor.
+    pub(crate) fn total_ms(self) -> i64 {
+        (i64::from(self.own_ms) + i64::from(self.change_ms)).max(0).max(i64::from(self.floor_ms))
+    }
+
+    /// Whether a sync check measured it.
+    pub fn measured(self) -> bool {
+        self.from == DelayFrom::Measured
+    }
+}
+
+/// What the app offers on a way of playing to a speaker after the sound
+/// cut out there (it never changes a delay itself), until the offer is
+/// taken or closed (`Command::DelayOffer`) or the delay is changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CutOutOffer {
+    /// Add this much delay back, in ms.
+    Add { ms: u32 },
+    /// An AirPlay speaker on its short delay: switch to its steadier way.
+    UseSteady,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -23,6 +23,8 @@
 //! * [`crypto`] — RSA-wrapped AES-128 session key, per-packet AES-CBC, the
 //!   MFi key wrap, Digest auth.
 //! * [`timing`] — NTP timing replies, sync packets, retransmits.
+//! * [`pacing`] — what the realtime senders of both protocols share about
+//!   time: waiting for a packet's slot, falling behind, thread priority.
 //! * [`session`] — High-level session lifecycle, mirroring
 //!   `app::start_session` / `app::stop_session` for the UPnP path.
 //!
@@ -31,6 +33,13 @@
 //! HomePods and AirPlay-2-only receivers: HomeKit pairing, encrypted
 //! RTSP and audio, PTP timing (`ap2_*`, `pairing`, `hap_pairing`, `srp`,
 //! `tlv8`).
+//!
+//! ## Both
+//!
+//! * [`evidence`] — what a session sees of its speaker's clock, passively
+//!   (never whether the speaker plays).
+//! * [`record`] — what is kept per speaker about each way of sending: what
+//!   a person said they hear, what the app saw fail.
 
 pub mod alac;
 #[cfg(windows)]
@@ -47,12 +56,15 @@ pub mod crypto;
 pub mod dacp;
 pub mod discovery;
 pub mod dmap;
+pub mod evidence;
 #[cfg(test)]
 pub(crate) mod fake_raop;
 pub mod hap_pairing;
+pub mod pacing;
 pub mod pairing;
 #[cfg(test)]
 pub(crate) mod raop_transcripts;
+pub mod record;
 pub mod rtp;
 pub mod rtsp;
 pub mod session;
@@ -60,8 +72,13 @@ pub mod srp;
 #[cfg(test)]
 pub(crate) mod srp_test_receiver;
 #[cfg(test)]
+pub(crate) mod test_audio;
+#[cfg(test)]
 pub(crate) mod test_peers;
 pub mod timing;
+pub mod loss;
+#[cfg(windows)]
+mod windows_media;
 pub mod tlv8;
 pub mod untrusted_plist;
 

@@ -130,13 +130,19 @@ impl PlaceDriver {
             self.list_at = Some(clock.mono_ms);
         }
         let binding = app.session.lock().unwrap().as_ref().map(|session| {
-            (session.stable_id(), app.session_number(), matches!(session, crate::app::ActiveSession::Sendspin(s) if !s.accepts_volume()))
+            let start_volume_known = match session {
+                crate::app::ActiveSession::AirPlay(s) => s.start_volume_known,
+                crate::app::ActiveSession::AirPlay2(s) => s.start_volume_known,
+                _ => false,
+            };
+            (session.stable_id(), app.session_number(), start_volume_known, matches!(session, crate::app::ActiveSession::Sendspin(s) if !s.accepts_volume()))
         });
-        if self.bound_as.as_ref().is_some_and(|(n, _, _)| binding.as_ref().is_none_or(|(_, current, _)| current != n)) {
+        if self.bound_as.as_ref().is_some_and(|(n, _, _)| binding.as_ref().is_none_or(|(_, current, _, _)| current != n)) {
             self.bound_as = None;
         }
-        let local_level = binding.as_ref().is_some_and(|(_, _, local)| *local);
-        let bound = binding.map(|(id, _, _)| id);
+        let local_level = binding.as_ref().is_some_and(|(_, _, _, local)| *local);
+        let start_volume_known = binding.as_ref().is_some_and(|(_, _, read, _)| *read);
+        let bound = binding.map(|(id, _, _, _)| id);
         let bound_place = self.bound_as.as_ref().map(|(_, _, speaker)| speaker);
         let seen = self.platform.network.connections();
         let networks = seen
@@ -183,7 +189,7 @@ impl PlaceDriver {
                 };
                 if ids.airplay.as_deref() == Some(id) {
                     s.shows_doing = false;
-                    s.level_unreadable = true;
+                    s.level_unreadable = !start_volume_known;
                 }
             }
             self.ids.push(ids);
@@ -230,6 +236,8 @@ impl PlaceDriver {
                         }
                     }
                 }
+                s.follows_airplay_clock = ids.airplay.as_ref().and_then(|id| cfg.speaker_settings.get(id))
+                    .is_some_and(|s| s.airplay_clock_mode == Some(crate::airplay::ap2_ptp::ClockMode::Follow));
                 s.network = cfg.speaker_settings.get(key).and_then(|v| v.network.clone());
                 let active = bound.as_deref().filter(|id| ids.has(id)).unwrap_or(key);
                 s.max_level = cfg
@@ -259,6 +267,7 @@ impl PlaceDriver {
                     can_chime: self.core.connected_speaker().is_some_and(|k| k.as_str() == id && bound_speaker.as_ref() == Some(k)),
                     level_unreadable: local_level && bound_speaker.as_ref().is_some_and(|k| k.as_str() == id && kept.levels.contains_key(k)),
                     ways: Vec::new(),
+                    follows_airplay_clock: saved.is_some_and(|s| s.airplay_clock_mode == Some(crate::airplay::ap2_ptp::ClockMode::Follow)),
                     network: saved.and_then(|s| s.network.clone()),
                     max_level: saved.and_then(|s| s.volume_limit),
                     ..SpeakerWorld::found(id)

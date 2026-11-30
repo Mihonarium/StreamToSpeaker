@@ -195,6 +195,8 @@ raw-window-handle = "0.6"
 version = "0.59"
 features = [
     "Win32_Foundation",
+    "Win32_NetworkManagement_QoS",
+    "Win32_Networking_WinSock",
     "Win32_System_IO",
     "Win32_Storage_FileSystem",
     "Win32_Devices_DeviceAndDriverInstallation",

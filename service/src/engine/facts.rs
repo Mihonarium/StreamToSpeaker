@@ -128,8 +128,7 @@ fn twin_of(
     upnp_at: &HashMap<IpAddr, usize>,
     upnp_id_at: &HashMap<IpAddr, SpeakerId>,
 ) -> Option<SpeakerId> {
-    let usable = r.transport().is_some();
-    (usable && r.pair.is_none() && !r.is_newcomer() && upnp_at.get(&r.ip) == Some(&1))
+    r.can_fold_with_upnp(upnp_at.get(&r.ip) == Some(&1))
         .then(|| upnp_id_at.get(&r.ip).cloned())
         .flatten()
 }

@@ -1,5 +1,6 @@
 //! AirPlay 2 session: HomeKit transient pairing + encrypted RTSP setup +
-//! ChaCha20-Poly1305 realtime ALAC audio + NTP timing.
+//! ChaCha20-Poly1305 realtime audio (PCM or ALAC) or buffered AAC, timed
+//! over NTP or PTP.
 //!
 //! This is the AirPlay-2 sibling of [`crate::airplay::session`] (which
 //! handles legacy RAOP). It targets the `_airplay._tcp` endpoint and is
@@ -14,13 +15,9 @@
 //!   confirms AirPlay 2 receivers still speak. Used for receivers that
 //!   don't mandate PTP.
 //! - **PTP** (`timingProtocol: PTP`) — IEEE-1588 for receivers that
-//!   advertise `SupportsPTP` (HomePods, Sonos). **We serve as the PTP
-//!   grandmaster** ([`crate::airplay::ap2_ptp`]): the SETUP advertises our
-//!   clock (`timingPeerInfo`/`timingPeerList` + `SETPEERS`), the master
-//!   sends Announce/Sync/Follow_Up on UDP 319/320 and answers Delay_Req,
-//!   and the `0xD4` sync packet is stamped from the same master clock
-//!   (+ NTP epoch delta) so the receiver can map it onto the PTP timeline
-//!   it follows. Mirrors OwnTone's `libairptp` sender design.
+//!   advertise `SupportsPTP`. A HomePod session serves the PC clock or
+//!   follows the grandmaster announced by its members. The media scheduler
+//!   and control syncs use that same domain (see [`crate::airplay::ap2_ptp`]).
 
 use anyhow::{Context, Result};
 use byteorder::{BigEndian, ByteOrder};
@@ -37,22 +34,29 @@ use crate::airplay::ap2_crypto::AudioSealer;
 use crate::airplay::ap2_events::spawn_event_channel;
 use crate::airplay::ap2_health::{
     log_notice, raop_db_to_volume_pct, AnchorAction, AnchorFailure, AnchorRetry, Ap2Fault, DeviceVolume,
-    FaultChannel, FaultSlot, FeedbackAction, FeedbackMonitor, SendAction, SendHealth, VolumeTracker,
-    FEEDBACK_INTERVAL,
+    FaultChannel, FaultSlot, FeedbackAction, FeedbackMonitor, SendHealth, VolumeTracker, FEEDBACK_INTERVAL,
 };
 use crate::airplay::ap2_ptp::{
-    spawn_ptp_master, spawn_ptp_master_on, PortsProblem, PtpMaster, PtpPorts, PtpTimeline, PTP_PORTS,
+    spawn_homepod_clock, spawn_clock_on, ClockMode, ClockStatus, FORCE_HOMEPOD_CLOCK_MODE, FOLLOW_SETUP_TIMEOUT, PortsProblem, PtpMaster, PtpPorts, PtpTimeline, PTP_PORTS,
 };
 use crate::airplay::ap2_resend::Retransmitter;
 use crate::airplay::ap2_crypto::ChannelCipher;
-use crate::airplay::ap2_realtime::{MemberLink, RealtimeGroup, RealtimeRun};
-use crate::airplay::ap2_rtsp::{Ap2Rtsp, InfoPoll, InfoVolume, PairVerifyError, RealtimeCodec, TransientOutcome};
+use crate::airplay::ap2_realtime::{pcm_be_payload, MemberLink, RealtimeGroup, RealtimeRun};
+use crate::airplay::ap2_rtsp::{
+    Ap2Rtsp, InfoPoll, InfoVolume, PairVerifyError, RealtimeCodec, StreamSetupRefused, TransientOutcome,
+};
 use crate::airplay::discovery::AirPlayRenderer;
+use crate::airplay::evidence::{AnchorWatch, ClockEvent, ClockObserver, EvidenceProbe, FIRST_HOMEPOD_CLOCK};
 use crate::airplay::hap_pairing::StoredPairing;
-use crate::airplay::rtp::{bind_udp, random_initial_rtptime, random_initial_seq, random_ssrc, FRAMES_PER_PACKET};
-use crate::airplay::session::{mute_db, volume_pct_to_raop_db};
+use crate::airplay::record::AirPlayWay;
+use crate::airplay::pacing;
+use crate::airplay::rtp::{
+    bind_udp, random_initial_rtptime, random_initial_seq, random_ssrc, AlacFrames, FRAMES_PER_PACKET,
+};
+use crate::airplay::session::{mute_db, volume_pct_to_raop_db, write_start_volume, StartingVolume};
 use crate::airplay::timing::{
-    spawn_resend_responder, spawn_sync_sender, spawn_sync_sender_ptp, spawn_timing_responder, ResendBuffer,
+    spawn_resend_responder, spawn_sync_sender, spawn_sync_sender_ptp, spawn_timing_responder, NextPacket,
+    ResendBuffer, AIRPLAY2_SYNC_ORDER,
 };
 use crate::http_server::PcmFrame;
 use crate::WIRE_SAMPLE_RATE;
@@ -73,6 +77,40 @@ const LOW_LATENCY_REALTIME_MS: u32 = 1000;
 const ANCHOR_LEAD_NS: u64 = 500_000_000;
 /// Recently-sent packets retained for retransmit (~4 s at 44.1 kHz).
 const RESEND_BUFFER_PACKETS: usize = 512;
+/// Whether the general path answers the receiver's event-channel requests
+/// for every receiver, as iOS senders do (decrypted with the pairing's event
+/// keys and each answered 200), rather than for HomePods alone. Only a
+/// HomePod's session still ends when the receiver closes the channel. Going
+/// back (false): other receivers' event channels are kept open and drained
+/// with no replies, as before.
+const ANSWER_EVENTS_FOR_EVERY_RECEIVER: bool = true;
+
+/// Whether a general-path session timed over NTP answers the receiver's
+/// timing requests from before the RTSP connection, as the AirPlay 1 session
+/// does: a receiver asks for the time while SETUP is in flight, and one
+/// that gets no answer may hold back its reply to SETUP. Going back
+/// (false): the timing responder starts after RECORD, as before.
+const NTP_TIMING_BEFORE_SETUP: bool = true;
+
+/// OwnTone and saundo RECORD after the event connection and before the stream
+/// SETUP. False moves RECORD after stream SETUP and restores the HomePod
+/// profile's Range and RTP-Info on that late request.
+const RECORD_BEFORE_STREAM_SETUP: bool = true;
+/// False avoids discarding the HomePod stream on startup. True restores
+/// the old FLUSH naming the first packet, after RECORD and stream SETUP.
+const FLUSH_HOMEPOD_AT_START: bool = false;
+/// Give an NTP receiver time to complete its first timing exchange. Zero
+/// sends SETUP immediately. Receivers that never ask can still connect.
+const FIRST_TIMING_WAIT: Duration = Duration::from_secs(2);
+/// OwnTone and airplay-cli use SSRC zero for realtime PTP media. None
+/// restores a random SSRC. The stream connection ID stays independent.
+const PTP_MEDIA_SSRC: Option<u32> = Some(0);
+/// Send the plain address list when a native pair starts following. False omits it.
+const FOLLOW_PAIR_SETPEERS: bool = true;
+/// Set one level on every member, leader first. True sends volume and mute
+/// only to the leader, as tuxplay does on its HomePod pairs.
+const PAIR_VOLUME_LEADER_ONLY: bool = false;
+
 /// Device-volume read-back cadence (`GET /info`).
 const VOLUME_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// Response budget for one read-back request — short, so a slow receiver
@@ -80,10 +118,18 @@ const VOLUME_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const VOLUME_POLL_TIMEOUT: Duration = Duration::from_millis(1000);
 
 pub struct AirPlay2SessionConfig {
+    pub family: crate::delay::Family,
+    pub loss_history: crate::airplay::loss::LossHistory,
+    /// Earlier explicit buffer settings named the sync depth.
+    pub legacy_sync_depth: bool,
+    /// Last type-96 arrival-to-render report, if SETUP omits it this time.
+    pub prior_need_ms: Option<u32>,
     pub renderer: AirPlayRenderer,
     pub local_ip: IpAddr,
     pub samples_rx: Receiver<PcmFrame>,
     pub initial_volume: Option<u32>,
+    /// With no recent app level, read initialVolume and apply this ceiling.
+    pub adopt_volume_up_to: Option<u32>,
     /// Skip buffered mode and use the low-latency realtime stream even on
     /// receivers that advertise buffered support (user_config experiment
     /// switch — realtime is ~250 ms vs buffered's 1-2 s, but some
@@ -105,6 +151,13 @@ pub struct AirPlay2SessionConfig {
     pub homepod_realtime: bool,
     /// Playout delay for the HomePod realtime profile, in ms.
     pub homepod_latency_ms: u32,
+    /// The receiver refused the buffered stream lately (its record says so,
+    /// see `App::airplay_route`): the session sends the realtime stream at
+    /// `latency_ms` without offering the buffered one.
+    pub buffered_refused_before: bool,
+    /// Last successful clock arrangement for this speaker.
+    pub preferred_clock: Option<ClockMode>,
+    pub clock_observer: Option<ClockObserver>,
 }
 
 /// Typed outcome of [`AirPlay2Session::start`], so the caller's policy
@@ -173,6 +226,9 @@ impl VolumeHandle {
     /// tried; the first failure is returned.
     fn set_volume_db_all(&self, db: f32) -> Result<()> {
         let mut result = self.rtsp.lock().unwrap().set_volume(db);
+        if PAIR_VOLUME_LEADER_ONLY {
+            return result;
+        }
         for f in &self.followers {
             let r = f.lock().unwrap().set_volume(db);
             if result.is_ok() {
@@ -187,6 +243,8 @@ impl VolumeHandle {
 pub struct AirPlay2Session {
     pub renderer: AirPlayRenderer,
     rtsp: Arc<Mutex<Ap2Rtsp>>,
+    /// The handshake adopted or successfully set the initial volume.
+    pub(crate) start_volume_known: bool,
     /// Last volume (0..=100) pushed to the receiver; restored on unmute.
     volume_pct: Arc<AtomicU32>,
     stop_flag: Arc<AtomicBool>,
@@ -201,10 +259,15 @@ pub struct AirPlay2Session {
     volume: Arc<Mutex<VolumeTracker>>,
     /// Retransmission counters (realtime stream only; buffered has no
     /// resend path and leaves them at zero).
-    resend_stats: Arc<crate::airplay::timing::ResendStats>,
-    /// Set once the receiver has asked this PC for the time (a session
-    /// that keeps time over NTP; the others have `ptp_session`).
-    asked_for_time: Arc<AtomicBool>,
+    resend_stats: Vec<Arc<crate::airplay::timing::ResendStats>>,
+    pub(crate) lead_ms: u32,
+    render_floor_ms: Option<u32>,
+    /// How many times the receiver has asked this PC for the time (a
+    /// session that keeps time over NTP; the others have `ptp_session`).
+    asked_for_time: Arc<AtomicU32>,
+    /// What the session shows of its receiver's clock and of the buffered
+    /// stream (see `airplay::evidence`), readable after the session ended.
+    evidence: EvidenceProbe,
     threads: SessionThreads,
     ptp_session: Option<PtpMaster>,
     /// (next 23-bit seq, next rtptime) for the buffered stream — read at
@@ -218,6 +281,34 @@ pub struct AirPlay2Session {
     /// Control connections of the other stereo-pair members (the leader's
     /// is `rtsp`). Volume goes to the leader first, then these.
     followers: Vec<Arc<Mutex<Ap2Rtsp>>>,
+    /// The largest `latencyMin` a member reported in its stream SETUP reply
+    /// above the latency it was asked for, in samples (HomePod profile
+    /// only).
+    receiver_min_samples: Option<u32>,
+    /// The most a member reported it needs between a packet's arrival and
+    /// its playing on type 96, ms.
+    receiver_need_ms: Option<u32>,
+    /// A pair's largest need including its model estimate for an unreported member.
+    pair_need_with_defaults_ms: Option<u32>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("receiver requires a pinned lead of {0} ms")]
+struct RepinLead(u32);
+
+#[derive(Debug, PartialEq, Eq)]
+enum ClockSetup { Proceed, Wait, RetryOtherMode }
+
+/// The evidence deadline is a decision point. Silence alone tells us
+/// nothing about a serving attempt. A follower must have a qualified lock.
+fn clock_setup(timeline: &PtpTimeline, at: Instant, deadline: Instant) -> ClockSetup {
+    if timeline.mode() == ClockMode::Serve || timeline.clock_status(at).ready {
+        ClockSetup::Proceed
+    } else if at < deadline {
+        ClockSetup::Wait
+    } else {
+        ClockSetup::RetryOtherMode
+    }
 }
 
 impl AirPlay2Session {
@@ -227,7 +318,7 @@ impl AirPlay2Session {
     /// general path below.
     pub fn start(cfg: AirPlay2SessionConfig) -> std::result::Result<Self, Ap2StartError> {
         if bring_up_route(&cfg, aac_encoder_available) == BringUpRoute::HomePodRealtime {
-            return Self::start_homepod_realtime(cfg);
+            return Self::start_homepod_realtime(cfg, FOLLOW_SETUP_TIMEOUT, pair_member, spawn_homepod_clock);
         }
         let port = cfg.renderer.airplay_port.unwrap_or(DEFAULT_AIRPLAY_PORT);
         info!(
@@ -242,53 +333,51 @@ impl AirPlay2Session {
         let control_port = control_socket.local_addr().context("AP2 control socket addr")?.port();
         let timing_port = timing_socket.local_addr().context("AP2 timing socket addr")?.port();
 
-        let mut rtsp = Ap2Rtsp::connect(cfg.renderer.ip, port, cfg.local_ip, Duration::from_secs(5))
-            .context("AirPlay 2 RTSP connect")?;
-        // HomePods get the stricter connection handling (framing checks,
-        // short TEARDOWN wait); other receivers keep the lenient one.
-        let homepod = cfg.renderer.is_homepod();
-        rtsp.set_strict(homepod);
-
-        // Canonical opener — iOS sends GET /info before pairing. Some
-        // receivers initialise per-connection state on it; harmless
-        // everywhere else, so failure is non-fatal.
-        if let Err(e) = rtsp.get_info() {
-            warn!("AirPlay 2 GET /info failed (continuing): {:#}", e);
-        }
-
-        let audio_key = pair_member(&mut rtsp, cfg.stored_pairing.as_ref(), &cfg.renderer.friendly_name)?;
-        info!("AirPlay 2: paired with {}", cfg.renderer.friendly_name);
         let sockets = Ap2Sockets { audio: audio_socket, control: control_socket, timing: timing_socket, control_port, timing_port };
-        Self::start_paired(cfg, rtsp, audio_key, sockets, BringUpEnv::real())
+        Self::start_general(cfg, sockets, BringUpEnv::real(), |cfg| {
+            let mut rtsp = Ap2Rtsp::connect(cfg.renderer.ip, port, cfg.local_ip, Duration::from_secs(5))
+                .context("AirPlay 2 RTSP connect")?;
+            // HomePods get the stricter connection handling (framing checks,
+            // short TEARDOWN wait); other receivers keep the lenient one.
+            let homepod = cfg.renderer.is_homepod();
+            rtsp.set_strict(homepod);
+
+            // Canonical opener — iOS sends GET /info before pairing. Some
+            // receivers initialise per-connection state on it; harmless
+            // everywhere else, so failure is non-fatal.
+            if let Err(e) = rtsp.get_info() {
+                warn!("AirPlay 2 GET /info failed (continuing): {:#}", e);
+            }
+
+            let audio_key = pair_member(&mut rtsp, cfg.stored_pairing.as_ref(), &cfg.renderer.friendly_name)?;
+            info!("AirPlay 2: paired with {}", cfg.renderer.friendly_name);
+            Ok((rtsp, audio_key))
+        })
     }
 
-    /// The general path's bring-up after pairing: timing, the event
-    /// channel, the stream, RECORD and the session's threads.
+    #[cfg(test)]
     fn start_paired(
+        cfg: AirPlay2SessionConfig, rtsp: Ap2Rtsp, audio_key: [u8; 32], sockets: Ap2Sockets, env: BringUpEnv,
+    ) -> std::result::Result<Self, Ap2StartError> {
+        Self::start_general(cfg, sockets, env, |_| Ok((rtsp, audio_key)))
+    }
+
+    fn start_general(
         cfg: AirPlay2SessionConfig,
-        mut rtsp: Ap2Rtsp,
-        audio_key: [u8; 32],
         sockets: Ap2Sockets,
         env: BringUpEnv,
+        open_control: impl FnOnce(&AirPlay2SessionConfig) -> std::result::Result<(Ap2Rtsp, [u8; 32]), Ap2StartError>,
     ) -> std::result::Result<Self, Ap2StartError> {
         let Ap2Sockets { audio: audio_socket, control: control_socket, timing: timing_socket, control_port, timing_port } =
             sockets;
         let homepod = cfg.renderer.is_homepod();
-        let event_ciphers = rtsp.take_event_ciphers();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let dead = Arc::new(AtomicBool::new(false));
         let faults = FaultSlot::new(dead.clone(), cfg.renderer.friendly_name.clone())
             .with_key(cfg.renderer.stable_id())
             .with_control(SocketAddr::new(cfg.renderer.ip, cfg.renderer.airplay_port.unwrap_or(DEFAULT_AIRPLAY_PORT)));
         let mut bring_up = BringUp::new(&stop_flag, &faults);
-        let resend_stats = Arc::new(crate::airplay::timing::ResendStats::default());
-        // Shared from RECORD on (the buffered sender anchors on it, the
-        // feedback keepalive posts to it, volume changes arrive from other
-        // threads); held by the bring-up until then.
-        let rtsp = Arc::new(Mutex::new(rtsp));
-        bring_up.hold(&rtsp);
-        let mut conn = rtsp.lock().unwrap();
-
+        let mut resend_stats = Vec::new();
         // Timing-protocol choice: receivers advertising SupportsPTP (bit 41)
         // get the full PTP path — field-tested on a SYMFONISK whose current
         // firmware stalls the stream SETUP under timingProtocol=NTP (NTP
@@ -303,37 +392,74 @@ impl AirPlay2Session {
             if use_ptp { "PTP (we serve as grandmaster)" } else { "NTP" },
             cfg.renderer.model.as_deref().unwrap_or("?"),
         );
+        // Over NTP the receiver asks this PC for the time from the moment it
+        // learns the timing port, while SETUP is still in flight: answer it
+        // from before the first SETUP (see NTP_TIMING_BEFORE_SETUP).
+        let asked_for_time = Arc::new(AtomicU32::new(0));
+        let mut timing_socket = Some(timing_socket);
+        if !use_ptp && NTP_TIMING_BEFORE_SETUP {
+            let socket = timing_socket.take().expect("the timing socket is still here");
+            bring_up.threads.timing = Some(
+                spawn_timing_responder(socket, stop_flag.clone(), cfg.renderer.friendly_name.clone(), cfg.renderer.ip, asked_for_time.clone())
+                    .context("spawning AP2 timing responder")?,
+            );
+        }
+        let (mut rtsp, audio_key) = open_control(&cfg)?;
+        let start_volume = StartingVolume::read(cfg.initial_volume, cfg.adopt_volume_up_to, || rtsp.starting_volume_db());
+        let event_ciphers = rtsp.take_event_ciphers();
+        // Shared from RECORD on (the buffered sender anchors on it, the
+        // feedback keepalive posts to it, volume changes arrive from other
+        // threads); held by the bring-up until then.
+        let rtsp = Arc::new(Mutex::new(rtsp));
+        bring_up.hold(&rtsp);
+        let mut conn = rtsp.lock().unwrap();
+
+        let group = cfg.renderer.pair.as_ref().map(|pair| pair.tsid.as_str());
         let timing_setup = if use_ptp {
             let ptp = bring_up.ptp.insert(
-                spawn_ptp_master_on(
+                spawn_clock_on(
                     &[cfg.renderer.ip],
                     cfg.local_ip,
                     env.ptp_ports,
                     cfg.renderer.friendly_name.clone(),
-                    homepod,
+                    matches!(cfg.family, crate::delay::Family::AppleTv | crate::delay::Family::OtherApple),
+                    ClockMode::Serve,
                 )
                 .context("starting AP2 PTP master")?,
             );
-            conn.setup_timing_ptp(ptp.timeline.clock_id, &ptp.clock_uuid).context("AP2 SETUP(timing/PTP)")?
+            conn.setup_timing_ptp(ptp.timeline.clock_id, &ptp.clock_uuid, homepod, group).context("AP2 SETUP(timing/PTP)")?
         } else {
-            conn.setup_timing_ntp(timing_port).context("AP2 SETUP(timing/NTP)")?
+            conn.setup_timing_ntp(timing_port, homepod, group).context("AP2 SETUP(timing/NTP)")?
         };
         let event_port = timing_setup.event_port;
 
         // Open the event channel: the receiver withholds its RECORD response
-        // until the sender has a TCP connection to its eventPort. On a
-        // HomePod its requests are decrypted and answered 200, and the
-        // receiver closing it ends the session; other receivers keep the
-        // channel open and drained, as before.
+        // until the sender has a TCP connection to its eventPort. Its
+        // requests are decrypted and answered 200 (on every receiver with
+        // ANSWER_EVENTS_FOR_EVERY_RECEIVER, else on HomePods only, the others'
+        // drained); the receiver closing it ends a HomePod's session.
         bring_up.threads.event = spawn_event_channel(
             cfg.renderer.ip,
             event_port,
-            event_ciphers.filter(|_| homepod),
+            event_ciphers.filter(|_| homepod || ANSWER_EVENTS_FOR_EVERY_RECEIVER),
             stop_flag.clone(),
             faults.clone(),
             homepod,
             cfg.renderer.friendly_name.clone(),
         );
+
+        if RECORD_BEFORE_STREAM_SETUP {
+            conn.record().context("AP2 RECORD")?;
+        }
+        if !use_ptp && NTP_TIMING_BEFORE_SETUP {
+            let deadline = Instant::now() + FIRST_TIMING_WAIT;
+            while asked_for_time.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
+                if crate::engine::cancel::cancelled() {
+                    return Err(anyhow::anyhow!(crate::app::SUPERSEDED).into());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
 
         // Stream kind: buffered (type 103, TCP — what iOS actually uses,
         // and seemingly the only kind current Sonos firmware truly plays)
@@ -346,10 +472,19 @@ impl AirPlay2Session {
         // realtime one a person who chose realtime gets; a refused buffered
         // SETUP falls back to realtime too. Every rejection is visible.
         let latency_samples = crate::airplay::timing::latency_ms_to_samples(cfg.latency_ms);
+        let offset = crate::delay::receiver_offset_frames(cfg.family);
+        let model_need = cfg.prior_need_ms.unwrap_or_else(|| crate::delay::model_render_ms(&cfg.renderer));
+        let declared_lead = latency_samples.max(offset).max(crate::airplay::timing::latency_ms_to_samples(
+            model_need + crate::delay::HOMEPOD_NEED_MARGIN_MS));
         let low_latency = cfg.latency_ms < LOW_LATENCY_REALTIME_MS;
         let mut want_buffered = wants_buffered(&cfg);
         if cfg.prefer_realtime {
             info!("AirPlay 2: prefer_realtime_airplay set — using the realtime stream");
+        } else if cfg.buffered_refused_before && use_ptp && cfg.renderer.offers_buffered_stream() {
+            info!(
+                "AirPlay 2: {} couldn't take the buffered stream before — using the realtime stream at {} ms",
+                cfg.renderer.friendly_name, cfg.latency_ms
+            );
         } else if low_latency && use_ptp && cfg.renderer.supports_buffered_audio() {
             info!(
                 "AirPlay 2: airplay_latency_ms={} is below {} ms — using the realtime stream \
@@ -366,6 +501,13 @@ impl AirPlay2Session {
                 want_buffered = false;
             }
         }
+        let payload = RealtimeCodec::for_receivers(std::iter::once(cfg.renderer.codecs.as_slice()));
+        // The buffered SETUP failed: this session goes on with the realtime
+        // stream. Where the receiver answered it with a refusal, the
+        // session's evidence says so, for the speaker's record (the next
+        // connects go straight to realtime); no answer, or a 200 this app
+        // can't read, says nothing about the receiver and isn't kept.
+        let mut buffered_setup_refused = false;
         let (ports, buffered) = if want_buffered {
             match conn.setup_stream_buffered(&audio_key, control_port, 4, BUFFERED_SPF as u64, 0x400000, DEFAULT_LATENCY_SAMPLES) {
                 Ok(p) => {
@@ -373,23 +515,28 @@ impl AirPlay2Session {
                     (p, true)
                 }
                 Err(e) => {
-                    warn!("AirPlay 2: buffered SETUP rejected ({e:#}); falling back to realtime");
+                    buffered_setup_refused = e.downcast_ref::<StreamSetupRefused>().is_some();
+                    if buffered_setup_refused {
+                        warn!("AirPlay 2: buffered SETUP refused ({e:#}); falling back to realtime");
+                    } else {
+                        warn!("AirPlay 2: buffered SETUP failed ({e:#}); falling back to realtime");
+                    }
                     let p = conn
-                        .setup_stream(&audio_key, control_port, latency_samples)
+                        .setup_stream(&audio_key, control_port, declared_lead, payload)
                         .context("AP2 SETUP(stream, realtime fallback)")?;
                     (p, false)
                 }
             }
         } else {
             let p = conn
-                .setup_stream(&audio_key, control_port, latency_samples)
+                .setup_stream(&audio_key, control_port, declared_lead, payload)
                 .context("AP2 SETUP(stream)")?;
             (p, false)
         };
         debug!("AirPlay 2: receiver data port {}, control port {}", ports.data, ports.control);
 
         // Open the buffered data connection straight after the stream SETUP
-        // — before SETPEERS/RECORD. Receivers hold connection state per
+        // — before starting the media workers. Receivers hold connection state per
         // phase (the event channel must exist before RECORD, the anchor
         // only works at first audio), and real senders connect the data
         // socket early too.
@@ -412,17 +559,30 @@ impl AirPlay2Session {
         if use_ptp {
             // Hand the receiver the PTP peer address list. OwnTone's order:
             // receiver's address first, then the sender's.
-            if let Err(e) = conn.set_peers(&[cfg.renderer.ip, cfg.local_ip]) {
+            let addresses = [cfg.renderer.ip, cfg.local_ip];
+            let result = if homepod || cfg.renderer.is_apple_tv() {
+                let ptp = bring_up.ptp.as_ref().expect("PTP session");
+                let ours = crate::airplay::ap2_rtsp::timing_peer(cfg.local_ip, &ptp.clock_uuid, ptp.timeline.clock_id);
+                conn.set_apple_peers(&addresses, timing_setup.peer.as_slice(), ours)
+            } else { conn.set_peers(&addresses) };
+            if let Err(e) = result {
                 warn!("AirPlay 2 SETPEERS failed (PTP may not lock): {}", e);
             }
         }
 
-        conn.record().context("AP2 RECORD")?;
+        if !RECORD_BEFORE_STREAM_SETUP {
+            conn.record().context("AP2 RECORD")?;
+        }
 
         let volume = Arc::new(Mutex::new(VolumeTracker::default()));
-        if let Some(vol) = cfg.initial_volume {
+        let mut start_volume_known = start_volume.reported.is_some() || start_volume.write.is_some();
+        if let Some(pct) = start_volume.reported {
+            volume.lock().unwrap().on_read(Some(pct));
+        }
+        if let Some(vol) = start_volume.write {
             let seq = volume.lock().unwrap().on_write(vol, Instant::now());
-            if let Err(e) = conn.set_volume(volume_pct_to_raop_db(vol)) {
+            if let Err(e) = write_start_volume(vol, |db| conn.set_volume(db)) {
+                start_volume_known = false;
                 warn!("AirPlay 2 initial volume failed: {}", e);
                 volume.lock().unwrap().on_write_failed(seq);
             }
@@ -436,9 +596,8 @@ impl AirPlay2Session {
         // Background threads.
         let initial_seq = random_initial_seq();
         let initial_rtptime = random_initial_rtptime();
-        let ssrc = random_ssrc();
+        let ssrc = if use_ptp { PTP_MEDIA_SSRC.unwrap_or_else(random_ssrc) } else { random_ssrc() };
         let current_rtptime = Arc::new(AtomicU32::new(initial_rtptime));
-        let asked_for_time = Arc::new(AtomicBool::new(false));
 
         // The control socket carries outbound sync packets and inbound
         // resend requests — clone it so both threads can use it.
@@ -447,6 +606,14 @@ impl AirPlay2Session {
             .context("clone AP2 control socket")?;
 
         let mut buffered_flush = None;
+        let anchor = AnchorWatch::default();
+        let need = ports.report.arrival_to_render_ms;
+        let render_ms = need.unwrap_or(model_need);
+        let render_floor_ms = render_ms + crate::delay::HOMEPOD_NEED_MARGIN_MS;
+        let (lead, sync_depth) = crate::delay::general_lead(latency_samples, 0,
+            ports.report.latency_min.unwrap_or(0).max(crate::airplay::timing::latency_ms_to_samples(render_floor_ms)),
+            offset, cfg.legacy_sync_depth);
+        let lead_ms = crate::delay::frames_to_ms(lead.into()) as u32;
         if buffered {
             // Buffered: audio goes over the (already-connected) TCP data
             // connection; playback is anchored by SETRATEANCHORTIME. No
@@ -481,6 +648,7 @@ impl AirPlay2Session {
                 timeline: bring_up.ptp.as_ref().expect("buffered implies PTP").timeline.clone(),
                 encoder: (env.buffered_encoder)(),
                 anchor_retry: AnchorRetry::new(),
+                anchor: anchor.clone(),
                 homepod,
                 faults: faults.clone(),
             })?);
@@ -494,16 +662,21 @@ impl AirPlay2Session {
             // (extension-bit) sync synchronously before returning, so
             // spawning them BEFORE the audio sender guarantees the
             // receiver has a timeline anchor before the first audio
-            // packet arrives — same ordering rule as the RAOP path.
+            // packet arrives — same ordering rule as the RAOP path. That
+            // first sync names the first packet's slot after the capture cushion.
+            let traffic = cfg.loss_history.start(cfg.renderer.stable_id(), lead_ms);
+            resend_stats.push(traffic.stats.clone());
             let sync_addr = SocketAddr::new(cfg.renderer.ip, ports.control);
+            let next = NextPacket::new(initial_rtptime, Instant::now() + crate::airplay::pacing::startup_cushion());
             if use_ptp {
                 let ptp = bring_up.ptp.as_ref().expect("use_ptp started the PTP master");
                 let sync = spawn_sync_sender_ptp(
                     control_socket,
                     sync_addr,
-                    current_rtptime.clone(),
-                    latency_samples,
+                    next.clone(),
+                    sync_depth,
                     ptp.timeline.clone(),
+                    AIRPLAY2_SYNC_ORDER,
                     stop_flag.clone(),
                     cfg.renderer.friendly_name.clone(),
                 )
@@ -512,19 +685,23 @@ impl AirPlay2Session {
                 // The NTP timing responder is unused under PTP; release its socket.
                 drop(timing_socket);
             } else {
-                let timing = spawn_timing_responder(
-                    timing_socket,
-                    stop_flag.clone(),
-                    cfg.renderer.friendly_name.clone(),
-                    asked_for_time.clone(),
-                )
-                .context("spawning AP2 timing responder")?;
-                bring_up.threads.timing = Some(timing);
+                if let Some(socket) = timing_socket.take() {
+                    let timing = spawn_timing_responder(
+                        socket,
+                        stop_flag.clone(),
+                        cfg.renderer.friendly_name.clone(),
+                        cfg.renderer.ip,
+                        asked_for_time.clone(),
+                    )
+                    .context("spawning AP2 timing responder")?;
+                    bring_up.threads.timing = Some(timing);
+                }
                 let sync = spawn_sync_sender(
                     control_socket,
                     sync_addr,
-                    current_rtptime.clone(),
-                    latency_samples,
+                    next.clone(),
+                    sync_depth,
+                    AIRPLAY2_SYNC_ORDER,
                     stop_flag.clone(),
                     cfg.renderer.friendly_name.clone(),
                 )
@@ -533,32 +710,31 @@ impl AirPlay2Session {
             }
 
             // HomePods: resends from the media loop with per-slot budgets
-            // and playout deadlines, and a grace period for send errors.
-            // The resend socket gets a 1 ms *read* timeout rather than
-            // non-blocking mode, which would also apply to the sync
-            // thread's sends on the shared socket. Other receivers keep
-            // the resend thread and stop on the first send error.
+            // and playout deadlines. The resend socket gets a 1 ms *read*
+            // timeout rather than non-blocking mode, which would also apply
+            // to the sync thread's sends on the shared socket. Other
+            // receivers keep the resend thread. Every receiver's sender
+            // rides out failed sends for a grace period (see
+            // ap2_health::SEND_GRACE_ON_EVERY_SENDER).
             let recovery = if homepod {
                 control_for_resend
                     .set_read_timeout(Some(Duration::from_millis(1)))
                     .context("AP2 control socket read timeout")?;
-                let recovery = RealtimeRecovery::Deadline {
+                RealtimeRecovery::Deadline {
                     control_socket: control_for_resend,
                     retransmit: Retransmitter::new(
                         cfg.renderer.ip,
-                        resend_stats.clone(),
+                        traffic.stats.clone(),
                         cfg.renderer.friendly_name.clone(),
                     ),
-                    latency: Duration::from_millis(cfg.latency_ms as u64),
-                };
-                recovery
+                }
             } else {
                 let resend = ResendBuffer::new(RESEND_BUFFER_PACKETS);
                 let handle = spawn_resend_responder(
                     control_for_resend,
                     sync_addr,
                     resend.clone(),
-                    resend_stats.clone(),
+                    traffic.stats.clone(),
                     stop_flag.clone(),
                     cfg.renderer.friendly_name.clone(),
                 )
@@ -576,7 +752,11 @@ impl AirPlay2Session {
                 samples_rx: cfg.samples_rx,
                 stop_flag: stop_flag.clone(),
                 receiver_name: cfg.renderer.friendly_name.clone(),
-                current_rtptime,
+                next,
+                latency: Duration::from_millis(lead_ms.into()),
+                traffic,
+                render_time: Duration::from_millis(render_ms.into()),
+                payload,
                 recovery,
                 faults: faults.clone(),
             })?);
@@ -587,7 +767,7 @@ impl AirPlay2Session {
             cfg.renderer.friendly_name,
             cfg.renderer.ip,
             ports.data,
-            if buffered { "buffered/TCP" } else { "realtime/UDP" },
+            if buffered { "buffered/TCP".to_string() } else { format!("realtime/UDP, {}", payload.label()) },
             control_port,
         );
 
@@ -608,22 +788,44 @@ impl AirPlay2Session {
         }
 
         let (threads, ptp_session) = bring_up.finish();
+        // The general path times its audio on the receiver's clock once it
+        // has it: the realtime syncs and the buffered anchor both name it
+        // (for a HomePod that doesn't count as working, see
+        // FOLLOWED_HOMEPOD_CLOCK_COMES_UP).
+        let way = if buffered { AirPlayWay::AIRPLAY2_BUFFERED } else { AirPlayWay::AIRPLAY2_REALTIME };
+        let mut evidence = match &ptp_session {
+            Some(ptp) => EvidenceProbe::general_path(way, ptp.timeline.clone(), homepod),
+            None => EvidenceProbe::ntp(way, asked_for_time.clone()),
+        };
+        if buffered_setup_refused {
+            evidence = evidence.buffered_setup_refused();
+        }
+        if buffered {
+            evidence = evidence.watching_anchor(anchor);
+        }
         Ok(Self {
             renderer: cfg.renderer,
             rtsp,
-            volume_pct: Arc::new(AtomicU32::new(cfg.initial_volume.unwrap_or(100))),
+            start_volume_known,
+            volume_pct: Arc::new(AtomicU32::new(start_volume.level)),
             stop_flag,
             dead,
             faults,
             volume,
             resend_stats,
             asked_for_time,
+            evidence,
             threads,
             ptp_session,
             buffered_flush,
             data_stream,
             _audio_socket: Some(audio_socket),
             followers: Vec::new(),
+            lead_ms,
+            render_floor_ms: (!buffered).then_some(render_floor_ms),
+            receiver_min_samples: ports.report.latency_min.filter(|_| !buffered),
+            receiver_need_ms: need.filter(|_| !buffered),
+            pair_need_with_defaults_ms: None,
         })
     }
 
@@ -631,22 +833,61 @@ impl AirPlay2Session {
     /// of a stereo pair (one session per member, leader first):
     ///
     /// 1. per member: connect, `GET /info`, pair;
-    /// 2. one PTP grandmaster shared by all members;
+    /// 2. one served or followed PTP domain shared by all members;
     /// 3. per member: SETUP(session) with the multi-select keys, then the
-    ///    encrypted event channel;
-    /// 4. per member: SETPEERS listing every member plus us;
-    /// 5. per member: SETUP(stream) type 96, PCM when every member's `cn`
-    ///    allows it (else ALAC), `latencyMin` = `latencyMax` = the
-    ///    configured delay, `streamConnectionID` = its SSRC; a reported
-    ///    `latencyMin` becomes that member's effective latency;
-    /// 6. per member: RECORD + FLUSH naming its first packet, all on one
-    ///    shared initial RTP timestamp;
+    ///    encrypted event channel and an empty RECORD;
+    /// 4. when following, activate the subscriber, send a pair its member list and wait for lock;
+    /// 5. per member: SETUP(stream) type 96, compressed ALAC, with an
+    ///    independent connection ID. A reported `latencyMin` becomes that
+    ///    member's effective latency. A serving clock sends SETPEERSX after this SETUP;
+    /// 6. apply the initial volume if needed;
     /// 7. one realtime scheduler for all members, `/feedback` and the event
     ///    channel per member, volume read-back from the leader.
     ///
     /// Any member's fault ends the whole session. A failure partway tears
     /// down what was set up (TEARDOWN on drop, threads stopped).
-    fn start_homepod_realtime(cfg: AirPlay2SessionConfig) -> std::result::Result<Self, Ap2StartError> {
+    fn start_homepod_realtime(
+        mut cfg: AirPlay2SessionConfig,
+        lock_budget: Duration,
+        pair: fn(&mut Ap2Rtsp, Option<&StoredPairing>, &str) -> std::result::Result<[u8; 32], Ap2StartError>,
+        start_clock: impl Fn(&[IpAddr], IpAddr, String, ClockMode) -> Result<PtpMaster>,
+    ) -> std::result::Result<Self, Ap2StartError> {
+        let forced = FORCE_HOMEPOD_CLOCK_MODE.or_else(|| {
+            (cfg.renderer.pair.is_some() && !crate::airplay::ap2_ptp::FOLLOW_SHARED_PAIR_CLOCK).then_some(ClockMode::Serve)
+        });
+        let first = forced.or(cfg.preferred_clock).unwrap_or(FIRST_HOMEPOD_CLOCK);
+        let fallback = (first == ClockMode::Follow && forced.is_none()).then_some(ClockMode::Serve);
+        for mode in [Some(first), fallback].into_iter().flatten() {
+            let automatic = forced.is_none() && mode == first;
+            let attempt = Self::try_homepod_clock(&cfg, lock_budget, pair, &start_clock, mode, automatic);
+            let attempt = match attempt {
+                Err(Ap2StartError::Other(e)) if e.is::<RepinLead>() => {
+                    cfg.homepod_latency_ms = e.downcast_ref::<RepinLead>().unwrap().0;
+                    Self::try_homepod_clock(&cfg, lock_budget, pair, &start_clock, mode, automatic)
+                }
+                other => other,
+            };
+            if let Some(session) = attempt? {
+                return Ok(session);
+            }
+            if mode == ClockMode::Follow {
+                if let Some(observe) = &cfg.clock_observer { observe(ClockEvent::FollowTimeout); }
+            }
+        }
+        Err(anyhow::anyhow!("AP2 PTP clock unavailable (UDP 319/320)").into())
+    }
+
+    /// None permits another clock attempt. A protocol or pairing failure
+    /// takes the ordinary error path. BringUp releases both RTSP and PTP
+    /// before a new attempt can send anything to these members.
+    fn try_homepod_clock(
+        cfg: &AirPlay2SessionConfig,
+        lock_budget: Duration,
+        pair: fn(&mut Ap2Rtsp, Option<&StoredPairing>, &str) -> std::result::Result<[u8; 32], Ap2StartError>,
+        start_clock: &impl Fn(&[IpAddr], IpAddr, String, ClockMode) -> Result<PtpMaster>,
+        mode: ClockMode,
+        automatic: bool,
+    ) -> std::result::Result<Option<Self>, Ap2StartError> {
         let label = cfg.renderer.friendly_name.clone();
         let members: Vec<AirPlayRenderer> = match &cfg.renderer.pair {
             Some(p) if !p.is_complete() => {
@@ -661,10 +902,12 @@ impl AirPlay2Session {
             Some(p) => p.members.clone(),
             None => vec![cfg.renderer.clone()],
         };
-        let codec = common_codec(&members).ok_or_else(|| {
-            anyhow::anyhow!("{}: receiver offers neither PCM nor ALAC (cn={:?})", label, members[0].codecs)
-        })?;
-        let latency_samples = crate::airplay::timing::latency_ms_to_samples(cfg.homepod_latency_ms);
+        if let Some(member) = members.iter().find(|m| !m.codecs.is_empty() && !m.codecs.contains(&0) && !m.codecs.contains(&1)) {
+            return Err(anyhow::anyhow!("{}: receiver offers neither PCM nor ALAC (cn={:?})", label, member.codecs).into());
+        }
+        let codec = RealtimeCodec::for_receivers(members.iter().map(|m| m.codecs.as_slice()));
+        let model_floor = crate::delay::homepod_floor_ms(members.iter().all(AirPlayRenderer::is_homepod_mini), cfg.prior_need_ms);
+        let latency_samples = crate::airplay::timing::latency_ms_to_samples(cfg.homepod_latency_ms.max(model_floor));
         info!(
             "AirPlay 2: starting HomePod realtime session to {} ({} member(s), {} ms, {})",
             label,
@@ -679,7 +922,7 @@ impl AirPlay2Session {
             .with_key(cfg.renderer.stable_id())
             .with_control(SocketAddr::new(cfg.renderer.ip, cfg.renderer.airplay_port.unwrap_or(DEFAULT_AIRPLAY_PORT)));
         let mut bring_up = BringUp::new(&stop_flag, &faults);
-        let resend_stats = Arc::new(crate::airplay::timing::ResendStats::default());
+        let mut resend_stats = Vec::new();
 
         struct Pending {
             renderer: AirPlayRenderer,
@@ -690,14 +933,24 @@ impl AirPlay2Session {
             control_socket: Option<UdpSocket>,
         }
 
+        let member_ips: Vec<IpAddr> = members.iter().map(|r| r.ip).collect();
+        let bind_clock = || start_clock(&member_ips, cfg.local_ip, label.clone(), mode).context("starting AP2 PTP clock");
+        // Reserve the follower sockets before connecting. No subscriptions
+        // or clock observations belong to this attempt until RECORD.
+        let follower = (mode == ClockMode::Follow).then(bind_clock).transpose()?;
+
         // 1. Connect + pair, leader first.
         let mut pending: Vec<Pending> = Vec::with_capacity(members.len());
+        let mut pair_device_id = None;
         for r in &members {
             let audio_socket = bind_udp(cfg.local_ip).context("bind AP2 audio UDP")?;
             let control_socket = bind_udp(cfg.local_ip).context("bind AP2 control UDP")?;
             let port = r.airplay_port.unwrap_or(DEFAULT_AIRPLAY_PORT);
             let mut rtsp = Ap2Rtsp::connect(r.ip, port, cfg.local_ip, Duration::from_secs(3))
                 .with_context(|| format!("AirPlay 2 RTSP connect to {}", r.friendly_name))?;
+            if cfg.renderer.pair.is_some() {
+                rtsp.use_pair_device_id(&mut pair_device_id);
+            }
             rtsp.set_strict(true);
             if let Err(e) = rtsp.get_info() {
                 warn!("AirPlay 2 GET /info to {} failed (continuing): {:#}", r.friendly_name, e);
@@ -705,12 +958,12 @@ impl AirPlay2Session {
             // Stored PIN credentials are keyed by the selected entry, so
             // they only apply to a single receiver.
             let audio_key = if members.len() == 1 {
-                pair_member(&mut rtsp, cfg.stored_pairing.as_ref(), &r.friendly_name)?
+                pair(&mut rtsp, cfg.stored_pairing.as_ref(), &r.friendly_name)?
             } else {
                 // A PIN ceremony pairs one receiver under the selected
                 // entry's id, so it can't serve a pair: report it plainly
                 // instead of prompting for a PIN that would never be used.
-                match pair_member(&mut rtsp, None, &r.friendly_name) {
+                match pair(&mut rtsp, None, &r.friendly_name) {
                     Ok(k) => k,
                     Err(Ap2StartError::NeedsPin) => {
                         return Err(anyhow::anyhow!(
@@ -736,21 +989,28 @@ impl AirPlay2Session {
             });
         }
 
-        // 2. One grandmaster for every member.
-        let member_ips: Vec<IpAddr> = members.iter().map(|r| r.ip).collect();
-        let ptp = bring_up
-            .ptp
-            .insert(spawn_ptp_master(&member_ips, cfg.local_ip, label.clone(), true).context("starting AP2 PTP master")?);
-        let (ptp_clock_id, ptp_clock_uuid, ptp_clock) = (ptp.timeline.clock_id, ptp.clock_uuid.clone(), ptp.timeline.clock.clone());
+        let start_volume = StartingVolume::read(cfg.initial_volume, cfg.adopt_volume_up_to, || {
+            pending[0].rtsp.lock().unwrap().starting_volume_db()
+        });
+
+        // 2. One clock domain for the group.
+        let ptp = bring_up.ptp.insert(match follower {
+            Some(clock) => clock,
+            None => bind_clock()?,
+        });
+        let (ptp_clock_id, ptp_clock_uuid) = (ptp.timeline.clock_id, ptp.clock_uuid.clone());
+        let mut timing_peers = Vec::new();
 
         // 3. Session SETUP + event channel.
         for p in &mut pending {
+            let group = cfg.renderer.pair.as_ref().map(|pair| pair.tsid.as_str());
             let ts = p
                 .rtsp
                 .lock()
                 .unwrap()
-                .setup_timing_ptp_homepod(ptp_clock_id, &ptp_clock_uuid, crate::PRODUCT_NAME)
+                .setup_timing_ptp_homepod(ptp_clock_id, &ptp_clock_uuid, crate::PRODUCT_NAME, group)
                 .with_context(|| format!("AP2 SETUP(session) to {}", p.renderer.friendly_name))?;
+            timing_peers.extend(ts.peer);
             if ts.event_port == 0 {
                 return Err(anyhow::anyhow!("{}: SETUP response has no eventPort", p.renderer.friendly_name).into());
             }
@@ -767,34 +1027,75 @@ impl AirPlay2Session {
             }
         }
 
-        // 4. Every member gets the same peer list: all members, then us.
-        let mut peers = member_ips.clone();
-        peers.push(cfg.local_ip);
-        for p in &mut pending {
-            if let Err(e) = p.rtsp.lock().unwrap().set_peers(&peers) {
-                warn!("AirPlay 2 SETPEERS to {} failed (PTP may not lock): {:#}", p.renderer.friendly_name, e);
+        if RECORD_BEFORE_STREAM_SETUP {
+            for p in &pending {
+                p.rtsp.lock().unwrap().record()
+                    .with_context(|| format!("AP2 RECORD to {}", p.renderer.friendly_name))?;
             }
         }
 
-        // 5. Stream SETUP: shared initial timestamp, per-member seq/SSRC.
+        // A pair subscribes to the shared clock with its member list.
+        let mut peers = Vec::new();
+        for ip in member_ips.iter().chain([&cfg.local_ip]) {
+            if !peers.contains(ip) { peers.push(*ip); }
+        }
+        ptp.activate();
+        if mode == ClockMode::Follow {
+            if FOLLOW_PAIR_SETPEERS && members.len() > 1 {
+                for p in &pending { p.rtsp.lock().unwrap().set_peers(&peers)?; }
+            }
+            let end = Instant::now() + lock_budget;
+            loop {
+                if crate::engine::cancel::cancelled() { return Err(anyhow::anyhow!(crate::app::SUPERSEDED).into()); }
+                if let Some(f) = faults.get() { return Err(anyhow::anyhow!(f.message).into()); }
+                let now = Instant::now();
+                match clock_setup(&ptp.timeline, now, end) {
+                    ClockSetup::Proceed => break,
+                    ClockSetup::RetryOtherMode => return Ok(None),
+                    ClockSetup::Wait => std::thread::sleep((end - now).min(Duration::from_millis(10))),
+                }
+            }
+            if let Some(observe) = &cfg.clock_observer { observe(ClockEvent::Learned(mode)); }
+        }
+        // 5. Stream SETUP: shared initial timestamp, independent connection IDs and sequences.
         let initial_rtptime = random_initial_rtptime();
         let mut links: Vec<MemberLink> = Vec::with_capacity(pending.len());
+        // What the members said of their latency: the largest `latencyMin`
+        // one reported above the latency it was asked for, and the most one
+        // needs between a packet's arrival and its playing.
+        let (mut receiver_min_samples, mut receiver_need_ms) = (None::<u32>, None::<u32>);
+        let mut floor_ms = 0;
         for p in &mut pending {
             let control_socket = p.control_socket.take().expect("bound above");
             let audio_socket = p.audio_socket.take().expect("bound above");
             let control_port = control_socket.local_addr().context("AP2 control socket addr")?.port();
-            let ssrc = random_ssrc();
+            let connection_id = random_ssrc();
+            let ssrc = PTP_MEDIA_SSRC.unwrap_or(connection_id);
             let first_seq = random_initial_seq();
-            let (ports, reported) = p
+            let (ports, report) = p
                 .rtsp
                 .lock()
                 .unwrap()
-                .setup_stream_pinned(&p.audio_key, control_port, codec, latency_samples, ssrc)
+                .setup_stream_pinned(&p.audio_key, control_port, codec, latency_samples, connection_id)
                 .with_context(|| format!("AP2 SETUP(stream) to {}", p.renderer.friendly_name))?;
-            let effective = match reported {
+            // A group-wide cached maximum cannot lower an unreported member's
+            // model estimate. A fresh report from this member takes precedence.
+            let model_need = crate::delay::model_render_ms(&p.renderer);
+            let known_need = report.arrival_to_render_ms.or_else(|| cfg.prior_need_ms.map(|prior| {
+                if members.len() > 1 { prior.max(model_need) } else { prior }
+            }));
+            floor_ms = floor_ms.max(crate::delay::homepod_floor_ms(p.renderer.is_homepod_mini(), known_need));
+            if let Some(need) = report.arrival_to_render_ms {
+                info!("AirPlay 2 {}: receiver needs {} ms from arrival to playing (reported)", p.renderer.friendly_name, need);
+                receiver_need_ms = receiver_need_ms.max(Some(need));
+            }
+            if let Some(v) = report.latency_min.filter(|v| *v > latency_samples) {
+                receiver_min_samples = receiver_min_samples.max(Some(v));
+            }
+            let effective = match report.latency_min {
                 Some(v) => {
                     info!("AirPlay 2 {}: receiver latency {} samples (reported)", p.renderer.friendly_name, v);
-                    v
+                    v.max(latency_samples)
                 }
                 None => {
                     info!(
@@ -807,7 +1108,10 @@ impl AirPlay2Session {
             control_socket
                 .set_nonblocking(true)
                 .context("AP2 control socket non-blocking")?;
+            let traffic = cfg.loss_history.start(p.renderer.stable_id(), crate::delay::frames_to_ms(effective.into()) as u32);
+            resend_stats.push(traffic.stats.clone());
             links.push(MemberLink {
+                rtsp: Some(p.rtsp.clone()),
                 name: p.renderer.friendly_name.clone(),
                 audio_socket,
                 data_addr: SocketAddr::new(p.renderer.ip, ports.data),
@@ -817,27 +1121,56 @@ impl AirPlay2Session {
                 seq: first_seq,
                 ssrc,
                 latency_samples: effective,
-                retransmit: Retransmitter::new(p.renderer.ip, resend_stats.clone(), p.renderer.friendly_name.clone()),
+                retransmit: Retransmitter::new(p.renderer.ip, traffic.stats.clone(), p.renderer.friendly_name.clone()),
+                traffic,
+                render_time: Duration::from_millis(known_need.unwrap_or(model_need).into()),
                 health: SendHealth::new(Instant::now()),
                 packets: 0,
             });
         }
 
-        // 6. RECORD + FLUSH naming each member's first packet.
-        for (p, l) in pending.iter_mut().zip(&links) {
-            p.rtsp
-                .lock()
-                .unwrap()
-                .record_and_flush_at(l.seq, initial_rtptime)
-                .with_context(|| format!("AP2 RECORD to {}", p.renderer.friendly_name))?;
+        ptp.timeline.stream_setup(Instant::now());
+        if mode == ClockMode::Serve {
+            let ours = crate::airplay::ap2_rtsp::timing_peer(cfg.local_ip, &ptp_clock_uuid, ptp_clock_id);
+            for p in &pending {
+                if let Err(e) = p.rtsp.lock().unwrap().set_apple_peers(&peers, &timing_peers, ours.clone()) {
+                    warn!("AirPlay 2 SETPEERS to {} failed: {:#}", p.renderer.friendly_name, e);
+                }
+            }
+        }
+        let pair_need_with_defaults_ms = receiver_need_ms.filter(|_| members.len() > 1)
+            .map(|reported| reported.max(floor_ms.saturating_sub(crate::delay::HOMEPOD_NEED_MARGIN_MS)));
+        if crate::airplay::timing::latency_ms_to_samples(floor_ms) > latency_samples {
+            return Err(anyhow::Error::new(RepinLead(floor_ms)).into());
+        }
+
+        if !RECORD_BEFORE_STREAM_SETUP || FLUSH_HOMEPOD_AT_START {
+            for (p, link) in pending.iter().zip(&links) {
+                let mut conn = p.rtsp.lock().unwrap();
+                if !RECORD_BEFORE_STREAM_SETUP {
+                    conn.request_at_first_packet("RECORD", link.seq, initial_rtptime)
+                        .with_context(|| format!("AP2 RECORD to {}", p.renderer.friendly_name))?;
+                }
+                if FLUSH_HOMEPOD_AT_START {
+                    conn.request_at_first_packet("FLUSH", link.seq, initial_rtptime)
+                        .with_context(|| format!("AP2 FLUSH to {}", p.renderer.friendly_name))?;
+                }
+            }
         }
 
         // Initial volume to every member, leader first.
         let volume = Arc::new(Mutex::new(VolumeTracker::default()));
-        if let Some(vol) = cfg.initial_volume {
+        let mut start_volume_known = start_volume.reported.is_some() || start_volume.write.is_some();
+        if let Some(pct) = start_volume.reported {
+            volume.lock().unwrap().on_read(Some(pct));
+        }
+        if let Some(vol) = start_volume.write {
             let seq = volume.lock().unwrap().on_write(vol, Instant::now());
-            for p in &mut pending {
-                if let Err(e) = p.rtsp.lock().unwrap().set_volume(volume_pct_to_raop_db(vol)) {
+            let volume_members = if PAIR_VOLUME_LEADER_ONLY { &pending[..1] } else { &pending };
+            for p in volume_members {
+                let mut conn = p.rtsp.lock().unwrap();
+                if let Err(e) = write_start_volume(vol, |db| conn.set_volume(db)) {
+                    start_volume_known = false;
                     warn!("AirPlay 2 initial volume to {} failed: {}", p.renderer.friendly_name, e);
                     volume.lock().unwrap().on_write_failed(seq);
                 }
@@ -845,11 +1178,13 @@ impl AirPlay2Session {
         }
 
         // 7. Media, keepalives, read-back.
-        let group = RealtimeGroup::new(links, initial_rtptime, ptp_clock, ptp_clock_id);
+        let mut group = RealtimeGroup::on_timeline(links, initial_rtptime, ptp.timeline.clone());
+        group.switch_on_own_clock = automatic;
+        group.clock_observer = cfg.clock_observer.clone();
         bring_up.threads.sender = Some(crate::airplay::ap2_realtime::spawn(RealtimeRun {
             group,
             codec,
-            samples_rx: cfg.samples_rx,
+            samples_rx: cfg.samples_rx.clone(),
             stop_flag: stop_flag.clone(),
             faults: faults.clone(),
             name: label.clone(),
@@ -876,23 +1211,32 @@ impl AirPlay2Session {
 
         info!("AirPlay 2: HomePod realtime session up — {}", label);
         let (threads, ptp_session) = bring_up.finish();
-        Ok(Self {
-            renderer: cfg.renderer,
+        let timeline = ptp_session.as_ref().expect("HomePod PTP clock").timeline.clone();
+        let evidence = EvidenceProbe::homepod(timeline);
+        Ok(Some(Self {
+            renderer: cfg.renderer.clone(),
             rtsp,
-            volume_pct: Arc::new(AtomicU32::new(cfg.initial_volume.unwrap_or(100))),
+            start_volume_known,
+            volume_pct: Arc::new(AtomicU32::new(start_volume.level)),
             stop_flag,
             dead,
             faults,
             volume,
             resend_stats,
-            asked_for_time: Arc::new(AtomicBool::new(false)),
+            asked_for_time: Arc::new(AtomicU32::new(0)),
+            evidence,
             threads,
             ptp_session,
             buffered_flush: None,
             data_stream: None,
             _audio_socket: None,
             followers: followers.into_iter().map(|(_, c)| c).collect(),
-        })
+            lead_ms: crate::delay::frames_to_ms(receiver_min_samples.unwrap_or(latency_samples).into()) as u32,
+            render_floor_ms: None,
+            receiver_min_samples,
+            receiver_need_ms,
+            pair_need_with_defaults_ms,
+        }))
     }
 
     /// True once a background thread flagged the session dead (dropped
@@ -908,7 +1252,7 @@ impl AirPlay2Session {
         use crate::airplay::Reached;
         let (heard, silent) = match &self.ptp_session {
             Some(ptp) => (ptp.timeline.heard_from_receiver(), true),
-            None => (self.asked_for_time.load(Ordering::Acquire), false),
+            None => (self.asked_for_time.load(Ordering::Acquire) > 0, false),
         };
         if heard {
             Reached::Yes
@@ -917,10 +1261,41 @@ impl AirPlay2Session {
         }
     }
 
+    /// What the session shows of its receiver's clock and of the buffered
+    /// stream, now and once it has ended (see `airplay::evidence`).
+    pub fn evidence_probe(&self) -> EvidenceProbe {
+        self.evidence.clone()
+    }
+
+    /// Active realtime HomePod clock, including readiness, offset and drift.
+    pub fn clock_status(&self) -> Option<ClockStatus> {
+        self.evidence.homepod_clock_status()
+    }
+
     /// Whether the session runs the buffered stream, whose delay is its
     /// own (fixed) rather than the one asked for.
     pub fn is_buffered(&self) -> bool {
         self.buffered_flush.is_some()
+    }
+
+    /// The least delay the receiver said it needs, ms, where that is more
+    /// than the session asked for: the largest `latencyMin` a HomePod
+    /// reported in its stream SETUP reply above the pinned latency. `None`
+    /// otherwise on that profile. The general realtime path returns the
+    /// stated minimum directly. Buffered has no sync depth.
+    pub fn receiver_min_ms(&self) -> Option<u32> {
+        self.receiver_min_samples.map(|s| (s as u64 * 1000).div_ceil(crate::WIRE_SAMPLE_RATE as u64) as u32)
+    }
+
+    /// What the receiver said it needs between a packet's arrival and its
+    /// playing (`arrivalToRenderLatencyMs` in its stream SETUP reply), ms,
+    /// the most of a stereo pair's members. Buffered reports no realtime need.
+    pub fn receiver_need_ms(&self) -> Option<u32> {
+        self.receiver_need_ms
+    }
+
+    pub(crate) fn need_for_next_session(&self) -> Option<u32> {
+        self.pair_need_with_defaults_ms.or(self.receiver_need_ms)
     }
 
     /// The fault that ended the session, if one was raised. A
@@ -931,7 +1306,15 @@ impl AirPlay2Session {
 
     /// `(resend requests, packets re-sent)` so far this session.
     pub fn resend_stats(&self) -> (u64, u64) {
-        self.resend_stats.snapshot()
+        self.resend_stats.iter().map(|s| s.snapshot()).fold((0,0), |(a,b),(c,d)| (a+c,b+d))
+    }
+
+    pub fn loss_counts(&self) -> super::loss::LossCounts {
+        self.resend_stats.iter().fold(Default::default(), |sum: super::loss::LossCounts, s| sum.plus(s.loss()))
+    }
+
+    pub fn general_render_floor_ms(&self) -> Option<u32> {
+        self.render_floor_ms
     }
 
     /// The receiver's own volume as last read back, with its sync state.
@@ -968,6 +1351,7 @@ impl AirPlay2Session {
     pub fn stop(mut self) {
         info!("AirPlay 2: stopping session to {}", self.renderer.friendly_name);
         self.stop_flag.store(true, Ordering::Release);
+        self.evidence.end();
         // Unblock a buffered sender wedged in a full-buffer TCP write —
         // without this the join below can hang forever on a receiver
         // that stopped consuming, freezing the whole switch-speaker flow.
@@ -1028,12 +1412,14 @@ fn bring_up_route(cfg: &AirPlay2SessionConfig, aac_encoder: fn() -> Result<()>) 
 }
 
 /// The general path would offer the buffered stream: the receiver takes it
-/// (bit 40) on PTP, and the person chose neither realtime nor a latency
-/// below what buffered holds.
+/// (bit 40, see [`AirPlayRenderer::offers_buffered_stream`]) on PTP, the
+/// person chose neither realtime nor a latency below what buffered holds,
+/// and the receiver hasn't refused it before.
 fn wants_buffered(cfg: &AirPlay2SessionConfig) -> bool {
     cfg.renderer.expects_ptp()
-        && cfg.renderer.supports_buffered_audio()
+        && cfg.renderer.offers_buffered_stream()
         && !cfg.prefer_realtime
+        && !cfg.buffered_refused_before
         && cfg.latency_ms >= LOW_LATENCY_REALTIME_MS
 }
 
@@ -1082,6 +1468,7 @@ struct Ap2Sockets {
 impl Drop for AirPlay2Session {
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
+        self.evidence.end();
     }
 }
 
@@ -1173,19 +1560,6 @@ impl Drop for BringUp {
     }
 }
 
-/// The realtime codec every member accepts: PCM when all allow it, else
-/// ALAC when all allow that.
-fn common_codec(members: &[AirPlayRenderer]) -> Option<RealtimeCodec> {
-    let picks: Vec<Option<RealtimeCodec>> = members.iter().map(|m| RealtimeCodec::from_cn(&m.codecs)).collect();
-    if picks.iter().all(|p| *p == Some(RealtimeCodec::Pcm)) {
-        Some(RealtimeCodec::Pcm)
-    } else if members.iter().all(|m| m.codecs.is_empty() || m.codecs.contains(&1)) {
-        Some(RealtimeCodec::Alac)
-    } else {
-        None
-    }
-}
-
 /// Pair one receiver on its RTSP connection: `pair-verify` with its stored
 /// pairing when there is one, transient pairing otherwise. Returns the
 /// 32-byte audio key.
@@ -1264,7 +1638,7 @@ fn spawn_feedback_keepalive(
             let mut monitor = FeedbackMonitor::new(strict);
             if !strict {
                 // Other receivers: one synchronous request every interval,
-                // as always; three failures in a row drop the session.
+                // transport failures retain the existing retry limit.
                 while crate::airplay::timing::sleep_unless_stopped(&stop_flag, FEEDBACK_INTERVAL) {
                     let result = rtsp.lock().unwrap().feedback_status();
                     let action = match result {
@@ -1273,6 +1647,9 @@ fn spawn_feedback_keepalive(
                     };
                     if monitor.failures == 1 && action == FeedbackAction::None {
                         warn!("AirPlay 2 /feedback failed (continuing)");
+                    }
+                    if action == FeedbackAction::Disable {
+                        break;
                     }
                     if let FeedbackAction::Fault(f) = action {
                         if !stop_flag.load(Ordering::Acquire) {
@@ -1314,6 +1691,7 @@ fn spawn_feedback_keepalive(
                     Err(e) => monitor.on_error(format!("control connection: {e:#}")),
                 };
                 match action {
+                    FeedbackAction::Disable => break,
                     FeedbackAction::None => {}
                     FeedbackAction::Delayed => log_notice(&receiver_name, "feedback delayed", false),
                     FeedbackAction::Recovered => log_notice(&receiver_name, "feedback", true),
@@ -1464,6 +1842,9 @@ struct BufferedSenderConfig {
     encoder: EncoderFactory,
     /// How long a refused or unanswered anchor is retried.
     anchor_retry: AnchorRetry,
+    /// Told whether an anchor was accepted, or the speaker itself refused
+    /// every one within that time (the session's evidence reads it).
+    anchor: AnchorWatch,
     /// The receiver is a HomePod (its settings differ from the others').
     homepod: bool,
     faults: FaultSlot,
@@ -1583,6 +1964,16 @@ enum AnchorAdvice {
     BadClock,
 }
 
+impl AnchorAdvice {
+    /// The speaker itself refused the stream: it answered every anchor
+    /// with a refusal while its clock and this PC's reached each other.
+    /// Not when this PC's ports or a firewall kept the clock from working,
+    /// nor when nothing answered or the clock reading was unusable.
+    fn is_speakers_refusal(self) -> bool {
+        matches!(self, AnchorAdvice::FollowsOurClock | AnchorAdvice::RefusedOnItsClock)
+    }
+}
+
 fn anchor_advice(last: &AnchorFailure, ports: Option<&PortsProblem>, clock: ClockEvidence) -> AnchorAdvice {
     match last {
         AnchorFailure::NoAnswer(_) => AnchorAdvice::NoAnswer,
@@ -1646,6 +2037,9 @@ fn spawn_ap2_buffered_sender(cfg: BufferedSenderConfig) -> Result<JoinHandle<()>
 
 fn run_ap2_buffered_sender(mut cfg: BufferedSenderConfig) {
     use std::io::Write;
+    #[cfg(windows)]
+    let _flow = cfg.stream.peer_addr().ok().and_then(|to| super::windows_media::MediaFlow::request(&cfg.stream, to));
+    let _class = pacing::sender_thread_class("AirPlay 2 buffered sender");
     info!(
         "AirPlay 2 buffered sender → {:?} (seq={}, rtptime={})",
         cfg.stream.peer_addr().ok(),
@@ -1720,6 +2114,7 @@ fn run_ap2_buffered_sender(mut cfg: BufferedSenderConfig) {
                 match try_anchor_buffered(&cfg.rtsp, &cfg.timeline, rtptime) {
                     Ok(tid) => {
                         anchored = true;
+                        cfg.anchor.accepted();
                         pace_start = Instant::now();
                         packet_count = 0;
                         info!(
@@ -1738,14 +2133,18 @@ fn run_ap2_buffered_sender(mut cfg: BufferedSenderConfig) {
                                 announced: cfg.timeline.receiver_announced_clock(),
                                 locked: cfg.timeline.locked_to_receiver(),
                             };
-                            anchor_failed(
-                                &cfg.faults,
-                                &cfg.stop_flag,
-                                clock,
-                                cfg.timeline.ports_problem().as_ref(),
-                                cfg.homepod,
-                                &failure,
-                            );
+                            let ports_problem = cfg.timeline.ports_problem();
+                            // Before the fault, so whoever sees the session end
+                            // finds it in its evidence: only a refusal that is
+                            // the speaker's own goes into its record. Where
+                            // this PC was in the way (its ports, a firewall)
+                            // or nothing answered, the reconnect tries the
+                            // buffered stream again and, failing the same way,
+                            // says what to fix.
+                            if anchor_advice(&failure, ports_problem.as_ref(), clock).is_speakers_refusal() {
+                                cfg.anchor.refused();
+                            }
+                            anchor_failed(&cfg.faults, &cfg.stop_flag, clock, ports_problem.as_ref(), cfg.homepod, &failure);
                             return;
                         }
                     },
@@ -1845,10 +2244,12 @@ fn run_ap2_buffered_sender(mut cfg: BufferedSenderConfig) {
 }
 
 // ---------------------------------------------------------------------------
-// Audio sender (ChaCha20-Poly1305 realtime ALAC)
+// Audio sender (ChaCha20-Poly1305 realtime PCM or ALAC)
 // ---------------------------------------------------------------------------
 
 struct Ap2SenderConfig {
+    traffic: super::loss::MediaTraffic,
+    render_time: Duration,
     audio_socket: UdpSocket,
     receiver_addr: SocketAddr,
     audio_key: [u8; 32],
@@ -1858,21 +2259,55 @@ struct Ap2SenderConfig {
     samples_rx: Receiver<PcmFrame>,
     stop_flag: Arc<AtomicBool>,
     receiver_name: String,
-    current_rtptime: Arc<AtomicU32>,
+    /// The next packet's timestamp and slot, shared with the sync sender.
+    /// It holds the first packet's slot when the sender starts, which the
+    /// sender's schedule starts from, and the sender moves it on after
+    /// every packet.
+    next: Arc<NextPacket>,
+    /// The receiver's delay: how long after its slot a packet plays.
+    latency: Duration,
+    payload: RealtimeCodec,
     recovery: RealtimeRecovery,
     faults: FaultSlot,
 }
 
-/// How the realtime sender handles retransmission and send errors.
+/// Makes each packet's payload, on the sender thread.
+pub(super) enum PayloadEncoder {
+    Pcm,
+    Alac(AlacFrames),
+    AlacEscape,
+}
+
+impl PayloadEncoder {
+    pub(super) fn new(payload: RealtimeCodec) -> Self {
+        match payload {
+            RealtimeCodec::Pcm => PayloadEncoder::Pcm,
+            RealtimeCodec::Alac => PayloadEncoder::Alac(AlacFrames::new()),
+            RealtimeCodec::AlacEscape => PayloadEncoder::AlacEscape,
+        }
+    }
+
+    /// One packet's payload from its interleaved stereo samples.
+    pub(super) fn encode(&mut self, samples: &[i16]) -> Vec<u8> {
+        match self {
+            PayloadEncoder::Pcm => pcm_be_payload(samples),
+            PayloadEncoder::Alac(frames) => {
+                let pcm: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+                frames.encode(&pcm).to_vec()
+            }
+            PayloadEncoder::AlacEscape => build_uncompressed_alac_frame(samples),
+        }
+    }
+}
+
+/// How the realtime sender handles retransmission.
 enum RealtimeRecovery {
-    /// Packets go into the ring a separate responder thread serves, and a
-    /// failed send ends the session.
+    /// Packets go into the ring a separate responder thread serves.
     Classic { resend: Arc<ResendBuffer> },
     /// HomePods: resend requests are read (1 ms read timeout) and answered
     /// from the media loop after each slot's new audio, only until the
-    /// packet's playout deadline (slot + `latency`); send errors are
-    /// tolerated for the grace period.
-    Deadline { control_socket: UdpSocket, retransmit: Retransmitter, latency: Duration },
+    /// packet's playout deadline (slot + the sender's `latency`).
+    Deadline { control_socket: UdpSocket, retransmit: Retransmitter },
 }
 
 fn spawn_ap2_sender(cfg: Ap2SenderConfig) -> Result<JoinHandle<()>> {
@@ -1880,15 +2315,39 @@ fn spawn_ap2_sender(cfg: Ap2SenderConfig) -> Result<JoinHandle<()>> {
     Ok(std::thread::Builder::new().name(name).spawn(move || run_ap2_sender(cfg))?)
 }
 
-fn run_ap2_sender(mut cfg: Ap2SenderConfig) {
+fn run_ap2_sender(cfg: Ap2SenderConfig) {
+    run_ap2_sender_with(cfg, |socket, packet, to| socket.send_to(packet, to))
+}
+
+/// [`run_ap2_sender`], each packet handed to `send` with the socket and
+/// the receiver's address (tests stand in for the network with it).
+fn run_ap2_sender_with(
+    mut cfg: Ap2SenderConfig,
+    mut send: impl FnMut(&UdpSocket, &[u8], SocketAddr) -> std::io::Result<usize>,
+) {
+    #[cfg(windows)]
+    let _flow = super::windows_media::MediaFlow::request(&cfg.audio_socket, cfg.receiver_addr);
+    #[cfg(windows)]
+    let _period = super::windows_media::Period::request();
+    let _class = pacing::sender_thread_class("AirPlay 2 RTP sender");
     info!(
-        "AirPlay 2 RTP sender → {} (seq={}, rtptime={})",
-        cfg.receiver_addr, cfg.initial_seq, cfg.initial_rtptime
+        "AirPlay 2 RTP sender → {} (seq={}, rtptime={}, {})",
+        cfg.receiver_addr,
+        cfg.initial_seq,
+        cfg.initial_rtptime,
+        cfg.payload.label()
     );
     // One nonce per packet actually sent, counting on from the first seq;
     // resends replay the recorded on-wire bytes and never consume one.
     let mut sealer = AudioSealer::new(&cfg.audio_key, cfg.initial_seq);
-    let mut send_health = SendHealth::new(Instant::now());
+    // A failed send is media loss, not a dead session: HomePods have
+    // always had the grace, the others have it with
+    // SEND_GRACE_ON_EVERY_SENDER.
+    let mut send_health = match cfg.recovery {
+        RealtimeRecovery::Deadline { .. } => SendHealth::new(Instant::now()),
+        RealtimeRecovery::Classic { .. } => SendHealth::for_any_sender(Instant::now()),
+    };
+    let mut encoder = PayloadEncoder::new(cfg.payload);
     let mut seq = cfg.initial_seq;
     let mut rtptime = cfg.initial_rtptime;
     let mut packet_count: u64 = 0;
@@ -1904,8 +2363,15 @@ fn run_ap2_sender(mut cfg: Ap2SenderConfig) {
     while cfg.samples_rx.try_recv().is_ok() {}
 
     let start = Instant::now();
-    let packet_duration =
-        Duration::from_nanos((FRAMES_PER_PACKET as u64 * 1_000_000_000) / WIRE_SAMPLE_RATE as u64);
+    // The schedule: packet n is due n packets after the first packet's
+    // slot, which the session gave the sync sender before this thread
+    // started, so the first sync and the audio are on one timeline.
+    let packet_duration = pacing::packet_duration();
+    let (_, first_slot) = cfg.next.get();
+    let slot = |n: u64| first_slot + packet_duration.saturating_mul(n as u32);
+    // Past this, a packet couldn't play any more: re-glue instead of
+    // sending it (see pacing::LATENESS_FOLLOWS_THE_DELAY).
+    let reglue_after = pacing::reglue_after(cfg.latency);
 
     // Deadline-driven with silence-fill — identical discipline to the RAOP
     // sender (rtp.rs `run_sender`): the rtptime must stay glued to
@@ -1916,15 +2382,15 @@ fn run_ap2_sender(mut cfg: Ap2SenderConfig) {
         if cfg.stop_flag.load(Ordering::Acquire) {
             break;
         }
-        let deadline = start + packet_duration.saturating_mul((packet_count + 1) as u32);
+        let deadline = slot(packet_count);
 
         // Re-glue after a long stall (suspend/resume) instead of flooding.
         let behind = Instant::now().saturating_duration_since(deadline);
-        if behind > Duration::from_secs(1) {
+        if behind > reglue_after {
             let missed = (behind.as_nanos() / packet_duration.as_nanos().max(1)) as u64 + 1;
             packet_count += missed;
             rtptime = rtptime.wrapping_add((missed as u32).wrapping_mul(FRAMES_PER_PACKET as u32));
-            cfg.current_rtptime.store(rtptime, Ordering::Release);
+            cfg.next.set(rtptime, slot(packet_count));
             ring.clear();
             while cfg.samples_rx.try_recv().is_ok() {}
             warn!(
@@ -1947,15 +2413,14 @@ fn run_ap2_sender(mut cfg: Ap2SenderConfig) {
                     }
                 }
             }
-            if disconnected || ring.len() >= stereo {
+            if disconnected || ring.len() >= stereo * if packet_count == 0 { pacing::START_CUSHION_PACKETS as usize } else { 1 } {
                 break;
             }
             let now = Instant::now();
             if now >= deadline {
                 break;
             }
-            let wait = (deadline - now).min(Duration::from_millis(50));
-            match cfg.samples_rx.recv_timeout(wait) {
+            match cfg.samples_rx.recv_timeout(pacing::audio_wait(deadline - now)) {
                 Ok(f) => append_samples(&mut ring, &f),
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
                     if cfg.stop_flag.load(Ordering::Acquire) {
@@ -1983,17 +2448,16 @@ fn run_ap2_sender(mut cfg: Ap2SenderConfig) {
             idle_warned = true;
         }
 
-        // Cap accumulated backlog (mirrors rtp.rs run_sender): each
+        // Cap accumulated backlog (the cap rtp.rs run_sender has): each
         // transient underrun inserts a silence packet ahead of the late
         // real samples, so without a cap per-underrun latency creeps
-        // unboundedly over a long session. Drop the oldest samples once
-        // the ring exceeds ~32 ms.
-        let high_water = stereo * 4;
-        let drop_to = stereo * 2;
-        if ring.len() > high_water {
-            let drop = ring.len() - drop_to;
-            ring.drain(..drop);
-            debug!("AirPlay 2 RTP sender: dropped {} samples of backlog to cap latency", drop);
+        // unboundedly over a long session. The oldest samples go once the
+        // ring holds more than ~32 ms beyond the audio of the slots the
+        // sender is late for (pacing::cap_backlog).
+        let late = Instant::now().saturating_duration_since(deadline);
+        let dropped = pacing::cap_backlog(&mut ring, stereo, late);
+        if dropped > 0 {
+            debug!("AirPlay 2 RTP sender: dropped {} samples of backlog to cap latency", dropped);
         }
 
         let pkt_samples: Vec<i16> = if ring.len() >= stereo {
@@ -2003,57 +2467,31 @@ fn run_ap2_sender(mut cfg: Ap2SenderConfig) {
             silence_packets += 1;
             vec![0i16; stereo]
         };
-        let alac = build_uncompressed_alac_frame(&pkt_samples);
+        let payload = encoder.encode(&pkt_samples);
         let header = ap2_rtp_header(seq, rtptime, cfg.ssrc, packet_count == 0);
-        let sealed = sealer.seal(&header, &alac);
+        let sealed = sealer.seal(&header, &payload);
         let mut packet = Vec::with_capacity(12 + sealed.len());
         packet.extend_from_slice(&header);
         packet.extend_from_slice(&sealed);
 
-        let now = Instant::now();
-        if deadline > now {
-            std::thread::sleep(deadline - now);
-        }
+        pacing::sleep_until(deadline);
 
-        if let RealtimeRecovery::Classic { resend } = &cfg.recovery {
-            if let Err(e) = cfg.audio_socket.send_to(&packet, cfg.receiver_addr) {
-                cfg.faults.raise(Ap2Fault::new(
-                    "media_send_failed",
-                    FaultChannel::Media,
-                    true,
-                    format!("AirPlay 2 RTP send failed: {e}"),
-                ));
-                return;
-            }
-            resend.record(seq, &packet);
+        let sent = cfg.traffic.send(crate::silence::has_sound(&pkt_samples), || send(&cfg.audio_socket, &packet, cfg.receiver_addr));
+        // A failed send is media loss, not a dead session — Wi-Fi roams and
+        // adapter resets fail a few sends and recover. Only a sustained run
+        // without one successful send ends the session.
+        if let Err(f) = send_health.after_send(&sent, Instant::now(), format_args!("AirPlay 2 {}", cfg.receiver_name)) {
+            cfg.faults.raise(f);
+            return;
         }
-        // HomePods: a failed send is media loss, not a dead session — Wi-Fi
-        // roams and adapter resets fail a few sends and recover. Only a
-        // sustained run without one successful send ends the session.
-        let action = match &cfg.recovery {
-            RealtimeRecovery::Classic { .. } => SendAction::None,
-            RealtimeRecovery::Deadline { .. } => match cfg.audio_socket.send_to(&packet, cfg.receiver_addr) {
-                Ok(_) => send_health.on_ok(Instant::now()),
-                Err(e) => {
-                    debug!("AirPlay 2 RTP send failed: {}", e);
-                    send_health.on_err(Instant::now())
-                }
-            },
-        };
-        match action {
-            SendAction::None => {}
-            SendAction::Delayed => log_notice(&cfg.receiver_name, "audio send failing", false),
-            SendAction::Recovered => log_notice(&cfg.receiver_name, "audio send", true),
-            SendAction::Fault(f) => {
-                cfg.faults.raise(f);
-                return;
+        // Recorded either way: the receiver may ask for it once the path is
+        // back, and the retransmission must carry these bytes.
+        match &mut cfg.recovery {
+            RealtimeRecovery::Classic { resend } => resend.record(seq, &packet),
+            RealtimeRecovery::Deadline { control_socket, retransmit } => {
+                retransmit.history.record(seq, packet.clone().into(), deadline, super::ap2_resend::repair_window(cfg.latency, cfg.render_time));
+                retransmit.service(control_socket, Instant::now());
             }
-        }
-        if let RealtimeRecovery::Deadline { control_socket, retransmit, latency } = &mut cfg.recovery {
-            // Recorded either way: the receiver may ask for it once the
-            // path is back, and the retransmission must carry these bytes.
-            retransmit.history.record(seq, packet.clone().into(), deadline, *latency);
-            retransmit.service(control_socket, Instant::now());
         }
         if packet_count == 0 {
             cfg.faults.note_playing();
@@ -2066,8 +2504,8 @@ fn run_ap2_sender(mut cfg: Ap2SenderConfig) {
 
         seq = seq.wrapping_add(1);
         rtptime = rtptime.wrapping_add(FRAMES_PER_PACKET as u32);
-        cfg.current_rtptime.store(rtptime, Ordering::Release);
         packet_count += 1;
+        cfg.next.set(rtptime, slot(packet_count));
     }
     info!(
         "AirPlay 2 RTP sender stopped after {} packets ({} silence-filled, {} send errors)",
@@ -2181,24 +2619,61 @@ mod tests {
         dead: Arc<AtomicBool>,
         faults: FaultSlot,
         last_seq: Arc<AtomicU32>,
+        /// What the sender tells of the anchor: accepted, or refused for good.
+        anchor: AnchorWatch,
         sender: Option<JoinHandle<()>>,
+    }
+
+    /// What the PTP layer of a [`BufferedRig`] has seen of the receiver's
+    /// clock, as the PTP service notes it from the receiver's packets.
+    #[derive(Clone, Copy, Debug)]
+    enum RigClock {
+        /// Nothing arrived from the receiver.
+        Unheard,
+        /// It follows this PC's clock: its Delay_Req arrived.
+        FollowsOurs,
+        /// It announced a clock of its own and its Sync/Follow_Up arrived:
+        /// this PC follows it.
+        OwnFollowed,
+        /// It announced a clock of its own; its time signals never came.
+        OwnUnfollowed,
+    }
+
+    /// The timeline a [`BufferedRig`]'s sender anchors on, having seen
+    /// `clock`, with this PC's PTP ports in the state `ports_problem` says.
+    fn rig_timeline(clock: RigClock, ports_problem: Option<PortsProblem>) -> PtpTimeline {
+        let receiver: IpAddr = "127.0.0.1".parse().unwrap();
+        let timeline = PtpTimeline::new(crate::airplay::ap2_ptp::PtpMasterClock::new(), 0x42)
+            .serving(&[receiver])
+            .with_ports_problem(ports_problem);
+        match clock {
+            RigClock::Unheard => {}
+            RigClock::FollowsOurs => timeline.note_delay_req_for_tests(receiver),
+            RigClock::OwnFollowed => {
+                timeline.note_announce_for_tests(receiver, 0x77);
+                timeline.note_receiver_clock_for_tests(0x77);
+            }
+            RigClock::OwnUnfollowed => timeline.note_announce_for_tests(receiver, 0x77),
+        }
+        timeline
     }
 
     impl BufferedRig {
         /// `name`: the receiver's name, which faults are remembered by.
         fn start(name: &str, encoder: EncoderFactory, initial_seq: u16, anchor_replies: &'static [&'static str]) -> Self {
-            Self::start_with(name, encoder, initial_seq, anchor_replies, AnchorRetry::new(), None)
+            Self::start_with(name, encoder, initial_seq, anchor_replies, AnchorRetry::new(), rig_timeline(RigClock::Unheard, None))
         }
 
         /// `anchor_replies`: the status lines SETRATEANCHORTIME gets, in
-        /// order, the last one repeated.
+        /// order, the last one repeated; `timeline`: what the sender anchors
+        /// on (see [`rig_timeline`]).
         fn start_with(
             name: &str,
             encoder: EncoderFactory,
             initial_seq: u16,
             anchor_replies: &'static [&'static str],
             anchor_retry: AnchorRetry,
-            ptp_ports_problem: Option<crate::airplay::ap2_ptp::PortsProblem>,
+            timeline: PtpTimeline,
         ) -> Self {
             use crate::airplay::test_peers::{read_request, reply};
             use std::io::BufReader;
@@ -2209,10 +2684,15 @@ mod tests {
                 let mut r = BufReader::new(sock.try_clone().unwrap());
                 let mut w = sock;
                 let mut anchors = 0;
-                while let Some((line, cseq, _)) = read_request(&mut r) {
+                while let Some((line, cseq, body)) = read_request(&mut r) {
                     let status = if line.starts_with("SETRATEANCHORTIME") {
                         anchors += 1;
-                        anchor_replies[(anchors - 1).min(anchor_replies.len() - 1)]
+                        let plist = plist::Value::from_reader(std::io::Cursor::new(body)).unwrap();
+                        if plist.as_dictionary().and_then(|d| d.get("networkTimeFlags")).and_then(plist::Value::as_unsigned_integer) == Some(0) {
+                            anchor_replies[(anchors - 1).min(anchor_replies.len() - 1)]
+                        } else {
+                            "400 Bad Request"
+                        }
                     } else {
                         "200 OK"
                     };
@@ -2234,6 +2714,7 @@ mod tests {
             // As a session that finished its bring-up.
             faults.arm(Instant::now());
             let last_seq = Arc::new(AtomicU32::new(initial_seq as u32));
+            let anchor = AnchorWatch::default();
             let sender = spawn_ap2_buffered_sender(BufferedSenderConfig {
                 stream,
                 audio_key: [3u8; 32],
@@ -2245,15 +2726,15 @@ mod tests {
                 current_rtptime: Arc::new(AtomicU32::new(1_000)),
                 last_seq: last_seq.clone(),
                 rtsp: Arc::new(Mutex::new(rtsp)),
-                timeline: PtpTimeline::new(crate::airplay::ap2_ptp::PtpMasterClock::new(), 0x42)
-                    .with_ports_problem(ptp_ports_problem),
+                timeline,
                 encoder,
                 anchor_retry,
+                anchor: anchor.clone(),
                 homepod: false,
                 faults: faults.clone(),
             })
             .unwrap();
-            Self { samples: Some(samples), data, stop_flag, dead, faults, last_seq, sender: Some(sender) }
+            Self { samples: Some(samples), data, stop_flag, dead, faults, last_seq, anchor, sender: Some(sender) }
         }
 
         /// Queue `frames` stereo frames of a quiet tone. A sender that has
@@ -2355,6 +2836,19 @@ mod tests {
         ] {
             assert_eq!(anchor_advice(failure, ports, clock), want, "{failure:?} {ports:?} {clock:?}");
         }
+        // Only where the speaker itself refused does its record hear of it;
+        // the other causes are this PC's, or tell nothing about the speaker.
+        for (advice, speakers) in [
+            (OtherProgram, false),
+            (PortUnavailable, false),
+            (Firewall, false),
+            (FollowsOurClock, true),
+            (RefusedOnItsClock, true),
+            (NoAnswer, false),
+            (BadClock, false),
+        ] {
+            assert_eq!(advice.is_speakers_refusal(), speakers, "{advice:?}");
+        }
         let text = |failure, ports, clock, homepod| anchor_failed_message(failure, ports, clock, homepod);
         assert!(text(&refused, Some(&in_use), locked, false).contains("another program on this PC is using UDP port 319"));
         let neutral = text(&refused, Some(&denied), none, false);
@@ -2369,8 +2863,11 @@ mod tests {
     /// A receiver that refuses every anchor (the Sonos does on our clock
     /// when this PC never gets its clock) ends the session after the bound
     /// instead of retrying for ever in silence; after the reconnect the
-    /// same thing is final, with what to check. A receiver that refuses a
-    /// few and then accepts plays on.
+    /// same thing is final, with what to check. Here the cause is on this
+    /// PC (the receiver's clock never reached it, or another program holds
+    /// its PTP ports), so the speaker's record isn't told: the reconnect
+    /// offers the buffered stream again, and the advice can be given. A
+    /// receiver that refuses a few and then accepts plays on.
     #[test]
     fn an_anchor_refused_for_good_ends_the_session_and_then_says_why() {
         let start = |name, retry_for, ports_problem| {
@@ -2380,7 +2877,7 @@ mod tests {
                 7,
                 &["400 Bad Request"],
                 AnchorRetry::giving_up_after(retry_for),
-                ports_problem,
+                rig_timeline(RigClock::Unheard, ports_problem),
             )
         };
         let spf = BUFFERED_SPF;
@@ -2406,6 +2903,7 @@ mod tests {
             if let Some(want) = want {
                 assert!(fault.to_string().contains(want), "{fault}");
             }
+            assert!(!rig.anchor.is_refused(), "round {round}: this PC's problem is told as the speaker's refusal");
         }
 
         let mut rig = BufferedRig::start(
@@ -2418,6 +2916,35 @@ mod tests {
         assert!(rig.packet().is_some(), "no audio after the anchor was accepted");
         rig.stop();
         assert!(rig.faults.get().is_none());
+        assert!(!rig.anchor.is_refused() && rig.anchor.is_accepted(), "an anchor was accepted");
+    }
+
+    /// The speaker's record is told of a refused anchor only when the
+    /// refusal is the speaker's own: it refused every anchor while it
+    /// followed this PC's clock, or while this PC followed its own. A
+    /// speaker that announced its own clock whose time signals never came
+    /// (a firewall's doing) isn't refusing. The session ends the same way
+    /// in every case: retryable, as the first failure.
+    #[test]
+    fn only_a_speakers_own_refusal_of_every_anchor_is_told() {
+        let refused_with = |name: &str, clock| {
+            let mut rig = BufferedRig::start_with(
+                name,
+                scripted_encoder(None),
+                7,
+                &["400 Bad Request"],
+                AnchorRetry::giving_up_after(Duration::from_millis(1500)),
+                rig_timeline(clock, None),
+            );
+            rig.feed(BUFFERED_SPF * 4);
+            rig.wait_for_exit();
+            let fault = rig.faults.get().unwrap_or_else(|| panic!("{name}: no fault"));
+            assert_eq!((fault.code, fault.retryable), ("anchor_failed", true), "{name}: {fault:?}");
+            rig.anchor.is_refused()
+        };
+        assert!(refused_with("Follower anchor test speaker", RigClock::FollowsOurs));
+        assert!(refused_with("Own clock anchor test speaker", RigClock::OwnFollowed));
+        assert!(!refused_with("Unfollowed clock anchor test speaker", RigClock::OwnUnfollowed));
     }
 
     /// A session that played clears what was remembered for its speaker,
@@ -2461,7 +2988,7 @@ mod tests {
     /// 0xFFFF, the SSRC naming the format (AAC-LC 44.1 kHz stereo), and
     /// FLUSHBUFFERED's sequence number in the same 23-bit space.
     #[test]
-    fn buffered_packets_carry_apples_header_and_format_ssrc() {
+    fn a_zero_flag_anchor_starts_buffered_packets_with_apples_header_and_format_ssrc() {
         let mut rig = BufferedRig::start("Header test speaker", scripted_encoder(None), 65_530, &["200 OK"]);
         rig.feed(BUFFERED_SPF * 12);
         let mut packets = Vec::new();
@@ -2536,18 +3063,25 @@ mod tests {
             group: None,
             pair: None,
             raop: Default::default(),
+            firmware: None,
         };
         let (_samples, samples_rx) = crossbeam_channel::unbounded();
         let cfg = AirPlay2SessionConfig {
+            family: crate::delay::engine::airplay_family(&renderer),
+            loss_history: Default::default(),
+            legacy_sync_depth: false,
+            prior_need_ms: None,
             renderer,
             local_ip: ip,
             samples_rx,
             initial_volume: None,
+            adopt_volume_up_to: None,
             prefer_realtime: false,
             latency_ms: 2000,
             stored_pairing: None,
             homepod_realtime: true,
             homepod_latency_ms: 200,
+            clock_observer: None, preferred_clock: None, buffered_refused_before: false,
         };
         let (audio, control, timing) = (bind_udp(ip).unwrap(), bind_udp(ip).unwrap(), bind_udp(ip).unwrap());
         let sockets = Ap2Sockets {
@@ -2571,7 +3105,7 @@ mod tests {
         // The control connection closed with the bring-up too (a paired
         // one sends TEARDOWN first; this test's is unpaired).
         let lines = peer.join().unwrap();
-        assert_eq!(lines.len(), 2, "SETUP(timing) and the refused SETUP(stream): {lines:?}");
+        assert_eq!(lines.len(), 4, "/info, SETUP(timing), RECORD and the refused SETUP(stream): {lines:?}");
     }
 
     /// A bring-up that fails stops and waits for its threads before it lets
@@ -2614,11 +3148,10 @@ mod tests {
         assert!(!faults.armed());
     }
 
-    /// A realtime bring-up that succeeds sends its requests in the order it
-    /// always has, and stopping the session ends its threads (the event
-    /// channel closes) and sends TEARDOWN.
+    /// The NTP wait expires for receivers which never ask. Even then RECORD
+    /// precedes the stream SETUP, and stop closes events and sends TEARDOWN.
     #[test]
-    fn a_session_that_comes_up_stops_everything_it_started() {
+    fn a_receiver_without_timing_requests_starts_after_a_bounded_wait() {
         use crate::airplay::test_peers::{read_request, reply};
         use std::io::{BufReader, Read};
         let events = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2678,18 +3211,25 @@ mod tests {
             group: None,
             pair: None,
             raop: Default::default(),
+            firmware: None,
         };
         let (_samples, samples_rx) = crossbeam_channel::unbounded();
         let cfg = AirPlay2SessionConfig {
+            family: crate::delay::engine::airplay_family(&renderer),
+            loss_history: Default::default(),
+            legacy_sync_depth: false,
+            prior_need_ms: None,
             renderer,
             local_ip: ip,
             samples_rx,
             initial_volume: None,
+            adopt_volume_up_to: None,
             prefer_realtime: false,
             latency_ms: 2000,
             stored_pairing: None,
             homepod_realtime: true,
             homepod_latency_ms: 200,
+            clock_observer: None, preferred_clock: None, buffered_refused_before: false,
         };
         let (audio, control, timing) = (bind_udp(ip).unwrap(), bind_udp(ip).unwrap(), bind_udp(ip).unwrap());
         let sockets = Ap2Sockets {
@@ -2700,8 +3240,10 @@ mod tests {
             timing,
         };
         let rtsp = Ap2Rtsp::connect(ip, control_port, ip, Duration::from_secs(5)).unwrap();
+        let start = Instant::now();
         let session =
             AirPlay2Session::start_paired(cfg, rtsp, [0u8; 32], sockets, BringUpEnv::real()).unwrap_or_else(|e| panic!("{e:#}"));
+        assert!((Duration::from_millis(1900)..Duration::from_secs(5)).contains(&start.elapsed()));
         let (mut event_conn, _) = events.accept().unwrap();
         assert!(session.faults.armed(), "a session that came up counts for the repeat rule");
         session.stop();
@@ -2715,7 +3257,7 @@ mod tests {
             .filter(|l| !l.starts_with("POST /feedback"))
             .map(|l| l.split_whitespace().next().unwrap_or(""))
             .collect();
-        assert_eq!(methods, ["SETUP", "SETUP", "RECORD", "TEARDOWN"], "{lines:?}");
+        assert_eq!(methods, ["GET", "SETUP", "RECORD", "SETUP", "TEARDOWN"], "{lines:?}");
     }
 
     /// One general-path session against a scripted receiver that advertises
@@ -2727,8 +3269,31 @@ mod tests {
         prefer_realtime: bool,
         aac_encoder: fn() -> Result<()>,
     ) -> Vec<(String, Vec<u8>)> {
-        scripted_general_session_with(name, features, prefer_realtime, aac_encoder, aac_encoder_factory_for_tests, || {}, |_| ())
-            .0
+        scripted_general_session_with(
+            name,
+            features,
+            prefer_realtime,
+            Script::default(),
+            aac_encoder,
+            aac_encoder_factory_for_tests,
+            || {},
+            |_| (),
+        )
+        .0
+    }
+
+    /// Where the receiver and the session of [`scripted_general_session_with`]
+    /// differ from the usual.
+    #[derive(Clone, Copy, Default)]
+    struct Script {
+        /// The receiver answers a buffered stream SETUP (type 103) with 400.
+        refuses_buffered: bool,
+        /// The receiver answers a buffered stream SETUP with a 200 whose
+        /// body isn't a property list.
+        garbles_buffered: bool,
+        /// The session is told the receiver refused the buffered stream
+        /// before.
+        buffered_refused_before: bool,
     }
 
     /// The real factory on Windows would make a real encoder; tests want a
@@ -2739,10 +3304,12 @@ mod tests {
 
     /// [`scripted_general_session`] with the buffered sender's encoder
     /// chosen, and `inspect` run on the session before it is stopped.
+    #[allow(clippy::too_many_arguments)]
     fn scripted_general_session_with<T>(
         name: &str,
         features: Option<u64>,
         prefer_realtime: bool,
+        script: Script,
         aac_encoder: fn() -> Result<()>,
         buffered_encoder: fn() -> EncoderFactory,
         after_sender_spawn: fn(),
@@ -2776,6 +3343,7 @@ mod tests {
             };
             while let Some((line, cseq, body)) = read_request(&mut r) {
                 let setups = seen.iter().filter(|(l, _)| l.starts_with("SETUP")).count();
+                let mut status = "200 OK";
                 let answer = match (line.starts_with("SETUP"), setups) {
                     (true, 0) => {
                         let mut d = plist::Dictionary::new();
@@ -2784,17 +3352,24 @@ mod tests {
                     }
                     (true, _) => {
                         let buffered = stream_setup(&body).get("type").and_then(|v| v.as_unsigned_integer()) == Some(0x67);
+                        if buffered && script.refuses_buffered {
+                            status = "400 Bad Request";
+                        }
                         let data = if buffered { buffered_port } else { media_port };
                         let mut s0 = plist::Dictionary::new();
                         s0.insert("dataPort".into(), plist::Value::Integer((data as u64).into()));
                         s0.insert("controlPort".into(), plist::Value::Integer((media_port as u64).into()));
                         let mut d = plist::Dictionary::new();
                         d.insert("streams".into(), plist::Value::Array(vec![plist::Value::Dictionary(s0)]));
-                        plist_body(d)
+                        if buffered && script.garbles_buffered {
+                            b"streams: none".to_vec()
+                        } else {
+                            plist_body(d)
+                        }
                     }
                     _ => Vec::new(),
                 };
-                reply(&mut w, cseq, "200 OK", &answer);
+                reply(&mut w, cseq, status, if status == "200 OK" { &answer } else { &[] });
                 seen.push((line, body));
             }
             seen
@@ -2818,18 +3393,25 @@ mod tests {
             group: None,
             pair: None,
             raop: Default::default(),
+            firmware: None,
         };
         let (_samples, samples_rx) = crossbeam_channel::unbounded();
         let cfg = AirPlay2SessionConfig {
+            family: crate::delay::engine::airplay_family(&renderer),
+            loss_history: Default::default(),
+            legacy_sync_depth: false,
+            prior_need_ms: None,
             renderer,
             local_ip: ip,
             samples_rx,
             initial_volume: None,
+            adopt_volume_up_to: None,
             prefer_realtime,
             latency_ms: 2000,
             stored_pairing: None,
             homepod_realtime: true,
             homepod_latency_ms: 200,
+            clock_observer: None, preferred_clock: None, buffered_refused_before: script.buffered_refused_before,
         };
         let (audio, control, timing) = (bind_udp(ip).unwrap(), bind_udp(ip).unwrap(), bind_udp(ip).unwrap());
         // The same reported ports in every run, so stream SETUPs compare.
@@ -2871,6 +3453,7 @@ mod tests {
                 "Early encoder test speaker",
                 Some(FEAT_PTP | FEAT_BUFFERED_AUDIO),
                 false,
+                Script::default(),
                 available,
                 failing,
                 // The end of the bring-up comes after the sender's failure.
@@ -2903,12 +3486,12 @@ mod tests {
                 .map(|(l, _)| l.split_whitespace().next().unwrap_or("").to_string())
                 .collect()
         };
-        assert_eq!(methods(&chosen), ["SETUP", "SETUP", "SETPEERS", "RECORD", "TEARDOWN"]);
+        assert_eq!(methods(&chosen), ["GET", "SETUP", "RECORD", "SETUP", "SETPEERS", "TEARDOWN"]);
         assert_eq!(methods(&missing), methods(&chosen));
         // The stream SETUP, apart from streamConnectionID: the connection's
         // own random RTSP session id, different in any two sessions.
         let stream = |seen: &[(String, Vec<u8>)]| {
-            let mut d = stream_setup(&seen[1].1);
+            let mut d = stream_setup(&seen.iter().filter(|(line, _)| line.starts_with("SETUP ")).nth(1).unwrap().1);
             d.remove("streamConnectionID");
             d
         };
@@ -2918,6 +3501,80 @@ mod tests {
         let aac = stream(&with_aac);
         let field = |k: &str| aac.get(k).and_then(|v| v.as_unsigned_integer());
         assert_eq!((field("type"), field("ct"), field("spf"), field("audioFormat")), (Some(0x67), Some(4), Some(1024), Some(0x40_0000)));
+    }
+
+    /// A receiver that refuses the buffered stream's SETUP gets the realtime
+    /// stream in the same session, as the one a person who chose realtime
+    /// gets at the same delay, and the session's evidence says the buffered
+    /// stream was refused, for the speaker's record. A receiver whose record
+    /// says so gets that realtime stream at once: no buffered SETUP is sent.
+    #[test]
+    fn a_refused_buffered_stream_is_told_and_not_offered_again() {
+        use crate::airplay::discovery::{FEAT_BUFFERED_AUDIO, FEAT_PTP};
+        use crate::airplay::evidence::BufferedRefusal;
+        let buffered_receiver = Some(FEAT_PTP | FEAT_BUFFERED_AUDIO);
+        let available: fn() -> Result<()> = || Ok(());
+        let session = |name, script| {
+            scripted_general_session_with(name, buffered_receiver, false, script, available, aac_encoder_factory_for_tests, || {}, |s| {
+                s.evidence_probe().read()
+            })
+        };
+        let stream_types = |seen: &[(String, Vec<u8>)]| -> Vec<u64> {
+            seen.iter()
+                .filter(|(l, _)| l.starts_with("SETUP"))
+                .skip(1)
+                .filter_map(|(_, b)| stream_setup(b).get("type").and_then(|v| v.as_unsigned_integer()))
+                .collect()
+        };
+        let realtime_setup = |body: &[u8]| {
+            let mut d = stream_setup(body);
+            d.remove("streamConnectionID");
+            d
+        };
+        let chosen = scripted_general_session("Realtime chosen test speaker 2", buffered_receiver, true, available);
+
+        let (refused, evidence) = session("Refusing test speaker", Script { refuses_buffered: true, ..Script::default() });
+        assert_eq!(stream_types(&refused), [0x67, 0x60]);
+        assert_eq!((evidence.way, evidence.buffered_refused), (AirPlayWay::AIRPLAY2_REALTIME, Some(BufferedRefusal::Setup)));
+        let refused_realtime = refused.iter().filter(|(l, _)| l.starts_with("SETUP")).nth(2).unwrap();
+        assert_eq!(realtime_setup(&refused_realtime.1), realtime_setup(&chosen.iter().filter(|(line, _)| line.starts_with("SETUP ")).nth(1).unwrap().1));
+
+        let (told, evidence) = session("Refused before test speaker", Script { buffered_refused_before: true, ..Script::default() });
+        assert_eq!(stream_types(&told), [0x60], "the buffered stream was offered again");
+        assert_eq!((evidence.way, evidence.buffered_refused), (AirPlayWay::AIRPLAY2_REALTIME, None));
+        assert_eq!(realtime_setup(&told.iter().filter(|(line, _)| line.starts_with("SETUP ")).nth(1).unwrap().1), realtime_setup(&chosen.iter().filter(|(line, _)| line.starts_with("SETUP ")).nth(1).unwrap().1));
+
+        let (taken, evidence) = session("Taking test speaker", Script::default());
+        assert_eq!(stream_types(&taken), [0x67]);
+        assert_eq!((evidence.way, evidence.buffered_refused), (AirPlayWay::AIRPLAY2_BUFFERED, None));
+    }
+
+    /// A buffered SETUP that fails without a refusal (here a 200 whose body
+    /// can't be read) still goes on with the realtime stream in the same
+    /// session, but says nothing about the receiver: its evidence tells of
+    /// no refused buffered stream, so its record keeps offering it.
+    #[test]
+    fn a_buffered_setup_that_fails_without_a_refusal_is_not_told() {
+        use crate::airplay::discovery::{FEAT_BUFFERED_AUDIO, FEAT_PTP};
+        let available: fn() -> Result<()> = || Ok(());
+        let (seen, evidence) = scripted_general_session_with(
+            "Garbling test speaker",
+            Some(FEAT_PTP | FEAT_BUFFERED_AUDIO),
+            false,
+            Script { garbles_buffered: true, ..Script::default() },
+            available,
+            aac_encoder_factory_for_tests,
+            || {},
+            |s| s.evidence_probe().read(),
+        );
+        let types: Vec<u64> = seen
+            .iter()
+            .filter(|(l, _)| l.starts_with("SETUP"))
+            .skip(1)
+            .filter_map(|(_, b)| stream_setup(b).get("type").and_then(|v| v.as_unsigned_integer()))
+            .collect();
+        assert_eq!(types, [0x67, 0x60]);
+        assert_eq!((evidence.way, evidence.buffered_refused), (AirPlayWay::AIRPLAY2_REALTIME, None));
     }
 
     /// Which bring-up a session gets: the HomePod realtime profile for a
@@ -2943,17 +3600,24 @@ mod tests {
             group: None,
             pair: None,
             raop: Default::default(),
+            firmware: None,
         };
         let cfg = |model: &str, homepod_realtime: bool, prefer_realtime: bool| AirPlay2SessionConfig {
+            family: crate::delay::engine::airplay_family(&renderer(model)),
+            loss_history: Default::default(),
+            legacy_sync_depth: false,
+            prior_need_ms: None,
             renderer: renderer(model),
             local_ip: "10.0.0.1".parse().unwrap(),
             samples_rx: crossbeam_channel::unbounded().1,
             initial_volume: None,
+            adopt_volume_up_to: None,
             prefer_realtime,
             latency_ms: 2000,
             stored_pairing: None,
             homepod_realtime,
             homepod_latency_ms: 200,
+            clock_observer: None, preferred_clock: None, buffered_refused_before: false,
         };
         let available: fn() -> Result<()> = || Ok(());
         let missing: fn() -> Result<()> = || anyhow::bail!("Media Foundation could not be loaded");
@@ -3006,30 +3670,6 @@ mod tests {
             assert_eq!(&got[got.len() - 8..], &(65_530 + i as u64).to_le_bytes());
         }
         assert_eq!(sealer.next_counter(), after);
-    }
-
-    #[test]
-    fn common_codec_needs_every_member() {
-        let with_cn = |cn: Vec<u8>| AirPlayRenderer {
-            friendly_name: "x".into(),
-            mac_id: "AA".into(),
-            ip: "10.0.0.2".parse().unwrap(),
-            port: 7000,
-            airplay_port: Some(7000),
-            encryption_types: vec![0],
-            codecs: cn,
-            password_protected: false,
-            encryption_key_required: false,
-            features: None,
-            pk: None,
-            model: Some("AudioAccessory5,1".into()),
-            group: None,
-            pair: None,
-            raop: Default::default(),
-        };
-        assert_eq!(common_codec(&[with_cn(vec![0, 1, 2, 3]), with_cn(vec![])]), Some(RealtimeCodec::Pcm));
-        assert_eq!(common_codec(&[with_cn(vec![0, 1]), with_cn(vec![1])]), Some(RealtimeCodec::Alac));
-        assert_eq!(common_codec(&[with_cn(vec![0]), with_cn(vec![1])]), None);
     }
 
     /// Windows refuses to start a program whose load-time imports are
@@ -3117,4 +3757,888 @@ mod tests {
         let h2 = ap2_rtp_header(1, 2, 3, false);
         assert_eq!(h2[1], 0x60); // no marker
     }
+
+    // -----------------------------------------------------------------------
+    // The general realtime stream against a scripted receiver that reads it
+    // -----------------------------------------------------------------------
+
+    /// What the scripted receiver of [`GeneralRig`] is like.
+    struct GeneralRx {
+        target_ms: u32,
+        render_ms: Option<u32>,
+        name: &'static str,
+        features: Option<u64>,
+        /// Its `cn`.
+        codecs: Vec<u8>,
+        /// It asks this PC for the time while its session SETUP is in
+        /// flight, and answers that SETUP once it has the time (or has
+        /// waited 1.5 s for it).
+        asks_time_during_setup: bool,
+        asks_time_before_connect: bool,
+        /// Delay the timing probe until after RECORD; reject a premature stream SETUP.
+        rejects_early_setup: bool,
+        refuses_feedback: bool,
+        volume_db: Option<f64>,
+        app_volume: Option<u32>,
+        adopt_up_to: Option<u32>,
+        /// The event keys a pairing would have left the session.
+        event_ciphers: Option<(ChannelCipher, ChannelCipher)>,
+    }
+
+    impl GeneralRx {
+        fn named(name: &'static str) -> Self {
+            Self { name, target_ms: 2000, render_ms: None, features: None, codecs: vec![0, 1], asks_time_during_setup: false, asks_time_before_connect: false, rejects_early_setup: false,
+                refuses_feedback: false, volume_db: None, app_volume: None, adopt_up_to: None, event_ciphers: None }
+        }
+    }
+
+    /// A general-path session (pairing skipped, the audio key all zeros)
+    /// against a scripted receiver that answers every request 200 and takes
+    /// the stream on one UDP socket, `media`, as its data and control port
+    /// alike: the test reads the audio and the sync packets there. PTP runs
+    /// on free ports, never 319/320.
+    struct GeneralRig {
+        session: Option<AirPlay2Session>,
+        samples: crossbeam_channel::Sender<PcmFrame>,
+        media: UdpSocket,
+        events: std::net::TcpListener,
+        receiver: Option<JoinHandle<Vec<(String, Vec<u8>)>>>,
+        /// Whether the timing exchange finished before the receiver needed it.
+        timing_answered: Arc<AtomicBool>,
+    }
+
+    impl GeneralRig {
+        fn start(rx: GeneralRx) -> Self {
+            use crate::airplay::test_peers::{read_request, reply};
+            use std::io::BufReader;
+            let free_udp = || UdpSocket::bind("127.0.0.1:0").unwrap();
+            let (a, b, c, d) = (free_udp(), free_udp(), free_udp(), free_udp());
+            let port = |s: &UdpSocket| s.local_addr().unwrap().port();
+            let ptp_ports = PtpPorts { local_event: port(&a), local_general: port(&b), peer_event: port(&c), peer_general: port(&d) };
+            drop((a, b, c, d));
+
+            let events = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let event_port = events.local_addr().unwrap().port();
+            let media = UdpSocket::bind("127.0.0.1:0").unwrap();
+            media.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let media_port = media.local_addr().unwrap().port();
+            let control = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let control_port = control.local_addr().unwrap().port();
+            let timing_answered = Arc::new(AtomicBool::new(false));
+            let answered = timing_answered.clone();
+            let asks_time = rx.asks_time_during_setup;
+            let receiver = std::thread::spawn(move || {
+                let (sock, _) = control.accept().unwrap();
+                let mut r = BufReader::new(sock.try_clone().unwrap());
+                let mut w = sock;
+                let mut seen: Vec<(String, Vec<u8>)> = Vec::new();
+                let plist_body = |d: plist::Dictionary| {
+                    let mut body = Vec::new();
+                    plist::to_writer_binary(&mut body, &plist::Value::Dictionary(d)).unwrap();
+                    body
+                };
+                while let Some((line, cseq, body)) = read_request(&mut r) {
+                    let setups = seen.iter().filter(|(l, _)| l.starts_with("SETUP")).count();
+                    let mut status = "200 OK";
+                    let answer = match (line.starts_with("SETUP"), setups) {
+                        (true, 0) => {
+                            if asks_time {
+                                answered.store(timing_port_of(&body).is_some_and(asks_for_the_time), Ordering::Release);
+                            }
+                            let mut d = plist::Dictionary::new();
+                            d.insert("eventPort".into(), plist::Value::Integer((event_port as u64).into()));
+                            plist_body(d)
+                        }
+                        (true, _) => {
+                            if !seen.iter().any(|(l,b)| l.starts_with("RECORD ") && b.is_empty())
+                                || (rx.rejects_early_setup && !answered.load(Ordering::Acquire)) {
+                                status = "400 Bad Request";
+                            }
+                            let mut s0 = plist::Dictionary::new();
+                            if let Some(ms) = rx.render_ms {
+                                s0.insert("arrivalToRenderLatencyMs".into(), ms.into());
+                            }
+                            s0.insert("dataPort".into(), plist::Value::Integer((media_port as u64).into()));
+                            s0.insert("controlPort".into(), plist::Value::Integer((media_port as u64).into()));
+                            let mut d = plist::Dictionary::new();
+                            d.insert("streams".into(), plist::Value::Array(vec![plist::Value::Dictionary(s0)]));
+                            plist_body(d)
+                        }
+                        _ if line.starts_with("GET /info ") => {
+                            let mut info = plist::Dictionary::new();
+                            if let Some(db) = rx.volume_db { info.insert("initialVolume".into(), db.into()); }
+                            plist_body(info)
+                        }
+                        _ if line.starts_with("FLUSH ") || (rx.refuses_feedback && line.starts_with("POST /feedback ")) => {
+                            status = "501 Not Implemented";
+                            Vec::new()
+                        }
+                        _ => Vec::new(),
+                    };
+                    reply(&mut w, cseq, status, &answer);
+                    if rx.rejects_early_setup && line.starts_with("RECORD ") {
+                        // A pending RTSP request would have overtaken the timing exchange.
+                        w.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+                        let early = !r.buffer().is_empty() || w.peek(&mut [0]).is_ok();
+                        w.set_read_timeout(None).unwrap();
+                        let (_, setup) = seen.iter().find(|(line, _)| line.starts_with("SETUP ")).unwrap();
+                        let port = timing_port_of(setup).unwrap();
+                        answered.store(asks_for_the_time(port) && !early, Ordering::Release);
+                    }
+                    seen.push((line, body));
+                }
+                seen
+            });
+
+            let ip: IpAddr = "127.0.0.1".parse().unwrap();
+            let renderer = AirPlayRenderer {
+                friendly_name: rx.name.into(),
+                // Faults are remembered per receiver id: one per test speaker.
+                mac_id: rx.name.into(),
+                ip,
+                port: control_port,
+                airplay_port: Some(control_port),
+                encryption_types: vec![0],
+                codecs: rx.codecs,
+                password_protected: false,
+                encryption_key_required: false,
+                features: rx.features,
+                pk: None,
+                model: None,
+                group: None,
+                pair: None,
+                raop: Default::default(),
+                firmware: None,
+            };
+            let (samples, samples_rx) = crossbeam_channel::unbounded();
+            let cfg = AirPlay2SessionConfig {
+                family: crate::delay::engine::airplay_family(&renderer),
+                loss_history: Default::default(),
+                legacy_sync_depth: false,
+            prior_need_ms: None,
+                renderer,
+                local_ip: ip,
+                samples_rx,
+                initial_volume: rx.app_volume,
+                adopt_volume_up_to: rx.adopt_up_to,
+                prefer_realtime: false,
+                latency_ms: rx.target_ms,
+                stored_pairing: None,
+                homepod_realtime: true,
+                homepod_latency_ms: 200,
+                clock_observer: None, preferred_clock: None, buffered_refused_before: false,
+            };
+            let (audio, control_socket, timing) = (bind_udp(ip).unwrap(), bind_udp(ip).unwrap(), bind_udp(ip).unwrap());
+            let sockets = Ap2Sockets {
+                control_port: control_socket.local_addr().unwrap().port(),
+                timing_port: timing.local_addr().unwrap().port(),
+                audio,
+                control: control_socket,
+                timing,
+            };
+            let timing_port = sockets.timing_port;
+            let env = BringUpEnv {
+                ptp_ports,
+                aac_encoder: || Ok(()),
+                buffered_encoder: aac_encoder_factory_for_tests,
+                after_sender_spawn: || {},
+            };
+            let session = AirPlay2Session::start_general(cfg, sockets, env, |_| {
+                if rx.asks_time_before_connect {
+                    assert!(asks_for_the_time(timing_port), "the NTP responder must already be running");
+                }
+                let mut rtsp = Ap2Rtsp::connect(ip, control_port, ip, Duration::from_secs(5))?;
+                if let Some(ciphers) = rx.event_ciphers {
+                    rtsp.set_event_ciphers(ciphers);
+                }
+                Ok((rtsp, [0; 32]))
+            }).unwrap_or_else(|e| panic!("{e:#}"));
+            Self { session: Some(session), samples, media, events, receiver: Some(receiver), timing_answered }
+        }
+
+        fn session(&self) -> &AirPlay2Session {
+            self.session.as_ref().unwrap()
+        }
+
+        /// The next datagram on `media`, or None after 5 s without one.
+        fn next_datagram(&self) -> Option<Vec<u8>> {
+            let mut buf = [0u8; 2048];
+            let n = self.media.recv(&mut buf).ok()?;
+            Some(buf[..n].to_vec())
+        }
+
+        /// Stop the session; the requests the receiver got (lines and
+        /// bodies).
+        fn stop(mut self) -> Vec<(String, Vec<u8>)> {
+            self.session.take().unwrap().stop();
+            self.receiver.take().unwrap().join().unwrap()
+        }
+    }
+
+    #[test]
+    fn homepod_pair_requires_one_identity_early_record_and_alac_media() {
+        exercise_pair(false, false);
+    }
+
+    #[test]
+    fn a_new_arrival_report_repins_both_members_before_first_audio() {
+        exercise_pair(true, false);
+    }
+
+    #[test]
+    fn a_following_pair_gets_its_member_list_at_record() {
+        exercise_pair(false, true);
+    }
+
+    fn exercise_pair(repin: bool, follow_first: bool) {
+        use crate::airplay::discovery::{StereoPair, FEAT_PTP};
+        use crate::airplay::test_peers::{read_request_headers, reply};
+        use std::io::{BufReader, Cursor};
+        use std::net::TcpListener;
+        use plist::{Dictionary, Value};
+
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let ptp_ports = {
+            let event = UdpSocket::bind((ip, 0)).unwrap();
+            let general = UdpSocket::bind((ip, 0)).unwrap();
+            PtpPorts { local_event: event.local_addr().unwrap().port(), local_general: general.local_addr().unwrap().port(),
+                peer_event: 9, peer_general: 9 }
+        };
+        let tsid = "24cfc7d4-3218-49d1-b414-d6ca4804680a";
+        let mut members = Vec::new();
+        let mut receivers = Vec::new();
+        let mut sockets = Vec::new();
+        for (name, host) in [("Left", "127.0.0.2"), ("Right", "127.0.0.3")] {
+            let remote: IpAddr = host.parse().unwrap();
+            let control = TcpListener::bind((remote, 0)).unwrap();
+            let port = control.local_addr().unwrap().port();
+            let events = TcpListener::bind((remote, 0)).unwrap();
+            let event_port = events.local_addr().unwrap().port();
+            let media = UdpSocket::bind((remote, 0)).unwrap();
+            media.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let media_port = media.local_addr().unwrap().port();
+            sockets.push(media);
+            members.push(AirPlayRenderer {
+                friendly_name: name.into(), mac_id: name.into(), ip: remote, port, airplay_port: Some(port),
+                encryption_types: vec![0], codecs: vec![0, 1], password_protected: false, encryption_key_required: false,
+                features: Some(FEAT_PTP), pk: None, model: Some("AudioAccessory5,1".into()), group: None, pair: None,
+                raop: Default::default(), firmware: None,
+            });
+            receivers.push(std::thread::spawn(move || {
+                let accept_session = |second: bool, following: bool| {
+                    let (mut sock, _) = control.accept().unwrap();
+                    let mut reader = BufReader::new(sock.try_clone().unwrap());
+                    let mut identity = None;
+                    let mut event_connection = None;
+                    let mut recorded = false;
+                    let mut pc_clock = None;
+                    let mut stream_received = false;
+                    let mut peers_received = false;
+                    let mut flushed = false;
+                    let mut volume_writes = Vec::new();
+                    let mut opener = true;
+                    while let Some((line, seq, headers, body)) = read_request_headers(&mut reader) {
+                        let mut dict = Dictionary::new();
+                        let mut status = "200 OK";
+                        match line.split_whitespace().next().unwrap() {
+                            "GET" if opener => {
+                                dict.insert("initialVolume".into(), (-6.0).into());
+                                opener = false;
+                            }
+                            "SETUP" if identity.is_none() => {
+                                let session = Value::from_reader(Cursor::new(body)).unwrap().into_dictionary().unwrap();
+                                assert_eq!(session["groupUUID"].as_string(), Some(tsid));
+                                assert_eq!(session["senderSupportsRelay"].as_boolean(), Some(true));
+                                assert_eq!(session["groupContainsGroupLeader"].as_boolean(), Some(false));
+                                assert_eq!(session["macAddress"], session["deviceID"]);
+                                pc_clock = session["timingPeerInfo"].as_dictionary().unwrap()["ClockID"].as_unsigned_integer();
+                                let id = if name == "Left" { 41 } else { 73 };
+                                dict.insert("timingPeerInfo".into(), Value::Dictionary(crate::airplay::ap2_rtsp::timing_peer(remote, name, id)));
+                                identity = Some((session["deviceID"].clone(), session["sessionUUID"].clone()));
+                                dict.insert("eventPort".into(), event_port.into());
+                            }
+                            "RECORD" => {
+                                assert!(body.is_empty() && !headers.iter().any(|(k, _)| k == "rtp-info"));
+                                // The connection must already be in the accept queue.
+                                events.set_nonblocking(true).unwrap();
+                                event_connection = Some(events.accept().expect("event channel before RECORD"));
+                                recorded = true;
+                            }
+                            "SETPEERS" => {
+                                assert!(following && recorded && !stream_received);
+                                let peers = Value::from_reader(Cursor::new(body)).unwrap().into_array().unwrap();
+                                assert_eq!(peers, ["127.0.0.2", "127.0.0.3", "127.0.0.1"].map(|s| Value::String(s.into())));
+                                peers_received = true;
+                            }
+                            "SETPEERSX" => {
+                                assert!(!following && recorded && stream_received);
+                                assert!(headers.iter().any(|(k,v)| k == "content-type" && v == "application/x-apple-binary-plist"));
+                                let peers = Value::from_reader(Cursor::new(body)).unwrap().into_array().unwrap();
+                                assert_eq!(peers.len(), 3);
+                                for ((entry, id), host) in peers.iter().zip([41,73,pc_clock.unwrap()]).zip(["127.0.0.2", "127.0.0.3", "127.0.0.1"]) {
+                                    let peer = entry.as_dictionary().unwrap();
+                                    assert_eq!(peer["ClockID"].as_unsigned_integer(), Some(id));
+                                    assert_eq!(peer["Addresses"].as_array().unwrap()[0].as_string(), Some(host));
+                                    assert!(peer["ID"].as_string().is_some());
+                                    assert_eq!(peer["SupportsClockPortMatchingOverride"].as_boolean(), Some(false));
+                                    assert_eq!(peer["DeviceType"].as_unsigned_integer(), Some(0));
+                                }
+                                let mut delay = [0u8; 44];
+                                delay[..4].copy_from_slice(&[0x11, 2, 0, 44]);
+                                delay[20..28].copy_from_slice(&41u64.to_be_bytes());
+                                UdpSocket::bind((remote, 0)).unwrap().send_to(&delay, (ip, ptp_ports.local_event)).unwrap();
+                                peers_received = true;
+                            }
+                            "SETUP" => {
+                                let stream = stream_setup(&body);
+                                let pin = if second { 10_143 } else { 8_820 };
+                                for key in ["latencyMin", "latencyMax"] {
+                                    assert_eq!(stream[key].as_unsigned_integer(), Some(pin));
+                                }
+                                stream_received = true;
+                                if !recorded || stream["ct"].as_unsigned_integer() != Some(2)
+                                    || stream["audioFormat"].as_unsigned_integer() != Some(0x40000) {
+                                    status = "400 Bad Request";
+                                }
+                                let mut ports = Dictionary::new();
+                                let need: u32 = if repin && name == "Right" { 180 } else { 69 };
+                                ports.insert("arrivalToRenderLatencyMs".into(), need.into());
+                                ports.insert("dataPort".into(), media_port.into());
+                                ports.insert("controlPort".into(), media_port.into());
+                                dict.insert("streams".into(), Value::Array(vec![Value::Dictionary(ports)]));
+                            }
+                            "FLUSH" => { flushed = true; status = "400 Bad Request"; }
+                            "SET_PARAMETER" => volume_writes.push(body),
+                            _ => {}
+                        }
+                        let mut answer = Vec::new();
+                        plist::to_writer_binary(&mut answer, &Value::Dictionary(dict)).unwrap();
+                        reply(&mut sock, seq, status, &answer);
+                    }
+                    drop(event_connection);
+                    assert!(peers_received && !flushed);
+                    let volume = |pct| format!("volume: {:.6}\r\n", volume_pct_to_raop_db(pct)).into_bytes();
+                    if following || repin && !second {
+                        assert!(volume_writes.is_empty());
+                    } else {
+                        assert_eq!(volume_writes, vec![volume(40), volume(55)]);
+                    }
+                    identity.unwrap()
+                };
+                if follow_first { accept_session(false, true); }
+                if repin { accept_session(false, false); }
+                accept_session(repin, false)
+            }));
+        }
+        let mut renderer = members[0].clone();
+        renderer.pair = Some(StereoPair { tsid: tsid.into(), members, expected: 2 });
+        let (capture, samples_rx) = crossbeam_channel::unbounded();
+        let cfg = AirPlay2SessionConfig {
+            family: crate::delay::engine::airplay_family(&renderer),
+            loss_history: Default::default(),
+            legacy_sync_depth: false,
+            prior_need_ms: None,
+            renderer, local_ip: ip, samples_rx, initial_volume: Some(25), adopt_volume_up_to: Some(40), prefer_realtime: true,
+            latency_ms: 200, stored_pairing: None, homepod_realtime: true, homepod_latency_ms: 200, clock_observer: None, preferred_clock: follow_first.then_some(ClockMode::Follow), buffered_refused_before: false,
+        };
+        let session = AirPlay2Session::start_homepod_realtime(cfg, Duration::from_millis(100), |_, _, _| Ok([8; 32]), |members, local, name, mode| {
+            crate::airplay::ap2_ptp::spawn_clock_on(members, local, ptp_ports, name, true, mode)
+        }).unwrap();
+        assert_eq!(session.lead_ms, if repin {230} else {200});
+        let end = Instant::now() + Duration::from_secs(1);
+        while !session.clock_status().unwrap().ready && Instant::now() < end { std::thread::sleep(Duration::from_millis(5)); }
+        let state = session.clock_status().unwrap();
+        assert!(state.ready && state.mode == ClockMode::Serve);
+        let marker = Arc::new([321i16.to_le_bytes(), (-321i16).to_le_bytes()].concat().repeat(352));
+        for media in &sockets {
+            let mut anchored = false;
+            let mut heard_silence = false;
+            let mut data = [0; 2048];
+            let mut decoder = alac::Decoder::new(alac::StreamInfo::from_sdp_format_parameters("352 0 16 40 10 14 2 255 0 0 44100").unwrap());
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                assert!(Instant::now() < deadline, "no audio received");
+                let n = media.recv(&mut data).unwrap();
+                if data[1] == 0xd7 {
+                    let ts = u64::from_be_bytes(data[8..16].try_into().unwrap());
+                    anchored = state.grandmaster == Some(u64::from_be_bytes(data[20..28].try_into().unwrap()))
+                        && ts.abs_diff(session.ptp_session.as_ref().unwrap().timeline.our_now_ns()) < 200_000_000;
+                    continue;
+                }
+                if data[1] & 0x7f != 96 || !anchored { continue; }
+                assert_eq!(&data[8..12], &[0; 4]);
+                let frame = crate::airplay::test_audio::open_audio(&[8; 32], &data[..n]);
+                let mut out = [1i16; 704];
+                let decoded = decoder.decode_packet(&frame, &mut out).unwrap();
+                if decoded == [0; 704] {
+                    assert!(frame.len() < 100, "compressed silence, {} bytes", frame.len());
+                    heard_silence = true;
+                    capture.send(PcmFrame(marker.clone())).unwrap();
+                    continue;
+                }
+                assert!(heard_silence);
+                assert_eq!(decoded.len(), 704);
+                assert!(decoded.chunks_exact(2).all(|stereo| stereo == [321, -321]));
+                break;
+            }
+        }
+        session.set_volume_pct(55).unwrap();
+        session.stop();
+        let identities: Vec<_> = receivers.into_iter().map(|r| r.join().unwrap()).collect();
+        assert_eq!(identities[0].0, identities[1].0, "one sender deviceID for the pair");
+        assert_ne!(identities[0].1, identities[1].1, "independent sessionUUIDs");
+    }
+
+    /// The `timingPort` a session SETUP names.
+    fn timing_port_of(setup_body: &[u8]) -> Option<u16> {
+        let v = plist::Value::from_reader(std::io::Cursor::new(setup_body)).ok()?;
+        v.as_dictionary()?.get("timingPort")?.as_unsigned_integer().map(|p| p as u16)
+    }
+
+    /// Ask this PC's timing port for the time as an NTP receiver does:
+    /// whether the answer came within 1.5 s.
+    fn asks_for_the_time(port: u16) -> bool {
+        let probe = UdpSocket::bind("127.0.0.1:0").unwrap();
+        probe.set_read_timeout(Some(Duration::from_millis(1500))).unwrap();
+        let mut request = [0u8; 32];
+        request[0] = 0x80;
+        request[1] = 0xD2;
+        request[3] = 0x07;
+        probe.send_to(&request, ("127.0.0.1", port)).unwrap();
+        let mut answer = [0u8; 64];
+        matches!(probe.recv(&mut answer), Ok(32) if answer[1] == 0xD3)
+    }
+
+    /// A Sonos advertising PCM and an ALAC-only receiver both decode the
+    /// original samples from compressed ALAC with the format in their SETUP.
+    #[test]
+    fn sonos_advertising_pcm_receives_compressed_alac() {
+        use crate::airplay::test_audio::{feed_marked, marked_frame, open_audio};
+        for (name, cn, features) in [
+            ("Sonos test speaker", vec![0, 1], Some(crate::airplay::discovery::FEAT_PTP)),
+            ("ALAC test speaker", vec![1], None),
+        ] {
+            let rig = GeneralRig::start(GeneralRx { codecs: cn, features, ..GeneralRx::named(name) });
+            let feeder = {
+                let samples = rig.samples.clone();
+                std::thread::spawn(move || feed_marked(samples, 441 * 60))
+            };
+            let mut alac = alac::Decoder::new(
+                alac::StreamInfo::from_sdp_format_parameters("352 0 16 40 10 14 2 255 0 0 44100").unwrap(),
+            );
+            let (mut heard, mut sizes) = (0, Vec::new());
+            let until = Instant::now() + Duration::from_secs(10);
+            while heard < 20 && Instant::now() < until {
+                let Some(packet) = rig.next_datagram() else { break };
+                if packet[1] & 0x7F != 0x60 {
+                    continue; // a sync packet
+                }
+                if features.is_some() {
+                    assert_eq!(&packet[8..12], &[0; 4], "PTP media SSRC");
+                }
+                let payload = open_audio(&[0u8; 32], &packet);
+                sizes.push(payload.len());
+                let mut out = vec![0i16; FRAMES_PER_PACKET * 2];
+                let samples = alac.decode_packet(&payload, &mut out).expect("the receiver decodes the ALAC frame");
+                assert_eq!(samples.len(), FRAMES_PER_PACKET * 2, "{name}");
+                if samples.iter().all(|&s| s == 0) {
+                    continue; // silence, while nothing was fed
+                }
+                let first = samples[0] as u16 as usize;
+                for (j, frame) in samples.chunks_exact(2).enumerate() {
+                    assert_eq!((frame[0], frame[1]), marked_frame(first + j), "{name}: frame {j} of a packet");
+                }
+                heard += 1;
+            }
+            drop(feeder.join());
+            let seen = rig.stop();
+            assert_eq!(heard, 20, "{name}: the receiver heard the audio");
+            let stream = stream_setup(&seen.iter().filter(|(line, _)| line.starts_with("SETUP ")).nth(1).unwrap().1);
+            let field = |k: &str| stream.get(k).and_then(|v| v.as_unsigned_integer());
+            assert_eq!((field("ct"), field("audioFormat")), (Some(2), Some(0x40000)), "{name}");
+            assert!(sizes.iter().all(|&n| n < 1416), "{name}: compressed frames: {sizes:?}");
+        }
+    }
+
+    /// A receiver other than a HomePod gets its event requests answered as
+    /// well: one encrypted request on the event channel gets an encrypted
+    /// 200 back.
+    #[test]
+    fn event_requests_are_answered_whatever_the_receiver() {
+        use crate::airplay::ap2_crypto::{HapReader, SessionKeys};
+        use std::io::{Read, Write};
+        let keys = SessionKeys::from_shared(&[8u8; 64]);
+        let (mut receiver_tx, receiver_rx) = keys.receiver_event_ciphers();
+        let rig = GeneralRig::start(GeneralRx { event_ciphers: Some(keys.event_ciphers()), ..GeneralRx::named("Event test speaker") });
+        let (mut channel, _) = rig.events.accept().unwrap();
+        channel.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut reader = HapReader::new(receiver_rx);
+        for (event, expected) in [
+            ("POST /command RTSP/1.0\r\nCSeq: 5\r\nContent-Length: 0\r\n\r\n", "RTSP/1.0 200 OK\r\nServer: AirTunes/550.10\r\nCSeq: 5\r\n\r\n"),
+            ("POST /command HTTP/1.1\r\n\r\n", "RTSP/1.0 200 OK\r\nServer: AirTunes/550.10\r\n\r\n"),
+        ] {
+            channel.write_all(&receiver_tx.encrypt(event.as_bytes())).unwrap();
+            let mut got = Vec::new();
+            while !got.ends_with(b"\r\n\r\n") {
+                let mut b = [0u8; 256];
+                let n = channel.read(&mut b).expect("an answer on the event channel");
+                assert!(n > 0, "the event channel closed");
+                got.extend(reader.push(&b[..n]).unwrap());
+            }
+            assert_eq!(got, expected.as_bytes());
+        }
+        assert!(!rig.session().is_dead());
+        rig.stop();
+    }
+
+    /// Over NTP, a receiver that asks this PC for the time while its session
+    /// SETUP is in flight gets the answer before it answers the SETUP, as
+    /// an AirPlay 1 receiver does; the session then knows it has reached
+    /// this PC.
+    #[test]
+    fn a_receiver_that_asks_the_time_during_session_setup_is_answered() {
+        let rig = GeneralRig::start(GeneralRx { asks_time_during_setup: true, ..GeneralRx::named("Timing test speaker") });
+        assert!(rig.timing_answered.load(Ordering::Acquire), "the time request during SETUP went unanswered");
+        // The responder notes the request right after it answers.
+        let until = Instant::now() + Duration::from_secs(5);
+        while rig.session().reached() != crate::airplay::Reached::Yes && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(rig.session().reached(), crate::airplay::Reached::Yes);
+        rig.stop();
+    }
+
+    #[test]
+    fn ntp_responds_before_the_first_control_connection() {
+        let rig = GeneralRig::start(GeneralRx { asks_time_before_connect: true, ..GeneralRx::named("Early timing receiver") });
+        rig.stop();
+    }
+
+    #[test]
+    fn apple_tv_waits_for_timing_after_record_before_stream_setup() {
+        let rig = GeneralRig::start(GeneralRx { rejects_early_setup: true, ..GeneralRx::named("NTP Apple TV") });
+        assert!(rig.timing_answered.load(Ordering::Acquire));
+        let requests = rig.stop();
+        assert!(!requests.iter().any(|(line, _)| line.starts_with("FLUSH ")));
+    }
+
+    #[test]
+    fn refused_feedback_stops_while_audio_and_volume_continue() {
+        let rig = GeneralRig::start(GeneralRx { refuses_feedback: true, ..GeneralRx::named("Feedback test receiver") });
+        std::thread::sleep(FEEDBACK_INTERVAL * 2 + Duration::from_millis(350));
+        assert!(!rig.session().is_dead());
+        rig.session().set_volume_pct(32).unwrap();
+        rig.media.set_nonblocking(true).unwrap();
+        while rig.media.recv(&mut [0; 2048]).is_ok() {}
+        rig.media.set_nonblocking(false).unwrap();
+        crate::airplay::test_audio::feed_marked(rig.samples.clone(), 441 * 4);
+        let mut decoder = alac::Decoder::new(
+            alac::StreamInfo::from_sdp_format_parameters("352 0 16 40 10 14 2 255 0 0 44100").unwrap(),
+        );
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            assert!(Instant::now() < until, "no marked audio after the refusal");
+            let packet = rig.next_datagram().expect("audio after the refusal");
+            if packet[1] & 0x7f == 96 {
+                let frame = crate::airplay::test_audio::open_audio(&[0; 32], &packet);
+                let mut samples = [0; FRAMES_PER_PACKET * 2];
+                let pcm = decoder.decode_packet(&frame, &mut samples).unwrap();
+                if pcm.iter().any(|&sample| sample != 0) {
+                    break;
+                }
+            }
+        }
+        let requests = rig.stop();
+        assert_eq!(requests.iter().filter(|(l, _)| l.starts_with("POST /feedback ")).count(), 1);
+        assert!(requests.iter().any(|(l, b)| l.starts_with("SET_PARAMETER ") && b.starts_with(b"volume: ")));
+    }
+
+    #[test]
+    fn apple_tv_adopts_initial_volume_and_honors_a_newer_level_or_limit() {
+        for (app_volume, adopt_up_to, level, writes) in [
+            (Some(25), Some(100), 67, vec![]),
+            (Some(25), Some(40), 40, vec![40]),
+            (Some(35), None, 35, vec![35]),
+            (Some(0), None, 0, vec![1, 0]),
+        ] {
+            let rig = GeneralRig::start(GeneralRx {
+                features: Some(crate::airplay::discovery::FEAT_PTP),
+                volume_db: Some(-10.0), app_volume, adopt_up_to,
+                ..GeneralRx::named("Apple TV volume")
+            });
+            assert_eq!(rig.session().volume_pct(), level);
+            let received: Vec<_> = rig.stop().into_iter().filter(|(l, _)| l.starts_with("SET_PARAMETER ")).map(|(_, b)| b).collect();
+            let expected: Vec<_> = writes.into_iter().map(|pct| format!("volume: {:.6}\r\n", volume_pct_to_raop_db(pct)).into_bytes()).collect();
+            assert_eq!(received, expected);
+        }
+    }
+
+    #[test]
+    fn general_receiver_renders_the_compensated_sync_after_its_reported_floor() {
+        for (target_ms, need, heard) in [(300, None, 300), (100, None, 200), (300, Some(330), 380)] {
+            let rig = GeneralRig::start(GeneralRx { target_ms, render_ms: need, asks_time_during_setup: true,
+                ..GeneralRx::named("General render-delay receiver") });
+            let pkt = rig.next_datagram().unwrap();
+            assert_eq!(pkt[1], 0xd4);
+            let at = |i| u32::from_be_bytes(pkt[i..i+4].try_into().unwrap());
+            let audible_now = at(4); // no advertised or known receiver offset
+            assert_eq!(at(16).wrapping_sub(audible_now), super::super::timing::latency_ms_to_samples(heard));
+            assert_eq!(rig.session().lead_ms, heard);
+            rig.stop();
+        }
+    }
+
+    /// Every sync packet of the general realtime stream names the next
+    /// packet at that packet's slot, over NTP and over PTP: all of them lie
+    /// on the one line that maps timestamps to slots, to the rounding of
+    /// the time they carry.
+    #[test]
+    fn general_syncs_name_the_slot_of_their_packet() {
+        use crate::airplay::discovery::FEAT_PTP;
+        use crate::airplay::timing::{ntp_to_ns, SyncOrder};
+        for (name, features) in [("NTP sync test speaker", None), ("PTP sync test speaker", Some(FEAT_PTP))] {
+            let rig = GeneralRig::start(GeneralRx { features, ..GeneralRx::named(name) });
+            let mut syncs = Vec::new();
+            let until = Instant::now() + Duration::from_secs(10);
+            while syncs.len() < 3 && Instant::now() < until {
+                let Some(d) = rig.next_datagram() else { break };
+                if matches!(d[1], 0xD4 | 0xD7) {
+                    syncs.push(d);
+                }
+            }
+            rig.stop();
+            assert_eq!(syncs.len(), 3, "{name}");
+            let next_at = match AIRPLAY2_SYNC_ORDER {
+                SyncOrder::PlayingFirst => 16,
+                SyncOrder::NextFirst => 4,
+            };
+            let next = |s: &[u8]| u32::from_be_bytes(s[next_at..next_at + 4].try_into().unwrap());
+            let time = |s: &[u8]| {
+                let t = u64::from_be_bytes(s[8..16].try_into().unwrap());
+                if s[1] == 0xD4 {
+                    ntp_to_ns(t)
+                } else {
+                    t
+                }
+            };
+            for s in &syncs[1..] {
+                let packets = (next(s).wrapping_sub(next(&syncs[0])) / FRAMES_PER_PACKET as u32) as u64;
+                assert!(packets > 0, "{name}");
+                let slot = pacing::packet_duration().as_nanos() as u64 * packets;
+                let named = time(s) - time(&syncs[0]);
+                assert!(named.abs_diff(slot) <= 2, "{name}: the sync naming packet {packets} is {} ns off", named.abs_diff(slot));
+            }
+        }
+    }
+
+    /// What happens to one packet the general sender hands over.
+    #[derive(Clone, Copy)]
+    enum Fate {
+        Sent,
+        Failed,
+        /// Sent after the sender has been held up this long.
+        SentAfter(Duration),
+    }
+
+    /// The general realtime sender to a receiver other than a HomePod, as
+    /// the session starts it, sending PCM sealed with the key
+    /// [`SenderRig::KEY`] to a stand-in receiver socket, the `n`th packet
+    /// it hands over meeting `fate(n)`. It sends silence until audio is fed
+    /// into `samples`.
+    struct SenderRig {
+        stop: Arc<AtomicBool>,
+        dead: Arc<AtomicBool>,
+        resend: Arc<ResendBuffer>,
+        /// (sequence number, timestamp) of each packet handed over.
+        handed: Arc<Mutex<Vec<(u16, u32)>>>,
+        receiver: UdpSocket,
+        sender: Option<JoinHandle<()>>,
+        samples: crossbeam_channel::Sender<PcmFrame>,
+    }
+
+    impl SenderRig {
+        /// The audio key the rig's sender seals its packets with.
+        const KEY: [u8; 32] = [4u8; 32];
+
+        fn start(name: &str, latency: Duration, fate: impl Fn(usize) -> Fate + Send + 'static) -> Self {
+            let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+            receiver.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let (samples, samples_rx) = crossbeam_channel::unbounded();
+            let stop = Arc::new(AtomicBool::new(false));
+            let dead = Arc::new(AtomicBool::new(false));
+            let resend = ResendBuffer::new(RESEND_BUFFER_PACKETS);
+            let handed = Arc::new(Mutex::new(Vec::new()));
+            let cfg = Ap2SenderConfig {
+                traffic: Default::default(),
+                render_time: Duration::ZERO,
+                audio_socket: UdpSocket::bind("127.0.0.1:0").unwrap(),
+                receiver_addr: receiver.local_addr().unwrap(),
+                audio_key: Self::KEY,
+                initial_seq: 100,
+                initial_rtptime: 1_000,
+                ssrc: 7,
+                samples_rx,
+                stop_flag: stop.clone(),
+                receiver_name: name.into(),
+                next: NextPacket::new(1_000, Instant::now() + pacing::packet_duration()),
+                latency,
+                payload: RealtimeCodec::Pcm,
+                recovery: RealtimeRecovery::Classic { resend: resend.clone() },
+                faults: FaultSlot::new(dead.clone(), name.into()),
+            };
+            let log = handed.clone();
+            let sender = std::thread::spawn(move || {
+                run_ap2_sender_with(cfg, move |socket, packet, to| {
+                    let n = {
+                        let mut log = log.lock().unwrap();
+                        log.push((BigEndian::read_u16(&packet[2..4]), BigEndian::read_u32(&packet[4..8])));
+                        log.len() - 1
+                    };
+                    match fate(n) {
+                        Fate::Sent => socket.send_to(packet, to),
+                        Fate::Failed => Err(std::io::Error::new(std::io::ErrorKind::Other, "network unreachable")),
+                        Fate::SentAfter(stall) => {
+                            std::thread::sleep(stall);
+                            socket.send_to(packet, to)
+                        }
+                    }
+                })
+            });
+            Self { stop, dead, resend, handed, receiver, sender: Some(sender), samples }
+        }
+
+        /// Whether the sender handed over `n` packets (it may have ended
+        /// first).
+        fn wait_for(&self, n: usize) -> bool {
+            let until = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < until {
+                if self.handed.lock().unwrap().len() >= n {
+                    return true;
+                }
+                if self.sender.as_ref().is_some_and(|s| s.is_finished()) {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            false
+        }
+
+        /// Stop the sender; what it handed over.
+        fn stop(&mut self) -> Vec<(u16, u32)> {
+            self.stop.store(true, Ordering::Release);
+            self.sender.take().unwrap().join().unwrap();
+            self.handed.lock().unwrap().clone()
+        }
+    }
+
+    #[test]
+    fn the_fiftieth_consecutive_undelivered_packet_ends_the_sender() {
+        let mut rig = SenderRig::start("Disconnected speaker", Duration::from_millis(200), |n| {
+            if n == 49 { Fate::Sent } else { Fate::Failed }
+        });
+        let mut packet = [0; 2048];
+        rig.receiver.recv(&mut packet).unwrap();
+        assert_eq!(BigEndian::read_u16(&packet[2..4]), 149);
+        assert!(!rig.wait_for(101));
+        assert!(rig.dead.load(Ordering::Acquire));
+        assert_eq!(rig.stop().len(), 100);
+    }
+
+    /// A run of failed sends (a Wi-Fi roam) on the general stream to a
+    /// receiver other than a HomePod is media loss, as it is for a HomePod:
+    /// the sender goes on, the receiver gets the packets after the run with
+    /// the sequence numbers running on, and the lost ones are kept for
+    /// resends.
+    #[test]
+    fn a_failed_general_send_is_loss_not_the_end_of_the_session() {
+        let mut rig = SenderRig::start("Send test speaker", Duration::from_millis(300), |n| {
+            if (5..25).contains(&n) {
+                Fate::Failed
+            } else {
+                Fate::Sent
+            }
+        });
+        assert!(rig.wait_for(40), "the sender stopped at the failed sends");
+        assert!(!rig.dead.load(Ordering::Acquire), "the session was ended");
+        let mut buf = [0u8; 2048];
+        let mut seqs = Vec::new();
+        while seqs.len() < 10 {
+            rig.receiver.recv(&mut buf).expect("the packets after the failed ones");
+            seqs.push(BigEndian::read_u16(&buf[2..4]));
+        }
+        let handed = rig.stop();
+        assert_eq!(seqs, [100, 101, 102, 103, 104, 125, 126, 127, 128, 129]);
+        assert!(rig.resend.get(110).is_some(), "a packet whose send failed is kept for a resend");
+        assert!(handed.windows(2).all(|w| w[1].0 == w[0].0.wrapping_add(1)));
+    }
+
+    /// Held up longer than the receiver's delay, the general sender
+    /// re-glues; held up for less, it sends the late packets on the
+    /// timeline they had: the timestamps run on. (What those late packets
+    /// carry: the next test.)
+    #[test]
+    fn a_general_stall_longer_than_the_delay_re_glues_and_a_shorter_one_does_not() {
+        let ms = Duration::from_millis;
+        let packet = pacing::packet_duration();
+        for (delay, stall, reglues) in [(ms(300), ms(450), true), (ms(2000), ms(1300), false)] {
+            let mut rig = SenderRig::start("Stall test speaker", delay, move |n| {
+                if n == 10 {
+                    Fate::SentAfter(stall)
+                } else {
+                    Fate::Sent
+                }
+            });
+            let behind = (stall.as_nanos() / packet.as_nanos()) as usize;
+            assert!(rig.wait_for(12 + behind + 5), "{delay:?}: the sender stopped");
+            let handed = rig.stop();
+            let (stalled, after) = (handed[10], handed[11]);
+            assert_eq!(after.0, stalled.0.wrapping_add(1), "sequence numbers run on");
+            let advanced = (after.1.wrapping_sub(stalled.1) / FRAMES_PER_PACKET as u32) as usize;
+            if reglues {
+                assert!(advanced + 2 >= behind, "{delay:?}: a {stall:?} stall re-glues (+{advanced} packets)");
+            } else {
+                assert_eq!(advanced, 1, "{delay:?}: a {stall:?} stall keeps the late packets");
+            }
+        }
+    }
+
+    /// Held up for less than the receiver's delay, the general sender sends
+    /// the late slots with the audio that queued for them meanwhile, and the
+    /// receiver hears all of it: every frame in order, and the slots after
+    /// the stall carry audio, not silence. At Less delay (300 ms) and at
+    /// Steadier (2 s).
+    #[test]
+    fn a_general_stall_shorter_than_the_delay_keeps_its_audio() {
+        use crate::airplay::test_audio::{assert_late_slots_carried_their_audio, feed_marked, marked_start, open_audio};
+        const STALLED: usize = 30;
+        let ms = Duration::from_millis;
+        for (delay, stall) in [(ms(300), ms(150)), (ms(2000), ms(200))] {
+            let mut rig = SenderRig::start("Stall audio test speaker", delay, move |n| {
+                if n == STALLED {
+                    Fate::SentAfter(stall)
+                } else {
+                    Fate::Sent
+                }
+            });
+            let feeder = {
+                let samples = rig.samples.clone();
+                std::thread::spawn(move || feed_marked(samples, 441 * 80))
+            };
+            let late = (stall.as_nanos() / pacing::packet_duration().as_nanos()) as u16;
+            let mut heard = Vec::new();
+            let mut buf = [0u8; 2048];
+            while heard.len() < STALLED + late as usize + 20 {
+                let n = rig.receiver.recv(&mut buf).expect("the stream");
+                let pcm = open_audio(&SenderRig::KEY, &buf[..n]);
+                let samples: Vec<i16> = pcm.chunks_exact(2).map(|b| i16::from_be_bytes([b[0], b[1]])).collect();
+                heard.push((BigEndian::read_u16(&buf[2..4]), marked_start(&samples)));
+            }
+            rig.stop();
+            drop(feeder.join());
+            assert_late_slots_carried_their_audio(&heard, 100 + STALLED as u16, late);
+        }
+    }
 }
+
+#[cfg(test)]
+mod clock_tests;

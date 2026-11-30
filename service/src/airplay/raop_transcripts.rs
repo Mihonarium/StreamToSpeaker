@@ -42,6 +42,7 @@ pub(crate) fn receiver_at(ip: IpAddr, port: u16, mac: &str, et: &[u8]) -> AirPla
         group: None,
         pair: None,
         raop: Default::default(),
+        firmware: None,
     }
 }
 
@@ -49,10 +50,14 @@ pub(crate) fn receiver_at(ip: IpAddr, port: u16, mac: &str, et: &[u8]) -> AirPla
 pub(crate) fn config(renderer: AirPlayRenderer, samples: crossbeam_channel::Receiver<crate::http_server::PcmFrame>) -> AirPlaySessionConfig {
     let routes = vec![Route { receiver: renderer.ip, local: "127.0.0.1".parse::<IpAddr>().unwrap() }];
     AirPlaySessionConfig {
+        family: crate::delay::engine::airplay_family(&renderer),
+        loss_history: Default::default(),
+        legacy_sync_depth: false,
         renderer,
         routes,
         samples_rx: samples,
         initial_volume: Some(80),
+        adopt_volume_up_to: None,
         timeouts: RaopTimeouts::STANDARD,
         opener_hint: None,
         mfi_encryption: false,
@@ -256,6 +261,38 @@ fn plain_receiver() {
     let (_tx, srx) = samples();
     let cfg = config(receiver(&rx, "0A0000000001", &[0, 1]), srx);
     assert_eq!(connect_and_stop(&rx, cfg), PLAIN);
+}
+
+#[test]
+fn raop_preserves_a_reported_start_volume_and_handles_an_old_zero() {
+    for (db, fallback, ceiling, level, writes) in [
+        (Some(-20.0), 25, Some(100), 34, vec![]),
+        (None, 0, Some(100), 1, vec![b"volume: -30.000000\r\n".as_slice()]),
+        (None, 0, None, 0, vec![b"volume: -30.000000\r\n".as_slice(), b"volume: -144.000000\r\n"]),
+    ] {
+        let rx = FakeRaop::start(move |r| {
+            if r.method == "OPTIONS" {
+                let mut d = plist::Dictionary::new();
+                if let Some(db) = db { d.insert("initialVolume".into(), plist::Value::Real(db)); }
+                let mut info = Vec::new();
+                plist::to_writer_binary(&mut info, &plist::Value::Dictionary(d)).unwrap();
+                Answer::Reply(Reply::ok().body(&info))
+            } else {
+                Answer::Normal
+            }
+        });
+        let (_tx, srx) = samples();
+        let mut cfg = config(receiver(&rx, "0A0000000025", &[0, 1]), srx);
+        cfg.initial_volume = Some(fallback);
+        cfg.adopt_volume_up_to = ceiling;
+        let session = AirPlaySession::start(cfg).unwrap();
+        assert_eq!(session.volume_pct(), level);
+        session.stop();
+        let requests = rx.requests();
+        assert!(requests.iter().all(|r| r.uri != "/info"));
+        let levels: Vec<_> = requests.iter().filter(|r| r.method == "SET_PARAMETER").map(|r| r.body.as_slice()).collect();
+        assert_eq!(levels, writes);
+    }
 }
 
 const AUTH_SETUP: &str = r#"--- connection 0

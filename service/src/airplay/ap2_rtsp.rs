@@ -18,7 +18,7 @@
 //! format implemented in [`crate::airplay::ap2_crypto::ChannelCipher`].
 
 use anyhow::{anyhow, bail, Context, Result};
-use log::{debug, info};
+use log::{debug, info, warn};
 use plist::Value;
 use rand::Rng;
 use std::collections::VecDeque;
@@ -101,25 +101,42 @@ pub enum PairVerifyError {
     Refused(#[source] anyhow::Error),
 }
 
+/// Sent with plaintext and encrypted requests, including PIN setup. None
+/// omits the header again. The receiver reports specify no particular name.
+const APPLE_CLIENT_NAME: Option<&str> = Some(crate::PRODUCT_NAME);
+/// airplay-cli's buffered anchor on HomePod 27.2. None restores omission.
+const BUFFERED_NETWORK_TIME_FLAGS: Option<u64> = Some(0);
+/// airplay-cli declares relay support to HomePods. False restores the
+/// earlier HomePod session declaration.
+const HOMEPOD_SUPPORTS_RELAY: bool = true;
+/// Send the discovered stereo pair's tsid in each member's session SETUP.
+/// False omits groupUUID, as for a standalone HomePod.
+const PAIR_GROUP_UUID: bool = true;
+/// Keep saundo's false leader flag on HomePod pairs. True selects tuxplay's
+/// declaration when a pair tsid is present.
+const PAIR_DECLARES_LEADER: bool = false;
+
 /// Payload codec of a realtime stream: raw big-endian PCM (`ct` 1) or
 /// ALAC (`ct` 2), both 44.1 kHz / 16-bit / stereo, 352 frames per packet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RealtimeCodec {
     Pcm,
     Alac,
+    AlacEscape,
 }
 
 impl RealtimeCodec {
-    /// Pick from the receiver's advertised `cn` list (0 = PCM, 1 = ALAC):
-    /// PCM when the list is empty or offers it, ALAC only when PCM is
-    /// missing, nothing when it offers neither.
-    pub fn from_cn(cn: &[u8]) -> Option<Self> {
-        if cn.is_empty() || cn.contains(&0) {
-            Some(RealtimeCodec::Pcm)
-        } else if cn.contains(&1) {
-            Some(RealtimeCodec::Alac)
+    /// Enabling PCM restores raw samples when every receiver advertises PCM.
+    /// Sonos 97.1 lists it but is reported to play only ALAC on this stream.
+    const PREFER_ADVERTISED_PCM: bool = false;
+
+    pub fn for_receivers<'a>(mut codecs: impl Iterator<Item = &'a [u8]>) -> Self {
+        if Self::PREFER_ADVERTISED_PCM && codecs.all(|cn| cn.is_empty() || cn.contains(&0)) {
+            Self::Pcm
+        } else if super::alac::UNCOMPRESSED_ALAC {
+            Self::AlacEscape
         } else {
-            None
+            Self::Alac
         }
     }
 
@@ -127,13 +144,14 @@ impl RealtimeCodec {
         match self {
             RealtimeCodec::Pcm => "PCM",
             RealtimeCodec::Alac => "ALAC",
+            RealtimeCodec::AlacEscape => "uncompressed ALAC",
         }
     }
 
     fn ct(self) -> u64 {
         match self {
             RealtimeCodec::Pcm => 1,
-            RealtimeCodec::Alac => 2,
+            RealtimeCodec::Alac | RealtimeCodec::AlacEscape => 2,
         }
     }
 
@@ -141,7 +159,7 @@ impl RealtimeCodec {
     fn audio_format(self) -> u64 {
         match self {
             RealtimeCodec::Pcm => 0x800,
-            RealtimeCodec::Alac => 0x40000,
+            RealtimeCodec::Alac | RealtimeCodec::AlacEscape => 0x40000,
         }
     }
 }
@@ -169,15 +187,47 @@ pub enum InfoPoll {
 /// SETUP response).
 #[derive(Debug, Clone, Copy)]
 pub struct StreamPorts {
+    pub report: StreamReport,
     /// UDP port on the receiver we send audio RTP packets to.
     pub data: u16,
     /// UDP port on the receiver for the control (sync/resend) channel.
     pub control: u16,
 }
 
+/// The receiver answered a stream SETUP with a status other than 200: it
+/// refused that stream. The error a stream SETUP returns then, so a caller
+/// can tell a refusal from no answer or from a 200 that can't be read
+/// (`anyhow::Error::downcast_ref`).
+#[derive(Debug)]
+pub struct StreamSetupRefused {
+    /// The stream type asked for (96 realtime, 103 buffered).
+    pub stream_type: u64,
+    pub status: u16,
+    /// The status line's text and what the body said.
+    detail: String,
+}
+
+impl std::fmt::Display for StreamSetupRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SETUP(stream type {}) → {} {}", self.stream_type, self.status, self.detail)
+    }
+}
+
+impl std::error::Error for StreamSetupRefused {}
+
+/// airplay-cli's extended Apple peer list. False restores plain SETPEERS.
+pub(crate) const EXTENDED_APPLE_PEERS: bool = true;
+/// Use the binary plist type already accepted for SETUP. The reports do
+/// not give the media type used for SETPEERSX.
+const SETPEERSX_CONTENT_TYPE: &str = "application/x-apple-binary-plist";
+/// Include each member's returned timingPeerInfo, then our SETUP identity.
+/// False sends only the sender entry. Omit unknown peer clock identities.
+const INCLUDE_RECEIVER_TIMING_PEERS: bool = true;
+
 /// Ports the receiver returned from the first (timing) SETUP.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct TimingSetup {
+    pub(crate) peer: Option<plist::Dictionary>,
     /// TCP event-channel port — must be connected before RECORD.
     pub event_port: u16,
     /// The receiver's NTP timing port (0 if absent / PTP mode).
@@ -195,6 +245,8 @@ pub struct Ap2Rtsp {
     client_instance: String,
     active_remote: String,
     session_uuid: String,
+    /// Some receivers supply initialVolume in the opener, others only after pairing.
+    initial_volume: Option<f64>,
     /// Default per-request response timeout.
     timeout: Duration,
     /// Outbound cipher / inbound record decoder — None until pairing
@@ -267,6 +319,7 @@ impl Ap2Rtsp {
             client_instance,
             active_remote,
             session_uuid,
+            initial_volume: None,
             timeout,
             writer: None,
             reader: None,
@@ -281,6 +334,15 @@ impl Ap2Rtsp {
         })
     }
 
+    /// Keep a pair's deviceID on both connections while each keeps its own sessionUUID.
+    pub(super) fn use_pair_device_id(&mut self, first: &mut Option<String>) {
+        // False gives each member the independently generated deviceID again.
+        const SHARED_PAIR_DEVICE_ID: bool = true;
+        if SHARED_PAIR_DEVICE_ID {
+            self.device_id_mac = first.get_or_insert_with(|| self.device_id_mac.clone()).clone();
+        }
+    }
+
     fn session_uri(&self) -> String {
         match self.receiver_ip {
             IpAddr::V4(_) => format!("rtsp://{}/{}", self.local_ip, self.session_id),
@@ -290,9 +352,9 @@ impl Ap2Rtsp {
 
     /// GET /info — the canonical first request of an AirPlay 2 session
     /// (iOS sends it before pairing). The response is a
-    /// receiver-capabilities plist; we log a couple of fields. Plaintext,
-    /// pre-pairing.
-    pub fn get_info(&mut self) -> Result<()> {
+    /// receiver-capabilities plist. After pairing it can also supply
+    /// the receiver's starting volume.
+    pub fn get_info(&mut self) -> Result<Option<f64>> {
         let extra = vec![("X-Apple-ProtocolVersion".to_string(), "1".to_string())];
         let resp = self.request("GET", "/info", &extra, None, &[])?;
         if resp.status != 200 {
@@ -313,9 +375,15 @@ impl Ap2Rtsp {
                 if let Some(formats) = d.get("audioFormats") {
                     info!("AP2 /info audioFormats: {:?}", formats);
                 }
+                self.initial_volume = initial_volume_db(d);
+                return Ok(self.initial_volume);
             }
         }
-        Ok(())
+        Ok(None)
+    }
+
+    pub(super) fn starting_volume_db(&mut self) -> Option<f64> {
+        self.initial_volume.or_else(|| self.get_info().ok().flatten())
     }
 
     /// Send `GET /info` on the paired (encrypted) connection without
@@ -360,6 +428,13 @@ impl Ap2Rtsp {
     /// Take the event-channel ciphers derived during pairing (once).
     pub fn take_event_ciphers(&mut self) -> Option<(ChannelCipher, ChannelCipher)> {
         self.event_ciphers.take()
+    }
+
+    /// The event-channel ciphers a pairing would have left, for tests that
+    /// bring a session up without pairing.
+    #[cfg(test)]
+    pub(crate) fn set_event_ciphers(&mut self, ciphers: (ChannelCipher, ChannelCipher)) {
+        self.event_ciphers = Some(ciphers);
     }
 
     fn install_keys(&mut self, keys: &SessionKeys) {
@@ -537,12 +612,13 @@ impl Ap2Rtsp {
     /// learn the receiver's event + timing ports. NTP timing (the classic
     /// RAOP timing packets) is what OwnTone shipped for AirPlay 2 for
     /// years — it's the known-working combination with Sonos.
-    pub fn setup_timing_ntp(&mut self, timing_port: u16) -> Result<TimingSetup> {
+    pub fn setup_timing_ntp(&mut self, timing_port: u16, homepod: bool, group: Option<&str>) -> Result<TimingSetup> {
         let mut dict = plist::Dictionary::new();
         dict.insert("deviceID".into(), self.device_id_mac.clone().into());
         dict.insert("sessionUUID".into(), self.session_uuid.clone().into());
         dict.insert("timingProtocol".into(), "NTP".into());
         dict.insert("timingPort".into(), Value::Integer((timing_port as u64).into()));
+        if homepod { homepod_group_fields(&mut dict, group); }
         let body = to_binary_plist(&Value::Dictionary(dict))?;
 
         let uri = self.session_uri();
@@ -561,17 +637,8 @@ impl Ap2Rtsp {
     /// dict shape mirrors OwnTone's `payload_make_setup_session` PTP
     /// variant: ID (UUID), ClockID (int64), DeviceType, Addresses,
     /// SupportsClockPortMatchingOverride — plus a `timingPeerList` copy.
-    pub fn setup_timing_ptp(&mut self, clock_id: u64, clock_uuid: &str) -> Result<TimingSetup> {
-        let mut peer = plist::Dictionary::new();
-        peer.insert(
-            "Addresses".into(),
-            Value::Array(vec![Value::String(self.local_ip.to_string())]),
-        );
-        peer.insert("ClockID".into(), Value::Integer((clock_id as i64).into()));
-        peer.insert("DeviceType".into(), Value::Integer(0u64.into()));
-        peer.insert("ID".into(), clock_uuid.to_string().into());
-        peer.insert("SupportsClockPortMatchingOverride".into(), Value::Boolean(false));
-
+    pub fn setup_timing_ptp(&mut self, clock_id: u64, clock_uuid: &str, homepod: bool, group: Option<&str>) -> Result<TimingSetup> {
+        let peer = timing_peer(self.local_ip, clock_uuid, clock_id);
         let mut dict = plist::Dictionary::new();
         dict.insert("deviceID".into(), self.device_id_mac.clone().into());
         dict.insert("sessionUUID".into(), self.session_uuid.clone().into());
@@ -581,6 +648,7 @@ impl Ap2Rtsp {
             "timingPeerList".into(),
             Value::Array(vec![Value::Dictionary(peer)]),
         );
+        if homepod { homepod_group_fields(&mut dict, group); }
         let body = to_binary_plist(&Value::Dictionary(dict))?;
 
         let uri = self.session_uri();
@@ -595,7 +663,7 @@ impl Ap2Rtsp {
     /// plus the multi-select keys iOS sends (`isMultiSelectAirPlay`,
     /// `groupContainsGroupLeader`, `senderSupportsRelay`) and our name /
     /// `macAddress`. Used for single HomePods and each stereo-pair member.
-    pub fn setup_timing_ptp_homepod(&mut self, clock_id: u64, clock_uuid: &str, sender_name: &str) -> Result<TimingSetup> {
+    pub fn setup_timing_ptp_homepod(&mut self, clock_id: u64, clock_uuid: &str, sender_name: &str, group: Option<&str>) -> Result<TimingSetup> {
         let dict = homepod_session_dict(
             &self.device_id_mac,
             &self.session_uuid,
@@ -603,6 +671,7 @@ impl Ap2Rtsp {
             clock_id,
             clock_uuid,
             self.local_ip,
+            group,
         );
         let body = to_binary_plist(&Value::Dictionary(dict))?;
         let uri = self.session_uri();
@@ -617,17 +686,17 @@ impl Ap2Rtsp {
     /// latency window **pinned** (`latencyMin` = `latencyMax` = the
     /// requested latency in samples), so the receiver plays at exactly
     /// that delay. `ct`/`audio_format` pick PCM or ALAC;
-    /// `streamConnectionID` is the stream's SSRC. Returns the ports and
-    /// the receiver's own `latencyMin`, if it reported a plausible one.
+    /// `streamConnectionID` identifies this member's stream. Returns the ports and
+    /// what the receiver reported about its latency.
     pub fn setup_stream_pinned(
         &mut self,
         audio_key: &[u8; 32],
         control_port: u16,
         codec: RealtimeCodec,
         latency_samples: u32,
-        ssrc: u32,
-    ) -> Result<(StreamPorts, Option<u32>)> {
-        let stream = pinned_stream_dict(audio_key, control_port, codec, latency_samples, ssrc);
+        connection_id: u32,
+    ) -> Result<(StreamPorts, StreamReport)> {
+        let stream = pinned_stream_dict(audio_key, control_port, codec, latency_samples, connection_id);
         let mut dict = plist::Dictionary::new();
         dict.insert("streams".into(), Value::Array(vec![Value::Dictionary(stream)]));
         let body = to_binary_plist(&Value::Dictionary(dict))?;
@@ -643,24 +712,27 @@ impl Ap2Rtsp {
             );
         }
         let ports = parse_stream_ports(&resp.body)?;
-        Ok((ports, parse_stream_latency_min(&resp.body)))
+        Ok((ports, ports.report))
     }
 
-    /// RECORD with `Range: npt=0-` and `RTP-Info` naming the first packet,
-    /// immediately followed by a FLUSH with the same headers.
-    pub fn record_and_flush_at(&mut self, seq: u16, rtptime: u32) -> Result<()> {
+    pub(super) fn flush(&mut self, seq: u16, rtptime: u32) -> Result<()> {
         let uri = self.session_uri();
-        let headers = vec![
+        let headers = [("RTP-Info".to_string(), format!("seq={seq};rtptime={rtptime}"))];
+        let resp = self.request("FLUSH", &uri, &headers, None, &[])?;
+        if resp.status != 200 { warn!("AP2 FLUSH → {} {}", resp.status, resp.status_text); }
+        Ok(())
+    }
+
+    /// Legacy HomePod startup RECORD or FLUSH naming the first RTP packet.
+    pub(super) fn request_at_first_packet(&mut self, method: &str, seq: u16, rtptime: u32) -> Result<()> {
+        let uri = self.session_uri();
+        let headers = [
             ("Range".to_string(), "npt=0-".to_string()),
             ("RTP-Info".to_string(), format!("seq={};rtptime={}", seq, rtptime)),
         ];
-        let resp = self.request("RECORD", &uri, &headers, None, &[])?;
+        let resp = self.request(method, &uri, &headers, None, &[])?;
         if resp.status != 200 {
-            bail!("RECORD → {} {}", resp.status, resp.status_text);
-        }
-        let resp = self.request("FLUSH", &uri, &headers, None, &[])?;
-        if resp.status != 200 {
-            bail!("FLUSH → {} {}", resp.status, resp.status_text);
+            bail!("{} → {} {}", method, resp.status, resp.status_text);
         }
         Ok(())
     }
@@ -679,15 +751,32 @@ impl Ap2Rtsp {
         Ok(())
     }
 
-    /// Second SETUP — declare the realtime (type 96, UDP) ALAC audio
-    /// stream and ship the 32-byte `shk`. Returns data + control ports.
+    pub(crate) fn set_apple_peers(&mut self, addresses: &[IpAddr], receiver_peers: &[plist::Dictionary],
+        ours: plist::Dictionary) -> Result<()> {
+        if !EXTENDED_APPLE_PEERS { return self.set_peers(addresses); }
+        let mut peers = Vec::new();
+        if INCLUDE_RECEIVER_TIMING_PEERS {
+            peers.extend(receiver_peers.iter().cloned().map(Value::Dictionary));
+        }
+        peers.push(Value::Dictionary(ours));
+        let body = to_binary_plist(&Value::Array(peers))?;
+        let uri = self.session_uri();
+        let resp = self.request("SETPEERSX", &uri, &[], Some(SETPEERSX_CONTENT_TYPE), &body)?;
+        if resp.status != 200 { bail!("SETPEERSX → {} {}", resp.status, resp.status_text); }
+        Ok(())
+    }
+
+    /// Second SETUP — declare the realtime (type 96, UDP) audio stream in
+    /// `codec` (`ct` and `audioFormat` to match) and ship the 32-byte
+    /// `shk`. Returns data + control ports.
     pub fn setup_stream(
         &mut self,
         audio_key: &[u8; 32],
         control_port: u16,
         anchor_latency: u32,
+        codec: RealtimeCodec,
     ) -> Result<StreamPorts> {
-        self.setup_stream_typed(audio_key, control_port, 0x60, 2, 352, 0x40000, anchor_latency)
+        self.setup_stream_typed(audio_key, control_port, 0x60, codec.ct(), 352, codec.audio_format(), anchor_latency)
     }
 
     /// Second SETUP, buffered variant — type 103 over TCP, the stream kind
@@ -747,13 +836,12 @@ impl Ap2Rtsp {
         let uri = self.session_uri();
         let resp = self.request("SETUP", &uri, &[], Some("application/x-apple-binary-plist"), &body)?;
         if resp.status != 200 {
-            bail!(
-                "SETUP(stream type {}) → {} {}{}",
+            return Err(StreamSetupRefused {
                 stream_type,
-                resp.status,
-                resp.status_text,
-                describe_error_body(&resp.body)
-            );
+                status: resp.status,
+                detail: format!("{}{}", resp.status_text, describe_error_body(&resp.body)),
+            }
+            .into());
         }
         parse_stream_ports(&resp.body)
     }
@@ -779,6 +867,9 @@ impl Ap2Rtsp {
         );
         let mut dict = plist::Dictionary::new();
         dict.insert("rate".into(), Value::Integer(rate.into()));
+        if let Some(flags) = BUFFERED_NETWORK_TIME_FLAGS {
+            dict.insert("networkTimeFlags".into(), flags.into());
+        }
         dict.insert("rtpTime".into(), Value::Integer((rtp_time as u64).into()));
         dict.insert("networkTimeSecs".into(), Value::Integer(secs.into()));
         dict.insert("networkTimeFrac".into(), Value::Integer(frac.into()));
@@ -917,6 +1008,9 @@ impl Ap2Rtsp {
         req.push_str(&format!("{} {} RTSP/1.0\r\n", method, uri));
         req.push_str(&format!("CSeq: {}\r\n", self.cseq));
         req.push_str(&format!("User-Agent: {}\r\n", USER_AGENT));
+        if let Some(name) = APPLE_CLIENT_NAME {
+            req.push_str(&format!("X-Apple-Client-Name: {name}\r\n"));
+        }
         req.push_str(&format!("Client-Instance: {}\r\n", self.client_instance));
         req.push_str(&format!("DACP-ID: {}\r\n", self.client_instance));
         req.push_str(&format!("Active-Remote: {}\r\n", self.active_remote));
@@ -1152,9 +1246,13 @@ fn parse_response(buf: &mut Vec<u8>, strict: bool) -> Result<Option<Resp>> {
 
 /// `initialVolume` (dB) from a `GET /info` plist — a real or an integer.
 /// Values that aren't finite or lie above 0 dB are rejected as `None`.
-fn parse_initial_volume(body: &[u8]) -> Option<f64> {
+pub(super) fn parse_initial_volume(body: &[u8]) -> Option<f64> {
     let v = untrusted_plist::parse(body).ok()?;
-    let raw = v.as_dictionary()?.get("initialVolume")?;
+    initial_volume_db(v.as_dictionary()?)
+}
+
+fn initial_volume_db(d: &plist::Dictionary) -> Option<f64> {
+    let raw = d.get("initialVolume")?;
     let db = raw
         .as_real()
         .or_else(|| raw.as_signed_integer().map(|i| i as f64))?;
@@ -1186,9 +1284,44 @@ fn parse_timing_setup(body: &[u8]) -> TimingSetup {
             .unwrap_or(0)
     };
     TimingSetup {
+        peer: parsed.as_ref().and_then(|v| {
+            let p = v.as_dictionary()?.get("timingPeerInfo")?.as_dictionary()?;
+            // Copy only timing fields, including the identity the receiver
+            // actually reported. Other SETUP reply data is private to it.
+            let mut peer = plist::Dictionary::new();
+            let addresses = p.get("Addresses")?.as_array()?;
+            if addresses.is_empty() || addresses.iter().any(|v| v.as_string().is_none()) { return None; }
+            peer.insert("Addresses".into(), Value::Array(addresses.clone()));
+            peer.insert("ID".into(), p.get("ID")?.as_string()?.into());
+            let clock = p.get("ClockID")?;
+            if clock.as_signed_integer().is_none() && clock.as_unsigned_integer().is_none() { return None; }
+            peer.insert("ClockID".into(), clock.clone());
+            peer.insert("DeviceType".into(), p.get("DeviceType").and_then(Value::as_unsigned_integer).unwrap_or(0).into());
+            let matching = p.get("SupportsClockPortMatchingOverride").and_then(Value::as_boolean).unwrap_or(false);
+            peer.insert("SupportsClockPortMatchingOverride".into(), matching.into());
+            Some(peer)
+        }),
         event_port: port("eventPort"),
         timing_port: port("timingPort"),
     }
+}
+
+fn homepod_group_fields(dict: &mut plist::Dictionary, group: Option<&str>) {
+    dict.insert("senderSupportsRelay".into(), HOMEPOD_SUPPORTS_RELAY.into());
+    if let Some(tsid) = group.filter(|_| PAIR_GROUP_UUID) {
+        dict.insert("groupUUID".into(), tsid.into());
+    }
+}
+
+pub(crate) fn timing_peer(address: IpAddr, id: &str, clock_id: u64) -> plist::Dictionary {
+    let mut peer = plist::Dictionary::new();
+    peer.insert("Addresses".into(), Value::Array(vec![Value::String(address.to_string())]));
+    peer.insert("ClockID".into(), Value::Integer((clock_id as i64).into()));
+    peer.insert("DeviceType".into(), Value::Integer(0u64.into()));
+    peer.insert("ID".into(), id.to_string().into());
+    peer.insert("SupportsClockPortMatchingOverride".into(), Value::Boolean(false));
+
+    peer
 }
 
 /// The HomePod-profile SETUP(session) body.
@@ -1199,13 +1332,9 @@ fn homepod_session_dict(
     clock_id: u64,
     clock_uuid: &str,
     local_ip: IpAddr,
+    group: Option<&str>,
 ) -> plist::Dictionary {
-    let mut peer = plist::Dictionary::new();
-    peer.insert("Addresses".into(), Value::Array(vec![Value::String(local_ip.to_string())]));
-    peer.insert("ClockID".into(), Value::Integer((clock_id as i64).into()));
-    peer.insert("DeviceType".into(), Value::Integer(0u64.into()));
-    peer.insert("ID".into(), clock_uuid.to_string().into());
-    peer.insert("SupportsClockPortMatchingOverride".into(), Value::Boolean(false));
+    let peer = timing_peer(local_ip, clock_uuid, clock_id);
 
     let mut dict = plist::Dictionary::new();
     dict.insert("deviceID".into(), device_id.to_string().into());
@@ -1214,8 +1343,8 @@ fn homepod_session_dict(
     dict.insert("sessionUUID".into(), session_uuid.to_string().into());
     dict.insert("timingProtocol".into(), "PTP".into());
     dict.insert("isMultiSelectAirPlay".into(), Value::Boolean(true));
-    dict.insert("groupContainsGroupLeader".into(), Value::Boolean(false));
-    dict.insert("senderSupportsRelay".into(), Value::Boolean(false));
+    dict.insert("groupContainsGroupLeader".into(), (group.is_some() && PAIR_DECLARES_LEADER).into());
+    homepod_group_fields(&mut dict, group);
     dict.insert("timingPeerInfo".into(), Value::Dictionary(peer.clone()));
     dict.insert("timingPeerList".into(), Value::Array(vec![Value::Dictionary(peer)]));
     dict
@@ -1227,7 +1356,7 @@ fn pinned_stream_dict(
     control_port: u16,
     codec: RealtimeCodec,
     latency_samples: u32,
-    ssrc: u32,
+    connection_id: u32,
 ) -> plist::Dictionary {
     let mut stream = plist::Dictionary::new();
     stream.insert("type".into(), Value::Integer(0x60u64.into()));
@@ -1238,7 +1367,7 @@ fn pinned_stream_dict(
     stream.insert("audioMode".into(), "default".into());
     stream.insert("isMedia".into(), Value::Boolean(true));
     stream.insert("supportsDynamicStreamID".into(), Value::Boolean(false));
-    stream.insert("streamConnectionID".into(), Value::Integer((ssrc as u64).into()));
+    stream.insert("streamConnectionID".into(), Value::Integer((connection_id as u64).into()));
     stream.insert("controlPort".into(), Value::Integer((control_port as u64).into()));
     stream.insert("shk".into(), Value::Data(audio_key.to_vec()));
     stream.insert("latencyMin".into(), Value::Integer((latency_samples as u64).into()));
@@ -1253,6 +1382,37 @@ fn parse_stream_latency_min(body: &[u8]) -> Option<u32> {
     let s0 = val.as_dictionary()?.get("streams")?.as_array()?.first()?.as_dictionary()?;
     let v = s0.get("latencyMin")?.as_unsigned_integer()?;
     (1..=10 * 44_100).contains(&v).then_some(v as u32)
+}
+
+/// The largest stated need believed, ms: the most a HomePod is asked for.
+const ARRIVAL_TO_RENDER_MAX_MS: u64 = 2000;
+
+/// `arrivalToRenderLatencyMs` from a SETUP(stream) response: what the
+/// receiver needs between a packet's arrival and its playing, ms, in
+/// `streams[0]` or else at the top of the reply, when it is a whole number
+/// from 1 ms to [`ARRIVAL_TO_RENDER_MAX_MS`] (a real is rounded up).
+fn parse_arrival_to_render_ms(body: &[u8]) -> Option<u32> {
+    const KEY: &str = "arrivalToRenderLatencyMs";
+    let val = untrusted_plist::parse(body).ok()?;
+    let top = val.as_dictionary()?;
+    let s0 = top.get("streams").and_then(|v| v.as_array()).and_then(|a| a.first()).and_then(|v| v.as_dictionary());
+    let v = s0.and_then(|s| s.get(KEY)).or_else(|| top.get(KEY))?;
+    let ms = match v {
+        plist::Value::Integer(i) => i.as_unsigned()?,
+        plist::Value::Real(r) if r.is_finite() && *r > 0.0 => r.ceil() as u64,
+        _ => return None,
+    };
+    (1..=ARRIVAL_TO_RENDER_MAX_MS).contains(&ms).then_some(ms as u32)
+}
+
+/// What a receiver said about its latency in its reply to a stream SETUP.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StreamReport {
+    /// Its own `latencyMin`, in samples (see [`parse_stream_latency_min`]).
+    pub latency_min: Option<u32>,
+    /// What it needs between a packet's arrival and its playing, ms (see
+    /// [`parse_arrival_to_render_ms`]).
+    pub arrival_to_render_ms: Option<u32>,
 }
 
 /// Pull `streams[0].dataPort` and `.controlPort` out of a SETUP response.
@@ -1277,7 +1437,7 @@ fn parse_stream_ports(body: &[u8]) -> Result<StreamPorts> {
         .and_then(|v| v.as_unsigned_integer())
         .map(|p| p as u16)
         .unwrap_or(data);
-    Ok(StreamPorts { data, control })
+    Ok(StreamPorts { data, control, report: StreamReport { latency_min: parse_stream_latency_min(body), arrival_to_render_ms: parse_arrival_to_render_ms(body) } })
 }
 
 /// Render a non-200 response body for error messages: receivers often
@@ -1348,6 +1508,44 @@ mod tests {
         info_answer, nested_arrays_binary, nested_arrays_xml, on_small_stack, setup_session_answer,
         setup_stream_answer,
     };
+
+    #[test]
+    fn apple_tv_requires_client_name_for_pin_and_paired_requests() {
+        use crate::airplay::test_peers::read_request_headers;
+        use std::io::{BufReader, Cursor, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            let mut r = BufReader::new(sock.try_clone().unwrap());
+            let mut w = sock;
+            let has_name = |headers: &[(String, String)]| headers.iter().any(|(k,v)| k == "x-apple-client-name" && v == crate::PRODUCT_NAME);
+            let (line, cseq, headers, _) = read_request_headers(&mut r).unwrap();
+            assert!(line.starts_with("POST /pair-pin-start "));
+            reply(&mut w, cseq, if has_name(&headers) { "200 OK" } else { "400 Bad Request" }, &[]);
+            let keys = SessionKeys::from_shared(&[17; 64]);
+            let mut decrypt = HapReader::new(keys.control_writer());
+            let mut encrypt = keys.control_reader();
+            for method in ["RECORD", "TEARDOWN"] {
+                let mut len = [0; 2];
+                r.read_exact(&mut len).unwrap();
+                let mut frame = vec![0; 2 + u16::from_le_bytes(len) as usize + 16];
+                frame[..2].copy_from_slice(&len);
+                r.read_exact(&mut frame[2..]).unwrap();
+                let plain = decrypt.push(&frame).unwrap();
+                let (line, cseq, headers, _) = read_request_headers(&mut Cursor::new(plain)).unwrap();
+                assert_eq!(line.split_whitespace().next(), Some(method));
+                assert!(has_name(&headers));
+                w.write_all(&encrypt.encrypt(format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\n\r\n").as_bytes())).unwrap();
+            }
+        });
+        let mut conn = Ap2Rtsp::connect(addr.ip(), addr.port(), addr.ip(), Duration::from_secs(2)).unwrap();
+        conn.pin_start().unwrap();
+        conn.install_keys(&SessionKeys::from_shared(&[17; 64]));
+        conn.record().unwrap();
+        conn.teardown();
+        peer.join().unwrap();
+    }
 
     /// Full-size `/info` and SETUP answers give the fields the session
     /// reads from them.
@@ -1666,14 +1864,6 @@ mod tests {
     }
 
     #[test]
-    fn codec_choice_follows_cn() {
-        assert_eq!(RealtimeCodec::from_cn(&[]), Some(RealtimeCodec::Pcm));
-        assert_eq!(RealtimeCodec::from_cn(&[0, 1, 2, 3]), Some(RealtimeCodec::Pcm));
-        assert_eq!(RealtimeCodec::from_cn(&[1, 3]), Some(RealtimeCodec::Alac));
-        assert_eq!(RealtimeCodec::from_cn(&[2, 3]), None);
-    }
-
-    #[test]
     fn pinned_stream_dict_pins_latency_window() {
         let d = pinned_stream_dict(&[1u8; 32], 6001, RealtimeCodec::Pcm, 8820, 0xABCD);
         let int = |k: &str| d.get(k).and_then(|v| v.as_unsigned_integer());
@@ -1691,10 +1881,10 @@ mod tests {
 
     #[test]
     fn homepod_session_dict_has_multiselect_keys() {
-        let d = homepod_session_dict("AA:BB", "UUID", "Sender", 42, "CLOCK", "10.0.0.2".parse().unwrap());
+        let d = homepod_session_dict("AA:BB", "UUID", "Sender", 42, "CLOCK", "10.0.0.2".parse().unwrap(), None);
         assert_eq!(d.get("isMultiSelectAirPlay").and_then(|v| v.as_boolean()), Some(true));
         assert_eq!(d.get("groupContainsGroupLeader").and_then(|v| v.as_boolean()), Some(false));
-        assert_eq!(d.get("senderSupportsRelay").and_then(|v| v.as_boolean()), Some(false));
+        assert_eq!(d.get("senderSupportsRelay").and_then(|v| v.as_boolean()), Some(true));
         assert_eq!(d.get("timingProtocol").and_then(|v| v.as_string()), Some("PTP"));
         let peers = d.get("timingPeerList").and_then(|v| v.as_array()).unwrap();
         assert_eq!(peers.len(), 1);
@@ -1716,6 +1906,71 @@ mod tests {
         assert_eq!(parse_stream_latency_min(&body(11025)), Some(11025));
         assert_eq!(parse_stream_latency_min(&body(0)), None);
         assert_eq!(parse_stream_latency_min(&body(10 * 44_100 + 1)), None);
+    }
+
+    /// A stream SETUP reply's `arrivalToRenderLatencyMs` is read from
+    /// `streams[0]`, else from the top of the reply, as a whole number of
+    /// ms (a real rounded up) from 1 ms to 2 s; anything else says nothing.
+    #[test]
+    fn arrival_to_render_is_read_and_range_checked() {
+        let body = |in_stream: bool, v: Option<Value>| {
+            let mut s0 = plist::Dictionary::new();
+            s0.insert("dataPort".into(), Value::Integer(1u64.into()));
+            let mut d = plist::Dictionary::new();
+            if let Some(v) = v {
+                if in_stream {
+                    s0.insert("arrivalToRenderLatencyMs".into(), v);
+                } else {
+                    d.insert("arrivalToRenderLatencyMs".into(), v);
+                }
+            }
+            d.insert("streams".into(), Value::Array(vec![Value::Dictionary(s0)]));
+            to_binary_plist(&Value::Dictionary(d)).unwrap()
+        };
+        let int = |v: u64| Some(Value::Integer(v.into()));
+        assert_eq!(parse_arrival_to_render_ms(&body(true, int(69))), Some(69));
+        assert_eq!(parse_arrival_to_render_ms(&body(false, int(85))), Some(85));
+        assert_eq!(parse_arrival_to_render_ms(&body(true, Some(Value::Real(84.2)))), Some(85));
+        assert_eq!(parse_arrival_to_render_ms(&body(true, int(2000))), Some(2000));
+        for nothing in [int(0), int(2001), Some(Value::Real(-3.0)), Some(Value::String("69".into())), None] {
+            assert_eq!(parse_arrival_to_render_ms(&body(true, nothing.clone())), None, "{nothing:?}");
+        }
+        assert_eq!(parse_arrival_to_render_ms(b"not a property list"), None);
+    }
+
+    /// The HomePod profile's stream SETUP brings back what the receiver
+    /// says about its latency: its own `latencyMin` and what it needs
+    /// between a packet's arrival and its playing.
+    #[test]
+    fn the_pinned_stream_setup_returns_what_the_receiver_reports() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let receiver = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            let mut r = std::io::BufReader::new(sock.try_clone().unwrap());
+            let mut w = sock;
+            let (line, cseq, body) = read_request(&mut r).unwrap();
+            let mut s0 = plist::Dictionary::new();
+            s0.insert("dataPort".into(), Value::Integer(6010u64.into()));
+            s0.insert("controlPort".into(), Value::Integer(6011u64.into()));
+            s0.insert("latencyMin".into(), Value::Integer(11025u64.into()));
+            s0.insert("arrivalToRenderLatencyMs".into(), Value::Integer(69u64.into()));
+            let mut d = plist::Dictionary::new();
+            d.insert("streams".into(), Value::Array(vec![Value::Dictionary(s0)]));
+            reply(&mut w, cseq, "200 OK", &to_binary_plist(&Value::Dictionary(d)).unwrap());
+            (line, body)
+        });
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let mut rtsp = Ap2Rtsp::connect(ip, port, ip, Duration::from_secs(5)).unwrap();
+        let (ports, report) = rtsp.setup_stream_pinned(&[0u8; 32], 50_000, RealtimeCodec::Pcm, 8820, 7).unwrap();
+        let (line, body) = receiver.join().unwrap();
+        assert!(line.starts_with("SETUP"), "{line}");
+        // What was asked: the pinned window at the delay asked for.
+        let asked = plist::Value::from_reader(std::io::Cursor::new(body)).unwrap();
+        let s0 = asked.as_dictionary().unwrap()["streams"].as_array().unwrap()[0].as_dictionary().unwrap().clone();
+        assert_eq!(s0.get("latencyMin").and_then(|v| v.as_unsigned_integer()), Some(8820));
+        assert_eq!((ports.data, ports.control), (6010, 6011));
+        assert_eq!(report, StreamReport { latency_min: Some(11025), arrival_to_render_ms: Some(69) });
     }
 
     #[test]

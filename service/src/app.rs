@@ -379,6 +379,26 @@ impl ActiveSession {
         }
     }
 
+    /// What an AirPlay session shows of its speaker's clock and of the
+    /// buffered stream (see `airplay::evidence`); `None` for the other
+    /// kinds of session.
+    pub fn evidence_probe(&self) -> Option<crate::airplay::evidence::EvidenceProbe> {
+        match self {
+            ActiveSession::AirPlay(s) => Some(s.evidence_probe()),
+            ActiveSession::AirPlay2(s) => Some(s.evidence_probe()),
+            ActiveSession::Upnp(_) | ActiveSession::Sendspin(_) | ActiveSession::MusicAssistant(_) => None,
+        }
+    }
+
+    /// What an AirPlay session's speaker announced about its software.
+    fn airplay_firmware(&self) -> Option<String> {
+        match self {
+            ActiveSession::AirPlay(s) => s.renderer.firmware.clone(),
+            ActiveSession::AirPlay2(s) => s.renderer.firmware.clone(),
+            ActiveSession::Upnp(_) | ActiveSession::Sendspin(_) | ActiveSession::MusicAssistant(_) => None,
+        }
+    }
+
     /// The final fault reported by AirPlay 2. If authentication failed,
     /// the engine treats the receiver as asking for its code. For other
     /// faults it retries while sound is playing.
@@ -636,6 +656,85 @@ const QUIT_TEARDOWN_WAIT: Duration = Duration::from_secs(2);
 /// hasn't. Speakers ask for the time every few seconds; the AirPlay 2
 /// clock's own log says so of a silent one after 5 s.
 const REACH_WAIT: Duration = Duration::from_secs(6);
+
+/// Whether a speaker that refused the buffered stream itself (it answered
+/// the stream's SETUP with a refusal, or refused every anchor while its
+/// clock and this PC's reached each other) gets the realtime stream at the
+/// same delay on the connects after it, as its record says, for
+/// [`BUFFERED_REFUSAL_KEPT_FOR`] or until it announces another firmware. A
+/// refused SETUP already went on with realtime within the session; a
+/// refused anchor ends the session, and the reconnect after it is the
+/// realtime one. A failure that tells nothing about the speaker (no answer,
+/// a reply that can't be read, this PC's PTP ports or a firewall in the
+/// way) isn't kept: the reconnect offers the buffered stream again and,
+/// failing the same way, says what to fix. Going back (false): every
+/// connect offers the buffered stream again (a refused anchor is then
+/// tried again on the reconnect, and reported for good after the second).
+const REMEMBER_BUFFERED_REFUSAL: bool = true;
+
+/// How long after the app last saw a speaker refuse the buffered stream it
+/// keeps that speaker on the realtime stream ([`REMEMBER_BUFFERED_REFUSAL`]).
+/// Then the buffered stream is offered again: a speaker whose firmware
+/// changed without its announcement saying so, or that refused for a while
+/// only, gets it back; one that still refuses costs one refused SETUP, or
+/// one session's anchor wait and a reconnect, per this time. Longer: fewer
+/// such tries; shorter: a refusal that passed is forgotten sooner.
+const BUFFERED_REFUSAL_KEPT_FOR: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// Whether an Apple TV or a HomePod that also offers AirPlay 2 is tried
+/// over AirPlay 2 first once a person said that AirPlay 1 stays silent on
+/// it (on the firmware it announces now), unless they said the same of
+/// AirPlay 2: the record's part of how Apple devices are routed, which
+/// [`crate::airplay::discovery::APPLE_DEVICES_AIRPLAY2_FIRST`] already
+/// covers while it is set. Other speakers keep the order they have
+/// whatever a person said (a Sonos is kept on AirPlay 1 on purpose, see
+/// `airplay_attempts`). AirPlay 1 stays the fallback after an error. Going
+/// back (false): what a person said doesn't change the order.
+const AIRPLAY2_FIRST_AFTER_SILENT_AIRPLAY1: bool = true;
+
+/// The AirPlay session bound last, as the app keeps it to read its evidence
+/// while it runs and after it has ended, and to note in its speaker's
+/// record what it showed.
+struct BoundEvidence {
+    /// The speaker's id.
+    id: String,
+    /// The session number it was bound under.
+    number: u64,
+    /// What the speaker announced about its software.
+    firmware: Option<String>,
+    /// Its facts may go into the speaker's record: not a newcomer.
+    own: bool,
+    probe: crate::airplay::evidence::EvidenceProbe,
+    /// What of it has gone into the record already.
+    noted: Noted,
+}
+
+/// What a session's evidence put into its speaker's record, once each.
+#[derive(Clone, Copy, Debug, Default)]
+struct Noted {
+    buffered_refused: bool,
+    failed: bool,
+    came_up: bool,
+}
+
+/// How a connect to an AirPlay speaker goes, from what it announces, the
+/// app-wide settings and its record (see [`App::airplay_route`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AirPlayRoute {
+    pub family: crate::delay::Family,
+    /// AirPlay 2 is tried before AirPlay 1.
+    pub airplay2_first: bool,
+    /// `prefer_realtime_airplay`: the realtime stream on every delay.
+    pub prefer_realtime: bool,
+    /// The speaker refused the buffered stream lately, on the firmware it
+    /// announces now: realtime at the same delay (see
+    /// [`REMEMBER_BUFFERED_REFUSAL`]).
+    pub buffered_refused: bool,
+    /// What a HomePod, or a stereo pair, reported it needs between a
+    /// packet's arrival and its playing when it last played in this run,
+    /// ms: its floor follows it (see [`crate::delay::homepod_floor_ms`]).
+    pub homepod_need_ms: Option<u32>,
+}
 
 /// What [`App::take_stream_off_number`] did.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1008,6 +1107,9 @@ pub struct App {
     pub started_at: Instant,
     /// Id of the bound session and when it came up (session uptime).
     session_started: Mutex<Option<(String, Instant)>>,
+    /// The AirPlay session bound last and what of its evidence went into
+    /// its speaker's record.
+    airplay_evidence: Mutex<Option<BoundEvidence>>,
     /// Automatic reconnects since the user last picked a speaker.
     reconnects: AtomicU32,
     /// The last dropped / failed connection, with the counters as they
@@ -1045,7 +1147,7 @@ pub struct App {
     /// `App::save_user_config` whenever it changes. Behind a Mutex
     /// because saves happen lazily from any thread (GUI click,
     /// auto-reconnect bg thread, ...).
-    pub user_config: crate::user_config::SettingsCell,
+    pub user_config: Arc<crate::user_config::SettingsCell>,
     pub(crate) delay_shortcuts: Mutex<std::sync::Weak<Mutex<crate::engine::place_driver::DelayShortcuts>>>,
     /// Whether settings saves reach `config.json` (shared with the settings).
     settings_health: crate::user_config::SaveHealth,
@@ -1633,7 +1735,7 @@ impl App {
             sound_input_lost: Mutex::new(None),
             streaming_enabled,
             web_access: access,
-            delay: crate::delay::DelayEngine::new(catch_up_step.clone()),
+            delay: crate::delay::DelayEngine::new(catch_up_step.clone(), &user_config),
             rate_fudge_ppm: Arc::new(AtomicI32::new(0)),
             silence_pace_ms: Arc::new(AtomicU64::new(10)),
             latency_adjust_step_frames: catch_up_step,
@@ -1644,6 +1746,7 @@ impl App {
             source_sound_at_ms: AtomicU64::new(0),
             started_at: Instant::now(),
             session_started: Mutex::new(None),
+            airplay_evidence: Mutex::new(None),
             reconnects: AtomicU32::new(0),
             last_fault: Mutex::new(None),
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -1661,7 +1764,7 @@ impl App {
             settings_notice: Mutex::new(Some(user_config.load_notice().clone()).filter(|n| !n.is_empty())),
             settings_retry_at: Mutex::new(None),
             settings_retrying: Arc::new(AtomicBool::new(false)),
-            user_config: crate::user_config::SettingsCell::new(user_config),
+            user_config: Arc::new(crate::user_config::SettingsCell::new(user_config)),
             delay_shortcuts: Mutex::default(),
             last_error: Mutex::new(None),
             connecting: Mutex::new(None),
@@ -2916,6 +3019,180 @@ impl App {
         old_enough.then_some(reached)
     }
 
+    /// What the AirPlay session to speaker `id` shows of its way of sending
+    /// (see `airplay::evidence`): the bound session's evidence as it stands,
+    /// or the last session's as it stood when that ended. `None` when no
+    /// AirPlay session to `id` was bound since the app started, or another
+    /// AirPlay session was bound since.
+    pub fn airplay_evidence(&self, id: &str) -> Option<crate::airplay::evidence::SessionEvidence> {
+        self.airplay_evidence.lock().unwrap().as_ref().filter(|b| b.id == id).map(|b| b.probe.read())
+    }
+
+    /// The bound AirPlay session's speaker and the way of sending it uses:
+    /// what [`Self::record_heard`] is told when a person says what they hear.
+    pub fn airplay_way_now(&self) -> Option<(String, crate::airplay::record::AirPlayWay)> {
+        let number = self.session_number();
+        let bound = self.session.lock().unwrap().as_ref().filter(|s| s.evidence_probe().is_some()).map(|s| s.stable_id())?;
+        let evidence = self.airplay_evidence.lock().unwrap();
+        evidence.as_ref().filter(|b| b.number == number && b.id == bound).map(|b| (b.id.clone(), b.probe.read().way))
+    }
+
+    /// What speaker `id`'s record holds about sending it `way` (see
+    /// `airplay::record`): what a person said they hear, what the app saw
+    /// fail, each with its date and the firmware it was noted on. `None`
+    /// when nothing is recorded for that way.
+    pub fn airplay_way_record(&self, id: &str, way: crate::airplay::record::AirPlayWay) -> Option<crate::airplay::record::WayRecord> {
+        let uc = self.user_config.lock().unwrap();
+        crate::airplay::record::find(&uc.speaker_settings.get(id)?.airplay_ways, way).cloned()
+    }
+
+    /// A person says what they hear on speaker `id` sent `way`: it plays
+    /// ([`Heard::Plays`](crate::airplay::record::Heard)) or it stays silent
+    /// ([`Heard::Silent`](crate::airplay::record::Heard)). Kept with today's
+    /// date and the firmware the speaker announces now, replacing what was
+    /// said of that way before. Nothing is kept under a newcomer's id.
+    pub fn record_heard(&self, id: &str, way: crate::airplay::record::AirPlayWay, says: crate::airplay::record::Heard) {
+        if crate::airplay::discovery::is_instance_id(id) {
+            return;
+        }
+        let firmware = self.announced_firmware(id);
+        let mut uc = self.user_config.lock().unwrap();
+        let ways = &mut uc.speaker_settings.entry(id.to_string()).or_default().airplay_ways;
+        if crate::airplay::record::note_heard(ways, way, firmware.as_deref(), says, crate::airplay::record::now_secs()) {
+            info!("AirPlay: a person says {id} {} sent {way:?}", if says == crate::airplay::record::Heard::Plays { "plays" } else { "stays silent" });
+            uc.save();
+        }
+    }
+
+    /// What speaker `id` announces about its software now: the bound
+    /// session's record of it, else discovery's.
+    fn announced_firmware(&self, id: &str) -> Option<String> {
+        let bound = self.session.lock().unwrap().as_ref().filter(|s| s.stable_id() == id).map(|s| s.airplay_firmware());
+        bound.unwrap_or_else(|| self.find_airplay_renderer(id).and_then(|r| r.firmware))
+    }
+
+    /// Put into the speaker's record what the bound AirPlay session has
+    /// shown, each fact once per session (see `airplay::record`): a way that
+    /// failed (the speaker refused the buffered stream at its SETUP or at
+    /// every anchor; a speaker that keeps its own clock while a realtime
+    /// session times its audio on a clock that doesn't work for it), and
+    /// the session's way coming up, which clears a failure noted for it,
+    /// never what a person said. Nothing a session shows says the speaker
+    /// plays: only a person says that ([`Self::record_heard`]). The engine
+    /// calls this as it watches the session, before it acts on the
+    /// session's end, so a reconnect after a refused anchor already finds
+    /// it in the record.
+    pub(crate) fn learn_from_airplay_session(&self) {
+        use crate::airplay::evidence::BufferedRefusal;
+        use crate::airplay::record::{self, AirPlayWay, WayFailure};
+        enum Fact {
+            Failed(AirPlayWay, WayFailure),
+            CameUp(AirPlayWay),
+        }
+        let number = self.session_number();
+        let (id, firmware, facts) = {
+            let mut evidence = self.airplay_evidence.lock().unwrap();
+            let Some(b) = evidence.as_mut().filter(|b| b.number == number && b.own) else { return };
+            let ev = b.probe.read();
+            let mut facts = Vec::new();
+            if REMEMBER_BUFFERED_REFUSAL && !b.noted.buffered_refused {
+                if let Some(why) = ev.buffered_refused {
+                    b.noted.buffered_refused = true;
+                    let why = match why {
+                        BufferedRefusal::Setup => WayFailure::BufferedSetupRefused,
+                        BufferedRefusal::Anchor => WayFailure::BufferedAnchorRefused,
+                    };
+                    facts.push(Fact::Failed(AirPlayWay::AIRPLAY2_BUFFERED, why));
+                }
+            }
+            // A way that came up in this session isn't said to fail later in
+            // it; one that failed and then came up is cleared.
+            if ev.way_failed() && !b.noted.failed && !b.noted.came_up {
+                b.noted.failed = true;
+                facts.push(Fact::Failed(ev.way, WayFailure::KeepsItsOwnClock));
+            }
+            if ev.came_up() && !b.noted.came_up {
+                b.noted.came_up = true;
+                facts.push(Fact::CameUp(ev.way));
+            }
+            if facts.is_empty() {
+                return;
+            }
+            (b.id.clone(), b.firmware.clone(), facts)
+        };
+        let at = record::now_secs();
+        let mut uc = self.user_config.lock().unwrap();
+        let entry = uc.speaker_settings.entry(id.clone()).or_default();
+        let mut changed = false;
+        for fact in facts {
+            changed |= match fact {
+                Fact::Failed(way, why) => {
+                    let noted = record::note_failed(&mut entry.airplay_ways, way, firmware.as_deref(), why, at);
+                    if noted {
+                        info!("AirPlay: {id}: {way:?} failed ({why:?}); noted in its record");
+                    }
+                    noted
+                }
+                Fact::CameUp(way) => record::note_came_up(&mut entry.airplay_ways, way),
+            };
+        }
+        let empty = entry.is_default();
+        if empty {
+            uc.speaker_settings.remove(&id);
+        }
+        if changed {
+            uc.save();
+        }
+    }
+
+    /// How a connect to `renderer` goes: AirPlay 2 first when it requires
+    /// it, when it is an Apple TV or a HomePod that offers it
+    /// ([`AirPlayRenderer::airplay2_first`]), or when it is one a person
+    /// said AirPlay 1 stays silent on ([`AIRPLAY2_FIRST_AFTER_SILENT_AIRPLAY1`]);
+    /// the realtime stream on every delay with `prefer_realtime_airplay`,
+    /// or when its record says it refused the buffered stream lately
+    /// ([`REMEMBER_BUFFERED_REFUSAL`]); and what a HomePod reported it needs
+    /// when it last played. Nothing stored for a speaker is used with a
+    /// newcomer.
+    pub(crate) fn airplay_route(&self, renderer: &AirPlayRenderer) -> AirPlayRoute {
+        use crate::airplay::record::{self, find, AirPlayWay};
+        // Before the settings' lock: the need has a lock of its own.
+        let homepod_need_ms = self.delay.need(&renderer.stable_id());
+        let sonos_twin = self.discovery.as_ref().is_some_and(|d| {
+            let renderers = d.renderers();
+            let mut at = renderers.iter().filter(|r| r.ip == renderer.ip);
+            let first = at.next();
+            renderer.can_fold_with_upnp(first.is_some() && at.next().is_none()) && first.is_some_and(|r| r.is_sonos())
+        });
+        let family = if sonos_twin { crate::delay::Family::Sonos } else { crate::delay::engine::airplay_family(renderer) };
+        let uc = self.user_config.lock().unwrap();
+        let ways = uc
+            .speaker_settings
+            .get(&renderer.stable_id())
+            .filter(|_| !renderer.is_newcomer())
+            .map(|s| s.airplay_ways.as_slice())
+            .unwrap_or_default();
+        let firmware = renderer.firmware.as_deref();
+        let silent = |way| find(ways, way).is_some_and(|w| w.silent_on(firmware));
+        let airplay1_silent = AIRPLAY2_FIRST_AFTER_SILENT_AIRPLAY1
+            && (renderer.is_apple_tv() || renderer.is_homepod())
+            && silent(AirPlayWay::AIRPLAY1)
+            && !silent(AirPlayWay::AIRPLAY2_REALTIME);
+        // Only the buffered stream's own refusals count, and only while
+        // recent (a date ahead of the clock by as much counts as old).
+        let now = record::now_secs();
+        let buffered_refused = find(ways, AirPlayWay::AIRPLAY2_BUFFERED)
+            .and_then(|w| w.failure_on(firmware))
+            .is_some_and(|f| f.why.is_buffered_refusal() && f.at.abs_diff(now) < BUFFERED_REFUSAL_KEPT_FOR.as_secs());
+        AirPlayRoute {
+            family,
+            airplay2_first: renderer.airplay2_first() || airplay1_silent,
+            prefer_realtime: uc.prefer_realtime_airplay || crate::delay::engine::default_realtime(renderer, &uc),
+            buffered_refused: REMEMBER_BUFFERED_REFUSAL && buffered_refused,
+            homepod_need_ms,
+        }
+    }
+
     /// True if any speaker (any transport) is currently bound.
     pub fn is_speaker_bound(&self) -> bool {
         self.session.lock().unwrap().is_some()
@@ -3585,8 +3862,25 @@ impl App {
             let peers = if ip.is_unspecified() { Vec::new() } else { vec![ip] };
             self.grant_session(&session.stable_id(), peers)
         });
+        let evidence = session.evidence_probe().map(|probe| {
+            let id = session.stable_id();
+            BoundEvidence {
+                own: !session.is_newcomer() && !crate::airplay::discovery::is_instance_id(&id),
+                id,
+                number: 0,
+                firmware: session.airplay_firmware(),
+                probe,
+                noted: Noted::default(),
+            }
+        });
         **guard = Some(session);
         let number = self.speaker_control.session_bound();
+        // An AirPlay session replaces the last one's evidence; any other kind
+        // leaves it readable for its speaker.
+        if let Some(mut evidence) = evidence {
+            evidence.number = number;
+            *self.airplay_evidence.lock().unwrap() = Some(evidence);
+        }
         if let Some(job) = crate::engine::cancel::binding() {
             job.number.store(number, Ordering::Release);
         }
@@ -3861,9 +4155,10 @@ impl App {
 
         let mut errors: Vec<String> = Vec::new();
         // If an AP2 path wants PIN pairing, surface it (typed) only after
-        // every path has failed — most Apple TVs also expose a legacy RAOP
-        // path that just works, and a working device must never be
-        // interrupted with a pairing prompt.
+        // every path has failed — an Apple TV that asks for a PIN over
+        // AirPlay 2 may still take the AirPlay 1 attempt after it (Apple
+        // TVs before tvOS 27 are reported to), and a working device must
+        // never be interrupted with a pairing prompt.
         let mut pin_target: Option<(String, String, PinReason)> = None;
         for (transport, r) in attempts {
             // A newer choice superseded this connect: no further attempt.
@@ -3925,9 +4220,10 @@ impl App {
     }
 
     /// Ordered list of AirPlay paths to try for a selected device, best
-    /// first. Receivers that advertise PTP / transient pairing (HomePod,
-    /// Sonos) are tried over AirPlay 2 first; legacy receivers over RAOP
-    /// first. The other path is always appended as a fallback, and an
+    /// first. Receivers that require AirPlay 2, Apple TVs and HomePods that
+    /// offer it, and speakers a person found silent over AirPlay 1 are
+    /// tried over AirPlay 2 first (see [`Self::airplay_route`]); others over
+    /// RAOP first. The other path is always appended as a fallback, and an
     /// AirPlay 2 sibling at the same IP is used when the `_raop` and
     /// `_airplay` records didn't merge into one entry.
     /// `discovery` is None for a manually added receiver, which is never
@@ -3963,15 +4259,17 @@ impl App {
         };
         let raop = renderer.supports_legacy_raop();
 
-        // Prefer AirPlay 2 only for receivers that genuinely REQUIRE it
-        // (HomePods, AP2-only devices). Packet-capture verified: iTunes
-        // streams to a current-firmware Sonos via classic RAOP (auth-setup
-        // opener, realtime UDP, NTP timing) — advertising PTP/buffered
-        // does NOT mean the receiver wants them from third-party senders.
-        let ap2_centric = renderer.requires_airplay2()
+        // AirPlay 2 first for receivers that require it (HomePods, AP2-only
+        // devices), for Apple TVs that offer it, and where the speaker's
+        // record says so; AirPlay 1 first for everything else.
+        // Packet-capture verified: iTunes streams to a current-firmware
+        // Sonos via classic RAOP (auth-setup opener, realtime UDP, NTP
+        // timing) — advertising PTP/buffered does NOT mean the receiver
+        // wants them from third-party senders.
+        let ap2_centric = self.airplay_route(renderer).airplay2_first
             || ap2
                 .as_ref()
-                .map(|r| r.requires_airplay2())
+                .map(|r| r.airplay2_first())
                 .unwrap_or(false)
             || (ap2.is_some() && !raop);
 
@@ -3995,6 +4293,26 @@ impl App {
         out
     }
 
+    pub(crate) fn homepod_clock_observer(&self, renderer: &AirPlayRenderer) -> Option<crate::airplay::evidence::ClockObserver> {
+        let id = renderer.stable_id();
+        if !crate::airplay::ap2_ptp::REMEMBER_HOMEPOD_CLOCK_MODE || renderer.is_newcomer() ||
+            crate::airplay::discovery::is_instance_id(&id) {
+            return None;
+        }
+        let settings = self.user_config.clone();
+        Some(Arc::new(move |event| {
+            let mut config = settings.lock().unwrap();
+            let speaker = config.speaker_settings.entry(id.clone()).or_default();
+            let changed = event.record(speaker);
+            if speaker.is_default() {
+                config.speaker_settings.remove(&id);
+            }
+            if changed {
+                config.save();
+            }
+        }))
+    }
+
     /// Start a single AirPlay path (one entry from [`airplay_attempts`]).
     fn start_airplay_one(
         &self,
@@ -4003,7 +4321,7 @@ impl App {
         local_ip: IpAddr,
         hub: &crate::http_server::StreamHub,
     ) -> Result<ActiveSession, AttemptError> {
-        let start_volume = self.airplay_start_volume(&renderer.stable_id());
+        let (start_volume, adopt_volume_up_to) = self.airplay_start_volume(&renderer.stable_id());
         match transport {
             Transport::RaopLegacy => {
                 let samples_rx = hub.subscribe();
@@ -4012,7 +4330,8 @@ impl App {
                 // password typed for it, once.
                 let stored = !renderer.is_newcomer();
                 let (password, entered) = self.airplay_password_for(&renderer);
-                let latency_ms = self.delay_for_airplay(&renderer).latency_ms;
+                let delay = self.delay_for_airplay(&renderer);
+                let latency_ms = delay.latency_ms;
                 let (mfi_encryption, uncompressed_alac, opener_hint) = {
                     let uc = self.user_config.lock().unwrap();
                     (
@@ -4036,10 +4355,14 @@ impl App {
                 let notice = |detail: &str| self.record_error(format!("{}{} — {}", STILL_CONNECTING_PREFIX, name, detail));
                 let session = AirPlaySession::start_with_notices(
                     AirPlaySessionConfig {
+                        family: self.airplay_route(&renderer).family,
+                        loss_history: self.delay.loss_history.clone(),
+                        legacy_sync_depth: delay.legacy_sync_depth,
                         renderer,
                         routes,
                         samples_rx,
                         initial_volume: Some(start_volume),
+                        adopt_volume_up_to,
                         timeouts: crate::airplay::session::RaopTimeouts::STANDARD,
                         mfi_encryption,
                         uncompressed_alac,
@@ -4065,6 +4388,7 @@ impl App {
                     }
                 }
                 let session = session.map_err(|e| AttemptError::Other(format!("{:#}", e)))?;
+                self.delay.note_raop_minimum(&stable_id, session.receiver_min_ms());
                 // Up: RECORD answered, any password accepted.
                 if let Some(d) = self.airplay_discovery.as_deref() {
                     d.note_session(&session.renderer);
@@ -4076,10 +4400,20 @@ impl App {
                 // Nothing stored for a speaker goes to a newcomer.
                 let own = !renderer.is_newcomer();
                 let delay = self.delay_for_airplay(&renderer);
-                let (prefer_realtime, stored) = {
+                // The speaker's record keeps it off the buffered stream it
+                // couldn't take (see REMEMBER_BUFFERED_REFUSAL).
+                let route = self.airplay_route(&renderer);
+                let buffered_refused_before = route.buffered_refused;
+                let (stored, preferred_clock) = {
                     let uc = self.user_config.lock().unwrap();
-                    (uc.prefer_realtime_airplay, uc.airplay_pairings.get(&stable_id).filter(|_| own).cloned())
+                    (
+                        uc.airplay_pairings.get(&stable_id).filter(|_| own).cloned(),
+                        uc.speaker_settings.get(&stable_id).filter(|_| own).and_then(|s| s.airplay_clock_mode),
+                    )
                 };
+                let preferred_clock = crate::airplay::evidence::next_homepod_clock(
+                    if own { None } else { self.airplay_evidence(&stable_id) }, preferred_clock,
+                );
                 // Parsed before anything is dialled: a damaged entry is the
                 // config's fault, not a refusal from the receiver.
                 let stored_pairing = match stored.as_ref().map(StoredPairing::parse).transpose() {
@@ -4090,21 +4424,35 @@ impl App {
                     }
                 };
                 let addr = renderer.ip;
+                let clock_observer = self.homepod_clock_observer(&renderer);
                 let samples_rx = hub.subscribe();
                 match AirPlay2Session::start(AirPlay2SessionConfig {
+                    family: route.family,
+                    prior_need_ms: self.delay.need(&stable_id),
+                    loss_history: self.delay.loss_history.clone(),
+                    legacy_sync_depth: delay.legacy_sync_depth,
                     renderer,
                     local_ip,
                     samples_rx,
                     initial_volume: Some(start_volume),
-                    prefer_realtime,
+                    adopt_volume_up_to,
+                    prefer_realtime: route.prefer_realtime,
                     latency_ms: delay.latency_ms,
                     stored_pairing,
                     homepod_realtime: delay.homepod_realtime,
                     homepod_latency_ms: delay.homepod_latency_ms,
+                    buffered_refused_before,
+                    preferred_clock,
+                    clock_observer,
                 }) {
                     Ok(session) => {
                         if let Some(d) = self.airplay_discovery.as_deref() {
                             d.note_session(&session.renderer);
+                        }
+                        // What the HomePods said they need sets their floor
+                        // on the connects after this one.
+                        if let Some(need) = session.need_for_next_session() {
+                            self.delay.note_need(&stable_id, need);
                         }
                         Ok(ActiveSession::AirPlay2(session))
                     }
@@ -4581,17 +4929,33 @@ impl App {
         self.session.lock().unwrap().as_ref().is_some_and(ActiveSession::has_volume_control)
     }
 
-    /// The level an AirPlay session starts the speaker at: the current
-    /// one, so a reconnect or a switch keeps what the window and Windows
-    /// show, else a default.
-    /// The level an AirPlay speaker starts at: the one last used with it,
-    /// 25 the first time. Never louder: its own level can't be read.
-    fn airplay_start_volume(&self, id: &str) -> u32 {
+    /// App starting level and, when there is no newer app choice, the
+    /// maximum at which to adopt a level the receiver reports.
+    fn airplay_start_volume(&self, id: &str) -> (u32, Option<u32>) {
+        let cfg = self.user_config.lock().unwrap();
+        let settings = cfg.speaker_settings.get(id);
+        let job = crate::engine::cancel::binding();
+        let speaker = job.as_ref()
+            .filter(|_| !crate::airplay::discovery::is_instance_id(id))
+            .map(|job| job.speaker.clone())
+            .unwrap_or_else(|| crate::model::SpeakerId::new(id));
+        let limit = settings.and_then(|s| s.volume_limit)
+            .or_else(|| cfg.speaker_settings.get(speaker.as_str()).and_then(|s| s.volume_limit)).unwrap_or(100);
         if let Some(level) = crate::engine::cancel::welcome_level() {
-            return u32::from(level.min(self.volume_limit(id).unwrap_or(100)));
+            return (u32::from(level.min(limit)), None);
         }
-        let s = self.speaker_settings(id);
-        start_level(s.level, s.level_at, unix_seconds(), self.volume_limit(id)) as u32
+        let mut level = settings.and_then(|s| s.level);
+        let mut at = settings.and_then(|s| s.level_at);
+        if let Some(kept) = cfg.sound_place.as_ref().and_then(|place| place.levels.get(&speaker)) {
+            let kept_at = (kept.at.0.max(0) as u64) / 1000;
+            if at.is_none_or(|saved_at| kept_at >= saved_at) {
+                level = Some(kept.level);
+                at = Some(kept_at);
+            }
+        }
+        let now = unix_seconds();
+        let recent = level.is_some() && at.is_some_and(|at| now.saturating_sub(at) <= LEVEL_KEPT_FOR.as_secs());
+        (start_level(level, at, now, Some(limit)) as u32, (!recent).then_some(u32::from(limit)))
     }
 
     /// A fixed-volume player starts at full scale until the app has a level for it.
@@ -5933,6 +6297,7 @@ impl App {
 
     pub fn request_shutdown_from(&self, from: crate::model::Surface) {
         if self.update_install.begin_quit(&self.shutdown) {
+            self.save_airplay_loss();
             if let Some(hook) = self.on_quit.get() {
                 hook(from);
             }
@@ -6651,6 +7016,7 @@ impl App {
         let app = self.clone();
         let stop = move |cell: &Mutex<Option<(ReleasingSession, Box<dyn FnOnce() + Send>)>>| {
             let Some((ReleasingSession { session, device }, then)) = cell.lock().unwrap().take() else { return };
+            let airplay = matches!(&session, ActiveSession::AirPlay(_) | ActiveSession::AirPlay2(_));
             match session {
                 ActiveSession::Upnp(s) if !tell_speaker => unsubscribe_all(&s),
                 other if tell_speaker => {
@@ -6664,6 +7030,7 @@ impl App {
                 }
                 other => other.stop(),
             }
+            if airplay { app.save_airplay_loss(); }
             drop(device);
             then();
         };
@@ -11409,13 +11776,13 @@ mod tests {
         s.level = Some(64);
         s.level_at = Some(unix_seconds() - 600);
         app.set_speaker_settings("airplay:AA", s.clone());
-        assert_eq!(app.airplay_start_volume("airplay:AA"), 64);
+        assert_eq!(app.airplay_start_volume("airplay:AA"), (64, None));
         s.level_at = Some(unix_seconds() - 4 * 3600);
         app.set_speaker_settings("airplay:AA", s.clone());
-        assert_eq!(app.airplay_start_volume("airplay:AA"), 30);
+        assert_eq!(app.airplay_start_volume("airplay:AA"), (30, Some(100)));
         s.volume_limit = Some(20);
         app.set_speaker_settings("airplay:AA", s);
-        assert_eq!(app.airplay_start_volume("airplay:AA"), 20);
+        assert_eq!(app.airplay_start_volume("airplay:AA"), (20, Some(20)));
     }
 
     /// An app with AirPlay discovery, on in-memory settings.
@@ -11679,6 +12046,415 @@ mod tests {
         assert_eq!(attempts, [Transport::RaopLegacy, Transport::AirPlay2]);
     }
 
+    /// Discovery holding one speaker, Den, that offers AirPlay 1 (`et`) and
+    /// AirPlay 2 with PTP and the buffered stream, as model `model`
+    /// announcing `srcvers`.
+    fn den_discovery(model: &str, et: &str, srcvers: &str) -> Arc<AirPlayDiscoveryState> {
+        use mdns_sd::ServiceInfo;
+        let d = AirPlayDiscoveryState::with_lan(crate::discovery_net::LanTargets::from_networks([("192.168.1.10".parse().unwrap(), 24)]));
+        let raop = crate::airplay::discovery::RAOP_SERVICE;
+        let txt = &[("et", et), ("cn", "0,1"), ("vs", srcvers)][..];
+        d.ingest_for_tests(raop, &ServiceInfo::new(raop, "B8E93735AC21@Den", "d.local.", "192.168.1.70", 5000, txt).unwrap());
+        let ap2 = crate::airplay::discovery::AIRPLAY_SERVICE;
+        let ap2_txt = &[
+            ("deviceid", "B8:E9:37:35:AC:21"),
+            ("features", "0x445F8A00,0x1C340"),
+            ("model", model),
+            ("srcvers", srcvers),
+        ][..];
+        d.ingest_for_tests(ap2, &ServiceInfo::new(ap2, "Den", "d.local.", "192.168.1.70", 7000, ap2_txt).unwrap());
+        Arc::new(d)
+    }
+
+    const DEN: &str = "airplay:B8E93735AC21";
+
+    fn order(app: &App, discovery: &AirPlayDiscoveryState) -> Vec<Transport> {
+        let den = discovery.find_by_id(DEN).expect("Den is listed");
+        app.airplay_attempts(&den, Some(discovery)).into_iter().map(|(t, _)| t).collect()
+    }
+
+    /// Apple TVs and HomePods that offer AirPlay 2 are tried over it first,
+    /// by what they announce, with AirPlay 1 after it; another receiver
+    /// keeps AirPlay 1 first. The longer delay of an Apple TV that went
+    /// AirPlay 1 first before stays the realtime stream, as it was over
+    /// AirPlay 1. A newly discovered AP2-only Apple TV also uses type 96.
+    #[test]
+    fn apple_tvs_and_homepods_that_offer_airplay_2_get_it_first() {
+        use crate::airplay::Transport::{AirPlay2, RaopLegacy};
+        use crate::delay::{engine::airplay_kind, Kind};
+        for (model, want) in [("AppleTV11,1", [AirPlay2, RaopLegacy]), ("AudioAccessory5,1", [AirPlay2, RaopLegacy]), ("One", [RaopLegacy, AirPlay2])] {
+            let discovery = den_discovery(model, "0,1", "1005.13.2");
+            let (app, _) = airplay_test_app_with(discovery.clone());
+            assert_eq!(order(&app, &discovery), want, "{model}");
+        }
+        for (et, stored, buffered_on_steady) in [("0,1", false, false), ("4", false, false), ("4", true, true)] {
+            let discovery = den_discovery("AppleTV11,1", et, "1005.13.2");
+            let (app, _) = airplay_test_app_with(discovery.clone());
+            let apple_tv = discovery.find_by_id(DEN).unwrap();
+            if stored {
+                app.user_config.lock().unwrap().speaker_settings.entry(DEN.into()).or_default().delay_choice = Some(crate::delay::DelayChoice::Steady);
+            }
+            assert_eq!(
+                airplay_kind(&apple_tv, &app.airplay_route(&apple_tv)),
+                Kind::AirPlay { buffered_on_steady, family: crate::delay::Family::AppleTv },
+                "et={et}"
+            );
+        }
+    }
+
+    /// What a person says of AirPlay 1 on a speaker other than an Apple TV
+    /// or a HomePod doesn't change its order or its longer delay's stream:
+    /// a Sonos stays on AirPlay 1 first.
+    #[test]
+    fn a_person_finding_airplay_1_silent_leaves_other_speakers_order_alone() {
+        use crate::airplay::record::{AirPlayWay, Heard};
+        use crate::airplay::Transport::{AirPlay2, RaopLegacy};
+        use crate::delay::{engine::airplay_kind, Kind};
+        let discovery = den_discovery("One", "0,1", "366.0");
+        let (app, _) = airplay_test_app_with(discovery.clone());
+        let den = discovery.find_by_id(DEN).unwrap();
+        app.record_heard(DEN, AirPlayWay::AIRPLAY1, Heard::Silent);
+        assert!(app.airplay_way_record(DEN, AirPlayWay::AIRPLAY1).unwrap().silent_on(den.firmware.as_deref()));
+        assert_eq!(order(&app, &discovery), [RaopLegacy, AirPlay2]);
+        assert_eq!(airplay_kind(&den, &app.airplay_route(&den)), Kind::AirPlay { buffered_on_steady: false, family: crate::delay::Family::Sonos });
+    }
+
+    /// An Apple TV a person found silent over AirPlay 1 has AirPlay 2 first
+    /// by its record, on the firmware it announced then, unless they said
+    /// the same of AirPlay 2. While APPLE_DEVICES_AIRPLAY2_FIRST puts every
+    /// Apple TV that offers AirPlay 2 first anyway, that shows only on one
+    /// whose own announcement doesn't.
+    #[test]
+    fn an_apple_tv_a_person_found_silent_over_airplay_1_has_airplay_2_first_by_its_record() {
+        use crate::airplay::record::{AirPlayWay, Heard};
+        let discovery = den_discovery("AppleTV3,2", "0,1", "366.0");
+        let (app, _) = airplay_test_app_with(discovery.clone());
+        let mut apple_tv = discovery.find_by_id(DEN).unwrap();
+        apple_tv.features = Some(crate::airplay::discovery::FEAT_AUDIO);
+        assert!(!apple_tv.airplay2_first() && !app.airplay_route(&apple_tv).airplay2_first);
+        app.record_heard(DEN, AirPlayWay::AIRPLAY1, Heard::Silent);
+        assert!(app.airplay_route(&apple_tv).airplay2_first);
+        app.record_heard(DEN, AirPlayWay::AIRPLAY2_REALTIME, Heard::Silent);
+        assert!(!app.airplay_route(&apple_tv).airplay2_first, "silent both ways");
+        app.record_heard(DEN, AirPlayWay::AIRPLAY2_REALTIME, Heard::Plays);
+        assert!(app.airplay_route(&apple_tv).airplay2_first);
+        // The speaker announces another firmware: what was said was about
+        // the one before.
+        apple_tv.firmware = Some("airplay=377.0".into());
+        assert!(!app.airplay_route(&apple_tv).airplay2_first);
+    }
+
+    /// What a person says they hear is kept for the speaker and the way,
+    /// with its date and the firmware the speaker announces; what they say
+    /// next replaces it. Nothing is kept under a newcomer's id.
+    #[test]
+    fn what_a_person_says_they_hear_is_kept_per_speaker_and_way() {
+        use crate::airplay::record::{AirPlayWay, Heard};
+        let discovery = den_discovery("One", "0,1", "366.0");
+        let (app, _) = airplay_test_app_with(discovery);
+        assert_eq!(app.airplay_way_record(DEN, AirPlayWay::AIRPLAY2_REALTIME), None);
+        let before = crate::airplay::record::now_secs();
+        app.record_heard(DEN, AirPlayWay::AIRPLAY2_REALTIME, Heard::Silent);
+        let heard = app.airplay_way_record(DEN, AirPlayWay::AIRPLAY2_REALTIME).unwrap().heard.unwrap();
+        assert_eq!((heard.says, heard.firmware.as_deref()), (Heard::Silent, Some("airplay=366.0")));
+        assert!(heard.at >= before);
+        app.record_heard(DEN, AirPlayWay::AIRPLAY2_REALTIME, Heard::Plays);
+        assert_eq!(app.airplay_way_record(DEN, AirPlayWay::AIRPLAY2_REALTIME).unwrap().heard.map(|h| h.says), Some(Heard::Plays));
+        assert_eq!(app.airplay_way_record(DEN, AirPlayWay::AIRPLAY1), None, "said of one way only");
+        let newcomer = "airplay:B8E93735AC21/b8e93735ac21@den 2._raop._tcp.local.";
+        app.record_heard(newcomer, AirPlayWay::AIRPLAY1, Heard::Silent);
+        assert!(!app.user_config.lock().unwrap().speaker_settings.contains_key(newcomer));
+    }
+
+    /// What the bound session shows goes into its speaker's record, each
+    /// fact once: the buffered stream it refused (and from then on the
+    /// speaker gets the realtime stream on its longer delay), a speaker
+    /// keeping its own clock while the session times its audio on this
+    /// PC's, cleared once the speaker follows this PC's clock. Nothing is
+    /// noted from a session to a newcomer, and nothing says that a speaker
+    /// plays.
+    #[test]
+    fn what_a_session_shows_goes_into_its_speakers_record() {
+        use crate::airplay::ap2_ptp::{PtpMasterClock, PtpTimeline};
+        use crate::airplay::evidence::{AnchorWatch, EvidenceProbe, KEEPS_OWN_CLOCK_AFTER};
+        use crate::airplay::record::{AirPlayWay, WayFailure};
+        use crate::delay::{engine::airplay_kind, Kind};
+        // Over AirPlay 2 only (`et` 4): Steady takes the buffered stream.
+        let discovery = den_discovery("One", "4", "366.0");
+        let (app, _) = airplay_test_app_with(discovery.clone());
+        let den = discovery.find_by_id(DEN).unwrap();
+        let bind_evidence = |probe: EvidenceProbe, own: bool| {
+            *app.airplay_evidence.lock().unwrap() = Some(BoundEvidence {
+                id: DEN.into(),
+                number: app.session_number(),
+                firmware: den.firmware.clone(),
+                own,
+                probe,
+                noted: Noted::default(),
+            });
+        };
+        let failure = |way| app.airplay_way_record(DEN, way).and_then(|w| w.failed).map(|f| f.why);
+        assert_eq!(airplay_kind(&den, &app.airplay_route(&den)), Kind::AirPlay { buffered_on_steady: true, family: crate::delay::Family::Sonos });
+
+        let requests = Arc::new(AtomicU32::new(0));
+        bind_evidence(EvidenceProbe::ntp(AirPlayWay::AIRPLAY2_REALTIME, requests.clone()).buffered_setup_refused(), false);
+        app.learn_from_airplay_session();
+        assert_eq!(failure(AirPlayWay::AIRPLAY2_BUFFERED), None, "a newcomer's session tells nothing");
+
+        bind_evidence(EvidenceProbe::ntp(AirPlayWay::AIRPLAY2_REALTIME, requests.clone()).buffered_setup_refused(), true);
+        app.learn_from_airplay_session();
+        assert_eq!(failure(AirPlayWay::AIRPLAY2_BUFFERED), Some(WayFailure::BufferedSetupRefused));
+        assert!(app.airplay_route(&den).buffered_refused);
+        assert_eq!(airplay_kind(&den, &app.airplay_route(&den)), Kind::AirPlay { buffered_on_steady: false, family: crate::delay::Family::Sonos });
+        // The realtime stream the session went on with comes up: nothing
+        // was noted against it, nothing is written.
+        requests.store(crate::airplay::evidence::NTP_REQUESTS_FOR_FOLLOWING, Ordering::Release);
+        app.learn_from_airplay_session();
+        assert_eq!(app.airplay_way_record(DEN, AirPlayWay::AIRPLAY2_REALTIME), None);
+
+        let watch = AnchorWatch::default();
+        bind_evidence(EvidenceProbe::ntp(AirPlayWay::AIRPLAY2_BUFFERED, requests.clone()).watching_anchor(watch.clone()), true);
+        watch.refused();
+        app.learn_from_airplay_session();
+        assert_eq!(failure(AirPlayWay::AIRPLAY2_BUFFERED), Some(WayFailure::BufferedAnchorRefused));
+
+        // A speaker that keeps its own clock while the session times its
+        // audio on this PC's, until it asks for this PC's.
+        let receiver: IpAddr = "192.168.1.70".parse().unwrap();
+        let since = Instant::now().checked_sub(KEEPS_OWN_CLOCK_AFTER).unwrap();
+        let timeline = PtpTimeline::new(PtpMasterClock::new(), 0x42).served_since(&[receiver], since);
+        timeline.note_receiver_announce(receiver, 0x77);
+        bind_evidence(EvidenceProbe::ptp(AirPlayWay::AIRPLAY2_REALTIME, timeline.clone(), false), true);
+        app.learn_from_airplay_session();
+        assert_eq!(failure(AirPlayWay::AIRPLAY2_REALTIME), Some(WayFailure::KeepsItsOwnClock));
+        timeline.note_receiver_delay_req(receiver);
+        app.learn_from_airplay_session();
+        assert_eq!(failure(AirPlayWay::AIRPLAY2_REALTIME), None, "it follows this PC's clock now");
+        assert_eq!(failure(AirPlayWay::AIRPLAY2_BUFFERED), Some(WayFailure::BufferedAnchorRefused));
+        // Nothing in the record says the speaker plays.
+        let record = app.speaker_settings(DEN).airplay_ways;
+        assert!(record.iter().all(|w| w.heard.is_none()), "{record:?}");
+    }
+
+    /// A test app with Den over AirPlay 2 only (`et` 4, so Steady takes the
+    /// buffered stream), and Den as discovery lists it.
+    fn buffered_den() -> (Arc<App>, AirPlayRenderer) {
+        let discovery = den_discovery("One", "4", "366.0");
+        let (app, _) = airplay_test_app_with(discovery.clone());
+        let den = discovery.find_by_id(DEN).unwrap();
+        (app, den)
+    }
+
+    /// Bind `probe` as the evidence of a session to Den, the app's own
+    /// speaker, under the current session number.
+    fn bind_den_evidence(app: &App, den: &AirPlayRenderer, probe: crate::airplay::evidence::EvidenceProbe) {
+        *app.airplay_evidence.lock().unwrap() = Some(BoundEvidence {
+            id: DEN.into(),
+            number: app.session_number(),
+            firmware: den.firmware.clone(),
+            own: true,
+            probe,
+            noted: Noted::default(),
+        });
+    }
+
+    /// Den's record of the buffered stream: a failure `why`, last seen `at`.
+    fn set_den_buffered_failure(app: &App, den: &AirPlayRenderer, why: crate::airplay::record::WayFailure, at: u64) {
+        use crate::airplay::record::{Failed, Stream, WayRecord};
+        let failed = Some(Failed { why, at, firmware: den.firmware.clone() });
+        app.user_config.lock().unwrap().speaker_settings.entry(DEN.into()).or_default().airplay_ways =
+            vec![WayRecord { transport: Transport::AirPlay2, stream: Stream::Buffered, heard: None, failed }];
+    }
+
+    /// A buffered session whose speaker keeps its own clock, while this PC
+    /// doesn't have that clock yet, is still trying its anchors: nothing is
+    /// noted against the buffered stream.
+    #[test]
+    fn a_buffered_session_whose_speaker_keeps_its_own_clock_notes_nothing() {
+        use crate::airplay::ap2_ptp::{PtpMasterClock, PtpTimeline};
+        use crate::airplay::evidence::{AnchorWatch, EvidenceProbe, KEEPS_OWN_CLOCK_AFTER};
+        use crate::airplay::record::AirPlayWay;
+        let (app, den) = buffered_den();
+        let receiver: IpAddr = "192.168.1.70".parse().unwrap();
+        let since = Instant::now().checked_sub(KEEPS_OWN_CLOCK_AFTER).unwrap();
+        let timeline = PtpTimeline::new(PtpMasterClock::new(), 0x42).served_since(&[receiver], since);
+        timeline.note_receiver_announce(receiver, 0x77);
+        let probe = EvidenceProbe::general_path(AirPlayWay::AIRPLAY2_BUFFERED, timeline, false).watching_anchor(AnchorWatch::default());
+        bind_den_evidence(&app, &den, probe);
+        app.learn_from_airplay_session();
+        assert_eq!(app.airplay_way_record(DEN, AirPlayWay::AIRPLAY2_BUFFERED), None, "its anchors are still being tried");
+        assert!(!app.airplay_route(&den).buffered_refused);
+    }
+
+    /// Only the speaker's refusal of the buffered stream keeps it off that
+    /// stream: another failure under the buffered way doesn't.
+    #[test]
+    fn only_a_refusal_of_the_buffered_stream_keeps_a_speaker_off_it() {
+        use crate::airplay::record::{now_secs, WayFailure};
+        let (app, den) = buffered_den();
+        for (why, kept_off) in [
+            (WayFailure::KeepsItsOwnClock, false),
+            (WayFailure::BufferedSetupRefused, true),
+            (WayFailure::BufferedAnchorRefused, true),
+        ] {
+            set_den_buffered_failure(&app, &den, why, now_secs());
+            assert_eq!(app.airplay_route(&den).buffered_refused, kept_off, "{why:?}");
+        }
+    }
+
+    /// A refusal keeps the speaker off the buffered stream for
+    /// BUFFERED_REFUSAL_KEPT_FOR from when it was last seen; then the
+    /// stream is offered again, and a new refusal counts from then.
+    #[test]
+    fn a_refusal_keeps_a_speaker_off_the_buffered_stream_for_a_while() {
+        use crate::airplay::evidence::{AnchorWatch, EvidenceProbe};
+        use crate::airplay::record::{now_secs, AirPlayWay, WayFailure};
+        let (app, den) = buffered_den();
+        let now = now_secs();
+        let kept_for = BUFFERED_REFUSAL_KEPT_FOR.as_secs();
+        set_den_buffered_failure(&app, &den, WayFailure::BufferedAnchorRefused, now - kept_for + 60);
+        assert!(app.airplay_route(&den).buffered_refused);
+        set_den_buffered_failure(&app, &den, WayFailure::BufferedSetupRefused, now - kept_for - 60);
+        assert!(!app.airplay_route(&den).buffered_refused, "refused too long ago");
+        set_den_buffered_failure(&app, &den, WayFailure::BufferedAnchorRefused, now + kept_for + 60);
+        assert!(!app.airplay_route(&den).buffered_refused, "a date that far ahead of the clock counts as old");
+        // Offered again and refused again: kept again, from now.
+        set_den_buffered_failure(&app, &den, WayFailure::BufferedAnchorRefused, now - kept_for - 60);
+        let watch = AnchorWatch::default();
+        let requests = Arc::new(AtomicU32::new(0));
+        bind_den_evidence(&app, &den, EvidenceProbe::ntp(AirPlayWay::AIRPLAY2_BUFFERED, requests).watching_anchor(watch.clone()));
+        watch.refused();
+        app.learn_from_airplay_session();
+        assert!(app.airplay_route(&den).buffered_refused);
+        let at = app.airplay_way_record(DEN, AirPlayWay::AIRPLAY2_BUFFERED).unwrap().failed.unwrap().at;
+        assert!(at >= now, "{at} < {now}");
+    }
+
+    /// What a person said stays through what the app notes later: a session
+    /// coming up on that way, on a view of the speaker that names more or
+    /// fewer parts of its firmware, or a failure noted on it.
+    #[test]
+    fn what_a_person_said_stays_through_what_sessions_show() {
+        use crate::airplay::evidence::EvidenceProbe;
+        use crate::airplay::record::{AirPlayWay, Heard};
+        let discovery = den_discovery("AudioAccessory5,1", "0,1", "366.0");
+        let (app, _) = airplay_test_app_with(discovery.clone());
+        let den = discovery.find_by_id(DEN).unwrap();
+        app.record_heard(DEN, AirPlayWay::AIRPLAY1, Heard::Silent);
+        let requests = Arc::new(AtomicU32::new(crate::airplay::evidence::NTP_REQUESTS_FOR_FOLLOWING));
+        let richer = den.firmware.clone().map(|f| format!("{f} fw=p20.1"));
+        *app.airplay_evidence.lock().unwrap() = Some(BoundEvidence {
+            id: DEN.into(),
+            number: app.session_number(),
+            firmware: richer.clone(),
+            own: true,
+            probe: EvidenceProbe::ntp(AirPlayWay::AIRPLAY1, requests),
+            noted: Noted::default(),
+        });
+        app.learn_from_airplay_session();
+        let w = app.airplay_way_record(DEN, AirPlayWay::AIRPLAY1).expect("what was said is kept");
+        assert!(w.silent_on(den.firmware.as_deref()) && w.silent_on(richer.as_deref()), "{w:?}");
+        assert!(!w.silent_on(Some("airplay=377.0")));
+    }
+
+    /// Compare the figure with the sync packet on the wire for the RAOP families,
+    /// a stored choice and an explicit Audio-Latency (including zero).
+    #[test]
+    fn an_airplay_1_receivers_default_and_figure_follow_what_it_announces() {
+        use crate::airplay::discovery::RAOP_SERVICE;
+        use crate::airplay::fake_raop::{Answer, FakeRaop, Reply};
+        use crate::delay::{DelayChoice, Family, FigureFrom};
+        const ID: &str = "airplay:0C0000000051";
+        // The latency of the first sync packet that reached `rx`, frames.
+        let asked = |rx: &FakeRaop| -> Option<u32> {
+            let until = Instant::now() + Duration::from_secs(10);
+            loop {
+                let sync = rx.control_datagrams().into_iter().find(|d| d.len() == 20 && d[1] == 0xD4);
+                if let Some(s) = sync {
+                    let at = |i: usize| u32::from_be_bytes(s[i..i + 4].try_into().unwrap());
+                    return Some(at(16).wrapping_sub(at(4)));
+                }
+                if Instant::now() >= until {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let connect = |txt: &[(&str, &str)], stored: Option<SpeakerSettings>, audio_latency: Option<&'static str>| {
+            let rx = FakeRaop::start(move |req| match (req.method.as_str(), audio_latency) {
+                ("RECORD", Some(frames)) => Answer::Reply(Reply::ok().header("Audio-Latency", frames)),
+                _ => Answer::Normal,
+            });
+            let lan = crate::discovery_net::LanTargets::from_networks([("192.168.1.10".parse().unwrap(), 24)]);
+            let discovery = Arc::new(AirPlayDiscoveryState::with_lan(lan.with_fakes_on_loopback()));
+            let info = mdns_sd::ServiceInfo::new(RAOP_SERVICE, "0C0000000051@Desk", "desk.local.", "127.0.0.1", rx.port(), txt).unwrap();
+            discovery.ingest_for_tests(RAOP_SERVICE, &info);
+            let (app, _) = airplay_test_app_with(discovery.clone());
+            if let Some(settings) = stored {
+                app.user_config.lock().unwrap().speaker_settings.insert(ID.into(), settings);
+            }
+            let r = discovery.find_by_id(ID).expect("listed");
+            let family = match crate::delay::engine::airplay_kind(&r, &app.airplay_route(&r)) {
+                crate::delay::Kind::AirPlay { family, .. } => family,
+                other => panic!("{other:?}"),
+            };
+            let session = app.start_airplay_one(Transport::RaopLegacy, r, ip("127.0.0.1"), &app.hub).unwrap_or_else(|_| panic!("refused"));
+            bind(&app, session);
+            app.delay_session_bound();
+            let status = app.delay_status_of(ID);
+            assert_eq!(status.progress, crate::delay::Progress::Done, "the live lead already fits the report");
+            if audio_latency == Some("2205") {
+                assert_eq!(status.figure.with_change(status.change_ms), 100);
+            }
+            let figure = status.figure;
+            let latency = asked(&rx);
+            app.session.lock().unwrap().take().unwrap().stop();
+            (family, latency, figure)
+        };
+        let dock = [("et", "0,1"), ("cn", "0,1"), ("am", "Dock1,1")];
+        let sonos = [("et", "0,4"), ("cn", "0,1"), ("am", "One"), ("ft", "0x445F8A00,0x1C340")];
+        let airport = [("et", "0,1"), ("cn", "0,1"), ("am", "AirPort10,115")];
+        let short = crate::delay::ms_to_frames(crate::delay::SHORT_BASE_MS as i64) as u32;
+        let steady = crate::delay::ms_to_frames(crate::delay::STEADY_BASE_MS as i64) as u32;
+        let figure = |own_ms, floor_ms, from| crate::delay::Figure { own_ms, floor_ms, from };
+        // The receiver plays the sync depth plus its own offset. Old stored
+        // depths keep their heard delay. Fresh choices name the total.
+        assert_eq!(connect(&dock, None, None), (Family::AirPlay1Only, Some(steady), figure(2000, 0, FigureFrom::Asked)));
+        assert_eq!(connect(&sonos, None, None), (Family::Sonos, Some(steady), figure(2000, 200, FigureFrom::Asked)));
+        assert_eq!(connect(&airport, None, None), (Family::OtherApple, Some(steady - 11025), figure(2000, 250, FigureFrom::Asked)));
+        assert_eq!(connect(&dock, Some(SpeakerSettings { delay_choice: Some(DelayChoice::Short), ..Default::default() }), None), (Family::AirPlay1Only, Some(short), figure(300, 0, FigureFrom::Asked)));
+        assert_eq!(connect(&airport, None, Some("0")), (Family::OtherApple, Some(steady), figure(2000, 0, FigureFrom::Asked)));
+        let shairport = [("et", "0,1"), ("cn", "0,1"), ("am", "Shairport Sync")];
+        assert_eq!(connect(&shairport, None, None), (Family::Shairport { airplay2: false }, Some(2205), figure(300, 250, FigureFrom::Asked)));
+        let target_100 = SpeakerSettings { delay_choice: Some(DelayChoice::Short), delay_change_ms: -200,
+            airplay_heard_delay: true, ..Default::default() };
+        assert_eq!(connect(&sonos, Some(target_100.clone()), None), (Family::Sonos, Some(8820), figure(300, 200, FigureFrom::Asked)));
+        assert_eq!(connect(&dock, Some(target_100), Some("2205")), (Family::AirPlay1Only, Some(2205), figure(300, 50, FigureFrom::Asked)));
+        assert_eq!(connect(&dock, None, Some("22050")), (Family::AirPlay1Only, Some(steady - 22050), figure(2000, 500, FigureFrom::Asked)));
+    }
+
+    /// The bound AirPlay session's way and evidence are there to read, and
+    /// the evidence still is once it has ended.
+    #[test]
+    fn the_bound_sessions_way_and_evidence_can_be_read() {
+        use crate::airplay::evidence::ClockContact;
+        use crate::airplay::fake_raop::{Answer, FakeRaop};
+        use crate::airplay::record::AirPlayWay;
+        let rx = FakeRaop::start(|_| Answer::Normal);
+        let (app, _discovery) = airplay_test_app();
+        let r = crate::airplay::raop_transcripts::receiver(&rx, "0D0000000040", &[0, 1]);
+        let id = r.stable_id();
+        assert_eq!((app.airplay_way_now(), app.airplay_evidence(&id)), (None, None));
+        let session = app.start_airplay_one(Transport::RaopLegacy, r, ip("127.0.0.1"), &app.hub).unwrap_or_else(|_| panic!("refused"));
+        bind(&app, session);
+        assert_eq!(app.airplay_way_now(), Some((id.clone(), AirPlayWay::AIRPLAY1)));
+        assert_eq!(app.airplay_evidence(&id).map(|e| e.clock), Some(ClockContact::Neither));
+        let session = app.session.lock().unwrap().take().unwrap();
+        session.stop();
+        assert_eq!(app.airplay_way_now(), None, "nothing is bound");
+        assert_eq!(app.airplay_evidence(&id).map(|e| e.way), Some(AirPlayWay::AIRPLAY1), "the ended session's evidence");
+    }
+
     /// Nothing automatic connects to a newcomer (the drop reconnect and
     /// "connect always" come through here without a person's choice).
     #[test]
@@ -11815,6 +12591,7 @@ mod tests {
                 group: None,
                 pair: None,
                 raop: Default::default(),
+                firmware: None,
             };
             let id = receiver.stable_id();
             app.user_config.lock().unwrap().airplay_pairings.insert(id.clone(), creds.clone());

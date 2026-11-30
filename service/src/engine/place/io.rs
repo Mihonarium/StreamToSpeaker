@@ -106,6 +106,7 @@ pub struct SpeakerWorld {
     pub can_chime: bool,
     /// The app sets its starting level, as on AirPlay and fixed-volume Sendspin players.
     pub level_unreadable: bool,
+    pub follows_airplay_clock: bool,
     /// Its level now, where it can be read.
     pub level: Option<u8>,
     /// *Maximum volume from this PC*.
@@ -133,6 +134,7 @@ impl SpeakerWorld {
             shows_doing: true,
             can_chime: true,
             level_unreadable: false,
+            follows_airplay_clock: false,
             level: None,
             max_level: None,
             network: None,

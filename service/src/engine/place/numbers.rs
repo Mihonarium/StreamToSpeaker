@@ -103,6 +103,8 @@ pub const CANCEL_WHILE_CONNECTING: bool = true;
 /// takes longer than that to wake (a TV, a receiver, a speaker on slow
 /// Wi-Fi) not responding each time sound starts after a rest.
 pub const START_TRY_MS: u64 = TRIES_DURING_PLAY_MS;
+/// Allow the full follower lock interval plus setup time for the follower and its serving fallback.
+pub const FOLLOW_CONNECT_MS: u64 = crate::airplay::ap2_ptp::FOLLOW_SETUP_TIMEOUT.as_millis() as u64 + 2 * 30_000;
 
 /// Sound started and the place's speaker has to be connected first: once
 /// it was asked this long ago and hasn't answered anything, its row and

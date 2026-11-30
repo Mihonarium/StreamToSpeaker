@@ -4,7 +4,8 @@ use super::*;
 use crate::delay::{self, DelayChoice, DelayStatus};
 use crate::engine::facts::delay_range;
 use crate::model::facts::{
-    DelaySteps, Level, NoticeFacts, Progress, SearchFacts, SearchPhase, SpeakerDelay, SpeakerKind, VolumeFacts,
+    CutOutOffer, DelayFrom, DelaySteps, Level, NoticeFacts, Progress, SearchFacts, SearchPhase, SpeakerDelay, SpeakerKind,
+    VolumeFacts,
 };
 const SEARCH_WINDOW: Duration = Duration::from_secs(10);
 use crate::model::scene::{Scene, SpeakerSeen, WaySeen};
@@ -238,13 +239,23 @@ impl PlaceDriver {
             if let Some((range, applies)) = delay_range(&status) {
                 ways.push(WaySeen {
                     way,
+                    // What it plays at as far as the app knows: the floor
+                    // and what its receiver adds included.
                     delay: SpeakerDelay {
-                        own_ms: status.own_delay_ms,
-                        measured: false,
+                        own_ms: status.figure.own_ms,
                         change_ms: status.change_ms,
+                        floor_ms: status.figure.floor_ms,
+                        from: match status.figure.from {
+                            delay::FigureFrom::Asked => DelayFrom::Asked,
+                            delay::FigureFrom::Reported => DelayFrom::Reported,
+                        },
                     },
                     range,
                     applies,
+                    offer: status.offer.map(|o| match o.what {
+                        delay::Offered::Add(ms) => CutOutOffer::Add { ms },
+                        delay::Offered::UseSteady => CutOutOffer::UseSteady,
+                    }),
                 });
             }
         }
@@ -267,7 +278,8 @@ impl PlaceDriver {
     }
 
     /// The other AirPlay line previews a fresh connection with that
-    /// choice. The active session's buffered flag belongs to its own way.
+    /// choice. The active session's buffered flag belongs to its own way,
+    /// and so does an offer after its sound cut out.
     fn airplay_preview(&self, current: &DelayStatus, way: WayChoice) -> DelayStatus {
         let choice = if way == WayChoice::AirPlayShort {
             DelayChoice::Short
@@ -276,20 +288,17 @@ impl PlaceDriver {
         };
         let mut status = current.clone();
         if current.choice.is_some_and(|c| c != choice) {
-            let mut saved = self.app.speaker_settings(&current.id);
-            saved.delay_choice = Some(choice);
-            let setting = delay::setting(
-                current.kind,
-                &saved,
-                &delay::Earlier::default(),
-                &delay::Live::default(),
-            );
+            let setting = self.app.delay_preview(&current.id, current.kind, choice);
             status.choice = setting.choice;
             status.own_delay_ms = setting.own_ms;
             status.delay_ms = setting.delay_ms();
+            status.figure = setting.figure();
             status.change_ms = setting.change_ms;
             status.limits = setting.limits;
             status.applies = setting.applies;
+            status.offer = None;
+            status.loss = None;
+            status.active_lead_ms = None;
         }
         status
     }

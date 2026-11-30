@@ -16,16 +16,13 @@ pub fn kitchen() -> SpeakerId {
 pub fn way(choice: WayChoice, own_ms: u32) -> WaySeen {
     WaySeen {
         way: choice,
-        delay: SpeakerDelay {
-            own_ms,
-            measured: false,
-            change_ms: 0,
-        },
+        delay: SpeakerDelay::asked(own_ms),
         range: DelayRange {
             max_removed_ms: 100,
             max_added_ms: 200,
         },
         applies: Applies::Live,
+        offer: None,
     }
 }
 pub fn seen(id: SpeakerId, name: &str) -> SpeakerSeen {

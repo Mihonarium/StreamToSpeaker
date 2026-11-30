@@ -386,9 +386,17 @@ Over AirPlay:
   floor: a speaker that reports its minimum is never asked for less, and a
   big-DSP AVR asking for more than 2 s still gets it.
 - An AirPlay 2 speaker plays **Less delay** over the realtime stream, and
-  **Steadier** over the buffered stream where it offers one. *Never use AirPlay 2’s buffered stream*
+  **Steadier** over the buffered stream where it offers one, except an Apple
+  TV that also offers AirPlay 1 and a speaker that refused the buffered
+  stream itself (it refused its SETUP, or every anchor while its clock
+  reached this PC): those play **Steadier** over the realtime stream at the
+  same delay, the second from the connect after the refusal for a week, or
+  until it announces other firmware. *Never use AirPlay 2’s buffered stream*
   in Advanced settings (`prefer_realtime_airplay`) keeps every AirPlay 2
   speaker on the realtime stream.
+- Apple TVs and HomePods that offer AirPlay 2 are tried over AirPlay 2
+  first, with AirPlay 1 after an error; other speakers that offer both get
+  AirPlay 1 first.
 - Realistic floors on **Less delay**: a recent Apple TV accepts very small
   values on a good network; AirPort Express and most AirPlay speakers need
   ~100–350 ms. Any Wi-Fi hiccup longer than the buffer is a dropout.
@@ -643,7 +651,8 @@ bytes). How the stream is labelled depends on the speaker
   the type its metadata names.
 
 AirPlay: ALAC for RAOP. AirPlay 2: AAC-LC for the buffered stream, encoded by
-Windows' own Media Foundation encoder; the realtime stream is ALAC (PCM for
-HomePods that accept it). Without that encoder the realtime stream is used.
+Windows' own Media Foundation encoder; the realtime stream is PCM to a
+receiver that lists PCM (and to a HomePod that lists no codecs), ALAC
+otherwise. Without that encoder the realtime stream is used.
 Windows N editions have no Media Foundation unless the Media Feature Pack is
 installed, so there AirPlay 2 speakers get the realtime stream.

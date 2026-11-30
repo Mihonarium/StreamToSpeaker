@@ -1036,8 +1036,9 @@ fn figures_ways_and_a_press() {
     ] {
         s.speakers[0].ways[0].delay = SpeakerDelay {
             own_ms,
-            measured,
             change_ms,
+            floor_ms: 0,
+            from: if measured { DelayFrom::Measured } else { DelayFrom::Asked },
         };
         let DelayHead::One(f) = delay(view(&s).about).head else {
             panic!()

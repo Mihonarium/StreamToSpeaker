@@ -109,7 +109,7 @@ pub fn left(lang: Lang, seconds: u32) -> String {
 
 /// A delay as the delay choice and *Connects with* say it: *about 0.3 s*.
 pub fn about(lang: Lang, ms: u32) -> String {
-    crate::model::panel::delay_figure(lang, crate::model::facts::SpeakerDelay { own_ms: ms, measured: false, change_ms: 0 })
+    crate::model::panel::delay_figure(lang, crate::model::facts::SpeakerDelay::asked(ms))
 }
 
 pub(super) fn shortcut_name(keys: &[String]) -> String {

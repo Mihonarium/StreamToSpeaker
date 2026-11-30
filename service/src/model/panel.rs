@@ -885,7 +885,7 @@ fn cancel_connecting(lang: Lang, speaker: &str) -> Act {
 
 /// The panel's delay figure, with millisecond resolution below a second.
 pub fn delay_figure(lang: Lang, delay: SpeakerDelay) -> String {
-    format_delay(lang, delay.total_ms(), delay.measured)
+    format_delay(lang, delay.total_ms(), delay.measured())
 }
 
 fn format_delay(lang: Lang, ms: i64, measured: bool) -> String {

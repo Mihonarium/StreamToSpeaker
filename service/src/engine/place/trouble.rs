@@ -156,6 +156,11 @@ impl Core {
     /// gets as long as the tries during play to be ready; an answer that it
     /// can't play ends the try at once.
     pub(super) fn connect_place(&mut self, w: &World, now: Clock, out: &mut Vec<Do>) {
+        let follows = self.place.as_ref().and_then(|id| self.speaker_world(id, w)).is_some_and(|s| s.follows_airplay_clock);
+        self.connect_place_with_budget(w, now, out, if follows { FOLLOW_CONNECT_MS } else { START_TRY_MS }, true);
+    }
+
+    fn connect_place_with_budget(&mut self, w: &World, now: Clock, out: &mut Vec<Do>, budget_ms: u64, look_first: bool) {
         let Some(k) = self.place.clone() else { return };
         if self.switch.as_ref().is_some_and(|s| s.speaker == k) {
             self.stream = Stream::Released;
@@ -163,8 +168,8 @@ impl Core {
         }
         let gen = self.next_gen();
         let way = self.place_way(w);
-        out.push(Do::Connect(Job { gen, speaker: k, way, welcome_level: None, purpose: Purpose::SoundStarted, look_first: true, in_window: false }));
-        self.stream = Stream::Connecting { gen, asked_ms: now.mono_ms, until_ms: now.mono_ms + START_TRY_MS, restoring: self.stream == Stream::Released };
+        out.push(Do::Connect(Job { gen, speaker: k, way, welcome_level: None, purpose: Purpose::SoundStarted, look_first, in_window: false }));
+        self.stream = Stream::Connecting { gen, asked_ms: now.mono_ms, until_ms: now.mono_ms + budget_ms, restoring: self.stream == Stream::Released };
     }
 
     pub(super) fn place_connect_ended(&mut self, ended: Ended, w: &World, now: Clock, out: &mut Vec<Do>) {
@@ -252,13 +257,14 @@ impl Core {
 
     /// The place's speaker stopped responding while it played: the tries.
     /// Nothing is paused; what plays meanwhile isn't heard.
-    fn start_tries(&mut self, k: SpeakerId, w: &World, now: Clock) {
+    fn start_tries(&mut self, k: SpeakerId, send_failed: bool, w: &World, now: Clock) {
         if self.switch.as_ref().is_some_and(|s| s.speaker == k) {
             self.stream = Stream::Released;
             return;
         }
         let cause = self.cause_for_drop(&k, w, now);
-        self.stream = Stream::Trying(Tries { since_ms: now.mono_ms, started: 0, job: None, cause, at: now.local });
+        let send_backoff = if send_failed { crate::airplay::ap2_health::SEND_RECONNECT_BACKOFF_MS } else { None };
+        self.stream = Stream::Trying(Tries { send_backoff, since_ms: now.mono_ms, started: 0, job: None, cause, at: now.local });
     }
 
     /// Why the stream to `k` broke: this PC's own network, or the speaker.
@@ -281,10 +287,10 @@ impl Core {
         let Stream::Trying(mut t) = self.stream.clone() else { return };
         let Some(k) = self.place.clone() else { return };
         let elapsed = now.mono_ms.saturating_sub(t.since_ms);
-        if elapsed >= TRIES_DURING_PLAY_MS {
+        if t.send_backoff.is_none() && elapsed >= TRIES_DURING_PLAY_MS {
             return self.tries_end(w, now, out);
         }
-        if t.started < TRIES_AT_MS.len() && elapsed >= TRIES_AT_MS[t.started] {
+        if t.next_due().is_some_and(|at| now.mono_ms >= at) {
             // A try that stalls counts as failed when the next is due.
             if let Some(gen) = t.job.take() {
                 out.push(Do::Supersede(gen));
@@ -339,6 +345,12 @@ impl Core {
             _ => {
                 if let Stream::Trying(t) = &mut self.stream {
                     t.job = None;
+                    if let Some(delays) = t.send_backoff {
+                        if t.started >= delays.len() {
+                            return self.tries_end(w, now, out);
+                        }
+                        t.since_ms = now.mono_ms;
+                    }
                 }
             }
         }
@@ -490,13 +502,19 @@ impl Core {
                     rec.answered_ms = Some(now.mono_ms);
                 }
             }
-            SpeakerSignal::NotResponding | SpeakerSignal::EndedStream { reachable: false } | SpeakerSignal::Unannounced => {
+            SpeakerSignal::FollowAirPlayClock => {
+                if is_place && matches!(self.stream, Stream::On { .. }) {
+                    self.rec(&id).answered_ms = Some(now.mono_ms);
+                    self.connect_place_with_budget(w, now, out, FOLLOW_CONNECT_MS, false);
+                }
+            }
+            SpeakerSignal::AirPlaySendFailed | SpeakerSignal::NotResponding | SpeakerSignal::EndedStream { reachable: false } | SpeakerSignal::Unannounced => {
                 let away = if signal == SpeakerSignal::Unannounced { Away::NotFound } else { Away::NotResponding };
                 if is_place {
                     match self.stream {
                         Stream::On { .. } => {
-                            if self.sent_to_speaker(now) {
-                                return self.start_tries(id, w, now);
+                            if signal == SpeakerSignal::AirPlaySendFailed || self.sent_to_speaker(now) {
+                                return self.start_tries(id, signal == SpeakerSignal::AirPlaySendFailed, w, now);
                             }
                             // Nothing plays: the speaker stays the place.
                             out.push(Do::StopSending { speaker: id.clone(), take_off: false });

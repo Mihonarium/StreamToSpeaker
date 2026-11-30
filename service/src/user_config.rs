@@ -131,12 +131,10 @@ pub struct UserConfig {
     /// (current Sonos fw) appear to only actually *play* buffered.
     #[serde(default)]
     pub prefer_realtime_airplay: bool,
-    /// Auto-reconnect when a live session drops mid-stream (speaker
-    /// rebooted, Wi-Fi blip, receiver reaped the session). One retry per
-    /// drop, 5 s after detection — OwnTone's field-proven policy (its 5 s
-    /// spacing also respects the Sonos half-open-session hold). The dead
-    /// session is torn down either way so the UI never shows a zombie
-    /// "streaming" state.
+    /// Kept so that files which have it read and save it as before; nothing
+    /// reads it now. When the place's speaker stops responding during play,
+    /// the engine tries it again at `engine::place::numbers::TRIES_AT_MS`
+    /// (about 1, 3.5 and 8.5 s after) and then moves the sound to this PC.
     #[serde(default = "default_auto_reconnect")]
     pub auto_reconnect_on_drop: bool,
     /// RAOP `et=4` MFi-encryption experiment switch. iTunes encrypts
@@ -242,7 +240,7 @@ pub struct UserConfig {
     /// instead of real compressed ALAC. Every field-proven sender
     /// (iTunes, OwnTone, AirConnect) sends compressed; this exists only
     /// to A/B against receivers that misbehave with the encoder.
-    /// Edit config.json by hand to flip; no GUI.
+    /// Set by a switch in Advanced settings.
     #[serde(default)]
     pub airplay_uncompressed_alac: bool,
     /// AirPlay sender-side buffer, in milliseconds: how far behind the RTP
@@ -260,7 +258,11 @@ pub struct UserConfig {
     /// buffered stream holds seconds regardless of what we ask. Clamped
     /// to [`AIRPLAY_LATENCY_MS_MIN`]..=[`AIRPLAY_LATENCY_MS_MAX`] on read.
     /// Used for every AirPlay speaker whose delay hasn't been changed with
-    /// the delay controls; one that has keeps its own (see `delay`).
+    /// the delay controls; one that has keeps its own (see `delay`). While
+    /// it is at its default, such a speaker gets its receiver family's
+    /// default choice instead (see `delay::default_choice`): Steady, which
+    /// is this buffer, for all but RAOP-only shairport-sync,
+    /// which gets Short delay.
     #[serde(default = "default_airplay_latency_ms")]
     pub airplay_latency_ms: u32,
     /// HomePods (single, `model AudioAccessory*`) normally stream with the
@@ -379,12 +381,26 @@ pub struct SpeakerSettings {
     /// value this version doesn't know reads as nothing remembered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub airplay_opener: Option<crate::airplay::session::Opener>,
+    /// Last clock arrangement learned on the HomePod profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub airplay_clock_mode: Option<crate::airplay::ap2_ptp::ClockMode>,
+    #[serde(default, skip_serializing_if = "zero_timeouts")]
+    pub airplay_follow_timeouts: u8,
     /// AirPlay buffer for this speaker, overriding `airplay_latency_ms`.
     /// It gives the speaker its delay until its delay is changed with the
     /// delay controls, which then keep it in the fields below (see
     /// `delay::upgrade`).
     #[serde(default)]
     pub airplay_latency_ms: Option<u32>,
+    /// Present for delay controls first used with heard-delay semantics.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub airplay_heard_delay: bool,
+    /// Most recent realtime lead sustained with calm transport counters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub airplay_calm_lead_ms: Option<u32>,
+    /// Last realtime session's requested packets per transmitted originals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub airplay_resend_ratio: Option<crate::airplay::loss::ResendRatio>,
     /// UPnP: the stream profile this speaker last played; the next
     /// connect starts there (see `stream_profile`).
     #[serde(default)]
@@ -434,6 +450,13 @@ pub struct SpeakerSettings {
     /// its row and the notes call it while it isn't found.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seen_name: Option<String>,
+    /// An AirPlay speaker's record of its ways of sending (AirPlay 1 or 2,
+    /// realtime or buffered): what a person said they hear on each, and
+    /// what the app saw fail (see `airplay::record`). Left out of the file
+    /// while empty, so files from earlier versions read and save as they
+    /// were.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub airplay_ways: Vec<crate::airplay::record::WayRecord>,
     /// This speaker's settings that a newer version wrote and this one
     /// doesn't know, kept as they are across saves.
     #[serde(flatten)]
@@ -506,6 +529,8 @@ impl SpeakerSettings {
         *self == Self::default()
     }
 }
+
+fn zero_timeouts(n: &u8) -> bool { *n == 0 }
 
 fn is_zero(n: &i32) -> bool {
     *n == 0
@@ -1338,16 +1363,29 @@ const RELEARNED: &[&[&str]] = &[
     // The AirPlay 1 opener that worked for a speaker when it wasn't the
     // usual one (see `airplay::session::Opener`).
     &["speaker_settings", "*", "airplay_opener"],
+    // A HomePod clock election is learned again on the next connect.
+    &["speaker_settings", "*", "airplay_clock_mode"],
+    &["speaker_settings", "*", "airplay_follow_timeouts"],
     // The name a speaker was last listed under: written whenever it is
     // listed.
     &["speaker_settings", "*", "seen_name"],
     // HomePod stereo pairs seen: learned again from their announcements.
     &["homepod_pairs"],
+    // An AirPlay speaker's record of its ways of sending, any part of it
+    // (see `airplay::record`): what the app saw is seen again as the speaker
+    // plays; what a person said is said again if they meet it again. No
+    // name for it is shown anywhere yet.
+    &["speaker_settings", "*", "airplay_ways", "**"],
 ];
 
-/// Whether `path` is one of [`RELEARNED`].
+/// Whether `path` is one of [`RELEARNED`]. `*` matches any one key; `**`,
+/// last, matches whatever follows (nothing included).
 fn relearned(path: &[String]) -> bool {
-    RELEARNED.iter().any(|p| p.len() == path.len() && p.iter().zip(path).all(|(p, k)| *p == "*" || p == k))
+    let fits = |p: &[&str], path: &[String]| p.len() == path.len() && p.iter().zip(path).all(|(p, k)| *p == "*" || p == k);
+    RELEARNED.iter().any(|p| match p.split_last() {
+        Some((&"**", head)) => path.len() >= head.len() && fits(head, &path[..head.len()]),
+        _ => fits(p, path),
+    })
 }
 
 /// A speaker's settings as a whole (its view has the speaker's name for
@@ -2488,6 +2526,8 @@ mod tests {
                 network: Some(crate::engine::place::NetId("home".into())),
                 hidden: true,
                 auto_connect: AutoConnect::Always,
+                airplay_follow_timeouts: 1,
+                airplay_clock_mode: Some(crate::airplay::ap2_ptp::ClockMode::Follow),
                 airplay_opener: Some(crate::airplay::session::Opener::OptionsThenAuthSetup),
                 airplay_latency_ms: Some(120),
                 upnp_stream_profile: Some(StreamProfile::L16),
@@ -2502,6 +2542,23 @@ mod tests {
                 volume_limit: Some(70),
                 show_as: Some("Kitchen speaker".into()),
                 seen_name: Some("Kitchen".into()),
+                airplay_ways: vec![crate::airplay::record::WayRecord {
+                    transport: crate::airplay::Transport::AirPlay2,
+                    stream: crate::airplay::record::Stream::Buffered,
+                    heard: Some(crate::airplay::record::PersonSaid {
+                        says: crate::airplay::record::Heard::Silent,
+                        at: 1_790_000_100,
+                        firmware: Some("os=27.2 airplay=1005.13.2".into()),
+                    }),
+                    failed: Some(crate::airplay::record::Failed {
+                        why: crate::airplay::record::WayFailure::BufferedAnchorRefused,
+                        at: 1_790_000_200,
+                        firmware: Some("os=27.3 airplay=1010.1".into()),
+                    }),
+                }],
+                airplay_heard_delay: true,
+                airplay_calm_lead_ms: Some(175),
+                airplay_resend_ratio: Some(crate::airplay::loss::ResendRatio { requested: 7, originals: 500 }),
                 unknown_keys: [("future_speaker_setting".to_string(), serde_json::json!({"x": 1}))].into_iter().collect(),
             },
         );
@@ -2677,6 +2734,14 @@ mod tests {
             &["sendspin", "server_pairings", "*", "server_id"],
             &["sendspin", "server_pairings", "*", "psk"],
             &["sendspin", "player_pairings", "*", "psk"],
+            // A record of a way of sending names the way; what a person said
+            // and what failed each come with their date.
+            &["speaker_settings", "*", "airplay_ways", "*", "transport"],
+            &["speaker_settings", "*", "airplay_ways", "*", "stream"],
+            &["speaker_settings", "*", "airplay_ways", "*", "heard", "says"],
+            &["speaker_settings", "*", "airplay_ways", "*", "heard", "at"],
+            &["speaker_settings", "*", "airplay_ways", "*", "failed", "why"],
+            &["speaker_settings", "*", "airplay_ways", "*", "failed", "at"],
         ];
         let is_required = |p: &[String]| {
             required.iter().any(|r| r.len() == p.len() && r.iter().zip(p).all(|(r, k)| *r == "*" || r == k))
@@ -3006,6 +3071,96 @@ mod tests {
         assert_eq!(disk["last_speaker_id"], "uuid:RINCON_2");
         let back = UserConfig::load_from(&path);
         assert_eq!(back.unknown_keys.get("always_minimise_to_tray"), Some(&serde_json::Value::Bool(true)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Speakers' settings as 0.1.10 and 0.2.0 wrote them load as they
+    /// were: every value read, nothing reported, no record of ways of
+    /// sending; and a save writes no record either, so the file stays as
+    /// those versions know it.
+    #[test]
+    fn speaker_settings_from_earlier_releases_load_unchanged() {
+        let dir = temp_config_dir("speaker-settings-earlier");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        // 0.1.10 wrote every field, set or not.
+        let v0_1_10 = r#"{"last_speaker_id":"airplay:AABBCCDDEE01","speaker_settings":{
+            "airplay:AABBCCDDEE01":{"hidden":false,"auto_connect":"default","airplay_latency_ms":250},
+            "uuid:RINCON_1":{"hidden":true,"auto_connect":"never","airplay_latency_ms":null}}}"#;
+        // 0.2.0 leaves most unset fields out.
+        let v0_2_0 = r#"{"last_speaker_id":"airplay:AABBCCDDEE01","speaker_settings":{
+            "airplay:AABBCCDDEE01":{"network":"home","hidden":false,"auto_connect":"default",
+                "airplay_opener":"options-then-auth-setup","airplay_latency_ms":null,"upnp_stream_profile":null,
+                "delay_change_ms":-40,"delay_choice":"short","level":35,"level_at":1764000000,
+                "last_played":1764000100,"seen_name":"Kitchen"},
+            "uuid:RINCON_1":{"hidden":true,"auto_connect":"never","airplay_latency_ms":null,
+                "upnp_stream_profile":"wav","steady_delay_change_ms":200,"volume_limit":80}}}"#;
+        for (release, text) in [("0.1.10", v0_1_10), ("0.2.0", v0_2_0)] {
+            std::fs::write(&path, text).unwrap();
+            let c = UserConfig::load_from(&path);
+            assert!(c.load_notice().reset.is_empty(), "{release}: {:?}", c.load_notice());
+            assert!(c.load_notice().is_empty(), "{release}: {:?}", c.load_notice());
+            let written: serde_json::Value = serde_json::from_str(text).unwrap();
+            for (id, entry) in written["speaker_settings"].as_object().unwrap() {
+                let s = &c.speaker_settings[id];
+                assert!(s.airplay_ways.is_empty() && s.unknown_keys.is_empty(), "{release} {id}: {s:?}");
+                let read = serde_json::to_value(s).unwrap();
+                for (key, value) in entry.as_object().unwrap() {
+                    // A value written as null reads as one left out.
+                    assert_eq!(read.get(key).unwrap_or(&serde_json::Value::Null), value, "{release} {id}.{key}");
+                }
+            }
+            c.save_to(&path);
+            let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            for (id, entry) in saved["speaker_settings"].as_object().unwrap() {
+                assert!(entry.get("airplay_ways").is_none(), "{release} {id}: {entry}");
+            }
+            assert_eq!(UserConfig::load_from(&path).speaker_settings, c.speaker_settings, "{release}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A speaker's record of its ways of sending is kept across a save as
+    /// it was. An entry, or a part of one, this version can't read (a later
+    /// version's way or word) costs that alone, and nothing is reported:
+    /// the record is learned again as the speaker plays.
+    #[test]
+    fn a_record_of_ways_survives_a_save_and_what_cant_be_read_goes_quietly() {
+        use crate::airplay::record::{Failed, Heard, PersonSaid, Stream, WayFailure, WayRecord};
+        use crate::airplay::Transport;
+        let dir = temp_config_dir("airplay-ways");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let text = r#"{"speaker_settings":{"airplay:AABBCCDDEE02":{"hidden":true,"airplay_ways":[
+            {"transport":"airplay3","stream":"realtime"},
+            {"transport":"airplay2","stream":"realtime","heard":{"says":"faintly","at":5},
+             "failed":{"why":"keeps_its_own_clock","at":6}},
+            {"transport":"airplay1","stream":"realtime","heard":{"says":"silent","at":7,"firmware":"airplay=366.0"}}]}}}"#;
+        std::fs::write(&path, text).unwrap();
+        let c = UserConfig::load_from(&path);
+        let s = &c.speaker_settings["airplay:AABBCCDDEE02"];
+        assert!(s.hidden);
+        assert_eq!(
+            s.airplay_ways,
+            [
+                WayRecord {
+                    transport: Transport::AirPlay2,
+                    stream: Stream::Realtime,
+                    heard: None,
+                    failed: Some(Failed { why: WayFailure::KeepsItsOwnClock, at: 6, firmware: None }),
+                },
+                WayRecord {
+                    transport: Transport::RaopLegacy,
+                    stream: Stream::Realtime,
+                    heard: Some(PersonSaid { says: Heard::Silent, at: 7, firmware: Some("airplay=366.0".into()) }),
+                    failed: None,
+                },
+            ]
+        );
+        assert!(!c.load_notice().reset.is_empty(), "the values it couldn't read are noted for the log");
+        assert!(c.load_notice().is_empty(), "{:?}", c.load_notice());
+        c.save_to(&path);
+        assert_eq!(UserConfig::load_from(&path).speaker_settings["airplay:AABBCCDDEE02"].airplay_ways, s.airplay_ways);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

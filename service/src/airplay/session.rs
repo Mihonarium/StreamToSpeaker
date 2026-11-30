@@ -22,8 +22,8 @@ use crate::airplay::rtp::{
 };
 use crate::airplay::rtsp::{AbandonHandle, ReceiverBusy, RtspClient, RtspError, ServerPorts, SignIn, TEARDOWN_LIMIT};
 use crate::airplay::timing::{
-    sleep_unless_stopped, spawn_resend_responder, spawn_sync_sender, spawn_timing_responder,
-    ResendBuffer,
+    sleep_unless_stopped, spawn_resend_responder, spawn_sync_sender, spawn_timing_responder, NextPacket,
+    ResendBuffer, AIRPLAY1_SYNC_ORDER,
 };
 use crate::http_server::PcmFrame;
 
@@ -37,15 +37,8 @@ const RESEND_BUFFER_PACKETS: usize = 512;
 #[cfg(test)]
 const DEFAULT_LATENCY_SAMPLES: u32 = 88200;
 
-/// The sync-anchor latency (samples) to use given the receiver's
-/// advertised `Audio-Latency` (`None` if it never sent one) and the
-/// configured target. Mirrors libraop's on-wire sync value:
-/// `max(reported, configured)` — a receiver asking for a deeper buffer
-/// (big-DSP AVRs) gets it, and a low-latency target can never drive a
-/// receiver below its own stated floor; everyone else (Sonos and most
-/// speakers omit the header) gets exactly the target. NB the `+11025` in
-/// libraop is a sender-side *scheduling* value (`raopcl_latency`) that
-/// never reaches the sync packet, so we don't add it here.
+/// Honor the largest reported Audio-Latency in the target. The sync sender
+/// later translates the heard lead to a wire depth once RECORD has returned.
 fn effective_latency_samples(advertised: Option<u32>, target: u32) -> u32 {
     advertised.unwrap_or(0).max(target)
 }
@@ -62,6 +55,10 @@ fn merge_advertised_latency(setup: Option<u32>, record: Option<u32>) -> Option<u
 
 /// Configuration to spin up one AirPlay session.
 pub struct AirPlaySessionConfig {
+    pub family: crate::delay::Family,
+    pub loss_history: crate::airplay::loss::LossHistory,
+    /// Earlier explicit buffer settings named the sync depth.
+    pub legacy_sync_depth: bool,
     pub renderer: AirPlayRenderer,
     /// The receiver's addresses to try, best first (see
     /// [`crate::airplay::discovery::order_addresses`]), each with the
@@ -75,6 +72,8 @@ pub struct AirPlaySessionConfig {
     pub samples_rx: Receiver<PcmFrame>,
     /// Initial volume in [0, 100] — converted to RAOP dB internally.
     pub initial_volume: Option<u32>,
+    /// With no recent app level, read initialVolume and apply this ceiling.
+    pub adopt_volume_up_to: Option<u32>,
     /// Time limits for the connect and the session's requests; the app
     /// uses [`RaopTimeouts::STANDARD`].
     pub timeouts: RaopTimeouts,
@@ -443,6 +442,7 @@ pub struct AirPlaySession {
     /// died (audio socket send error, or repeated keepalive failures on
     /// the RTSP connection). The engine looks at it for a dropout.
     dead: Arc<AtomicBool>,
+    send_failed: Arc<AtomicBool>,
     /// Set with `dead` when the receiver ended the session while it still
     /// answers (see `keepalive_loop`).
     ended_by_receiver: Arc<AtomicBool>,
@@ -452,13 +452,17 @@ pub struct AirPlaySession {
     first_packet: (u16, u32),
     /// Retransmission counters, fed by the resend responder.
     resend_stats: Arc<crate::airplay::timing::ResendStats>,
-    /// Set once the receiver has asked this PC for the time.
-    asked_for_time: Arc<AtomicBool>,
+    /// How many times the receiver has asked this PC for the time.
+    asked_for_time: Arc<AtomicU32>,
+    /// What the session shows of its receiver's clock (see
+    /// `airplay::evidence`), readable after the session ended.
+    evidence: crate::airplay::evidence::EvidenceProbe,
     /// Current RTP write head — read to stamp the `RTP-Info` on metadata
     /// SET_PARAMETERs.
     current_rtptime: Arc<AtomicU32>,
-    /// Last volume (0..=100) pushed to the receiver; what an unmute
-    /// restores. RAOP has no separate mute, only the -144 dB sentinel.
+    /// The handshake adopted or successfully set the initial volume.
+    pub(crate) start_volume_known: bool,
+    /// Last level to restore on unmute.
     volume_pct: Arc<AtomicU32>,
     /// The background threads. All of them watch `stop_flag` with
     /// bounded wakeups, so `stop()` just sets the flag and joins.
@@ -474,6 +478,7 @@ pub struct AirPlaySession {
     /// The least latency the receiver said it needs (`Audio-Latency`),
     /// samples; `None` if it said none.
     receiver_min_samples: Option<u32>,
+    offset_frames: u32,
     timeouts: RaopTimeouts,
     /// Hold the audio socket so it isn't closed prematurely; the
     /// sender thread holds a `try_clone` for sending. Once `stop`
@@ -607,15 +612,17 @@ impl AirPlaySession {
         // every stalled-SETUP session on record.
         let stop_flag = Arc::new(AtomicBool::new(false));
         let dead = Arc::new(AtomicBool::new(false));
+        let send_failed = Arc::new(AtomicBool::new(false));
         let ended_by_receiver = Arc::new(AtomicBool::new(false));
-        let resend_stats = Arc::new(crate::airplay::timing::ResendStats::default());
-        let asked_for_time = Arc::new(AtomicBool::new(false));
+
+        let asked_for_time = Arc::new(AtomicU32::new(0));
         let mut guard = SpawnGuard::new(stop_flag.clone());
         guard.adopt(
             spawn_timing_responder(
                 timing_socket,
                 stop_flag.clone(),
                 cfg.renderer.friendly_name.clone(),
+                cfg.renderer.ip,
                 asked_for_time.clone(),
             )
             .context("spawning AirPlay timing responder")?,
@@ -732,20 +739,26 @@ impl AirPlaySession {
             server_ports.audio, server_ports.control, server_ports.timing,
         );
 
-        if let Some(vol) = cfg.initial_volume {
-            // Best-effort — don't fail the session if the volume set
-            // bounces (some receivers are picky about timing). It waits
-            // only as long as the opener: the session is up, and a reply
-            // that comes later is skipped by its CSeq.
-            let db = volume_pct_to_raop_db(vol);
-            rtsp.set_reply_limit(timeouts.opener);
-            if let Err(e) = rtsp.set_volume(db) {
+        rtsp.set_reply_limit(timeouts.opener);
+        let start_volume = StartingVolume::read(cfg.initial_volume, cfg.adopt_volume_up_to, || rtsp.opener_volume);
+        let mut start_volume_known = start_volume.reported.is_some() || start_volume.write.is_some();
+        if let Some(vol) = start_volume.write {
+            if let Err(e) = write_start_volume(vol, |db| rtsp.set_volume(db)) {
+                start_volume_known = false;
                 warn!("AirPlay SET_PARAMETER volume failed: {:#}", e);
             }
-            rtsp.set_reply_limit(timeouts.reply);
         }
+        rtsp.set_reply_limit(timeouts.reply);
         let abandon = rtsp.abandon_handle().context("keeping a handle on the RTSP connection")?;
 
+        let family = cfg.family;
+        let offset = advertised.filter(|_| crate::delay::USE_RAOP_AUDIO_LATENCY)
+            .unwrap_or_else(|| crate::delay::receiver_offset_frames(family));
+        let floor = crate::delay::raop_fallback_floor_ms(family, advertised.is_some_and(|n| n > 0));
+        let (latency_samples, sync_depth) = crate::delay::general_lead(latency_samples,
+            advertised.unwrap_or(0), crate::airplay::timing::latency_ms_to_samples(floor), offset, cfg.legacy_sync_depth);
+        let traffic = cfg.loss_history.start(cfg.renderer.stable_id(), crate::delay::frames_to_ms(latency_samples.into()) as u32);
+        let resend_stats = traffic.stats.clone();
         let receiver_control_addr = SocketAddr::new(cfg.renderer.ip, server_ports.control);
 
         // Spin up the background threads. The audio sender owns a
@@ -769,13 +782,17 @@ impl AirPlaySession {
         // audio sender guarantees the receiver has its rtptime→wall-clock
         // mapping before the first audio packet (iTunes: first sync 254 µs
         // before first audio; audio arriving before the anchor is
-        // classified late and silently discarded).
+        // classified late and silently discarded). That first sync names
+        // the first packet at the end of the startup cushion, which the
+        // audio sender's schedule starts from.
+        let next = NextPacket::new(initial_rtptime, Instant::now() + crate::airplay::pacing::startup_cushion());
         guard.adopt(
             spawn_sync_sender(
                 control_socket,
                 receiver_control_addr,
-                current_rtptime.clone(),
-                latency_samples,
+                next.clone(),
+                sync_depth,
+                AIRPLAY1_SYNC_ORDER,
                 stop_flag.clone(),
                 cfg.renderer.friendly_name.clone(),
             )
@@ -783,6 +800,7 @@ impl AirPlaySession {
         );
 
         let sender_cfg = RtpSenderConfig {
+            traffic,
             audio_socket: audio_socket_for_thread,
             receiver_addr: SocketAddr::new(cfg.renderer.ip, server_ports.audio),
             cipher,
@@ -793,9 +811,11 @@ impl AirPlaySession {
             stop_flag: stop_flag.clone(),
             receiver_name: cfg.renderer.friendly_name.clone(),
             current_rtptime: current_rtptime.clone(),
+            next,
+            latency: crate::airplay::timing::samples_to_duration(latency_samples),
             resend: resend.clone(),
-            uncompressed_alac: cfg.uncompressed_alac,
-            session_dead: dead.clone(),
+            uncompressed_alac: cfg.uncompressed_alac || super::alac::UNCOMPRESSED_ALAC,
+            session_dead: send_failed.clone(),
         };
         guard.adopt(spawn_audio_sender(sender_cfg)?);
 
@@ -850,17 +870,24 @@ impl AirPlaySession {
             rtsp,
             stop_flag,
             dead,
+            send_failed,
             ended_by_receiver,
             first_packet: (initial_seq, initial_rtptime),
             resend_stats,
+            evidence: crate::airplay::evidence::EvidenceProbe::ntp(
+                crate::airplay::record::AirPlayWay::AIRPLAY1,
+                asked_for_time.clone(),
+            ),
             asked_for_time,
             current_rtptime,
-            volume_pct: Arc::new(AtomicU32::new(cfg.initial_volume.unwrap_or(100))),
+            start_volume_known,
+            volume_pct: Arc::new(AtomicU32::new(start_volume.level)),
             threads: guard.into_threads(),
             abandon,
             opener,
             latency_samples,
             receiver_min_samples: advertised,
+            offset_frames: offset,
             timeouts: cfg.timeouts,
             _audio_socket: audio_socket,
         })
@@ -884,6 +911,12 @@ impl AirPlaySession {
         })
     }
 
+    /// Realtime originals and the repairs the receiver requested.
+    pub fn loss_counts(&self) -> super::loss::LossCounts { self.resend_stats.loss() }
+
+    pub fn offset_ms(&self) -> u32 {
+        crate::delay::frames_to_ms(i64::from(self.offset_frames)) as u32
+    }
     /// The opener this session's connect used.
     pub fn opener(&self) -> Opener {
         self.opener
@@ -892,28 +925,38 @@ impl AirPlaySession {
     /// The delay this session asks the receiver for, ms: what was
     /// configured, or the receiver's own minimum if that is more.
     pub fn latency_ms(&self) -> u32 {
-        (self.latency_samples as u64 * 1000 / crate::WIRE_SAMPLE_RATE as u64) as u32
+        crate::delay::frames_to_ms(self.latency_samples.into()) as u32
     }
 
     /// The least delay the receiver said it needs, ms, if it said.
     pub fn receiver_min_ms(&self) -> Option<u32> {
-        self.receiver_min_samples.map(|s| (s as u64 * 1000 / crate::WIRE_SAMPLE_RATE as u64) as u32)
+        self.receiver_min_samples.map(|s| crate::delay::frames_to_ms(s.into()) as u32)
     }
 
     /// True once a background thread has flagged the session as dead
     /// (unreachable receiver / dropped connection). The engine looks at
     /// it for a dropout.
     pub fn is_dead(&self) -> bool {
-        self.dead.load(Ordering::Acquire)
+        self.dead.load(Ordering::Acquire) || self.send_failed()
+    }
+
+    pub(crate) fn send_failed(&self) -> bool {
+        self.send_failed.load(Ordering::Acquire)
     }
 
     /// Whether the receiver has reached this PC since the session
     /// started: it asks this PC for the time it plays by.
     pub fn reached(&self) -> crate::airplay::Reached {
-        match self.asked_for_time.load(Ordering::Acquire) {
+        match self.asked_for_time.load(Ordering::Acquire) > 0 {
             true => crate::airplay::Reached::Yes,
             false => crate::airplay::Reached::No { silent: false },
         }
+    }
+
+    /// What the session shows of its receiver's clock, now and once it has
+    /// ended (see `airplay::evidence`).
+    pub fn evidence_probe(&self) -> crate::airplay::evidence::EvidenceProbe {
+        self.evidence.clone()
     }
 
     /// The `DACP-ID` and `Active-Remote` this session's requests carry:
@@ -982,6 +1025,7 @@ impl AirPlaySession {
             self.renderer.friendly_name
         );
         self.stop_flag.store(true, Ordering::Release);
+        self.evidence.end();
         // A request in flight (a keepalive, a volume change) normally
         // ends within milliseconds; one that doesn't is cut short, so
         // stopping never waits out its time limit. TEARDOWN then goes on
@@ -1022,6 +1066,7 @@ impl Drop for AirPlaySession {
         // Belt-and-braces: ensure the audio thread is told to stop if
         // someone drops a session without calling `stop`.
         self.stop_flag.store(true, Ordering::Release);
+        self.evidence.end();
     }
 }
 
@@ -1411,6 +1456,50 @@ impl VolumeHandle {
     }
 }
 
+/// Adopt the receiver's initialVolume when the app has no recent level.
+/// False always uses the app's saved level or its first-connect default.
+const ADOPT_INITIAL_VOLUME: bool = true;
+/// Use the quietest non-muted level (1%, -30 dB) for an accidental first
+/// zero and before an explicit mute. None restores -144 as the first write.
+const NONMUTE_FIRST_VOLUME: Option<u32> = Some(1);
+
+/// The initial level shared with the app and the optional SET_PARAMETER.
+/// A reported level within the user's limit needs no write.
+pub(super) struct StartingVolume {
+    pub level: u32,
+    pub write: Option<u32>,
+    pub reported: Option<u32>,
+}
+
+impl StartingVolume {
+    pub fn read(fallback: Option<u32>, receiver_limit: Option<u32>, info: impl FnOnce() -> Option<f64>) -> Self {
+        if ADOPT_INITIAL_VOLUME && (receiver_limit.is_some() || fallback.is_none()) {
+            let max = receiver_limit.unwrap_or(100);
+            if let Some(db) = info() {
+                let reported = crate::airplay::ap2_health::raop_db_to_volume_pct(db);
+                let level = reported.min(max);
+                return Self { level, write: (reported > max).then_some(level), reported: Some(reported) };
+            }
+        }
+        // An old zero with no read-back is not a new mute command. A
+        // deliberate zero or a zero volume limit still requests silence.
+        let write = match (fallback, receiver_limit, NONMUTE_FIRST_VOLUME) {
+            (Some(0), Some(max), Some(quiet)) => Some(quiet.min(max)),
+            _ => fallback,
+        };
+        Self { level: write.unwrap_or(100), write, reported: None }
+    }
+}
+
+pub(super) fn write_start_volume(pct: u32, mut write: impl FnMut(f32) -> Result<()>) -> Result<()> {
+    if let Some(quiet) = NONMUTE_FIRST_VOLUME.filter(|_| pct == 0) {
+        // Some receivers apply the level even when their reply is 500.
+        // Always follow this request with the explicitly requested mute.
+        let _ = write(volume_pct_to_raop_db(quiet));
+    }
+    write(volume_pct_to_raop_db(pct))
+}
+
 /// Convert a 0..=100 percent volume to a RAOP-protocol dB value.
 ///
 /// RAOP volume semantics:
@@ -1449,6 +1538,44 @@ mod tests {
     use crate::airplay::fake_raop::{Answer, FakeRaop};
     use crate::airplay::raop_transcripts::{config, receiver};
 
+    /// Every sync packet of a session names the next packet at that
+    /// packet's slot, so all of them lie on the one line that maps
+    /// timestamps to slots: timestamps n packets apart are n packet
+    /// lengths apart in the times the syncs carry, to the rounding of the
+    /// NTP fraction, wherever in its 8 ms the sync went out.
+    #[test]
+    fn every_sync_names_the_slot_of_its_packet() {
+        use crate::airplay::timing::{ntp_to_ns, SyncOrder};
+        let rx = FakeRaop::start(|_| Answer::Normal);
+        let (_tx, samples) = crossbeam_channel::unbounded();
+        let session = AirPlaySession::start(config(receiver(&rx, "0B00000000C6", &[0, 1]), samples)).expect("session up");
+        let syncs = || -> Vec<Vec<u8>> {
+            rx.control_datagrams().into_iter().filter(|d| d.len() == 20 && d[1] == 0xD4).collect()
+        };
+        // The anchor, then one a second.
+        let until = Instant::now() + Duration::from_secs(10);
+        while syncs().len() < 3 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        session.stop();
+        let syncs = syncs();
+        assert!(syncs.len() >= 3, "{} sync packets", syncs.len());
+        assert_eq!(syncs[0][0], 0x90, "the anchor comes first");
+        let next_at = match AIRPLAY1_SYNC_ORDER {
+            SyncOrder::PlayingFirst => 16,
+            SyncOrder::NextFirst => 4,
+        };
+        let next = |s: &[u8]| u32::from_be_bytes(s[next_at..next_at + 4].try_into().unwrap());
+        let time = |s: &[u8]| ntp_to_ns(u64::from_be_bytes(s[8..16].try_into().unwrap()));
+        for s in &syncs[1..] {
+            let packets = (next(s).wrapping_sub(next(&syncs[0])) / crate::airplay::rtp::FRAMES_PER_PACKET as u32) as u64;
+            assert!(packets > 0);
+            let slot = crate::airplay::pacing::packet_duration().as_nanos() as u64 * packets;
+            let named = time(s) - time(&syncs[0]);
+            assert!(named.abs_diff(slot) <= 2, "the sync naming packet {packets} is {} ns off its slot", named.abs_diff(slot));
+        }
+    }
+
     /// The session knows once its receiver has asked this PC for the
     /// time, at the port the session named in SETUP.
     #[test]
@@ -1471,6 +1598,50 @@ mod tests {
         }
         assert_eq!(session.reached(), Reached::Yes);
         session.stop();
+    }
+
+    /// The session's evidence of its receiver's clock: one that asks this
+    /// PC for the time once has reached it and is not yet said to follow
+    /// it; one that goes on asking follows this PC's clock. What the
+    /// session showed is still there once it has ended.
+    #[test]
+    fn a_receiver_that_keeps_asking_for_the_time_follows_this_pcs_clock() {
+        use crate::airplay::evidence::{ClockContact, NTP_REQUESTS_FOR_FOLLOWING};
+        use crate::airplay::record::AirPlayWay;
+        use crate::airplay::Reached;
+        let rx = FakeRaop::start(|_| Answer::Normal);
+        let (_tx, samples) = crossbeam_channel::unbounded();
+        let session = AirPlaySession::start(config(receiver(&rx, "0B00000000A2", &[0, 1]), samples)).expect("session up");
+        let probe = session.evidence_probe();
+        assert_eq!((probe.read().way, probe.read().clock), (AirPlayWay::AIRPLAY1, ClockContact::Neither));
+        let setup = rx.requests().into_iter().find(|r| r.method == "SETUP").expect("SETUP was sent");
+        let transport = setup.header("Transport").expect("SETUP names the ports").to_string();
+        let port: u16 = transport.split(';').find_map(|p| p.strip_prefix("timing_port=")).expect("a timing port").parse().unwrap();
+        let mut request = [0u8; 32];
+        request[0] = 0x80;
+        request[1] = 0xD2;
+        let asker = UdpSocket::bind("127.0.0.1:0").unwrap();
+        asker.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut answer = [0u8; 64];
+        asker.send_to(&request, ("127.0.0.1", port)).unwrap();
+        asker.recv(&mut answer).expect("the request is answered");
+        let until = Instant::now() + Duration::from_secs(5);
+        while session.reached() != Reached::Yes && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(session.reached(), Reached::Yes);
+        assert_eq!(probe.read().clock, ClockContact::Neither, "one request is no more than a probe");
+        for _ in 1..NTP_REQUESTS_FOR_FOLLOWING {
+            asker.send_to(&request, ("127.0.0.1", port)).unwrap();
+            asker.recv(&mut answer).expect("the request is answered");
+        }
+        let until = Instant::now() + Duration::from_secs(5);
+        while probe.read().clock != ClockContact::FollowsThisPcsClock && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(probe.read().clock, ClockContact::FollowsThisPcsClock);
+        session.stop();
+        assert_eq!(probe.read().clock, ClockContact::FollowsThisPcsClock, "readable after the session ended");
     }
 
     /// `stop()` doesn't wait behind a keepalive the receiver leaves

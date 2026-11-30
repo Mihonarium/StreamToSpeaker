@@ -638,6 +638,7 @@ pub fn example() -> State {
             public_network: None,
             public_network_near: false,
             not_reached: false,
+            airplay: None,
             volume: Some(Ok(Volume::Level(32))),
             untested: false,
             apple_tv: false,

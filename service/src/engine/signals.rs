@@ -23,6 +23,10 @@ pub enum SpeakerSignal {
     PlayingOurStream,
     /// A request to it failed, or the stream to it broke.
     NotResponding,
+    /// The realtime AirPlay sender exhausted its media send grace.
+    AirPlaySendFailed,
+    /// A live serving session learned that its receiver needs a follower.
+    FollowAirPlayClock,
     /// It confirmed it stopped playing this PC's sound (or the request to
     /// make it silent failed).
     Silenced,

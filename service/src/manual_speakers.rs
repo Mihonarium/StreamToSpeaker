@@ -389,6 +389,7 @@ pub fn airplay_renderer(
         group: None,
         pair: None,
         raop: Default::default(),
+        firmware: None,
     }
 }
 

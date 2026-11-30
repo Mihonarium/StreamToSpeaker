@@ -363,7 +363,7 @@ impl PlaceDriver {
             }
         }
         let app = &self.app;
-        let (id, number, dead, ended, fault, busy, upnp, transport) = {
+        let (id, number, dead, send_failed, ended, fault, busy, upnp, transport) = {
             let guard = app.session.lock().unwrap();
             let Some(s) = guard.as_ref() else { return events };
             let id = s.stable_id();
@@ -389,9 +389,20 @@ impl PlaceDriver {
                 ActiveSession::Upnp(r) => r.transport.as_ref().and_then(|t| t.sid()),
                 _ => None,
             };
-            (id, number, s.is_dead(), s.ended_by_speaker(), s.final_fault(), s.reports_busy(), upnp, transport)
+            let dead = s.is_dead();
+            let fault = match s { ActiveSession::AirPlay2(a) => a.fault(), _ => None };
+            let send_failed = dead && match s {
+                ActiveSession::AirPlay(s) => s.send_failed(),
+                _ => fault.as_ref().is_some_and(|f| f.code == "media_send_timeout"),
+            };
+            (id, number, dead, send_failed, s.ended_by_speaker(), fault, s.reports_busy(), upnp, transport)
         };
         let change = of(transport.as_ref(), change);
+        // What an AirPlay session showed of its way of sending goes into
+        // the speaker's record first: the reconnect after a refused anchor
+        // then goes straight to the realtime stream.
+        app.learn_from_airplay_session();
+        app.watch_airplay_loss(number, &id, std::time::Instant::now());
         if self.session.number != number {
             self.session = SessionWatch { number, ..Default::default() };
         }
@@ -399,8 +410,11 @@ impl PlaceDriver {
         let mut say = |signal| events.push(Event::Speaker { id: place.clone(), signal });
         if dead && !self.session.dead && !reconnecting {
             self.session.dead = true;
-            let signal = ended_signal(ended.as_deref(), fault.as_ref());
-            if matches!(signal, SpeakerSignal::NotResponding | SpeakerSignal::EndedStream { reachable: false }) {
+            // A pair's first sounding slot could arrive before the next
+            // player poll. Its retired media session needs a new connection
+            // even if the engine still believes all players are quiet.
+            let (signal, cut_out) = ended_signal(ended.as_deref(), fault.as_ref(), send_failed);
+            if cut_out {
                 app.note_cut_out(&id);
             }
             say(signal);
@@ -540,14 +554,21 @@ impl PlaceDriver {
     }
 }
 
-fn ended_signal(ended: Option<&str>, fault: Option<&crate::airplay::ap2_health::Ap2Fault>) -> SpeakerSignal {
+/// The engine transition and whether this interruption counts toward a delay offer.
+fn ended_signal(ended: Option<&str>, fault: Option<&crate::airplay::ap2_health::Ap2Fault>, send_failed: bool) -> (SpeakerSignal, bool) {
+    use crate::airplay::ap2_realtime::{PAIR_IDLE_RESUME, PTP_FOLLOW_RECEIVER};
     match ended {
-        Some(crate::app::ENDED_WHILE_REACHABLE) => SpeakerSignal::EndedStream { reachable: true },
-        Some("another_server") => SpeakerSignal::PlayingElse { who: None },
-        Some("user_request") => SpeakerSignal::StoppedAtSpeaker,
-        Some(_) => SpeakerSignal::EndedStream { reachable: false },
-        None if fault.is_some_and(|f| f.code == "authentication_failed") => SpeakerSignal::AsksSecret(Secret::Code),
-        None => SpeakerSignal::NotResponding,
+        Some(crate::app::ENDED_WHILE_REACHABLE) => (SpeakerSignal::EndedStream { reachable: true }, false),
+        Some("another_server") => (SpeakerSignal::PlayingElse { who: None }, false),
+        Some("user_request") => (SpeakerSignal::StoppedAtSpeaker, false),
+        Some(_) => (SpeakerSignal::EndedStream { reachable: false }, true),
+        None => match fault.map(|f| f.code) {
+            Some("authentication_failed") if fault.is_some_and(|f| !f.retryable) => (SpeakerSignal::AsksSecret(Secret::Code), false),
+            Some(PTP_FOLLOW_RECEIVER) => (SpeakerSignal::FollowAirPlayClock, false),
+            Some(PAIR_IDLE_RESUME) => (SpeakerSignal::AirPlaySendFailed, false),
+            _ if send_failed => (SpeakerSignal::AirPlaySendFailed, true),
+            _ => (SpeakerSignal::NotResponding, true),
+        }
     }
 }
 
@@ -557,13 +578,26 @@ mod tests {
     use crate::airplay::ap2_health::{Ap2Fault, FaultChannel};
 
     #[test]
+    fn retired_pair_media_uses_the_reconnect_schedule_even_while_players_seem_quiet() {
+        let fault = Ap2Fault::new(crate::airplay::ap2_realtime::PAIR_IDLE_RESUME, FaultChannel::Media, true, "resumed");
+        assert_eq!(ended_signal(None, Some(&fault), false), (SpeakerSignal::AirPlaySendFailed, false));
+        assert_eq!(ended_signal(None, None, true), (SpeakerSignal::AirPlaySendFailed, true));
+    }
+
+    #[test]
+    fn following_the_receiver_is_a_connection_change_without_a_cut_out() {
+        let fault = Ap2Fault::new(crate::airplay::ap2_realtime::PTP_FOLLOW_RECEIVER, FaultChannel::Control, true, "PTP grandmaster changed");
+        assert_eq!(ended_signal(None, Some(&fault), false), (SpeakerSignal::FollowAirPlayClock, false));
+    }
+
+    #[test]
     fn only_refused_authentication_asks_for_a_code() {
         for (code, channel, signal) in [
             ("authentication_failed", FaultChannel::Feedback, SpeakerSignal::AsksSecret(Secret::Code)),
             ("anchor_failed", FaultChannel::Media, SpeakerSignal::NotResponding),
         ] {
             let fault = Ap2Fault::new(code, channel, false, "session ended");
-            assert_eq!(ended_signal(None, Some(&fault)), signal);
+            assert_eq!(ended_signal(None, Some(&fault), false).0, signal);
         }
     }
 }

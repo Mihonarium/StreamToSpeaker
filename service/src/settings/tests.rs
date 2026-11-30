@@ -1343,6 +1343,7 @@ fn the_playback_check_says_not_reached_only_where_it_means_something() {
     let (app, port, _) = real();
     assert_eq!(app.speaker_reached_this_pc(), None);
     assert!(!port.playback_check().not_reached);
+    assert_eq!(port.playback_check().airplay, None);
 }
 
 #[test]

@@ -85,6 +85,8 @@ enum Stream {
 
 #[derive(Clone, Debug, PartialEq)]
 struct Tries {
+    /// AirPlay media loss has its own waits, measured from each failed attempt.
+    send_backoff: Option<&'static [u64]>,
     since_ms: u64,
     /// Tries started so far.
     started: usize,
@@ -94,6 +96,16 @@ struct Tries {
     /// an answer.
     cause: Cause,
     at: LocalTime,
+}
+
+impl Tries {
+    fn next_due(&self) -> Option<u64> {
+        if let Some(delays) = self.send_backoff {
+            if self.job.is_some() { return None; }
+            return delays.get(self.started).map(|delay| self.since_ms + delay);
+        }
+        Some(self.since_ms + TRIES_AT_MS.get(self.started).copied().unwrap_or(TRIES_DURING_PLAY_MS))
+    }
 }
 
 /// A person's switch on its way.
@@ -601,8 +613,7 @@ impl Core {
                 due.push(from_ms + SLOW_CONNECT_NOTE_MS);
             }
             Stream::Trying(t) => {
-                due.push(t.since_ms + TRIES_AT_MS.get(t.started).copied().unwrap_or(TRIES_DURING_PLAY_MS));
-                due.push(t.since_ms + TRIES_DURING_PLAY_MS);
+                due.extend(t.next_due());
             }
             Stream::On { since_wall } => {
                 let quiet_from = self.last_real_wall.map_or(*since_wall, |r| r.max(*since_wall));

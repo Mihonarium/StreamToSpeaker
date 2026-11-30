@@ -15,6 +15,46 @@ fn dropped() -> Rig {
     r
 }
 
+#[test]
+fn clock_handoff_connects_immediately_and_keeps_the_full_lock_window() {
+    let mut r = Rig::playing_on_kitchen();
+    r.speaker(K, SpeakerSignal::FollowAirPlayClock);
+    let job = r.job(Purpose::SoundStarted);
+    assert!(!job.look_first);
+    r.wait(30_001);
+    assert_eq!((r.sit().doing, r.sit().note), (Doing::Connecting, None));
+    assert_eq!(r.job(Purpose::SoundStarted), job);
+    r.end(Purpose::SoundStarted, Ended::Ready);
+    assert!(r.jobs.is_empty());
+}
+
+#[test]
+fn sound_start_allows_a_remembered_follower_to_lock() {
+    let mut r = rested();
+    r.w.speakers.iter_mut().find(|s| s.id == id(K)).unwrap().follows_airplay_clock = true;
+    r.play(SPOTIFY);
+    let job = r.job(Purpose::SoundStarted);
+    r.wait(30_001);
+    assert_eq!(r.job(Purpose::SoundStarted), job);
+}
+
+#[test]
+fn airplay_media_loss_retries_five_times_from_each_failure() {
+    let mut r = Rig::playing_on_kitchen();
+    r.speaker(K, SpeakerSignal::AirPlaySendFailed);
+    for delay in [1000, 2000, 5000, 10000, 15000] {
+        r.wait(delay - 1);
+        assert!(r.jobs.is_empty());
+        r.wait(1);
+        let job = r.job(Purpose::Retry);
+        r.wait(3100);
+        assert_eq!(r.job(Purpose::Retry), job, "allow the pending handshake to finish");
+        r.end(Purpose::Retry, Ended::NotResponding);
+    }
+    assert_eq!(r.sit().spot, this_pc());
+    assert!(r.jobs.is_empty());
+}
+
 /// … and didn't respond within the tries: the sound is on this PC.
 fn moved() -> Rig {
     let mut r = dropped();

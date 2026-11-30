@@ -8,8 +8,9 @@
 //!   flight at a time, a *soft* timeout that only notifies ("delayed;
 //!   audio continues") and keeps waiting on the same request, a *hard*
 //!   timeout that faults, and status-code classification.
-//! - [`SendHealth`] — UDP media sends: a failed send is counted as loss,
-//!   not death; only a sustained run with no successful send faults.
+//! - [`SendHealth`] — UDP media sends, on every realtime sender: a failed
+//!   send is counted as loss, not death; only a sustained run with no
+//!   successful send faults.
 //! - [`VolumeTracker`] — device-volume read-back (`GET /info`
 //!   `initialVolume`) against the last commanded value.
 //!
@@ -18,7 +19,7 @@
 //! non-retryable ones (authentication, a receiver that rejected the
 //! session outright, one that ended it itself) end it without a retry.
 
-use log::{info, warn};
+use log::{debug, info, warn};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -271,9 +272,15 @@ pub const FEEDBACK_HARD_TIMEOUT: Duration = Duration::from_secs(12);
 /// or — outside strict mode — unanswered requests) before faulting.
 const FEEDBACK_MAX_FAILURES: u32 = 3;
 
+/// saundo disables feedback for this connection on a refused POST. False
+/// restores the strict status classes and consecutive-failure limit.
+const DISABLE_REFUSED_FEEDBACK: bool = true;
+
 /// What the feedback loop should do after an input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FeedbackAction {
+    /// Stop this connection's feedback loop.
+    Disable,
     /// Nothing to report.
     None,
     /// Soft timeout crossed: the receiver is slow, audio continues.
@@ -287,12 +294,9 @@ pub enum FeedbackAction {
 /// `on_status` when its reply arrives, `on_error` on a transport error
 /// and `on_tick` while waiting.
 ///
-/// Every receiver: any non-200 reply or transport error counts as a
-/// failure, and [`FEEDBACK_MAX_FAILURES`] in a row is a retryable fault.
-/// Strict mode (HomePod sessions) adds: 401/403 end the session for good,
-/// 454 is an immediate retryable fault, and no reply by
-/// [`FEEDBACK_HARD_TIMEOUT`] is a retryable fault; otherwise an unanswered
-/// request just counts as one failure and the next one is sent.
+/// A refusal disables polling on that connection. Transport failures still
+/// count toward FEEDBACK_MAX_FAILURES. On strict connections one unanswered
+/// request reaching FEEDBACK_HARD_TIMEOUT ends the session.
 #[derive(Debug, Default)]
 pub struct FeedbackMonitor {
     strict: bool,
@@ -367,6 +371,7 @@ impl FeedbackMonitor {
             self.last_rtt = Some(now.saturating_duration_since(sent));
         }
         match status {
+            status if status != 200 && DISABLE_REFUSED_FEEDBACK => FeedbackAction::Disable,
             200 => {
                 let was_degraded = self.delayed || self.consecutive > 0;
                 self.delayed = false;
@@ -474,8 +479,24 @@ impl Default for AnchorRetry {
 // UDP media sends
 // ---------------------------------------------------------------------------
 
-/// How long UDP sends may keep failing before the session faults.
+/// Legacy time-based grace used when the packet limit below is None.
 pub const MEDIA_SEND_GRACE: Duration = Duration::from_secs(12);
+
+/// saundo ends a realtime session on its 50th consecutive undelivered
+/// packet (about 400 ms). None restores the 12-second grace.
+const UNDELIVERED_PACKET_LIMIT: Option<u32> = Some(50);
+
+/// saundo's waits after media send failure and each failed reconnect, in
+/// milliseconds. None restores the engine's ordinary three tries in 10 s.
+pub(crate) const SEND_RECONNECT_BACKOFF_MS: Option<&[u64]> = Some(&[1000, 2000, 5000, 10000, 15000]);
+
+/// Whether a failed audio send on the AirPlay 1 sender and on the general
+/// AirPlay 2 realtime sender is media loss up to the consecutive packet limit, as
+/// on the HomePod realtime profile, rather than the end of the session: a
+/// Wi-Fi roam or an adapter reset fails a few sends and recovers, and the
+/// receiver can ask for the lost packets again. Going back (false): their
+/// first failed send ends the session, as before.
+pub const SEND_GRACE_ON_EVERY_SENDER: bool = true;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendAction {
@@ -487,43 +508,88 @@ pub enum SendAction {
     Fault(Ap2Fault),
 }
 
-/// Tolerates transient UDP send errors (Wi-Fi roam, adapter reset): each
-/// failure is counted as media loss; only [`MEDIA_SEND_GRACE`] without a
-/// single successful send ends the session.
+/// Counts consecutive failed media sends for one receiver. A successful
+/// send resets the count and the legacy time-based grace.
 #[derive(Debug)]
 pub struct SendHealth {
     last_ok: Instant,
-    failing: bool,
+    consecutive: u32,
+    /// How long sends may fail before the session faults.
+    grace: Duration,
     pub errors: u64,
 }
 
 impl SendHealth {
+    /// With the whole grace: the HomePod realtime profile, and a HomePod on
+    /// the general AirPlay 2 path.
     pub fn new(now: Instant) -> Self {
-        Self { last_ok: now, failing: false, errors: 0 }
+        Self::with_grace(now, MEDIA_SEND_GRACE)
+    }
+
+    /// For the AirPlay 1 sender and the general AirPlay 2 realtime sender:
+    /// the same grace, or none without [`SEND_GRACE_ON_EVERY_SENDER`] (the
+    /// first failed send faults).
+    pub fn for_any_sender(now: Instant) -> Self {
+        Self::with_grace(now, if SEND_GRACE_ON_EVERY_SENDER { MEDIA_SEND_GRACE } else { Duration::ZERO })
+    }
+
+    fn with_grace(now: Instant, grace: Duration) -> Self {
+        Self { last_ok: now, consecutive: 0, grace, errors: 0 }
     }
 
     pub fn on_ok(&mut self, now: Instant) -> SendAction {
         self.last_ok = now;
-        if std::mem::take(&mut self.failing) {
+        if std::mem::take(&mut self.consecutive) > 0 {
             SendAction::Recovered
         } else {
             SendAction::None
         }
     }
 
+    /// One send's outcome, as every realtime sender takes it: the start and
+    /// the end of a run of failures are logged as `"<who>: …"`, and `Err`
+    /// carries the fault once sends have failed for the whole grace.
+    pub fn after_send(
+        &mut self,
+        sent: &std::io::Result<usize>,
+        now: Instant,
+        who: impl std::fmt::Display,
+    ) -> Result<(), Ap2Fault> {
+        let error = match sent {
+            Ok(_) => {
+                if self.on_ok(now) == SendAction::Recovered {
+                    info!("{}: audio send recovered", who);
+                }
+                return Ok(());
+            }
+            Err(e) => e,
+        };
+        match self.on_err(now) {
+            SendAction::Fault(f) => Err(f),
+            SendAction::Delayed => {
+                warn!("{}: audio send failing ({}); audio continues", who, error);
+                Ok(())
+            }
+            _ => {
+                debug!("{}: audio send failed: {}", who, error);
+                Ok(())
+            }
+        }
+    }
+
     pub fn on_err(&mut self, now: Instant) -> SendAction {
         self.errors += 1;
         let silent = now.saturating_duration_since(self.last_ok);
-        if silent >= MEDIA_SEND_GRACE {
+        self.consecutive = self.consecutive.saturating_add(1);
+        if self.grace.is_zero() || UNDELIVERED_PACKET_LIMIT.map_or(silent >= self.grace, |n| self.consecutive >= n) {
             return SendAction::Fault(Ap2Fault::new(
                 "media_send_timeout",
                 FaultChannel::Media,
                 true,
-                format!("no successful audio send for {} s", silent.as_secs()),
+                format!("no successful audio send for {} s", silent.as_secs_f32()),
             ));
         }
-        if !self.failing {
-            self.failing = true;
+        if self.consecutive == 1 {
             return SendAction::Delayed;
         }
         SendAction::None
@@ -789,60 +855,12 @@ mod tests {
     }
 
     #[test]
-    fn feedback_503_503_200_recovers_without_fault() {
-        let now = t0();
-        let mut m = FeedbackMonitor::new(true);
-        m.on_sent(now);
-        assert_eq!(m.on_status(503, now), FeedbackAction::None);
-        m.on_sent(now);
-        assert_eq!(m.on_status(503, now), FeedbackAction::None);
-        m.on_sent(now);
-        assert_eq!(m.on_status(200, now), FeedbackAction::Recovered);
-        assert_eq!(m.failures, 2);
-    }
-
-    #[test]
-    fn feedback_three_failures_fault_retryable_in_both_modes() {
-        let now = t0();
+    fn a_refusal_disables_only_feedback_in_both_modes() {
         for strict in [false, true] {
-            // Unknown statuses are ordinary failures too.
-            for statuses in [[503, 502, 504], [404, 501, 400], [403, 500, 418]] {
-                if strict && statuses.contains(&403) {
-                    continue;
-                }
-                let mut m = FeedbackMonitor::new(strict);
-                for st in &statuses[..2] {
-                    m.on_sent(now);
-                    assert_eq!(m.on_status(*st, now), FeedbackAction::None);
-                }
-                m.on_sent(now);
-                match m.on_status(statuses[2], now) {
-                    FeedbackAction::Fault(f) => assert!(f.retryable && f.code == "feedback_rejected"),
-                    other => panic!("{other:?}"),
-                }
+            for status in [400, 401, 403, 404, 454, 500, 503] {
+                assert_eq!(FeedbackMonitor::new(strict).on_status(status, t0()), FeedbackAction::Disable);
             }
         }
-    }
-
-    #[test]
-    fn feedback_strict_status_classes() {
-        let now = t0();
-        let fault = |strict, st| match FeedbackMonitor::new(strict).on_status(st, now) {
-            FeedbackAction::Fault(f) => Some((f.code, f.retryable)),
-            _ => None,
-        };
-        assert_eq!(fault(true, 403), Some(("authentication_failed", false)));
-        // Final, so the window shows it: it says what to try.
-        match FeedbackMonitor::new(true).on_status(403, now) {
-            FeedbackAction::Fault(f) => assert!(f.to_string().ends_with("Select it again."), "{f}"),
-            other => panic!("{other:?}"),
-        }
-        assert_eq!(fault(true, 401), Some(("authentication_failed", false)));
-        assert_eq!(fault(true, 454), Some(("session_rejected", true)));
-        assert_eq!(fault(true, 400), None);
-        // Outside strict mode a single reply never ends the session.
-        assert_eq!(fault(false, 403), None);
-        assert_eq!(fault(false, 454), None);
     }
 
     #[test]
@@ -896,12 +914,36 @@ mod tests {
         // Persistent: errors only, from the last success onward.
         let base = now + Duration::from_millis(32);
         assert_eq!(h.on_err(base + Duration::from_secs(1)), SendAction::Delayed);
-        assert_eq!(h.on_err(base + Duration::from_secs(11)), SendAction::None);
+        for _ in 1..49 {
+            assert_eq!(h.on_err(base + Duration::from_secs(11)), SendAction::None);
+        }
         match h.on_err(base + MEDIA_SEND_GRACE) {
             SendAction::Fault(f) => assert_eq!(f.code, "media_send_timeout"),
             other => panic!("{other:?}"),
         }
-        assert_eq!(h.errors, 5);
+        assert_eq!(h.errors, 52);
+    }
+
+    /// The AirPlay 1 and general AirPlay 2 senders take a failed send as the
+    /// HomePod profile does: the session goes on through a run of failures,
+    /// a success ends the run, and only the whole grace without one success
+    /// ends the session.
+    #[test]
+    fn every_sender_rides_out_failed_sends_for_the_grace() {
+        let now = t0();
+        let ms = Duration::from_millis;
+        let failed = || -> std::io::Result<usize> { Err(std::io::Error::new(std::io::ErrorKind::Other, "network unreachable")) };
+        let mut h = SendHealth::for_any_sender(now);
+        assert_eq!(h.after_send(&failed(), now + ms(8), "test"), Ok(()));
+        assert_eq!(h.after_send(&failed(), now + ms(16), "test"), Ok(()));
+        assert_eq!(h.after_send(&Ok(1416), now + ms(24), "test"), Ok(()));
+        let last_ok = now + ms(24);
+        for i in 1..50 {
+            assert_eq!(h.after_send(&failed(), last_ok + ms(8 * i), "test"), Ok(()));
+        }
+        let fault = h.after_send(&failed(), last_ok + ms(400), "test").unwrap_err();
+        assert_eq!((fault.code, fault.retryable), ("media_send_timeout", true));
+        assert_eq!(h.errors, 52);
     }
 
     #[test]

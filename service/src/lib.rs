@@ -26,6 +26,7 @@ mod fake_renderer;
 pub mod volume_sync;
 pub mod sine_source;
 pub mod qpc;
+pub(crate) mod pro_audio;
 pub mod picker;
 pub mod user_config;
 pub mod folders;

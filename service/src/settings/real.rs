@@ -972,6 +972,7 @@ impl SettingsPort for AppSettings {
             public_network: None,
             public_network_near: false,
             not_reached: false,
+            airplay: None,
             volume: None,
             untested: false,
             apple_tv: false,
@@ -1029,7 +1030,7 @@ impl SettingsPort for AppSettings {
         }
         let status = app.delay_status();
         let kind = status.as_ref().map(|s| s.kind);
-        c.untested = kind == Some(Kind::HomePodPair);
+        c.untested = matches!(kind, Some(Kind::HomePodPair { .. }));
         c.on_short = matches!(kind, Some(Kind::AirPlay { .. } | Kind::HomePod { .. }))
             && status.as_ref().and_then(|s| s.choice) == Some(crate::delay::DelayChoice::Short);
         // A pause pressed on the speaker that left sound going, sent and
@@ -1064,10 +1065,15 @@ impl SettingsPort for AppSettings {
                     Err(Taking::NotAsking { two_ways: scene.speaker(id).is_some_and(|row| row.airplay_way().is_some()) })
                 }
             }
-            Some(Kind::AirPlay { .. } | Kind::HomePod { .. } | Kind::HomePodPair) => {
+            Some(Kind::AirPlay { .. } | Kind::HomePod { .. } | Kind::HomePodPair { .. }) => {
                 // An AirPlay speaker keeps time with this PC and has to
                 // reach it for that. Whether one that hasn't plays, the
-                // app still can't tell.
+                // app still can't tell: what its session shows of the
+                // clock, and what a person said of the way it is sent, go
+                // along for the step to say.
+                c.airplay = app.airplay_way_now().and_then(|(speaker, way)| {
+                    Some(AirPlayCheck { evidence: app.airplay_evidence(&speaker)?, record: app.airplay_way_record(&speaker, way) })
+                });
                 let reached = app.speaker_reached_this_pc();
                 if matches!(reached, Some(crate::airplay::Reached::No { .. })) {
                     let public = self.public_network_toward_speaker();

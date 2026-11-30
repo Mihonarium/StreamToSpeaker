@@ -76,6 +76,7 @@ fn folded_sonos_and_airplay_show_the_figures_for_each_choice() {
                 )
             })
             .collect();
+        // The native Sonos identity determines the AirPlay offset and floor.
         assert_eq!(
             figures,
             [
@@ -84,7 +85,7 @@ fn folded_sonos_and_airplay_show_the_figures_for_each_choice() {
                     WayChoice::AirPlayShort,
                     300,
                     75,
-                    280,
+                    100,
                     699,
                     Applies::Reconnect
                 ),
@@ -98,7 +99,43 @@ fn folded_sonos_and_airplay_show_the_figures_for_each_choice() {
                 ),
             ]
         );
+        assert!(s.ways.iter().all(|w| w.delay.from == crate::model::facts::DelayFrom::Asked && w.delay.floor_ms == if w.way == WayChoice::Native { 0 } else { 200 }));
     }
+}
+
+/// The offer the engine makes once an AirPlay speaker's sound cut out on
+/// its short delay (it stopped responding) reaches the scene, on that way
+/// only, until it is closed; with delay removed, the offer adds some back.
+#[test]
+fn a_cut_out_offer_reaches_the_way_it_was_made_for() {
+    use crate::model::facts::CutOutOffer;
+    use WayChoice::{AirPlayShort, AirPlaySteady};
+    let ap = FakeRaop::start(|_| Answer::Normal);
+    let mut r = connections::airplay_rig(&ap, UserConfig::in_memory(), None);
+    let office = "airplay:0A1B2C3D4E5F";
+    let speaker = SpeakerId::new(office);
+    let offers = |r: &mut Rig| -> Vec<(WayChoice, Option<CutOutOffer>)> {
+        let scene = r.driver.scene();
+        let row = scene.speakers.iter().find(|s| s.id == speaker).expect("Office has a row");
+        row.ways.iter().map(|w| (w.way, w.offer)).collect()
+    };
+    // The fresh RAOP speaker starts on Steady. Select Short to exercise its offer.
+    assert_eq!(r.app.delay_status_of(office).choice, Some(crate::delay::DelayChoice::Steady));
+    r.app.set_delay_choice(office, crate::delay::DelayChoice::Short).unwrap();
+    assert_eq!(offers(&mut r), [(AirPlayShort, None), (AirPlaySteady, None)]);
+    r.app.note_cut_out(office);
+    assert_eq!(offers(&mut r), [(AirPlayShort, Some(CutOutOffer::UseSteady)), (AirPlaySteady, None)]);
+    // Its ×.
+    r.send(Command::DelayOffer { speaker: speaker.clone(), take: false });
+    assert_eq!(offers(&mut r), [(AirPlayShort, None), (AirPlaySteady, None)]);
+    // With 30 ms removed: those 30 ms back.
+    r.app.change_delay(Some(office), crate::delay::Request::Remove(30)).unwrap();
+    r.app.note_cut_out(office);
+    assert_eq!(offers(&mut r), [(AirPlayShort, Some(CutOutOffer::Add { ms: 30 })), (AirPlaySteady, None)]);
+    // Taken: the delay is back where it was, and the offer is gone.
+    r.send(Command::DelayOffer { speaker: speaker.clone(), take: true });
+    assert_eq!(offers(&mut r), [(AirPlayShort, None), (AirPlaySteady, None)]);
+    assert_eq!(r.app.delay_status_of(office).change_ms, 0);
 }
 
 #[test]
