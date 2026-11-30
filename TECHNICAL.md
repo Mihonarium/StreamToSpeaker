@@ -363,7 +363,7 @@ prebuffers ~150-200 ms and drifts against the host clock; AirPlay delay is
 mostly a buffer the *sender* asks for (each sync packet tells the speaker
 "the frame written N samples ago is playing now").
 
-The panel shows the approximate delay and lets you change it.
+The panel shows the engine’s delay for each way, including the receiver’s own delay. It says *about* until a listener measures that speaker and way.
 *Sound lags the video?* **Less delay** takes off 25 or 100 ms.
 *Sound cutting out?* **More delay** adds 25 or 100 ms. A speaker's page also takes an exact value, and
 Settings has keyboard shortcuts. What was removed or added is kept for each
@@ -371,35 +371,49 @@ speaker, more exactly for each way of reaching it (a Sonos played over
 AirPlay has its own), and applies every time it plays (`service/src/delay/`).
 How a change reaches the speaker depends on how it is reached:
 
-| Speaker | Default delay | Range | A change applies |
+| Speaker and way | Delay before adjustments | Range for a new setting | A change applies |
 |---|---|---|---|
 | Sonos and other UPnP speakers | 200 ms (the speaker's prebuffer, ~150-200 ms) | up to 200 ms removed, 1000 ms added | while it plays: the stream drops or repeats single frames, a few per packet, without a gap (choose *At once* in Advanced settings for a short skip) |
-| AirPlay, **Less delay** | 300 ms | the speaker's own minimum (20 ms at least) to 999 ms | by connecting again: a few seconds of silence |
-| AirPlay speaker or HomePod, **Steadier** | 2000 ms | 1000–3000 ms | by connecting again; over the AirPlay 2 buffered stream the speaker keeps its own delay (~2 s), which nothing here changes |
-| HomePod on **Less delay**, or a HomePod stereo pair | 200 ms | 20–2000 ms | by connecting again |
+| AirPlay, **Real time** | 300 ms before applying the receiver’s floor | 20–999 ms, subject to the receiver’s floor | by connecting again |
+| AirPlay speaker or HomePod, **Buffered** | 2000 ms | 1000–3000 ms on the general realtime stream, subject to the receiver’s floor | by connecting again on realtime, fixed at 2 s on the AirPlay 2 buffered stream |
+| HomePod on **Real time**, or a HomePod stereo pair | 200 ms | the HomePod’s floor to 2000 ms | by connecting again |
 | Sendspin speaker | what it reports (500 ms until it does) | up to 2000 ms added | by connecting again |
 | Music Assistant | set in Music Assistant | — | — |
 
 Over AirPlay:
 
-- The receiver's own `Audio-Latency` (stated on SETUP and/or RECORD) is a
-  floor: a speaker that reports its minimum is never asked for less, and a
-  big-DSP AVR asking for more than 2 s still gets it.
-- An AirPlay 2 speaker plays **Less delay** over the realtime stream, and
-  **Steadier** over the buffered stream where it offers one, except an Apple
-  TV that also offers AirPlay 1 and a speaker that refused the buffered
-  stream itself (it refused its SETUP, or every anchor while its clock
-  reached this PC): those play **Steadier** over the realtime stream at the
-  same delay, the second from the connect after the refusal for a week, or
-  until it announces other firmware. *Never use AirPlay 2’s buffered stream*
+With fresh settings, the following figures give the sync depth sent and the delay shown, in milliseconds, when the receiver’s floor fits the target.
+
+| Receiver on a realtime stream | Starting way | Sync depth sent | Delay shown |
+|---|---|---:|---:|
+| HomePod or HomePod stereo pair, pinned profile | Real time | 200 | 200 |
+| Apple TV, AirPort Express or other Apple receiver | Buffered | 1750 | 2000 |
+| shairport-sync, AirPlay 1 only | Real time | 50 | 300 |
+| shairport-sync announcing AirPlay 2 | Buffered | 1750 | 2000 |
+| Sonos over AirPlay, other makers’ AirPlay 1 or 2 speakers, or unknown receiver | Buffered | 2000 | 2000 |
+| Other maker’s AirPlay 1 speaker reporting 50 ms of latency | Buffered | 1950 | 2000 |
+
+- A RAOP `Audio-Latency` report sets a floor on the displayed delay and replaces
+  the family offset, even when the report is zero.
+  On a general realtime stream with a 250 ms offset, an older setting of 300 ms
+  sends 300 ms and shows 550 ms. A saved heard-delay target of 300 ms sends
+  50 ms and shows 300 ms.
+- On AirPlay 2, **Real time** uses the realtime stream. **Buffered** uses
+  the buffered stream where available. An Apple TV with fresh settings or
+  AirPlay 1 support plays **Buffered** over realtime at the same delay.
+  A speaker that refused buffered SETUP, or every anchor while its clock
+  reached this PC, also uses realtime from the next connection for a week
+  or until its firmware changes. *Never use AirPlay 2’s buffered stream*
   in Advanced settings (`prefer_realtime_airplay`) keeps every AirPlay 2
   speaker on the realtime stream.
 - Apple TVs and HomePods that offer AirPlay 2 are tried over AirPlay 2
   first, with AirPlay 1 after an error; other speakers that offer both get
   AirPlay 1 first.
-- Realistic floors on **Less delay**: a recent Apple TV accepts very small
-  values on a good network; AirPort Express and most AirPlay speakers need
-  ~100–350 ms. Any Wi-Fi hiccup longer than the buffer is a dropout.
+- On **Real time**, a Sonos using AirPlay 1 has a provisional 200 ms floor
+  until it reports a positive latency. A pinned HomePod uses its reported
+  render time plus 50 ms, or an estimate of 120 ms for a mini and 135 ms
+  for other HomePods. A pair uses the larger member floor.
+  Any Wi-Fi hiccup longer than the buffer is a dropout.
 
 Scripts change a speaker's delay with `POST /api/delay`: `{"remove_ms": N}`
 or `{"add_ms": N}` as the panel's buttons do, `{"delay_ms": N}` to set the
@@ -421,9 +435,9 @@ curl -X POST -H "Authorization: Bearer $KEY" "$API/resync"                  # re
 Earlier versions had one AirPlay buffer for every AirPlay speaker
 (`airplay_latency_ms`, default 2000), a HomePod delay
 (`airplay_homepod_latency_ms`, default 200), and a switch that sent single
-HomePods the buffered stream (`airplay_homepod_buffered`). An AirPlay
-speaker or HomePod whose delay hasn't been changed in this version still
-gets its delay from them. While any of them differs from its default, Advanced settings
+HomePods the buffered stream (`airplay_homepod_buffered`). A speaker keeps
+its earlier delay setting if one was changed. Otherwise it starts on the
+way and delay shown in the table above. While any of them differs from its default, Advanced settings
 lists them under *Kept from an earlier version*, with *Use the
 defaults*.
 

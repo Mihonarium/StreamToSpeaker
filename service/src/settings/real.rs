@@ -206,6 +206,7 @@ pub struct AppSettings {
 #[derive(Default)]
 struct Inner {
     probe: Probe,
+    probed_airplay: Option<crate::airplay::AirPlayRenderer>,
     /// Counts the probes started, so a late answer to an earlier *Find*
     /// is dropped.
     probe_seq: u64,
@@ -387,15 +388,18 @@ impl AppSettings {
     fn rows(&self) -> Vec<(SpeakerRow, bool)> {
         let app = &self.app;
         let view = app.speaker_view_opts(true);
+        let listed = crate::engine::facts::speaker_list(app);
         let connecting = app.connecting_to();
         let sending = app.receiving_windows_audio();
         view.speakers
             .iter()
             .filter(|s| s.id != MA_OUTPUT_ID)
-            .map(|s| {
+            .filter_map(|s| {
+                let facts = listed.iter().find(|f| f.id.as_str() == s.id)?;
+                if s.id.starts_with("airplay:") && facts.twin.is_some() { return None; }
                 let (name, unsupported) = clean_name(&s.friendly_name);
-                let kind = self.kind_of(&s.id);
-                let presence = if s.active {
+                let twin_active = facts.twin.as_ref().is_some_and(|id| Some(id.as_str()) == view.active_id.as_deref());
+                let presence = if s.active || twin_active {
                     if sending {
                         Presence::PlayingNow
                     } else {
@@ -410,12 +414,12 @@ impl AppSettings {
                 let row = SpeakerRow {
                     id: s.id.clone(),
                     name: stored.show_as.clone().filter(|n| !n.trim().is_empty()).unwrap_or(name),
-                    kind: kind.clone(),
+                    kind: facts.kind.clone(),
                     presence,
                     added_by_address: s.manual,
                     cant_play: unsupported.then_some(CantPlay::AirPlayOff),
                 };
-                (row, s.hidden)
+                Some((row, s.hidden))
             })
             .collect()
     }
@@ -430,7 +434,7 @@ impl AppSettings {
             return SpeakerKind::HomePodPair;
         }
         if id.starts_with("airplay:") {
-            return match app.airplay_discovery.as_deref().and_then(|d| d.find_by_id(id)) {
+            return match app.find_airplay_renderer(id) {
                 Some(r) if r.is_homepod() => SpeakerKind::HomePod,
                 Some(r) if r.model.as_deref().is_some_and(|m| m.starts_with("AppleTV")) => SpeakerKind::AppleTv,
                 _ => SpeakerKind::AirPlay,
@@ -493,21 +497,22 @@ impl AppSettings {
             inner.probe_seq
         };
         let inner = self.inner.clone();
-        let lang = self.lang();
+        let app = self.app.clone();
         let spawned = std::thread::Builder::new().name("stream-to-speaker-probe".into()).spawn(move || {
-            let result = probe(lang, &address, &name);
+            let (result, airplay) = probe(&app, &address, &name);
             let mut i = inner.lock().unwrap();
             if i.probe_seq == seq {
                 i.probe = result;
+                i.probed_airplay = airplay;
             }
         });
         if spawned.is_err() {
-            self.inner.lock().unwrap().probe = Probe::Invalid(w!(lang, SetProbeNoThread));
+            self.inner.lock().unwrap().probe = Probe::Invalid(w!(self.lang(), SetProbeNoThread));
         }
     }
 
-    fn add(&self, kind: ManualKind, name: &str, host: &str, port: &str) {
-        let r = self.app.add_manual_speaker(kind, name, host, port);
+    fn add(&self, kind: ManualKind, name: &str, host: &str, port: &str, receiver: Option<crate::airplay::AirPlayRenderer>) {
+        let r = self.app.add_probed_speaker(kind, name, host, port, receiver);
         let mut inner = self.inner.lock().unwrap();
         inner.probe = match r {
             Ok(_) => Probe::Added,
@@ -541,11 +546,11 @@ fn clean_name(name: &str) -> (String, bool) {
 }
 
 /// What answers at `address`: an AirPlay receiver, a Sonos, or both.
-fn probe(lang: Lang, address: &str, name: &str) -> Probe {
+fn probe(app: &App, address: &str, name: &str) -> (Probe, Option<crate::airplay::AirPlayRenderer>) {
     let host = address.trim();
     let ip = match manual_speakers::resolve_ipv4(host, 7000) {
         Ok(ip) => ip,
-        Err(why) => return Probe::Invalid(why),
+        Err(why) => return (Probe::Invalid(why), None),
     };
     let mut ways = Vec::new();
     // A Sonos answers with its description on port 1400.
@@ -555,15 +560,20 @@ fn probe(lang: Lang, address: &str, name: &str) -> Probe {
         ways.push(Found { name: found, kind: SpeakerKind::Sonos, delay_ms: crate::delay::UPNP_OWN_MS, way: Way::Upnp });
     }
     // An AirPlay receiver accepts a connection on port 7000.
-    if let Ok(info) = manual_speakers::probe_info(SocketAddr::new(IpAddr::V4(ip), 7000), Duration::from_secs(3)) {
-        let found = if !name.is_empty() { name.to_string() } else { info.and_then(|i| i.name).unwrap_or_else(|| host.to_string()) };
-        ways.push(Found { name: found, kind: SpeakerKind::AirPlay, delay_ms: crate::delay::STEADY_BASE_MS, way: Way::AirPlay });
-    }
-    let _ = lang;
+    let receiver = manual_speakers::probe_info(SocketAddr::new(IpAddr::V4(ip), 7000), Duration::from_secs(3)).ok().map(|info| {
+        let found = if !name.is_empty() { name.to_string() } else {
+            info.as_ref().and_then(|i| i.name.clone()).unwrap_or_else(|| host.to_string())
+        };
+        let entry = manual_speakers::ManualSpeaker { kind: ManualKind::AirPlay, name: found.clone(), host: host.into(), port: 7000 };
+        let receiver = manual_speakers::airplay_renderer(&entry, ip, info.as_ref());
+        let delay_ms = app.probed_airplay_delay(receiver.clone());
+        ways.push(Found { name: found, kind: SpeakerKind::AirPlay, delay_ms, way: Way::AirPlay });
+        receiver
+    });
     if ways.is_empty() {
-        Probe::Nothing { address: host.to_string() }
+        (Probe::Nothing { address: host.to_string() }, None)
     } else {
-        Probe::Found { address: host.to_string(), ways }
+        (Probe::Found { address: host.to_string(), ways }, receiver)
     }
 }
 
@@ -897,12 +907,10 @@ impl SettingsPort for AppSettings {
         let earlier = uc.earlier_delays();
         let default = crate::delay::Earlier::default();
         (earlier != default).then(|| {
-            let speakers = self
-                .rows()
-                .into_iter()
-                .filter(|(r, _)| matches!(r.kind, SpeakerKind::AirPlay | SpeakerKind::AppleTv | SpeakerKind::HomePod | SpeakerKind::HomePodPair))
-                .filter(|(r, _)| uc.speaker_settings.get(&r.id).map_or(true, |s| s.delay_choice.is_none()))
-                .map(|(r, _)| r.name)
+            let listed = crate::engine::facts::speaker_list(&self.app);
+            let speakers = listed.iter().filter(|r| r.id.as_str().starts_with("airplay:"))
+                .filter(|r| self.app.delay_carried_over(r.id.as_str(), self.app.delay_status_of(r.id.as_str()).kind))
+                .map(|r| r.twin.as_ref().and_then(|id| listed.iter().find(|other| other.id == *id)).unwrap_or(r).name.clone())
                 .collect();
             CarriedOver {
                 airplay_ms: (earlier.buffer_ms != default.buffer_ms).then_some(earlier.buffer_ms),
@@ -948,7 +956,7 @@ impl SettingsPort for AppSettings {
             Some((ChimeEvidence::Play { accepted, .. }, false)) if accepted.elapsed().as_secs() < 5 => ChimeCheck::Waiting,
             Some((ChimeEvidence::Play { ip, .. }, false)) => ChimeCheck::NotFetched(self.public_network_toward(ip)),
             Some((ChimeEvidence::AirPlay { reached: Some(crate::airplay::Reached::Yes), .. }, _)) => ChimeCheck::Reached,
-            Some((ChimeEvidence::AirPlay { reached: reached @ Some(crate::airplay::Reached::No { .. }), ip }, _)) => {
+            Some((ChimeEvidence::AirPlay { reached: reached @ Some(crate::airplay::Reached::No { .. }), ip, .. }, _)) => {
                 let public = self.public_network_toward(ip);
                 if says_not_reached(reached, public.is_some()) { ChimeCheck::NotReached(public) } else { ChimeCheck::Unknown }
             }
@@ -1031,8 +1039,7 @@ impl SettingsPort for AppSettings {
         let status = app.delay_status();
         let kind = status.as_ref().map(|s| s.kind);
         c.untested = matches!(kind, Some(Kind::HomePodPair { .. }));
-        c.on_short = matches!(kind, Some(Kind::AirPlay { .. } | Kind::HomePod { .. }))
-            && status.as_ref().and_then(|s| s.choice) == Some(crate::delay::DelayChoice::Short);
+        c.on_short = c.untested || status.as_ref().and_then(|s| s.choice) == Some(crate::delay::DelayChoice::Short);
         // A pause pressed on the speaker that left sound going, sent and
         // not heard: the panel's note says the same.
         let paused = scene.situation.standing.iter().any(|s| matches!(s, Standing::PausedAtSpeaker { .. }));
@@ -1104,7 +1111,7 @@ impl SettingsPort for AppSettings {
     fn discovery_check(&self) -> DiscoveryCheck {
         let app = &self.app;
         let st = app.discovery_net_status();
-        let found = app.speaker_view().speakers.iter().filter(|s| s.id != MA_OUTPUT_ID).count();
+        let found = self.rows().iter().filter(|(row, hidden)| !*hidden || matches!(row.presence, Presence::PlayingNow | Presence::Ready)).count();
         let mut lines = find_lines(&st.scope, &app.network_adapters(), &self.networks(), found);
         if app.airplay_discovery_error().is_some() {
             lines.push(FindLine::AirPlaySearchFailed);
@@ -1485,26 +1492,27 @@ impl SettingsPort for AppSettings {
             Act::CancelSendspin(id) => app.submit_sendspin_pairing(&id, None),
             Act::Find { address, name } => self.find(address, name),
             Act::AddFound { way, name } => {
-                let address = match self.probe() {
-                    Probe::Found { address, .. } => address,
-                    _ => return,
+                let (address, receiver) = {
+                    let inner = self.inner.lock().unwrap();
+                    let Probe::Found { address, .. } = &inner.probe else { return };
+                    (address.clone(), inner.probed_airplay.clone())
                 };
                 match way {
-                    Way::AirPlay => self.add(ManualKind::AirPlay, &name, &address, "7000"),
+                    Way::AirPlay => self.add(ManualKind::AirPlay, &name, &address, "7000", receiver),
                     Way::Upnp => {
                         let host = match manual_speakers::resolve_ipv4(&address, 1400) {
                             Ok(ip) => ip.to_string(),
                             Err(_) => address.clone(),
                         };
-                        self.add(ManualKind::Upnp, &name, &format!("http://{host}:1400/xml/device_description.xml"), "")
+                        self.add(ManualKind::Upnp, &name, &format!("http://{host}:1400/xml/device_description.xml"), "", None)
                     }
                 }
             }
             Act::AddByHand { airplay, host, port, description, name } => {
                 if airplay {
-                    self.add(ManualKind::AirPlay, &name, &host, &port);
+                    self.add(ManualKind::AirPlay, &name, &host, &port, None);
                 } else {
-                    self.add(ManualKind::Upnp, &name, &description, "");
+                    self.add(ManualKind::Upnp, &name, &description, "", None);
                 }
             }
             Act::ResetProbe => {

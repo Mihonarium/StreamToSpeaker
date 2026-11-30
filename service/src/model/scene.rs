@@ -52,6 +52,8 @@ pub struct SpeakerSeen {
     /// Last AirPlay choice when the speaker offers both.
     pub airplay: Option<WayChoice>,
     /// The identity the speaker uses for its AirPlay password.
+    pub realtime: RealtimeSeen,
+    pub carried_delay: bool,
     pub airplay_id: Option<SpeakerId>,
     /// Played on from this PC before.
     pub used_here: bool,
@@ -60,11 +62,19 @@ pub struct SpeakerSeen {
     pub address: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RealtimeSeen {
+    pub heard: Option<crate::airplay::record::Heard>,
+    pub back_to_buffered: bool,
+    pub failed: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WaySeen {
     pub way: WayChoice,
     pub delay: SpeakerDelay,
     pub range: DelayRange,
+    pub adjustment_floor_ms: u32,
     pub applies: Applies,
     /// What the app offers after the sound cut out on this way, until it is
     /// taken, closed or the delay is changed.
@@ -85,7 +95,18 @@ pub enum RepairNow {
     NotApproved,
 }
 
+impl WaySeen {
+    pub fn bounds(&self) -> (u32, u32) {
+        let min = self.delay.own_ms.saturating_sub(self.range.max_removed_ms).max(self.adjustment_floor_ms);
+        (min, self.delay.own_ms.saturating_add(self.range.max_added_ms).max(min))
+    }
+}
+
 impl SpeakerSeen {
+    pub fn offers(&self, way: WayChoice) -> bool {
+        self.ways.iter().any(|w| w.way == way)
+    }
+
     pub(crate) fn display_name(&self, lang: Lang) -> Cow<'_, str> {
         if self.id.is_music_assistant() {
             Cow::Owned(t!(lang, MaName))

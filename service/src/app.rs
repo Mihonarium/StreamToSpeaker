@@ -2627,11 +2627,20 @@ impl App {
         host: &str,
         port: &str,
     ) -> Result<String, String> {
+        self.add_probed_speaker(kind, name, host, port, None)
+    }
+
+    pub(crate) fn add_probed_speaker(
+        &self, kind: ManualKind, name: &str, host: &str, port: &str, receiver: Option<AirPlayRenderer>,
+    ) -> Result<String, String> {
         let mut uc = self.user_config.lock().unwrap();
         let entry = manual_speakers::validate(kind, name, host, port, &uc.manual_speakers)?;
         let id = entry.id();
         info!("manual speaker added: {} ({})", entry.display_name(), id);
         uc.manual_speakers.push(entry);
+        if let Some(r) = receiver.filter(|r| r.stable_id() == id) {
+            self.manual_resolved.lock().unwrap().insert(id.clone(), r);
+        }
         uc.save();
         Ok(id)
     }
@@ -2815,17 +2824,14 @@ impl App {
         };
         let mut speakers: Vec<SpeakerInfo> = Vec::new();
 
-        // Track the IPs that have a non-AirPlay (UPnP) entry, so we can
-        // warn on the AirPlay twin that it'll have higher latency (the
-        // AirPlay path buffers ~1–2 s; the UPnP path is lower-latency).
-        let mut upnp_ips: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut upnp_at = std::collections::HashMap::<IpAddr, usize>::new();
 
         if let Some(d) = self.discovery.as_ref() {
             for r in d.renderers() {
                 let id = r.stable_id();
                 let active = active_id.as_deref() == Some(id.as_str())
                     || active_upnp.as_ref().map(|a| a.same_device_as(&r)).unwrap_or(false);
-                upnp_ips.insert(r.ip.to_string());
+                *upnp_at.entry(r.ip).or_default() += 1;
                 // Sonos group coordinators present as one row for the
                 // whole group ("Living Room + Kitchen"); the grouped
                 // members themselves are filtered out at discovery time
@@ -2859,12 +2865,7 @@ impl App {
                 let id = r.stable_id();
                 let active = active_id.as_deref() == Some(id.as_str());
                 let transport = r.transport();
-                let usable = transport.is_some();
-                // Same physical speaker also reachable over UPnP → AirPlay
-                // will add noticeably more delay; flag it (only when the
-                // AirPlay path is actually usable — no point warning about
-                // latency on an entry they can't select).
-                let has_upnp_twin = usable && upnp_ips.contains(&r.ip.to_string());
+                let has_upnp_twin = r.can_fold_with_upnp(upnp_at.get(&r.ip) == Some(&1));
                 // Annotate the row so the user can tell which protocol a
                 // click will use (Sonos advertises both UPnP and AirPlay)
                 // and why an unsupported one might fail.
@@ -2905,12 +2906,6 @@ impl App {
                     continue;
                 }
                 let name = match transport {
-                    Some(Transport::RaopLegacy) if has_upnp_twin => {
-                        format!("{} (AirPlay, higher delay{})", r.friendly_name, pw)
-                    }
-                    Some(Transport::AirPlay2) if has_upnp_twin => {
-                        format!("{} (AirPlay 2, higher delay{})", r.friendly_name, pw)
-                    }
                     Some(Transport::RaopLegacy) => {
                         format!("{} (AirPlay{})", r.friendly_name, pw)
                     }
@@ -2921,11 +2916,7 @@ impl App {
                     None => format!("{} (AirPlay, unsupported)", r.friendly_name),
                 };
                 let note = has_upnp_twin.then(|| {
-                    "This speaker also has a non-AirPlay (UPnP) entry in the list, which has \
-                     lower latency. AirPlay buffers about 1–2 seconds of audio, so it will be \
-                     more out of sync with video. Prefer the plain entry unless you specifically \
-                     need AirPlay."
-                        .to_string()
+                    "This speaker also has a UPnP entry. Its page shows the delay for each way.".to_string()
                 });
                 speakers.push(SpeakerInfo {
                     id,
@@ -3052,16 +3043,24 @@ impl App {
     /// date and the firmware the speaker announces now, replacing what was
     /// said of that way before. Nothing is kept under a newcomer's id.
     pub fn record_heard(&self, id: &str, way: crate::airplay::record::AirPlayWay, says: crate::airplay::record::Heard) {
-        if crate::airplay::discovery::is_instance_id(id) {
-            return;
-        }
+        let realtime = way.stream == crate::airplay::record::Stream::Realtime
+            && self.delay_status_of(id).choice != Some(crate::delay::DelayChoice::Steady);
+        self.record_airplay_answer(id, Some(way), realtime, says);
+    }
+
+    /// Keep an answer for the named delay choice and, when a session exists,
+    /// its actual transport. Buffered can use a realtime transport at a longer delay.
+    pub(crate) fn record_airplay_answer(&self, id: &str, way: Option<crate::airplay::record::AirPlayWay>,
+        realtime_choice: bool, says: crate::airplay::record::Heard) {
+        if crate::airplay::discovery::is_instance_id(id) { return; }
         let firmware = self.announced_firmware(id);
-        let mut uc = self.user_config.lock().unwrap();
-        let ways = &mut uc.speaker_settings.entry(id.to_string()).or_default().airplay_ways;
-        if crate::airplay::record::note_heard(ways, way, firmware.as_deref(), says, crate::airplay::record::now_secs()) {
-            info!("AirPlay: a person says {id} {} sent {way:?}", if says == crate::airplay::record::Heard::Plays { "plays" } else { "stays silent" });
-            uc.save();
-        }
+        let mut cfg = self.user_config.lock().unwrap();
+        let entry = cfg.speaker_settings.entry(id.to_owned()).or_default();
+        let changed = way.is_some_and(|way| crate::airplay::record::note_heard(
+            &mut entry.airplay_ways, way, firmware.as_deref(), says, crate::airplay::record::now_secs()));
+        let choice_changed = realtime_choice && entry.realtime_answer != Some(says);
+        if choice_changed { entry.realtime_answer = Some(says); }
+        if changed || choice_changed { cfg.save(); }
     }
 
     /// What speaker `id` announces about its software now: the bound
@@ -7160,6 +7159,7 @@ impl App {
             return Err(format!("{name} can't play a test chime"));
         }
         let hub = crate::http_server::StreamHub::new();
+        let realtime_choice = self.delay_status_of(id).choice != Some(crate::delay::DelayChoice::Steady);
         let (session, _device) = chime_airplay(in_window, || self.start_airplay_from(id, manual.as_ref(), &hub),
             |id, name| self.pair_for_job(id, name))?;
         if let Err(e) = check_job() {
@@ -7199,7 +7199,12 @@ impl App {
             session.silence();
             return Err(e);
         }
-        self.hub.chime_evidence(gen, crate::http_server::ChimeEvidence::AirPlay { reached: session.reached(), ip: session.ip() });
+        if let Some(probe) = session.evidence_probe() {
+            self.hub.chime_evidence(gen, crate::http_server::ChimeEvidence::AirPlay {
+                reached: session.reached(), ip: session.ip(), way: probe.read().way,
+                realtime_choice: realtime_choice && probe.read().way.stream == crate::airplay::record::Stream::Realtime,
+            });
+        }
         session.stop();
         check_job()?;
         info!("test chime on {name} beside the place");

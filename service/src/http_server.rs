@@ -183,7 +183,7 @@ pub(crate) struct ChimeAttempt {
 pub(crate) enum ChimeEvidence {
     Unknown,
     Play { accepted: Instant, ip: IpAddr },
-    AirPlay { reached: Option<crate::airplay::Reached>, ip: IpAddr },
+    AirPlay { reached: Option<crate::airplay::Reached>, ip: IpAddr, realtime_choice: bool, way: crate::airplay::record::AirPlayWay },
 }
 
 impl StreamHub {

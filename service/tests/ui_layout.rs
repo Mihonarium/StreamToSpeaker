@@ -606,3 +606,16 @@ fn menu_items_wrap_long_words() {
         assert_clean(&d, "menu");
     }
 }
+
+#[test]
+fn airplay_speaker_pages_fit_at_windows_scales() {
+    let fonts = fonts();
+    let pages = stream_to_speaker::settings::scenes();
+    for page in pages.iter().filter(|s| s.name.starts_with("view-speaker-airplay-") || s.name == "view-help-airplay-realtime") {
+        for scale in [1.0, 1.25, 2.0, 2.25, 3.0] {
+            let image = preview::render(page, &fonts, preview::Settings { mode: Mode::Light, scale, time: 0.25 })
+                .unwrap_or_else(|e| panic!("{} at {scale}: {e}", page.name));
+            assert_eq!(image.width, (page.size[0] * scale).round() as u32);
+        }
+    }
+}

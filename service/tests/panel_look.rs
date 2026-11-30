@@ -197,6 +197,13 @@ fn part_heights_and_dividers() {
             // what it shows (as tall as ever while a row connects), and
             // what whole rows leave goes to it.
             assert!(about.height() > 0.0 && about.height() < 232.0, "{name} at {}: {}", h.scale, about.height());
+        } else if matches!(&h.view.about, About::Delay(d) if d.reset.is_some() || d.offer.is_some() || d.recovery.is_some()
+            || matches!(&d.head, DelayHead::Ways { lines, .. } if lines.len() > 2 || lines.iter().any(|l| !l.history.is_empty()))) {
+            // These controls may extend the usual part. Every control must stay inside it.
+            assert!(about.height() >= 192.0);
+            for rect in buttons(&h.view, &f).into_iter().filter(|r| about.contains(r.center())) {
+                assert!(about.expand(0.6).contains_rect(rect), "{name}");
+            }
         } else {
             assert_eq!(about.height(), 192.0, "{name} at {}", h.scale);
         }
@@ -317,11 +324,13 @@ fn expected(p: &Panel, tab: bool) -> Vec<(String, bool, Option<Command>)> {
                     }
                 }
             }
+            if let Some((_, a)) = &d.recovery { v.push(action(a, true)); }
             for r in &d.rows {
                 for a in [&r.small, &r.large] {
                     v.push(action(a, r.enabled && !d.dimmed));
                 }
             }
+            for a in d.offer.iter().chain(&d.reset) { v.push(action(a, true)); }
         }
         About::Note(n) => {
             for a in [&n.button, &n.close].into_iter().flatten() {
@@ -451,7 +460,7 @@ fn control_columns_and_amount_rows() {
         }
         let b = buttons(p, &f);
         match &p.about {
-            About::Delay(_) => {
+            About::Delay(_) if !b.is_empty() => {
                 for (i, r) in b.iter().enumerate() {
                     assert!((r.width() - 56.0).abs() < 0.001 && (r.height() - 28.0).abs() < 0.001);
                     assert!((r.right() - pixel([304.0, 366.0][i % 2])).abs() < 0.001);
@@ -514,6 +523,7 @@ fn text_runs_share_the_grid() {
             .iter()
             .filter(|t| {
                 !b.iter().any(|r| r.contains(t.rect.center()))
+                    && !matches!(&h.view.about, About::Delay(d) if d.offer.as_ref().is_some_and(|a| a.label == t.words))
                     && !(f.out.parts[4].contains(t.rect.center())
                         && t.words == h.view.links[1].label)
                     // The notice line's link follows its words, on their
@@ -624,6 +634,15 @@ fn the_line_under_the_place_is_whole_in_every_sample() {
     });
     assert!(cut.is_empty(), "{cut:#?}");
 }
+#[test]
+fn airplay_delay_controls_fit_at_three_hundred_percent() {
+    for sample in samples::all().into_iter().filter(|s| s.name.contains("airplay") || s.name == "homepod-steady-only") {
+        let mut window = Window::new(&sample, 3.0);
+        let frame = window.settle();
+        clean(&frame, &window.view, sample.name, true);
+    }
+}
+
 #[test]
 fn bounds_wrapping_and_truncation() {
     check_wrapping(&SCALES[..SCALES.len() - 1]);
@@ -807,6 +826,7 @@ fn lengthen(p: &mut Panel) {
                     for w in lines {
                         longer(&mut w.name);
                         longer(&mut w.spoken);
+                        w.history.iter_mut().for_each(longer);
                         longer_figure(&mut w.gives);
                         if let Some(a) = &mut w.connecting {
                             longer_act(a);
@@ -814,6 +834,8 @@ fn lengthen(p: &mut Panel) {
                     }
                 }
             }
+            if let Some((prefix, back)) = &mut d.recovery { longer(prefix); longer_act(back); }
+            for a in d.offer.iter_mut().chain(&mut d.reset) { longer_act(a); }
             for r in &mut d.rows {
                 longer(&mut r.question);
                 longer(&mut r.verb);

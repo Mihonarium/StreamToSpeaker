@@ -19,6 +19,7 @@
 //! the room of the four buttons, and the line under them keeps its room
 //! while the pointer is on the control.
 
+use crate::model::text::{t, Lang};
 use egui::{Key, Rect, Sense, Ui, Vec2, WidgetInfo, WidgetType};
 
 use super::button::{Button, IconButton};
@@ -249,7 +250,7 @@ impl DelayNote {
         let plain = |text: String| NoteWords { mark: Mark::None, tone: Tone::Secondary, text, links: vec![] };
         let warn = |text: String| NoteWords { mark: Mark::Warning, tone: Tone::Amber, text, links: vec![] };
         let word = |c: i32| change_words(c).unwrap_or_else(|| "nothing removed or added".into());
-        let short_link = vec![("Use Short delay".to_string(), NoteLink::UseShortDelay)];
+        let short_link = vec![(t!(Lang::English, GalleryUseReal), NoteLink::UseShortDelay)];
         match self {
             DelayNote::NotAccepted { asked_ms, now_ms } => {
                 warn(format!("{speaker} didn't accept {}, so it's back to {}.", word(*asked_ms), word(*now_ms)))
@@ -261,21 +262,15 @@ impl DelayNote {
             DelayNote::SteadyOffer { steady_ms, short_ms } => NoteWords {
                 mark: Mark::Info,
                 tone: Tone::Secondary,
-                text: format!(
-                    "{speaker} is {} late on Steady. For video, use Short delay ({}).",
-                    DelayFigure::about(*steady_ms).short(),
-                    DelayFigure::about(*short_ms).short()
-                ),
+                text: t!(Lang::English, GalleryLate, speaker = speaker,
+                    delay = &DelayFigure::about(*steady_ms).short(), short = &DelayFigure::about(*short_ms).short()),
                 links: short_link,
             },
             DelayNote::MostRemoved => warn(format!("{speaker} allows at most {} ms removed.", limits.max_removed_ms)),
             DelayNote::MostAdded => warn(format!("{speaker} allows at most {} ms added.", limits.max_added_ms)),
             DelayNote::SteadyMostRemoved => NoteWords {
                 links: short_link,
-                ..warn(format!(
-                    "On Steady, {speaker} allows at most {} ms removed. For less delay, use Short delay.",
-                    limits.max_removed_ms
-                ))
+                ..warn(t!(Lang::English, GalleryMost, speaker = speaker, ms = limits.max_removed_ms))
             },
             DelayNote::AsLittleAsItCan => plain(format!("{speaker} already plays with as little delay as it can.")),
             DelayNote::Removing { to_go_ms } => plain(format!("Removing… {to_go_ms} ms to go")),
@@ -286,7 +281,9 @@ impl DelayNote {
             },
             DelayNote::Reconnecting => NoteWords { mark: Mark::Busy, ..plain(format!("Reconnecting {speaker}…")) },
             DelayNote::ChoiceSwitched { to_short, now_ms, other_ms } => {
-                let (new, old) = if *to_short { ("Short delay", "Steady") } else { ("Steady", "Short delay") };
+                let real = t!(Lang::English, RealTime);
+                let buffered = t!(Lang::English, Buffered);
+                let (new, old) = if *to_short { (real, buffered) } else { (buffered, real) };
                 let mut s = format!("{new} starts with {}.", word(*now_ms));
                 if let Some(o) = change_words(*other_ms) {
                     s.push_str(&format!(" {old} keeps its {o}."));
@@ -302,8 +299,8 @@ impl DelayNote {
             DelayNote::DropoutsSteady { times, minutes } => NoteWords {
                 mark: Mark::Info,
                 tone: Tone::Secondary,
-                text: format!("{speaker} dropped out {times} times in {minutes} minutes. Steady may help."),
-                links: vec![("Use Steady".to_string(), NoteLink::UseSteady)],
+                text: t!(Lang::English, GalleryDrop, speaker = speaker, times = *times, minutes = *minutes),
+                links: vec![(t!(Lang::English, GalleryUseBuffered), NoteLink::UseSteady)],
             },
             DelayNote::Newcomer => plain("Sound behind the picture? Remove some delay. Sound breaking up? Add some.".into()),
         }
@@ -563,13 +560,9 @@ impl<'v, 's> DelayControl<'v, 's> {
         let mut amount_line_words: Option<(String, bool)> = None;
 
         if let Some(short_ms) = v.fixed_with_short_ms {
-            let text = format!(
-                "On Steady, {} keeps this delay itself, so none of it can be removed yet. For video, use Short delay ({}).",
-                v.speaker,
-                DelayFigure::about(short_ms).short()
-            );
+            let text = t!(Lang::English, GalleryFixedLine, speaker = v.speaker, short = &DelayFigure::about(short_ms).short());
             let clicked = ui
-                .allocate_ui(Vec2::new(width, 0.0), |ui| Para::new(&text).mark(Mark::Info).size(size::SMALL).link("Use Short delay").show(ui))
+                .allocate_ui(Vec2::new(width, 0.0), |ui| Para::new(&text).mark(Mark::Info).size(size::SMALL).link(&t!(Lang::English, GalleryUseReal)).show(ui))
                 .inner;
             if clicked == Some(ParaClick::Link(0)) {
                 action = Some(DelayAction::UseShortDelay);
@@ -983,11 +976,7 @@ impl<'v, 's> DelayLine<'v, 's> {
             .collect();
         let steps = [0, 1, 2, 3].map(|i| StepWords { label: &labels[i].0, spoken: &labels[i].1, enabled: labels[i].2 });
         let fixed_text = v.fixed_with_short_ms.map(|short_ms| {
-            format!(
-                "On Steady, {} keeps this delay itself, so none of it can be removed yet. For video, use Short delay ({}).",
-                v.speaker,
-                DelayFigure::about(short_ms).short()
-            )
+            t!(Lang::English, GalleryFixedLine, speaker = v.speaker, short = &DelayFigure::about(short_ms).short())
         });
         let reset = ("Reset".to_string(), NoteLink::BackToOwn);
         let note = match (&v.note, change_words(v.change_ms)) {
@@ -1001,13 +990,14 @@ impl<'v, 's> DelayLine<'v, 's> {
             (None, Some(change)) => Some(NoteWords { mark: Mark::None, tone: Tone::Secondary, text: change, links: vec![reset] }),
             (None, None) => None,
         };
+        let use_real = t!(Lang::English, GalleryUseReal);
         let words = LineWords {
             label: "Delay",
             value: &value,
             value_is_figure: v.reconnecting.is_none(),
             spoken: &spoken,
             steps: Some(steps),
-            fixed: fixed_text.as_deref().map(|t| (t, "Use Short delay")),
+            fixed: fixed_text.as_deref().map(|t| (t, use_real.as_str())),
             line: note.as_ref().map(|w| LineNote { text: &w.text, mark: w.mark, tone: w.tone, links: w.links.iter().map(|(l, _)| l.as_str()).collect() }),
         };
         let step_ms = |i: usize| if i < 2 { v.large_step_ms } else { v.small_step_ms };
@@ -1190,14 +1180,14 @@ mod tests {
         );
         assert_eq!(
             w(DelayNote::SteadyOffer { steady_ms: 2000, short_ms: 300 }, "Office", SONOS),
-            "Office is about 2 s late on Steady. For video, use Short delay (about 0.3 s)."
+            "Office is about 2 s late on Buffered. For video, use Real time (about 0.3 s)."
         );
         assert_eq!(w(DelayNote::MostRemoved, "Kitchen", SONOS), "Kitchen allows at most 200 ms removed.");
         assert_eq!(w(DelayNote::MostAdded, "Kitchen", SONOS), "Kitchen allows at most 1000 ms added.");
         let steady = Limits { max_removed_ms: 1000, max_added_ms: 1000 };
         assert_eq!(
             w(DelayNote::SteadyMostRemoved, "Office", steady),
-            "On Steady, Office allows at most 1000 ms removed. For less delay, use Short delay."
+            "On Buffered, Office allows at most 1000 ms removed. For less delay, use Real time."
         );
         assert_eq!(w(DelayNote::AsLittleAsItCan, "Desk Speaker", SONOS), "Desk Speaker already plays with as little delay as it can.");
         assert_eq!(w(DelayNote::Removing { to_go_ms: 75 }, "Kitchen", SONOS), "Removing… 75 ms to go");
@@ -1206,11 +1196,11 @@ mod tests {
         assert_eq!(w(DelayNote::Reconnecting, "Office", SONOS), "Reconnecting Office…");
         assert_eq!(
             w(DelayNote::ChoiceSwitched { to_short: true, now_ms: 0, other_ms: -300 }, "Office", SONOS),
-            "Short delay starts with nothing removed or added. Steady keeps its 300 ms removed."
+            "Real time starts with nothing removed or added. Buffered keeps its 300 ms removed."
         );
         assert_eq!(
             w(DelayNote::ChoiceSwitched { to_short: true, now_ms: -100, other_ms: -300 }, "Office", SONOS),
-            "Short delay starts with 100 ms removed. Steady keeps its 300 ms removed."
+            "Real time starts with 100 ms removed. Buffered keeps its 300 ms removed."
         );
         assert_eq!(
             w(DelayNote::DropoutsAdd { times: 3, minutes: 10 }, "Kitchen", SONOS),
@@ -1218,7 +1208,7 @@ mod tests {
         );
         assert_eq!(
             w(DelayNote::DropoutsSteady { times: 3, minutes: 10 }, "Office", SONOS),
-            "Office dropped out 3 times in 10 minutes. Steady may help."
+            "Office dropped out 3 times in 10 minutes. Buffered may help."
         );
         assert_eq!(
             w(DelayNote::Newcomer, "Kitchen", SONOS),

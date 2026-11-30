@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use egui::Ui;
 use crate::model::{Command, Snapshot, SpeakerId};
-use crate::model::command::{DelayStep, Open};
+use crate::model::command::Open;
 use crate::model::facts::Applies;
 use crate::model::panel::{self, About, Row};
 use crate::model::situation::{Confirm, Doing, RowState, WayChoice};
@@ -19,7 +19,7 @@ use super::parts::{page_button, page_link, buttons, edit_field, gap, plain, sent
 pub struct SpeakerOptions {
     port: Arc<dyn SettingsPort>,
     id: String,
-    exact_delay: Option<(WayChoice, ExactDelay)>,
+    pub(super) exact_delay: Option<(WayChoice, ExactDelay)>,
     st: PageState,
     saved_at: Option<f64>,
     gone: bool,
@@ -55,7 +55,7 @@ impl ViewContent for SpeakerOptions {
         let lang = snap.lang;
         let v = self.port.speaker(&self.id);
         let title = row.map(|r| r.name.clone()).or_else(|| v.as_ref().map(|v| v.row.name.clone())).unwrap_or_else(|| snap.scene.speaker_name(&SpeakerId::new(&self.id)));
-        let line = if self.playing(snap) { Some(w!(lang, Playing)) }
+        let line = if self.playing(snap) { Some(snap.panel.place.state.text.clone()) }
             else if let Some(row) = row { row.text.clone() }
             else if v.is_some_and(|v| matches!(v.row.presence, Presence::NotFound { .. })) { Some(w!(lang, RowNotFoundShort)) }
             else { None };
@@ -159,11 +159,18 @@ impl ViewContent for SpeakerOptions {
         }
         // The Delay part is there while the speaker's delay can be seen or
         // set: a speaker with no known way of playing has none to show.
-        let about = panel::delay_about(&snap.scene, &id);
+        let mut about = panel::delay_about(&snap.scene, &id);
+        let carried = snap.scene.speaker(&id).is_some_and(|s| s.carried_delay && s.way != WayChoice::Native);
+        if let About::Delay(d) = &mut about {
+            if carried { d.reset = None; }
+        }
         if let About::Delay(d) = &about {
             thin(ui);
             widgets::strong(ui, &w!(lang, DelayLabel), size::BODY);
-            for c in crate::surface::panel::page_delay(ui, &about) { ask(Ask::Command(c)); }
+            for c in crate::surface::panel::page_delay(ui, &about) {
+                if matches!(c, Command::UseDefaultDelay(_)) { self.exact_delay = None; }
+                ask(Ask::Command(c));
+            }
             let way = snap.scene.speaker(&id).and_then(|s| s.ways.iter().find(|w| w.way == s.way && w.applies != Applies::Fixed));
             if let Some(way) = way {
                 if self.exact_delay.as_ref().is_some_and(|(opened, _)| *opened != way.way) {
@@ -171,19 +178,22 @@ impl ViewContent for SpeakerOptions {
                 }
                 crate::ui::enabled_ui(ui, !d.dimmed, |ui| {
                     if let Some((_, editor)) = &mut self.exact_delay {
-                        let (close, step) = editor.show(ui, lang, way.delay.own_ms);
+                        let (close, step) = editor.show(ui, lang, name, way);
                         if let Some(step) = step { ask(Ask::Command(Command::ChangeDelay { speaker: id.clone(), step })); }
                         if close { self.exact_delay = None; }
                     } else if page_link(&w!(lang, SetExactDelay)).show(ui).clicked() {
                         self.open_exact_delay(way);
                     }
-                    if way.delay.change_ms != 0 && page_link(&w!(lang, SetDefaultDelay, ms = way.delay.own_ms)).show(ui).clicked() {
-                        ask(Ask::Command(Command::ChangeDelay { speaker: id.clone(), step: DelayStep::Reset }));
-                        self.exact_delay = None;
-                    }
                 });
             } else {
                 self.exact_delay = None;
+            }
+            if carried {
+                sentence(ui, &w!(lang, SetCarriedSpeakerLine, speaker = name));
+                if page_link(&w!(lang, SetCarriedSpeakerReset)).show(ui).clicked() {
+                    ask(Ask::Command(Command::ResetCarriedDelay(id.clone())));
+                    self.exact_delay = None;
+                }
             }
             if d.rows.iter().any(|row| row.enabled) && self.port.general().shortcuts.is_some() {
                 if super::parts::wrapped_link(ui, &w!(lang, SetDelayKeysLink)).clicked() { ask(Ask::Open(Open::DelayShortcutSettings)); }

@@ -56,7 +56,7 @@ pub(super) fn fold(list: &[SpeakerFacts], mut choice: impl FnMut(&str) -> Option
             match choice(t.id.as_str()) {
                 Some(DelayChoice::Short) => ways.extend([AirPlayShort, AirPlaySteady]),
                 Some(DelayChoice::Steady) => ways.extend([AirPlaySteady, AirPlayShort]),
-                None => ways.push(AirPlaySteady),
+                None => ways.push(AirPlayShort),
             }
         }
         rows.push((

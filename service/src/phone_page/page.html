@@ -98,6 +98,7 @@ button.link {
   min-height: 44px; padding: 0; border: 0; background: transparent; color: var(--accent);
   font-size: 16px; text-decoration: underline; text-underline-offset: 3px; text-align: left;
 }
+#exact-bound { color: var(--warn); }
 .exact-form { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
 .exact-form input {
   width: 5.5em; min-width: 0; height: 44px; padding: 0 10px; border: 1px solid var(--button-line); border-radius: 8px;
@@ -182,9 +183,11 @@ footer { padding: 24px 16px calc(88px + env(safe-area-inset-bottom)); color: var
   </section>
   <section id="delay" class="delay" hidden>
     <div id="ways" class="ways" hidden><p id="ways-label" class="ways-label"></p><div id="way-options"></div></div>
+    <div id="recovery" hidden></div>
     <p id="delay-text" class="delay-text"></p>
     <div id="columns" class="columns"></div>
     <p id="delay-line" class="delay-line"></p>
+    <div id="delay-offer" class="offers" hidden></div>
     <div id="exact" hidden>
       <div class="exact-links"><button type="button" id="exact-open" class="link"></button><button type="button" id="exact-default" class="link" hidden></button></div>
       <div id="exact-form" class="exact-form" hidden>
@@ -194,6 +197,7 @@ footer { padding: 24px 16px calc(88px + env(safe-area-inset-bottom)); color: var
         <button type="button" id="exact-set" class="set"></button>
         <button type="button" id="exact-close" class="close">×</button>
       </div>
+      <div id="exact-help" hidden aria-live="polite"><p id="exact-bound"></p><p id="exact-range"></p></div>
     </div>
   </section>
   <section id="message" class="message" hidden><p id="message-title" class="title"></p><p id="message-text"></p><div id="message-offers" class="offers"></div></section>

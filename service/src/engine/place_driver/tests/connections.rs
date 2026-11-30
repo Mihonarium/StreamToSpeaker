@@ -713,7 +713,14 @@ fn failed_delay_change(from_help: bool) {
     assert_eq!(s.spot, Spot::ThisPc(Some(output(SPEAKERS))));
     let cause = s.note.unwrap().cause;
     if from_help { assert!(matches!(cause, Cause::StoppedResponding { speaker: k, .. } if k == speaker)); }
-    else { assert_eq!(cause, Cause::WayFailed { speaker, why: crate::model::situation::PickWhy::Refused }); }
+    else {
+        assert_eq!(cause, Cause::WayFailed { speaker: speaker.clone(), why: crate::model::situation::PickWhy::RealtimeFailed });
+        let scene = r.driver.scene();
+        let row = scene.speakers.iter().find(|s| s.id == speaker).unwrap();
+        assert!(row.realtime.failed);
+        let crate::model::panel::About::Note(note) = crate::model::panel::panel(&scene).about else { panic!("failed way needs a note") };
+        assert_eq!(note.button.unwrap().command, Command::Switch { place: Place::of_speaker(&speaker), way: Some(WayChoice::AirPlaySteady) });
+    }
     assert_eq!(r.default(), output(SPEAKERS));
     assert!(r.driver.bound().is_none());
 }

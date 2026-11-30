@@ -38,6 +38,10 @@ fn folded_sonos_and_airplay_show_the_figures_for_each_choice() {
     );
     let mut r = connections::airplay_rig(&ap, cfg, Some(found));
     assert_eq!(super::super::speaker_for_pick(&r.app, airplay), id());
+    use crate::settings::{real::AppSettings, SettingsPort};
+    let rows = AppSettings::new(r.app.clone()).speakers().speakers;
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].id.as_str(), &rows[0].kind), (DEN, &SpeakerKind::Sonos));
     for choice in [
         crate::delay::DelayChoice::Steady,
         crate::delay::DelayChoice::Short,
@@ -99,6 +103,8 @@ fn folded_sonos_and_airplay_show_the_figures_for_each_choice() {
                 ),
             ]
         );
+        let bounds: Vec<_> = s.ways.iter().map(|w| w.bounds()).collect();
+        assert_eq!(bounds, [(0, 1200), (200, 999), (1000, 3000)]);
         assert!(s.ways.iter().all(|w| w.delay.from == crate::model::facts::DelayFrom::Asked && w.delay.floor_ms == if w.way == WayChoice::Native { 0 } else { 200 }));
     }
 }
@@ -136,6 +142,42 @@ fn a_cut_out_offer_reaches_the_way_it_was_made_for() {
     r.send(Command::DelayOffer { speaker: speaker.clone(), take: true });
     assert_eq!(offers(&mut r), [(AirPlayShort, None), (AirPlaySteady, None)]);
     assert_eq!(r.app.delay_status_of(office).change_ms, 0);
+}
+
+#[test]
+fn only_the_listener_changes_a_realtime_answer() {
+    use crate::airplay::record::{AirPlayWay, Heard};
+    use WayChoice::{AirPlayShort, AirPlaySteady};
+    let receiver = FakeRaop::start(|_| Answer::Normal);
+    let mut r = connections::airplay_rig(&receiver, UserConfig::in_memory(), None);
+    let id = SpeakerId::new("airplay:0A1B2C3D4E5F");
+    let choose = |way| Command::ChooseWay { speaker: id.clone(), way };
+    let facts = |r: &mut Rig| r.driver.scene().speakers.into_iter().find(|s| s.id == id).unwrap().realtime;
+    r.send(Command::Switch { place: Place::of_speaker(&id), way: Some(AirPlaySteady) });
+    r.settle();
+    let connection = r.driver.scene().connection;
+    r.send(Command::HeardAirPlay { speaker: id.clone(), connection });
+    assert_eq!(facts(&mut r).heard, None, "Buffered uses the same transport on this speaker");
+    r.send(choose(AirPlayShort));
+    r.settle();
+    assert!(facts(&mut r).back_to_buffered);
+    r.send(Command::BackToBuffered(id.clone()));
+    r.settle();
+    assert_eq!(r.app.airplay_way_record(id.as_str(), AirPlayWay::AIRPLAY1).unwrap().heard.unwrap().says, Heard::Silent);
+    assert_eq!(facts(&mut r).heard, Some(Heard::Silent));
+    r.send(choose(AirPlayShort));
+    r.settle();
+    r.advance(30_000);
+    assert!(!facts(&mut r).back_to_buffered);
+    assert_eq!(facts(&mut r).heard, Some(Heard::Silent));
+    let connection = r.driver.scene().connection;
+    r.send(Command::HeardAirPlay { speaker: id.clone(), connection });
+    assert_eq!(facts(&mut r).heard, Some(Heard::Plays));
+    r.app.note_cut_out(id.as_str());
+    r.send(Command::UseBufferedOffer(id.clone()));
+    r.settle();
+    assert_eq!(r.app.delay_status_of(id.as_str()).choice, Some(crate::delay::DelayChoice::Steady));
+    assert_eq!(facts(&mut r).heard, Some(Heard::Plays));
 }
 
 #[test]

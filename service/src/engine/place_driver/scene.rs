@@ -250,6 +250,7 @@ impl PlaceDriver {
                             delay::FigureFrom::Reported => DelayFrom::Reported,
                         },
                     },
+                    adjustment_floor_ms: status.adjustment_floor_ms,
                     range,
                     applies,
                     offer: status.offer.map(|o| match o.what {
@@ -263,7 +264,19 @@ impl PlaceDriver {
             DelayChoice::Short => WayChoice::AirPlayShort,
             DelayChoice::Steady => WayChoice::AirPlaySteady,
         });
+        let mut realtime = crate::model::scene::RealtimeSeen::default();
+        let mut carried_delay = false;
+        if let Some(ap) = ap {
+            let settings = self.app.speaker_settings(&ap.id);
+            // Buffered can use the same transport. Only an answer about the named
+            // Real time choice belongs on its line.
+            realtime.heard = settings.realtime_answer;
+            realtime.failed = settings.realtime_start_failed;
+            realtime.back_to_buffered = self.realtime_until.get(id).is_some_and(|until| self.clock().mono_ms < *until);
+            carried_delay = self.app.delay_carried_over(&ap.id, ap.kind);
+        }
         Some(SpeakerSeen {
+            realtime, carried_delay,
             airplay_id: ids.and_then(|s| s.airplay.as_deref()).map(SpeakerId::new),
             id: id.clone(),
             way: state.way,
@@ -293,6 +306,7 @@ impl PlaceDriver {
             status.own_delay_ms = setting.own_ms;
             status.delay_ms = setting.delay_ms();
             status.figure = setting.figure();
+            status.adjustment_floor_ms = status.figure.floor_ms;
             status.change_ms = setting.change_ms;
             status.limits = setting.limits;
             status.applies = setting.applies;

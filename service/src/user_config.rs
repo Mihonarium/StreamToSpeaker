@@ -395,6 +395,13 @@ pub struct SpeakerSettings {
     /// Present for delay controls first used with heard-delay semantics.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub airplay_heard_delay: bool,
+    /// A listener's last answer about the Real time choice. This also covers
+    /// going back before a connection exists to identify its transport.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub realtime_answer: Option<crate::airplay::record::Heard>,
+    /// The last attempt to start the short delay failed. Cleared by a successful start.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub realtime_start_failed: bool,
     /// Most recent realtime lead sustained with calm transport counters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub airplay_calm_lead_ms: Option<u32>,
@@ -1177,7 +1184,9 @@ impl LoadNotice {
                 [table, id, field, ..] if table == "speaker_settings" => {
                     let speaker = name_of(id).unwrap_or_else(|| t!(lang, NoticeUnnamedSpeaker));
                     let setting = match field.as_str() {
-                        "delay_change_ms" | "steady_delay_change_ms" => t!(lang, NoticeSpeakerDelay),
+                        "delay_change_ms" | "steady_delay_change_ms" | "airplay_heard_delay" => t!(lang, NoticeSpeakerDelay),
+                        "delay_choice" => t!(lang, NoticeDelayChoice),
+                        "realtime_answer" => t!(lang, NoticeRealtimeAnswer),
                         "show_as" => t!(lang, NoticeSpeakerName),
                         _ => SPEAKER_LABELS.iter().find(|(k, _, _)| k == field)
                             .map_or(WHOLE_SPEAKER_LABEL.1, |(_, label, _)| *label).to_lowercase(),
@@ -1339,7 +1348,9 @@ const SPEAKER_LABELS: &[(&str, &str, bool)] = &[
     ("airplay_latency_ms", "Own AirPlay buffer for this speaker", false),
     ("delay_change_ms", "What was removed from or added to its delay", false),
     ("steady_delay_change_ms", "What was removed from or added to its delay", false),
-    ("delay_choice", "Short delay or Steady", false),
+    ("delay_choice", "Real time or Buffered", false),
+    ("airplay_heard_delay", "AirPlay delay", false),
+    ("realtime_answer", "What you heard with Real time", false),
     ("level", "The volume last used with it", false),
     ("level_at", "The volume last used with it", false),
     ("song_titles", "Show song titles", true),
@@ -1365,6 +1376,9 @@ const RELEARNED: &[&[&str]] = &[
     &["speaker_settings", "*", "airplay_opener"],
     // A HomePod clock election is learned again on the next connect.
     &["speaker_settings", "*", "airplay_clock_mode"],
+    &["speaker_settings", "*", "realtime_start_failed"],
+    &["speaker_settings", "*", "airplay_resend_ratio", "**"],
+    &["speaker_settings", "*", "airplay_calm_lead_ms"],
     &["speaker_settings", "*", "airplay_follow_timeouts"],
     // The name a speaker was last listed under: written whenever it is
     // listed.
@@ -2556,6 +2570,8 @@ mod tests {
                         firmware: Some("os=27.3 airplay=1010.1".into()),
                     }),
                 }],
+                realtime_answer: Some(crate::airplay::record::Heard::Silent),
+                realtime_start_failed: true,
                 airplay_heard_delay: true,
                 airplay_calm_lead_ms: Some(175),
                 airplay_resend_ratio: Some(crate::airplay::loss::ResendRatio { requested: 7, originals: 500 }),
@@ -2734,6 +2750,9 @@ mod tests {
             &["sendspin", "server_pairings", "*", "server_id"],
             &["sendspin", "server_pairings", "*", "psk"],
             &["sendspin", "player_pairings", "*", "psk"],
+            // A saved resend ratio needs both counts.
+            &["speaker_settings", "*", "airplay_resend_ratio", "requested"],
+            &["speaker_settings", "*", "airplay_resend_ratio", "originals"],
             // A record of a way of sending names the way; what a person said
             // and what failed each come with their date.
             &["speaker_settings", "*", "airplay_ways", "*", "transport"],

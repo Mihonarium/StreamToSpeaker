@@ -9,6 +9,7 @@ pub(super) struct Attempt {
     pub binding: Arc<cancel::Binding>,
     pub speaker: SpeakerId,
     pub resumes: bool,
+    pub(super) realtime_start: bool,
     switching: bool,
     mixed_chime: Mutex<Option<u64>>,
 }
@@ -39,6 +40,9 @@ impl PlaceDriver {
 
     pub(super) fn finished(&mut self, gen: u64, ended: Ended, released: Vec<(String, u64)>) {
         let job = self.jobs.get(&gen);
+        let ended = if job.is_some_and(|j| j.realtime_start) && ended == Ended::Refused {
+            Ended::RealtimeFailed
+        } else { ended };
         let failed_switch = ended != Ended::Ready && job.is_some_and(|job| job.switching);
         let target = job.map(|job| job.speaker.clone());
         let released: Vec<_> = released.into_iter().map(|(id, n)| self.released_speaker(&id, n)).collect();
@@ -73,7 +77,7 @@ impl PlaceDriver {
             let _ = answers.send(PlaceInput::Answered(gen));
         }));
         let switching = matches!(job.purpose, Purpose::Way | Purpose::Switch | Purpose::TryAgain | Purpose::Resume);
-        let attempt = Arc::new(Attempt { binding, speaker: job.speaker.clone(), resumes: parked.is_some(), switching, mixed_chime: Mutex::new(None) });
+        let attempt = Arc::new(Attempt { realtime_start: job.way == WayChoice::AirPlayShort && job.purpose != Purpose::Chime, binding, speaker: job.speaker.clone(), resumes: parked.is_some(), switching, mixed_chime: Mutex::new(None) });
         self.jobs.insert(gen, attempt.clone());
         let speaker = job.speaker.clone();
         self.app.engine_connect_started(speaker.as_str(), gen);
@@ -162,6 +166,18 @@ impl Worker {
             }
             let mut mixed = self.attempt.mixed_chime.lock().unwrap();
             if cancel::cancelled() { return Err(SUPERSEDED.into()); }
+            let realtime_choice = app.delay_status_of(target).choice != Some(DelayChoice::Steady);
+            {
+                let guard = app.session.lock().unwrap();
+                if let Some(s) = guard.as_ref().filter(|_| app.session_number() == number) {
+                    if let Some(probe) = s.evidence_probe() {
+                        app.hub.chime_evidence(job.gen, crate::http_server::ChimeEvidence::AirPlay {
+                            way: probe.read().way, ip: s.ip(), reached: s.reached(),
+                            realtime_choice: realtime_choice && probe.read().way.stream == crate::airplay::record::Stream::Realtime,
+                        });
+                    }
+                }
+            }
             app.play_test_sound_on(number);
             *mixed = Some(number);
             return Ok(Ended::Ready);

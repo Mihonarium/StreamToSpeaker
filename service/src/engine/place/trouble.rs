@@ -208,6 +208,7 @@ impl Core {
             Ended::NeedsSecret(secret) | Ended::WrongSecret(secret) => {
                 (Cause::NeedsSecret { speaker: k.clone(), secret }, Some(now.local))
             }
+            Ended::RealtimeFailed => (Cause::WayFailed { speaker: k.clone(), why: PickWhy::RealtimeFailed }, Some(now.local)),
             Ended::NotFound => (Cause::NotRespondingAtStart { speaker: k.clone(), why: Away::NotFound }, Some(now.local)),
             Ended::NoNetwork => (Cause::NotRespondingAtStart { speaker: k.clone(), why: Away::NoNetwork }, Some(now.local)),
             _ => (Cause::NotRespondingAtStart { speaker: k.clone(), why: Away::NotResponding }, Some(now.local)),
@@ -342,6 +343,10 @@ impl Core {
                 self.stream = Stream::Off;
                 self.cant_play(k.clone(), Cause::NeedsSecret { speaker: k, secret }, w, now, out);
             }
+            Ended::RealtimeFailed => {
+                self.stream = Stream::Off;
+                self.cant_play(k.clone(), Cause::WayFailed { speaker: k, why: PickWhy::RealtimeFailed }, w, now, out);
+            }
             _ => {
                 if let Stream::Trying(t) = &mut self.stream {
                     t.job = None;
@@ -361,6 +366,7 @@ impl Core {
         let cause = match ended {
             Ended::NeedsSecret(secret) | Ended::WrongSecret(secret) => Cause::NeedsSecret { speaker: speaker.clone(), secret },
             Ended::Busy { who } => Cause::PlayingElse { speaker: speaker.clone(), who },
+            Ended::RealtimeFailed => Cause::WayFailed { speaker: speaker.clone(), why: PickWhy::RealtimeFailed },
             Ended::Refused => Cause::WayFailed { speaker: speaker.clone(), why: PickWhy::Refused },
             Ended::CouldntStart => Cause::WayFailed { speaker: speaker.clone(), why: PickWhy::CouldntStart },
             Ended::NotFound => Cause::WayFailed { speaker: speaker.clone(), why: PickWhy::NotFound },

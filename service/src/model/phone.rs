@@ -128,6 +128,9 @@ pub struct DelayPart {
     pub columns: Vec<Column>,
     /// *Removing… 75 ms to go*, a limit, what a change costs.
     pub line: Option<String>,
+    /// The way back while the listener is trying Real time.
+    pub recovery: Option<(String, Button)>,
+    pub offer: Option<Button>,
     /// The delay typed in, while it can be changed.
     pub exact: Option<Exact>,
 }
@@ -143,7 +146,7 @@ pub struct Ways {
 pub struct WayOption {
     /// *Sonos*, *AirPlay*
     pub name: String,
-    /// *about 150 ms behind the picture*, or *Connecting…*
+    /// *about 0.15 s delay*, or *Connecting…*
     pub gives: String,
     pub chosen: bool,
     pub spoken: String,
@@ -182,6 +185,11 @@ pub struct Exact {
     pub unit: String,
     /// *Set*
     pub set: String,
+    pub min_ms: u32,
+    pub max_ms: u32,
+    pub range: String,
+    pub below: String,
+    pub above: String,
     /// The delay in use, which the field opens with.
     pub ms: u32,
     /// *Use the default: 150 ms*, while the delay isn't the speaker's own.
@@ -292,6 +300,8 @@ pub fn doable(cmd: &Command) -> bool {
             | Command::CancelSwitch
             | Command::StayOnThisPc
             | Command::SwitchOutput(_)
+            | Command::UseBufferedOffer(_)
+            | Command::BackToBuffered(_)
             | Command::ChooseWay { .. }
             | Command::ChangeDelay { .. }
             | Command::SetDelay { .. }
@@ -354,7 +364,7 @@ pub(crate) fn control_target(scene: &super::scene::Scene, cmd: &Command) -> Opti
     match cmd {
         Command::CancelSwitch => Some(hash_text(&format!("{:?}/{:?}", scene.situation.picking, scene.attempt))),
         Command::SetVolume { .. } | Command::SetMuted { .. } => Some(volume_owner(scene)),
-        Command::ChangeDelay { .. } | Command::SetDelay { .. } | Command::UseDefaultDelay(_) => Some(delay_connection(scene)),
+        Command::ChangeDelay { .. } | Command::SetDelay { .. } | Command::UseDefaultDelay(_) | Command::BackToBuffered(_) | Command::UseBufferedOffer(_) => Some(delay_connection(scene)),
         _ => None,
     }
 }
@@ -524,7 +534,7 @@ impl<'a> Page<'a> {
                     let cancel = l.connecting.as_ref().map(|a| self.button(a));
                     options.push(WayOption {
                         name: l.name.clone(),
-                        gives: [l.gives.before.as_str(), &l.gives.figure, &l.gives.after].concat().trim().to_string(),
+                        gives: lang.join_parts(&std::iter::once([l.gives.before.as_str(), &l.gives.figure, &l.gives.after].concat().trim().to_string()).chain(l.history.iter().cloned()).collect::<Vec<_>>()),
                         chosen: l.chosen,
                         spoken: l.spoken.clone(),
                         act,
@@ -559,18 +569,18 @@ impl<'a> Page<'a> {
             .scene
             .speaker(&d.speaker)
             .and_then(|s| s.ways.iter().find(|w| w.way == s.way))
-            .map(|w| w.delay)
             .filter(|_| columns.iter().any(|c| c.enabled));
         let exact = match in_use {
-            Some(delay) => {
-                let default = (delay.change_ms != 0).then(|| {
-                    let use_it = Act::new(
-                        t!(lang, SetDefaultDelay, ms = delay.own_ms),
-                        Command::UseDefaultDelay(d.speaker.clone()),
-                    );
-                    self.button(&use_it)
-                });
+            Some(way) => {
+                let delay = way.delay;
+                let default = d.reset.as_ref().map(|a| self.button(a));
+                let (min_ms, max_ms) = way.bounds();
+                let name = self.view.scene.speaker_name(&d.speaker);
                 Some(Exact {
+                    min_ms, max_ms,
+                    range: t!(lang, SetDelayRange, speaker = &name, min = min_ms, max = max_ms),
+                    below: super::panel::lower_limit(lang, &name, way),
+                    above: t!(lang, SetNearestDelay, speaker = &name, ms = max_ms),
                     open: t!(lang, SetExactDelay),
                     label: t!(lang, DelayLabel),
                     unit: t!(lang, MsUnit),
@@ -581,7 +591,7 @@ impl<'a> Page<'a> {
             }
             None => None,
         };
-        DelayPart { connection: delay_connection(&self.view.scene), speaker_id: d.speaker.as_str().to_string(), text, ways, columns, line: d.line.clone(), exact }
+        DelayPart { connection: delay_connection(&self.view.scene), speaker_id: d.speaker.as_str().to_string(), text, ways, columns, line: d.line.clone(), recovery: d.recovery.as_ref().map(|(s, a)| (s.clone(), self.button(a))), offer: d.offer.as_ref().map(|a| self.button(a)), exact }
     }
 }
 
@@ -645,9 +655,18 @@ mod tests {
                 names.extend(o.act.clone());
                 names.extend(o.cancel.as_ref().map(|b| b.act.clone()));
             }
+            names.extend(d.offer.iter().map(|b| b.act.clone()));
+            names.extend(d.recovery.iter().map(|(_, b)| b.act.clone()));
             names.extend(d.exact.as_ref().and_then(|e| e.default.as_ref()).map(|b| b.act.clone()));
         }
         names
+    }
+
+    #[test]
+    fn playing_on_either_airplay_way_has_the_same_status() {
+        for sample in ["airplay-recovery", "airplay-silence"] {
+            assert_eq!(status_of(sample).place.state, "Playing", "{sample}");
+        }
     }
 
     #[test]
@@ -878,7 +897,7 @@ mod tests {
     fn the_way_in_use_can_be_changed_and_the_delay_typed_in() {
         let v = view_of("kitchen-playing");
         let d = status(&v).delay.unwrap();
-        assert!(d.text.contains("about 150 ms delay"), "{}", d.text);
+        assert!(d.text.contains("about 0.15 s delay"), "{}", d.text);
         let ways = d.ways.as_ref().expect("Kitchen's ways");
         assert_eq!(ways.label, "How this PC sends sound to Kitchen");
         let chosen: Vec<_> = ways.options.iter().filter(|o| o.chosen).collect();

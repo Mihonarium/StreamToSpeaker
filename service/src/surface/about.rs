@@ -19,6 +19,7 @@ pub(super) enum Layout<'a> {
     Delay {
         d: &'a DelayControls,
         head: Arc<Galley>,
+        history: Vec<Vec<Arc<Galley>>>,
         table_y: f32,
         tail: Option<Arc<Galley>>,
     },
@@ -79,6 +80,7 @@ impl<'a> Layout<'a> {
                 t,
             ),
             About::Delay(d) => {
+                let mut history = Vec::new();
                 let (head, head_end) = match &d.head {
                     DelayHead::One(f) => {
                         let c = ink(d.dimmed, t.c.text, t);
@@ -94,7 +96,10 @@ impl<'a> Layout<'a> {
                     }
                     DelayHead::Ways { label, lines } => {
                         let head = wrapped(ui, job(label, t.font(SMALL), ink(d.dimmed, t.c.text_secondary, t)), RIGHT - LEFT, SMALL_LINE, false);
-                        let end = GUTTER + head.size().y + INSET + WAY * lines.len() as f32;
+                        history = lines.iter().map(|l| l.history.iter().map(|s| wrapped(ui, job(s, t.font(CAPTION), t.c.text_secondary),
+                            RIGHT - TEXT, CAP_LINE, false)).collect::<Vec<_>>()).collect();
+                        let end = GUTTER + head.size().y + INSET + WAY * lines.len() as f32
+                            + history.iter().flatten().map(|g| g.size().y).sum::<f32>();
                         (head, end)
                     }
                 };
@@ -110,7 +115,8 @@ impl<'a> Layout<'a> {
                 Self::Delay {
                     d,
                     head,
-                    table_y: head_end + MEDIUM,
+                    history,
+                    table_y: head_end + MEDIUM + if d.recovery.is_some() { LINK_HIT } else { 0.0 },
                     tail,
                 }
             }
@@ -167,8 +173,9 @@ impl<'a> Layout<'a> {
                 Self::Line(g, a, _) => {
                     LINE_TOP + g.size().y + if a.is_some() { GAP + LINK_HIT } else { 0.0 } + GUTTER
                 }
-                Self::Delay { table_y, tail, .. } => {
-                    table_y + TABLE_H + tail.as_ref().map_or(0.0, |g| GAP + g.size().y) + GUTTER
+                Self::Delay { d, table_y, tail, .. } => {
+                    table_y + table_height(d) + tail.as_ref().map_or(0.0, |g| GAP + g.size().y)
+                        + if d.offer.is_some() { HIT + GAP } else if d.reset.is_some() { LINK_HIT } else { 0.0 } + GUTTER
                 }
                 Self::Empty => 0.0,
             })
@@ -266,7 +273,7 @@ impl<'a> Layout<'a> {
             Self::Delay {
                 d,
                 head,
-                table_y,
+                table_y, history,
                 tail,
             } => {
                 match &d.head {
@@ -282,11 +289,23 @@ impl<'a> Layout<'a> {
                             .map(|l| width(ui, &l.name, t.font(SMALL)))
                             .fold(WAY_NAME_MIN, f32::max);
                         let x = (TEXT + widest + GAP).min(RIGHT - NAME_MIN);
-                        for (i, w) in lines.iter().enumerate() {
-                            let y = GUTTER + head.size().y + INSET + i as f32 * WAY;
+                        let mut y = GUTTER + head.size().y + INSET;
+                        for (w, notes) in lines.iter().zip(history) {
                             way_line(ui, o, y, x, w, d.dimmed, t, out);
+                            y += WAY;
+                            for g in notes {
+                                paragraph(ui, o, TEXT, y, g);
+                                y += g.size().y;
+                            }
                         }
                     }
+                }
+                if let Some((prefix, back)) = &d.recovery {
+                    let cy = table_y - MEDIUM - LINK_HIT / 2.0;
+                    let x = LEFT + width(ui, prefix, t.font(SMALL));
+                    label(ui, line(o, LEFT, x, cy, SMALL_LINE), prefix, t.font(SMALL), t.c.text_secondary);
+                    let start = x + GAP;
+                    link(ui, line(o, start, RIGHT.min(start + width(ui, &back.label, t.font(SMALL))), cy, LINK_HIT), 0.0, back, SMALL, t, out);
                 }
                 for (i, row) in d.rows.iter().enumerate() {
                     let y = table_y + i as f32 * (AMOUNT_H + GUTTER);
@@ -316,13 +335,27 @@ impl<'a> Layout<'a> {
                         );
                     }
                 }
+                let mut y = table_y + table_height(d);
                 if let Some(g) = tail {
-                    paragraph(ui, o, LEFT, table_y + TABLE_H + GAP, g);
+                    y += GAP;
+                    paragraph(ui, o, LEFT, y, g);
+                    y += g.size().y;
+                }
+                if let Some(a) = &d.offer {
+                    let w = (width(ui, &a.label, t.font(BODY)) + 2.0 * GUTTER).min(RIGHT - LEFT);
+                    out.button(ui, rect(o, LEFT, y + GAP, w, HIT), a, true, false);
+                } else if let Some(a) = &d.reset {
+                    let w = width(ui, &a.label, t.font(SMALL)).min(RIGHT - LEFT);
+                    link(ui, rect(o, LEFT, y, w, LINK_HIT), 0.0, a, SMALL, t, out);
                 }
             }
         }
     }
 }
+fn table_height(d: &DelayControls) -> f32 {
+    if d.rows.is_empty() { 0.0 } else { TABLE_H }
+}
+
 fn paragraph(ui: &mut Ui, o: Pos2, x: f32, y: f32, g: &Arc<Galley>) {
     paint(ui, rect(o, x, y, g.size().x, g.size().y), g.clone());
 }

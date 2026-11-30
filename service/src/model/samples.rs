@@ -17,6 +17,7 @@ pub fn way(choice: WayChoice, own_ms: u32) -> WaySeen {
     WaySeen {
         way: choice,
         delay: SpeakerDelay::asked(own_ms),
+        adjustment_floor_ms: 0,
         range: DelayRange {
             max_removed_ms: 100,
             max_added_ms: 200,
@@ -27,6 +28,8 @@ pub fn way(choice: WayChoice, own_ms: u32) -> WaySeen {
 }
 pub fn seen(id: SpeakerId, name: &str) -> SpeakerSeen {
     SpeakerSeen {
+        realtime: Default::default(),
+        carried_delay: false,
         airplay_id: None,
         id,
         name: name.into(),
@@ -382,6 +385,54 @@ pub fn named(name: &str) -> Scene {
             let w = &mut speaker_mut(&mut s, &k).ways[0];
             w.delay.change_ms = -(w.range.max_removed_ms as i32);
         }
+        "airplay-recovery" | "airplay-silence" | "airplay-offer" | "airplay-floor" | "airplay-carried"
+        | "airplay-failed" | "airplay-three-ways" | "pc-airplay-failed" => {
+            let sp = speaker_mut(&mut s, &k);
+            use crate::delay;
+            let sonos = name == "airplay-three-ways";
+            let (base, floor, max) = if sonos {
+                (delay::SHORT_BASE_MS, delay::SONOS_RAOP_FLOOR_MS, delay::SHORT_MAX_MS)
+            } else {
+                (delay::HOMEPOD_BASE_MS, delay::HOMEPOD_MINI_FLOOR_MS, delay::HOMEPOD_MAX_MS)
+            };
+            let mut short = way(WayChoice::AirPlayShort, base);
+            short.delay.floor_ms = floor;
+            short.adjustment_floor_ms = floor;
+            short.range = DelayRange { max_removed_ms: base - floor, max_added_ms: max - base };
+            short.applies = Applies::Reconnect;
+            if name == "airplay-floor" { short.delay.change_ms = -80; }
+            if name == "airplay-offer" { short.offer = Some(CutOutOffer::Add { ms: 50 }); }
+            if name == "airplay-carried" { short.delay.change_ms = 100; sp.carried_delay = true; }
+            sp.realtime.back_to_buffered = name == "airplay-recovery";
+            sp.realtime.failed = name.ends_with("-failed");
+            let silent = name == "airplay-silence";
+            if silent { sp.realtime.heard = Some(crate::airplay::record::Heard::Silent); }
+            sp.way = if silent || sp.realtime.failed { WayChoice::AirPlaySteady } else { short.way };
+            let mut steady = way(WayChoice::AirPlaySteady, delay::STEADY_BASE_MS);
+            steady.applies = Applies::Fixed;
+            if sonos {
+                steady.delay.floor_ms = floor;
+                steady.adjustment_floor_ms = floor;
+                steady.range = DelayRange { max_removed_ms: delay::STEADY_BASE_MS - delay::STEADY_MIN_MS,
+                    max_added_ms: delay::STEADY_MAX_MS - delay::STEADY_BASE_MS };
+                steady.applies = Applies::Reconnect;
+            }
+            sp.ways = vec![short, steady];
+            sp.kind = SpeakerKind::HomePod;
+            if sonos {
+                sp.kind = SpeakerKind::Sonos;
+                let mut native = way(WayChoice::Native, delay::UPNP_OWN_MS);
+                native.delay.change_ms = -50;
+                native.range = DelayRange { max_removed_ms: delay::UPNP_REMOVE_MAX_MS, max_added_ms: delay::UPNP_ADD_MAX_MS };
+                sp.ways.insert(0, native);
+            }
+            let selected = sp.way;
+            s.situation.speakers.iter_mut().find(|r| r.id == k).unwrap().way = selected;
+            if name == "pc-airplay-failed" {
+                s.situation.note = Some(Note { cause: Cause::WayFailed { speaker: k, why: PickWhy::RealtimeFailed },
+                    at: Some(LocalTime::new(8, 2)), ahead: None, available_again: false });
+            }
+        }
         "kitchen-fixed-way" => {
             let sp = speaker_mut(&mut s, &k);
             sp.way = WayChoice::AirPlaySteady;
@@ -672,7 +723,7 @@ pub fn named(name: &str) -> Scene {
     }
     // The moments that raise a pop-up by the clock: a speaker becoming
     // available again and headphones being connected raise none.
-    if matches!(name, "pc-kitchen-stopped-responding" | "pc-headphones-disconnected" | "pc-kitchen-didnt-respond" | "pc-long-name-didnt-respond" | "pc-music-assistant-moved") {
+    if matches!(name, "pc-airplay-failed" | "pc-kitchen-stopped-responding" | "pc-headphones-disconnected" | "pc-kitchen-didnt-respond" | "pc-long-name-didnt-respond" | "pc-music-assistant-moved") {
         s.situation.popups.popup = s.situation.note.clone().map(|n| shown(Popup::Note(n)));
     }
     if name == "question" {
@@ -764,6 +815,14 @@ macro_rules! with_sample_names {
             "kitchen-least-delay",
             "kitchen-fixed-way",
             "homepod-steady-only",
+            "airplay-recovery",
+            "airplay-silence",
+            "airplay-offer",
+            "airplay-floor",
+            "airplay-carried",
+            "airplay-failed",
+            "airplay-three-ways",
+            "pc-airplay-failed",
             "kitchen-change-stops-sound",
             "kitchen-away",
             "kitchen-except-an-app",

@@ -72,7 +72,7 @@ pub(super) fn popup_words(scene: &Scene, what: &Popup) -> PopupView {
         ),
         Popup::DidntGetReady { speaker, why } => {
             let (title, sentence) = notes::didnt_get_ready(scene, speaker, *why);
-            (title, Some(sentence), None)
+            (title, Some(sentence), notes::buffered_after_failure(scene, speaker, Some(*why)))
         }
         Popup::NoSpeakerChosen => (
             t!(lang, NoSpeakerChosen),
@@ -178,6 +178,18 @@ pub fn tray(scene: &Scene) -> Tray {
         }
     }));
     menu[2].group_start = true;
+    if let Some(id) = scene.situation.place_speaker().filter(|id| scene.speaker(id).is_some_and(|s| s.way != super::situation::WayChoice::Native)) {
+        if let super::panel::About::Delay(d) = super::panel::delay_about(scene, id) {
+            if let super::panel::DelayHead::Ways { lines, .. } = d.head {
+                for (i, line) in lines.into_iter().enumerate() {
+                    let mut entry = MenuEntry::new(line.spoken, line.command);
+                    entry.group_start = i == 0;
+                    entry.checked = line.chosen;
+                    menu.push(entry);
+                }
+            }
+        }
+    }
     let settings = menu.len();
     menu.push(MenuEntry::new(
         t!(lang, Settings),

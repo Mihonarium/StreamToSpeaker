@@ -53,6 +53,7 @@ fn failure_title(lang: Lang, name: &str, why: PickWhy, ma: bool) -> String {
         PickWhy::WrongSecret(Secret::Code) => t!(lang, CodeDidntWork),
         PickWhy::WrongSecret(Secret::Password) => t!(lang, PasswordDidntWork),
         PickWhy::CouldntStart => t!(lang, CouldntStartPlaying, speaker = name),
+        PickWhy::RealtimeFailed => t!(lang, RealtimeFailedTitle, speaker = name),
         PickWhy::Refused => t!(lang, RefusedConnection, speaker = name),
     }
 }
@@ -184,11 +185,21 @@ fn words(scene: &Scene, n: &Note, name: &str) -> (String, String) {
     }
 }
 
+pub(super) fn buffered_after_failure(scene: &Scene, id: &SpeakerId, why: Option<PickWhy>) -> Option<Act> {
+    let buffered = super::situation::WayChoice::AirPlaySteady;
+    (why == Some(PickWhy::RealtimeFailed) && scene.speaker(id)?.offers(buffered)).then(|| Act::new(
+        t!(scene.lang, PlayWithWay, speaker = &scene.speaker_name(id), way = &t!(scene.lang, Buffered)),
+        Command::Switch { place: Place::of_speaker(id), way: Some(buffered) },
+    ))
+}
+
 pub fn note(scene: &Scene, n: &Note) -> NoteView {
     let lang = scene.lang;
     let name = scene.speaker_name(n.cause.speaker());
     let (title, sentence) = words(scene, n, &name);
-    let button = n.button().map(|b| match b {
+    let button = buffered_after_failure(scene, n.cause.speaker(), match n.cause {
+        Cause::WayFailed { why, .. } | Cause::DidntGetReady { why, .. } if n.ahead.is_none() => Some(why), _ => None,
+    }).or_else(|| n.button().map(|b| match b {
         // Trying can't connect Music Assistant: its server connects to this
         // PC. While it isn't connected, its page says what that takes.
         NoteButton::TryAgain(id)
@@ -215,7 +226,7 @@ pub fn note(scene: &Scene, n: &Note) -> NoteView {
             Act::new(t!(lang, SwitchToPcNow), switch(Place::ThisPc))
         }
         NoteButton::SwitchToThisPc => switch_to_pc(lang),
-    });
+    }));
     NoteView {
         mark: if n.failure() { Mark::Warn } else { Mark::Info },
         title,

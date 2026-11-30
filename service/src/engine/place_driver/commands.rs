@@ -1,11 +1,14 @@
 //! Commands whose effect also belongs to the app or Windows.
 
 use super::*;
+use crate::airplay::record::{Heard, Stream};
 use crate::engine::driver::refusal;
 use crate::model::command::{DelayOutcome, DelayStep, NoticeKind, Open, VolumeOwner};
 
 /// After *Donate*, the line doesn't ask again for this many days.
 const DONATION_AFTER_DONATE_DAYS: u64 = 365;
+
+const REALTIME_RECOVERY_MS: u64 = 30_000;
 
 impl PlaceDriver {
     pub(super) fn command_id(&self, speaker: &SpeakerId) -> String {
@@ -60,17 +63,67 @@ impl PlaceDriver {
             canonical = Command::Switch { place: crate::model::Place::of_speaker(&speaker), way };
             &canonical
         } else if let Command::UseDelayChoice { speaker, choice } = cmd {
-            let (choice, way) = match choice {
-                crate::model::facts::DelayChoice::Short => (crate::delay::DelayChoice::Short, WayChoice::AirPlayShort),
-                crate::model::facts::DelayChoice::Steady => (crate::delay::DelayChoice::Steady, WayChoice::AirPlaySteady),
+            let way = match choice {
+                crate::model::facts::DelayChoice::Short => WayChoice::AirPlayShort,
+                crate::model::facts::DelayChoice::Steady => WayChoice::AirPlaySteady,
             };
-            if self.core.place_speaker() != Some(speaker) {
-                app.store_delay_choice(&self.app_id(speaker, way), choice, false).map_err(|why| refusal(why, speaker))?;
-            }
             canonical = Command::ChooseWay { speaker: speaker.clone(), way };
             &canonical
         } else { cmd };
+        let mut switched_to_realtime = false;
+        if let Command::ChooseWay { speaker, way } = cmd {
+            let available = obs.world.speakers.iter().any(|s| s.id == *speaker && s.ways.contains(way));
+            if !available { return Err(Refusal::ControlChanged); }
+            let previous = self.core.situation(&obs.world, now).speaker(speaker).map(|s| s.way);
+            switched_to_realtime = *way == WayChoice::AirPlayShort && previous != Some(*way);
+            if self.core.place_speaker() != Some(speaker) && *way != WayChoice::Native {
+                let id = self.app_id(speaker, *way);
+                if app.delay_status_of(&id).choice.is_some() {
+                    let choice = if *way == WayChoice::AirPlayShort { crate::delay::DelayChoice::Short } else { crate::delay::DelayChoice::Steady };
+                    app.store_delay_choice(&id, choice, false).map_err(|why| refusal(why, speaker))?;
+                }
+            }
+        }
+        if matches!(cmd, Command::FirstRunAction(crate::model::command::FirstRunAction::Heard)) {
+            use crate::http_server::ChimeEvidence;
+            use crate::model::situation::FirstRunStep;
+            if let Some(FirstRunStep::Two { speaker, level: Some(_), .. }) = self.core.situation(&obs.world, now).first_run {
+                let attempt = app.hub.chime.lock().unwrap().as_ref().filter(|a| a.speaker == speaker).map(|a| a.evidence);
+                if let Some(ChimeEvidence::AirPlay { way, realtime_choice, .. }) = attempt {
+                    let id = self.app_id(&speaker, WayChoice::AirPlayShort);
+                    app.record_airplay_answer(&id, Some(way), realtime_choice, Heard::Plays);
+                    if realtime_choice { self.realtime_until.remove(&speaker); }
+                }
+            }
+        }
         match cmd {
+            Command::HeardAirPlay { speaker, connection } => {
+                let (id, way) = app.airplay_way_now().filter(|(id, _)| self.speaker_of(id) == *speaker
+                    && app.session_number() == *connection).ok_or(Refusal::ControlChanged)?;
+                let realtime = way.stream == Stream::Realtime && app.delay_status_of(&id).choice != Some(crate::delay::DelayChoice::Steady);
+                app.record_airplay_answer(&id, Some(way), realtime, Heard::Plays);
+                if realtime { self.realtime_until.remove(speaker); }
+                Ok(Effect::Done)
+            }
+            Command::BackToBuffered(speaker) => {
+                if !self.realtime_until.get(speaker).is_some_and(|until| now.mono_ms < *until) {
+                    return Err(Refusal::ControlChanged);
+                }
+                let id = self.app_id(speaker, WayChoice::AirPlayShort);
+                let situation = self.core.situation(&obs.world, now);
+                let on_short = situation.place_speaker() == Some(speaker)
+                    && situation.speaker(speaker).is_some_and(|s| s.way == WayChoice::AirPlayShort)
+                    && !situation.picking.as_ref().is_some_and(|p| &p.speaker == speaker);
+                let actual = app.airplay_way_now().filter(|(active, way)| on_short && active == &id
+                    && way.stream == Stream::Realtime).map(|(_, way)| way);
+                app.record_airplay_answer(&id, actual, true, Heard::Silent);
+                self.realtime_until.remove(speaker);
+                self.command(from, &Command::ChooseWay { speaker: speaker.clone(), way: WayChoice::AirPlaySteady })
+            }
+            Command::ResetCarriedDelay(speaker) => {
+                app.reset_carried_delay(&self.app_id(speaker, WayChoice::AirPlayShort));
+                Ok(Effect::Done)
+            }
             Command::SetVolume { owner, level } => {
                 self.set_volume(owner, Some(*level), None);
                 if matches!(owner, VolumeOwner::Speaker(_)) {
@@ -167,6 +220,18 @@ impl PlaceDriver {
                 Ok(Effect::Done)
             }
             Command::DismissNotice(_) => Ok(Effect::Done),
+            Command::UseBufferedOffer(speaker) => {
+                let id = self.command_id(speaker);
+                let status = app.delay_status_of(&id);
+                if status.offer.is_none() || status.choice != Some(crate::delay::DelayChoice::Short)
+                    || self.core.place_speaker() != Some(speaker)
+                    || !obs.world.speakers.iter().any(|s| &s.id == speaker && s.ways.contains(&WayChoice::AirPlaySteady)) {
+                    return Err(Refusal::ControlChanged);
+                }
+                let result = self.command(from, &Command::ChooseWay { speaker: speaker.clone(), way: WayChoice::AirPlaySteady });
+                if result.is_ok() { app.close_delay_offer(&id); }
+                result
+            }
             Command::DelayOffer { speaker, take } => {
                 let id = self.command_id(speaker);
                 if *take {
@@ -193,6 +258,11 @@ impl PlaceDriver {
                         app.note_user_pick();
                     }
                     match cmd {
+                        Command::ChooseWay { speaker, .. } if switched_to_realtime => {
+                            self.realtime_until.retain(|_, until| now.mono_ms < *until);
+                            self.realtime_until.insert(speaker.clone(), now.mono_ms + REALTIME_RECOVERY_MS);
+                        }
+                        Command::ChooseWay { speaker, way } if *way != WayChoice::AirPlayShort => { self.realtime_until.remove(speaker); }
                         Command::PanelShown(open) => {
                             self.panel_open = *open;
                             if !open { self.donation_showing = false; }

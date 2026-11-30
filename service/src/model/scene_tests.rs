@@ -1023,12 +1023,38 @@ fn way_lines(s: &Scene) -> Vec<WayLine> {
     lines
 }
 #[test]
+fn airplay_controls_say_what_the_listener_can_do() {
+    let make = |name| delay(super::panel::panel(&super::samples::named(name)).about);
+    let d = make("airplay-recovery");
+    let (prefix, action) = d.recovery.unwrap();
+    assert_eq!((prefix.as_str(), action.label.as_str()), ("No sound?", "Back to Buffered"));
+    let d = make("airplay-offer");
+    assert_eq!(d.line.as_deref(), Some("Kitchen’s sound keeps cutting out."));
+    assert_eq!(d.offer.unwrap().label, "Switch Kitchen to Buffered");
+    let mut connecting = super::samples::named("airplay-offer");
+    connecting.situation.doing = Doing::Connecting;
+    let panel = super::panel::panel(&connecting);
+    assert_eq!((panel.place.state.text.as_str(), panel.place.state.sign), ("Connecting…", Sign::Spinner));
+    let controls = delay(panel.about);
+    assert!(controls.dimmed && controls.offer.is_none() && controls.line.is_none());
+    let d = make("airplay-floor");
+    assert_eq!(d.line.as_deref(), Some("Kitchen can’t play with less delay than 0.12 s."));
+    assert!(!d.rows[0].enabled && d.rows[1].enabled);
+    for (sample, words) in [("airplay-silence", "Played nothing on Kitchen last time"),
+        ("airplay-failed", "Didn’t start on Kitchen last time")] {
+        let DelayHead::Ways { lines, .. } = make(sample).head else { panic!() };
+        assert_eq!(lines[0].history, [words]);
+        assert!(lines[0].command.is_some());
+    }
+}
+
+#[test]
 fn figures_ways_and_a_press() {
     use WayChoice::*;
     let mut s = scene();
     for (own_ms, change_ms, measured, expected) in [
         (149, 0, false, "about 149 ms"),
-        (1975, 0, false, "about 1.98 s"),
+        (1975, 0, false, "about 1.975 s"),
         (2000, 0, false, "about 2 s"),
         (2000, 0, true, "2 s"),
         (150, 0, true, "150 ms"),
@@ -1050,16 +1076,22 @@ fn figures_ways_and_a_press() {
         way(AirPlayShort, 500),
         way(AirPlaySteady, 2000),
     ];
+    for (from, expected) in [(DelayFrom::Asked, "about 0.135 s"), (DelayFrom::Reported, "about 0.135 s"),
+        (DelayFrom::Measured, "0.135 s")] {
+        s.speakers[0].ways[1].delay = SpeakerDelay { own_ms: 135, floor_ms: 0, change_ms: 0, from };
+        assert_eq!(way_lines(&s)[1].gives.figure, expected);
+    }
+    s.speakers[0].ways[1].delay = SpeakerDelay::asked(500);
     let lines = way_lines(&s);
-    assert_eq!(lines.len(), 2);
-    assert_eq!(lines[0].spoken, "Sonos · about 150 ms delay");
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0].spoken, "Sonos · about 0.15 s delay");
     assert!(lines[0].chosen && lines[0].command.is_none());
     assert_eq!(
-        lines[1].spoken,
-        "AirPlay · about 2 s delay, but cuts out less"
+        lines[2].spoken,
+        "Buffered · about 2 s delay · cuts out less"
     );
     assert_eq!(
-        lines[1].command,
+        lines[2].command,
         Some(Command::ChooseWay {
             speaker: kitchen(),
             way: AirPlaySteady
@@ -1074,7 +1106,7 @@ fn figures_ways_and_a_press() {
     let current = &mut s.speakers[0].ways[0];
     current.delay.change_ms =
         super::facts::press(current.range, current.delay.change_ms, step).after_ms;
-    assert_eq!(way_lines(&s)[0].gives.figure, "about 125 ms");
+    assert_eq!(way_lines(&s)[0].gives.figure, "about 0.125 s");
     s.speakers[0].airplay = Some(AirPlayShort);
     assert_eq!(way_lines(&s)[1].way, AirPlayShort);
     s.speakers[0].kind = SpeakerKind::Other {
@@ -1090,7 +1122,7 @@ fn figures_ways_and_a_press() {
     });
     let lines = way_lines(&s);
     assert!(lines.iter().all(|l| l.command.is_none()));
-    assert_eq!(lines[1].spoken, "AirPlay · Connecting…");
+    assert_eq!(lines[1].spoken, "Real time · Connecting…");
     assert_button(
         lines[1].connecting.as_ref(),
         Some(("Cancel", Command::CancelSwitch)),
@@ -1101,8 +1133,8 @@ fn figures_ways_and_a_press() {
     s.speakers[0].ways.remove(0);
     s.speakers[0].way = AirPlaySteady;
     let lines = way_lines(&s);
-    assert_eq!(lines[0].name, "Less delay");
-    assert_eq!(lines[1].name, "Steadier");
+    assert_eq!(lines[0].name, "Real time");
+    assert_eq!(lines[1].name, "Buffered");
     assert!(lines[1].chosen);
 }
 
@@ -1114,7 +1146,7 @@ fn delay_limits_fixed_progress_and_dimmed_states() {
             -100,
             false,
             true,
-            "Kitchen can’t play with less delay than this.",
+            "Kitchen can’t play with less delay than 50 ms.",
         ),
         (
             200,
@@ -1154,14 +1186,14 @@ fn delay_limits_fixed_progress_and_dimmed_states() {
     let homepod = super::samples::named("homepod-steady-only");
     let fixed = delay(view(&homepod).about);
     assert!(fixed.rows.iter().all(|r| !r.enabled));
-    assert_eq!(fixed.line.as_deref(), Some("HomePod’s delay can’t be changed."));
+    assert_eq!(fixed.line.as_deref(), Some("HomePod’s delay can’t be changed. For videos, choose a speaker with less delay."));
     // Both Short and Sonos can change the delay. Only the first should be suggested.
     let mut three = s.clone();
     three.speakers[0].ways.insert(0, way(WayChoice::AirPlayShort, 125));
-    assert!(refusal(&three, &kitchen()).contains("Choose “Less delay”"));
+    assert!(refusal(&three, &kitchen()).contains("Choose “Real time”"));
     let d = delay(view(&three).about);
-    assert_eq!(d.line.as_deref(), Some("To change the delay, choose Less delay above."));
-    assert!(way_lines(&three).iter().any(|l| l.name == "Less delay" && l.command == Some(Command::ChooseWay {
+    assert_eq!(d.line.as_deref(), Some("To change the delay, choose Real time above."));
+    assert!(way_lines(&three).iter().any(|l| l.name == "Real time" && l.command == Some(Command::ChooseWay {
         speaker: kitchen(), way: WayChoice::AirPlayShort,
     })));
     for (progress, expected) in [
@@ -1366,7 +1398,7 @@ fn rows_show_the_state_and_its_actions() {
     s.speakers[0].way = WayChoice::AirPlaySteady;
     assert_eq!(
         view(&s).list.rows[0].tooltip.as_deref(),
-        Some("Switch to Kitchen by AirPlay")
+        Some("Play on Kitchen with Buffered")
     );
     s.situation.spot = Spot::Speaker(kitchen());
     assert!(view(&s).list.rows[0].command.is_none());
@@ -2058,7 +2090,7 @@ fn has_address(s: &str) -> bool {
 pub(super) fn check_words_allowing(what: &str, kind: &str, text: &str, twins: &[String]) {
     assert!(!text.trim().is_empty() || kind == "delay button", "{what}: empty {kind}");
     assert!(!text.contains('{') && !text.contains('}'), "{what}: unfilled placeholder in {kind}: {text}");
-    let lower = text.to_lowercase();
+    let lower = text.replace("Buffered", "").to_lowercase();
     for w in NEVER {
         assert!(!lower.contains(w), "{what}: “{w}” in {kind}: {text}");
     }

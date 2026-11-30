@@ -500,7 +500,7 @@ fn every_sentence_of_the_settings_block_is_said_and_none_is_left_unfilled() {
             }
         }
     }
-    for expected in ["Set", "Use the default: 150 ms", "Try Kitchen again", "Switch to Kitchen by AirPlay", "Use “Steadier”",
+    for expected in ["Set", "Use the default: 150 ms", "Try Kitchen again", "Switch to Kitchen by AirPlay", "Switch Kitchen to Buffered",
         "Show a new code",
         "Kitchen plays nothing from this PC while Setup installs the update."] {
         assert!(drawn.iter().any(|t| t == expected), "missing {expected:?}");
@@ -720,6 +720,22 @@ fn a_search_error_is_reported_until_the_next_search_starts() {
     }));
     app.search_restarted();
     assert!(!settings.discovery_check().lines.iter().any(|l| matches!(l, FindLine::Failed { .. })));
+}
+
+#[test]
+fn an_added_homepod_keeps_the_way_and_delay_shown_by_the_probe() {
+    use crate::airplay::discovery::{FEAT_AUDIO, FEAT_PTP, FEAT_TRANSIENT_PAIRING};
+    use crate::manual_speakers::{airplay_renderer, ManualKind, ManualSpeaker, ReceiverInfo};
+    let (app, port, _) = real();
+    let entry = ManualSpeaker { kind: ManualKind::AirPlay, name: "Den".into(), host: "192.0.2.44".into(), port: 7000 };
+    let info = ReceiverInfo { model: Some("AudioAccessory5,1".into()), features: Some(FEAT_AUDIO | FEAT_PTP | FEAT_TRANSIENT_PAIRING), ..Default::default() };
+    let receiver = airplay_renderer(&entry, entry.host.parse().unwrap(), Some(&info));
+    assert_eq!(app.probed_airplay_delay(receiver.clone()), 200);
+    let id = app.add_probed_speaker(entry.kind, &entry.name, &entry.host, "7000", Some(receiver)).unwrap();
+    let status = app.delay_status_of(&id);
+    assert_eq!(status.choice, Some(crate::delay::DelayChoice::Short));
+    assert_eq!(status.figure.with_change(status.change_ms), 200);
+    assert_eq!(port.speaker(&id).unwrap().row.kind, SpeakerKind::HomePod);
 }
 
 #[test]
@@ -1202,7 +1218,7 @@ fn the_chime_check_tracks_only_the_chosen_attempt_and_accepts_a_late_fetch() {
     assert_eq!(settings.chime_check(&speaker), ChimeCheck::Requested);
     for (reached, expected) in [(None, ChimeCheck::Unknown), (Some(Reached::No { silent: false }), ChimeCheck::Unknown),
         (Some(Reached::No { silent: true }), ChimeCheck::NotReached(None)), (Some(Reached::Yes), ChimeCheck::Reached)] {
-        app.hub.chime_evidence(8, ChimeEvidence::AirPlay { reached, ip });
+        app.hub.chime_evidence(8, ChimeEvidence::AirPlay { reached, ip, realtime_choice: true, way: crate::airplay::record::AirPlayWay::AIRPLAY1 });
         assert_eq!(settings.chime_check(&speaker), expected);
     }
 }

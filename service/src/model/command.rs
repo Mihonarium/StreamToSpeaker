@@ -103,6 +103,10 @@ pub enum Command {
     /// A way or base delay chosen in the delay block or a row's menu: for
     /// the place's speaker a switch to that way, for another speaker the
     /// way its next switch uses.
+    UseBufferedOffer(SpeakerId),
+    BackToBuffered(SpeakerId),
+    HeardAirPlay { speaker: SpeakerId, connection: u64 },
+    ResetCarriedDelay(SpeakerId),
     ChooseWay { speaker: SpeakerId, way: WayChoice },
     /// *Play a test chime*: a chime on that speaker only, whatever the
     /// place. `confirmed` when the person already answered the speaker's

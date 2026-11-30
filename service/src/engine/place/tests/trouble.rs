@@ -21,7 +21,7 @@ fn clock_handoff_connects_immediately_and_keeps_the_full_lock_window() {
     r.speaker(K, SpeakerSignal::FollowAirPlayClock);
     let job = r.job(Purpose::SoundStarted);
     assert!(!job.look_first);
-    r.wait(30_001);
+    r.wait(numbers::FOLLOW_CONNECT_MS - 1);
     assert_eq!((r.sit().doing, r.sit().note), (Doing::Connecting, None));
     assert_eq!(r.job(Purpose::SoundStarted), job);
     r.end(Purpose::SoundStarted, Ended::Ready);
@@ -34,7 +34,7 @@ fn sound_start_allows_a_remembered_follower_to_lock() {
     r.w.speakers.iter_mut().find(|s| s.id == id(K)).unwrap().follows_airplay_clock = true;
     r.play(SPOTIFY);
     let job = r.job(Purpose::SoundStarted);
-    r.wait(30_001);
+    r.wait(numbers::FOLLOW_CONNECT_MS - 1);
     assert_eq!(r.job(Purpose::SoundStarted), job);
 }
 

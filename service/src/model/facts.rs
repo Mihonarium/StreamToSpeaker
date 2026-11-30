@@ -134,7 +134,7 @@ impl SpeakerDelay {
 
     /// The delay with the change, never below the floor.
     pub(crate) fn total_ms(self) -> i64 {
-        (i64::from(self.own_ms) + i64::from(self.change_ms)).max(0).max(i64::from(self.floor_ms))
+        i64::from(crate::delay::Figure::adjusted(self.own_ms, self.floor_ms, self.change_ms))
     }
 
     /// Whether a sync check measured it.

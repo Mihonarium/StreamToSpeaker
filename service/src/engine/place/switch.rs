@@ -513,6 +513,7 @@ impl Core {
             Ended::NoNetwork => PickWhy::NoNetwork,
             Ended::NeedsSecret(secret) => PickWhy::NeedsSecret(secret),
             Ended::WrongSecret(secret) => PickWhy::WrongSecret(secret),
+            Ended::RealtimeFailed => PickWhy::RealtimeFailed,
             Ended::CouldntStart => PickWhy::CouldntStart,
             Ended::Refused => PickWhy::Refused,
         };
@@ -630,6 +631,7 @@ impl Core {
             Ended::NoNetwork => PickWhy::NoNetwork,
             Ended::NeedsSecret(secret) => PickWhy::NeedsSecret(secret),
             Ended::WrongSecret(secret) => PickWhy::WrongSecret(secret),
+            Ended::RealtimeFailed => PickWhy::RealtimeFailed,
             Ended::CouldntStart => PickWhy::CouldntStart,
             Ended::Refused => PickWhy::Refused,
         };

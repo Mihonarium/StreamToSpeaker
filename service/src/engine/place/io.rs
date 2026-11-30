@@ -234,6 +234,8 @@ pub enum Event {
 /// How a connection ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ended {
+    /// The requested Real time connection failed during bring-up.
+    RealtimeFailed,
     /// The speaker is ready and plays this PC's stream (or the chime).
     Ready,
     /// The look found it playing something else; nothing was sent.

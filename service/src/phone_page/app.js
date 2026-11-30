@@ -334,6 +334,19 @@
         b.disabled = !c.enabled;
       }
     }
+    for (const [id, button, prefix] of [
+      ['recovery', d.recovery && d.recovery[1], d.recovery && d.recovery[0]],
+      ['delay-offer', d.offer, ''],
+    ]) {
+      const box = $(id);
+      box.hidden = !button;
+      const shape = JSON.stringify([button, prefix]);
+      if (box.dataset.shape !== shape) {
+        box.dataset.shape = shape;
+        box.textContent = prefix ? prefix + ' ' : '';
+        if (button) box.append(actButton(button, id === 'recovery' ? 'link' : ''));
+      }
+    }
     setText($('delay-line'), d.line || '');
     renderExact(d);
   }
@@ -408,6 +421,7 @@
     setText($('exact-label'), e.label);
     setText($('exact-unit'), e.unit);
     setText($('exact-set'), e.set);
+    if (exactFor) validateExact(false);
   }
 
   function openExact() {
@@ -416,7 +430,8 @@
     exactFor = { speaker: d.speaker_id, connection: d.connection };
     const input = $('exact-ms');
     input.value = String(d.exact.ms);
-    $('exact-set').disabled = false;
+    $('exact-help').hidden = false;
+    validateExact(false);
     $('exact-open').hidden = true;
     $('exact-form').hidden = false;
     input.focus();
@@ -425,19 +440,35 @@
 
   function closeExact() {
     exactFor = null;
+    $('exact-help').hidden = true;
     $('exact-form').hidden = true;
     $('exact-open').hidden = false;
   }
 
   function typedMs() {
     const text = $('exact-ms').value.trim();
-    return /^[0-9]{1,5}$/.test(text) && Number(text) <= 60000 ? Number(text) : null;
+    return /^-?[0-9]+$/.test(text) && Number.isSafeInteger(Number(text)) ? Number(text) : null;
+  }
+
+  function validateExact(correct) {
+    const e = status && status.delay && status.delay.exact;
+    if (!e || !exactFor) return false;
+    const value = typedMs();
+    const outside = value !== null && (value < e.min_ms || value > e.max_ms);
+    if (outside) {
+      exactFor.detail = value < e.min_ms ? e.below : e.above;
+      if (correct) $('exact-ms').value = String(Math.max(e.min_ms, Math.min(e.max_ms, value)));
+    }
+    setText($('exact-range'), e.range || '');
+    setText($('exact-bound'), exactFor.detail || '');
+    $('exact-set').disabled = value === null || (outside && !correct);
+    return value !== null && !outside;
   }
 
   async function setExact() {
     const ms = typedMs();
-    if (ms === null || exactFor === null) return;
-    if (await act('/phone/delay', Object.assign({ delay_ms: ms }, exactFor), 10000)) closeExact();
+    if (!validateExact(true)) return;
+    if (await act('/phone/delay', { delay_ms: ms, speaker: exactFor.speaker, connection: exactFor.connection }, 10000)) closeExact();
   }
 
   function sendVolume(change) {
@@ -547,8 +578,10 @@
   $('exact-close').setAttribute('aria-label', words.close);
   $('exact-set').addEventListener('click', setExact);
   $('exact-ms').addEventListener('input', () => {
-    $('exact-set').disabled = typedMs() === null;
+    if (exactFor) exactFor.detail = '';
+    validateExact(false);
   });
+  $('exact-ms').addEventListener('blur', () => validateExact(true));
   $('exact-ms').addEventListener('keydown', (ev) => {
     if (ev.key === 'Enter') {
       ev.preventDefault();

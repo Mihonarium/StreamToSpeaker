@@ -19,6 +19,7 @@
 //!   follows the grandmaster announced by its members. The media scheduler
 //!   and control syncs use that same domain (see [`crate::airplay::ap2_ptp`]).
 
+use crate::model::text::{t, Lang};
 use anyhow::{Context, Result};
 use byteorder::{BigEndian, ByteOrder};
 use crossbeam_channel::{Receiver, TryRecvError};
@@ -1907,9 +1908,7 @@ fn encoder_failed(faults: &FaultSlot, stop_flag: &AtomicBool, detail: String, pl
         return;
     }
     faults.raise_unless_repeated("encoder_failed", FaultChannel::Media, detail, played, || {
-        "Windows' AAC encoder failed again after reconnecting. The realtime stream doesn't use \
-         it: choose \"Less delay\" on the speaker's page, then select the speaker again."
-            .to_string()
+        t!(Lang::English, AirPlayEncoderAdvice)
     });
 }
 
@@ -2012,12 +2011,8 @@ fn anchor_failed_message(
              then select the speaker again.",
             crate::PRODUCT_NAME
         ),
-        AnchorAdvice::FollowsOurClock if homepod => "it refused to start playing on this PC's clock. Choose \
-             \"Less delay\" on the HomePod's page, then select it again."
-            .to_string(),
-        AnchorAdvice::FollowsOurClock => "it refused to start playing on this PC's clock. Choose \
-             \"Less delay\" on the speaker's page, then select the speaker again."
-            .to_string(),
+        AnchorAdvice::FollowsOurClock if homepod => t!(Lang::English, AirPlayHomePodAdvice),
+        AnchorAdvice::FollowsOurClock => t!(Lang::English, AirPlaySpeakerAdvice),
         AnchorAdvice::RefusedOnItsClock => {
             "it refused to start playing, although this PC was following its clock. Select it again.".to_string()
         }
@@ -2801,7 +2796,7 @@ mod tests {
             let fault = rig.faults.get().unwrap();
             assert_eq!((fault.code, fault.retryable), ("encoder_failed", retryable), "round {round}");
             if !retryable {
-                assert!(fault.to_string().contains("\"Less delay\" on the speaker's page"), "{fault}");
+                assert!(fault.to_string().contains("Real time on the speaker’s page"), "{fault}");
             }
         }
     }
@@ -2855,8 +2850,8 @@ mod tests {
         assert!(neutral.contains("could not open UDP port 319") && !neutral.contains("program"), "{neutral}");
         let firewall = text(&refused, None, none, false);
         assert!(firewall.contains("Windows Firewall") && !firewall.contains("private"), "{firewall}");
-        assert!(text(&refused, None, follows_us, false).contains("\"Less delay\" on the speaker's page"));
-        assert!(text(&refused, None, follows_us, true).contains("\"Less delay\" on the HomePod's page"));
+        assert!(text(&refused, None, follows_us, false).contains("Real time on the speaker’s page"));
+        assert!(text(&refused, None, follows_us, true).contains("Real time on the HomePod’s page"));
         assert!(!text(&refused, None, locked, false).contains("Firewall"));
     }
 

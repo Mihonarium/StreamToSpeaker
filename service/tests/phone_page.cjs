@@ -18,6 +18,7 @@ function phone(postReply) {
       const attributes = new Map();
       ids.set(id, {
         dataset: {}, classList: { toggle() {}, add() {} }, children: [],
+        focus() {}, select() {},
         addEventListener(type, f) { listeners[type] = f; },
         fire(type, event = {}) { return listeners[type](event); },
         setAttribute(name, value) { attributes.set(name, value); },
@@ -59,10 +60,10 @@ function phone(postReply) {
     scheduled.delete(entry[0]);
     entry[1].fn();
   }
-  async function healthy(owner, places = []) {
+  async function healthy(owner, places = [], delay = null) {
     requests.shift().resolve(response({
       place: { id: owner, volume: { owner, max: 100, level: 50, enabled: true }, offers: { buttons: [] } },
-      places, delay: null, message: null,
+      places, delay, message: null,
     }));
     await new Promise(setImmediate);
   }
@@ -192,4 +193,22 @@ test('a link that stops working is asked again slowly, works again by itself, an
   assert.equal(p.element('app').hidden, false);
   assert.equal(p.element('controls').disabled, false);
   p.timer(1000);
+});
+
+test('exact delay explains the floor and sends the corrected value only after confirmation', async () => {
+  const p = phone();
+  const exact = { ms: 200, min_ms: 120, max_ms: 2000, range: 'Kitchen’s delay can be from 120 to 2000 ms.',
+    below: 'Kitchen can’t play with less delay than 0.12 s.', above: 'The nearest delay Kitchen can use is 2000 ms.' };
+  await p.healthy('Kitchen', [], { connection: 'c', speaker_id: 'k', columns: [], exact });
+  p.element('exact-open').fire('click');
+  const input = p.element('exact-ms');
+  input.value = '80';
+  input.fire('input');
+  assert.equal(p.element('exact-set').disabled, true);
+  assert.equal(p.element('exact-bound').textContent, exact.below);
+  input.fire('keydown', { key: 'Enter', preventDefault() {} });
+  assert.equal(input.value, '120');
+  assert.equal(p.posts.length, 0);
+  await p.element('exact-set').fire('click');
+  assert.deepEqual(p.posts[0], { speaker: 'k', connection: 'c', delay_ms: 120 });
 });

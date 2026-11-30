@@ -39,6 +39,8 @@ pub struct DelayStatus {
     /// addition and floor included, and what that rests on
     /// ([`Setting::figure`]). With the change: [`Figure::with_change`].
     pub figure: Figure,
+    /// Receiver floor for the next change. A running first pin can still have a higher figure.
+    pub adjustment_floor_ms: u32,
     /// What was removed (negative) or added (positive), ms.
     pub change_ms: i32,
     /// How far it can be changed; `None` where it can't be.
@@ -372,7 +374,7 @@ impl App {
         } else if crate::sendspin_app::is_sendspin_id(id) {
             Kind::Sendspin
         } else if id.starts_with("airplay:") {
-            match self.airplay_discovery.as_deref().and_then(|d| d.find_by_id(id)) {
+            match self.find_airplay_renderer(id) {
                 Some(r) => airplay_kind(&r, &self.airplay_route(&r)),
                 None if id.starts_with("airplay:pair:") => {
                     Kind::HomePodPair { floor_ms: super::homepod_floor_ms(false, self.delay.need(id)) }
@@ -385,10 +387,10 @@ impl App {
     }
 
     fn delay_setting(&self, id: &str, kind: Kind, live: &Live) -> Setting {
-        self.setting_for_choice(id, kind, live, None)
+        self.setting_for_choice(id, kind, live, None, None)
     }
 
-    fn setting_for_choice(&self, id: &str, kind: Kind, live: &Live, preview: Option<DelayChoice>) -> Setting {
+    fn setting_for_choice(&self, id: &str, kind: Kind, live: &Live, preview: Option<DelayChoice>, probed: Option<AirPlayRenderer>) -> Setting {
         let (mut stored, earlier) = {
             let uc = self.user_config.lock().unwrap();
             (uc.speaker_settings.get(id).cloned().unwrap_or_default(), uc.earlier_delays())
@@ -399,7 +401,7 @@ impl App {
         }
         let mut live = *live;
         if live.buffered.is_none() && super::is_airplay(kind) {
-            if let Some(r) = self.find_airplay_renderer(id) {
+            if let Some(r) = probed.or_else(|| self.find_airplay_renderer(id)) {
                 let route = self.airplay_route(&r);
                 let over_ap2 = r.supports_airplay2() && (route.airplay2_first || !r.supports_legacy_raop());
                 if over_ap2 || r.pair.is_some() {
@@ -421,7 +423,14 @@ impl App {
     }
 
     pub(crate) fn delay_preview(&self, id: &str, kind: Kind, choice: DelayChoice) -> Setting {
-        self.setting_for_choice(id, kind, &Live::default(), Some(choice))
+        self.setting_for_choice(id, kind, &Live::default(), Some(choice), None)
+    }
+
+    /// The figure for an address that just answered the Settings probe.
+    pub(crate) fn probed_airplay_delay(&self, r: AirPlayRenderer) -> u32 {
+        let kind = airplay_kind(&r, &self.airplay_route(&r));
+        let s = self.setting_for_choice(&r.stable_id(), kind, &Live::default(), None, Some(r));
+        s.figure().with_change(s.change_ms)
     }
 
     /// The delay of the speaker that plays; `None` while sound plays on
@@ -482,6 +491,7 @@ impl App {
             delay_ms: s.delay_ms(),
             own_delay_ms: s.own_ms,
             figure,
+            adjustment_floor_ms: s.figure().floor_ms,
             change_ms: s.change_ms,
             limits: s.limits,
             applies: s.applies,
@@ -871,6 +881,39 @@ impl App {
         let own = self.delay_status_of(id).figure.own_ms;
         let change = (delay_ms as i64 - own as i64).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
         self.change_delay(Some(id), Request::Set(change))
+    }
+
+    /// Does this speaker still inherit the earlier setting for this particular route?
+    pub(crate) fn delay_carried_over(&self, id: &str, kind: Kind) -> bool {
+        let cfg = self.user_config.lock().unwrap();
+        let earlier = cfg.earlier_delays();
+        let stored = cfg.speaker_settings.get(id);
+        if stored.is_some_and(|s| s.delay_choice.is_some()) { return false; }
+        if stored.is_some_and(|s| s.airplay_latency_ms.is_some()) { return super::is_airplay(kind); }
+        match kind {
+            Kind::HomePod { .. } => earlier.homepod_buffered || earlier.homepod_ms != super::HOMEPOD_BASE_MS,
+            Kind::HomePodPair { .. } => earlier.homepod_ms != super::HOMEPOD_BASE_MS,
+            Kind::AirPlay { .. } => earlier.buffer_ms != super::STEADY_BASE_MS,
+            _ => false,
+        }
+    }
+
+    /// Adopt this way's current default for one speaker, including when its
+    /// inherited value was expressed as a pre-compensation sync depth.
+    pub(crate) fn reset_carried_delay(self: &Arc<Self>, id: &str) {
+        let status = self.delay_status_of(id);
+        if !self.delay_carried_over(id, status.kind) { return; }
+        {
+            let mut cfg = self.user_config.lock().unwrap();
+            let earlier = cfg.earlier_delays();
+            let stored = cfg.speaker_settings.entry(id.to_owned()).or_default();
+            super::store(stored, status.kind, &earlier, status.choice, 0);
+            stored.airplay_heard_delay = true;
+            cfg.save();
+        }
+        if status.applies.is_ok() {
+            let _ = self.use_default_delay(id);
+        }
     }
 
     /// Speaker `id` back to its usual delay (*Use it*).
@@ -1316,6 +1359,24 @@ mod tests {
         let app = App::for_tests();
         let s = app.delay_status_of(&r.stable_id());
         assert_eq!((s.kind, s.choice), (Kind::AirPlay { buffered_on_steady: false, family: Family::Unknown }, Some(DelayChoice::Steady)));
+        app.request_shutdown();
+    }
+
+    #[test]
+    fn resetting_an_inherited_delay_adopts_the_current_default_for_one_speaker() {
+        let app = App::for_tests();
+        app.user_config.lock().unwrap().airplay_latency_ms = 500;
+        let first = "airplay:0A0000000001";
+        let second = "airplay:0A0000000002";
+        let before = app.delay_status_of(first);
+        let other = app.delay_status_of(second);
+        assert!(app.delay_carried_over(first, before.kind));
+        app.reset_carried_delay(first);
+        let after = app.delay_status_of(first);
+        assert!(!app.delay_carried_over(first, after.kind));
+        assert_eq!((after.choice, after.figure.with_change(after.change_ms)), (before.choice, super::super::SHORT_BASE_MS));
+        assert!(app.delay_carried_over(second, other.kind));
+        assert_eq!(app.delay_status_of(second), other);
         app.request_shutdown();
     }
 

@@ -1027,7 +1027,7 @@ fn a_sonos_and_its_twin_share_a_row_and_airplay_follows_the_delay_choice() {
     assert!(result[0].0.has("ap") && result[0].0.has("sonos"));
     assert_eq!(result[0].1.id.as_str(), "sonos");
     assert_eq!(result[1].1.ways, [AirPlaySteady, AirPlayShort]);
-    assert_eq!(result[2].1.ways, [AirPlaySteady]);
+    assert_eq!(result[2].1.ways, [AirPlayShort]);
 }
 
 mod connections;

@@ -25,6 +25,19 @@ const WIDTH: f32 = crate::surface::panel::WIDTH;
 pub fn scenes() -> Vec<Scene> {
     let s = |name, h: f32, draw| Scene { name, size: [WIDTH + 2.0 * MARGIN, h], draw };
     vec![
+        s("view-speaker-airplay-fixed", 0.0, |ui, _| speaker_view(ui, "airplay-fixed", "kitchen-fixed-way", Names::Usual, "kitchen", |_| (), |v| v)),
+        s("view-speaker-airplay-recovery", 0.0, |ui, _| speaker_view(ui, "airplay-recovery", "airplay-recovery", Names::Usual, "kitchen", |_| (), |v| v)),
+        s("view-speaker-airplay-silence", 0.0, |ui, _| speaker_view(ui, "airplay-silence", "airplay-silence", Names::Usual, "kitchen", |_| (), |v| v)),
+        s("view-speaker-airplay-offer", 0.0, |ui, _| speaker_view(ui, "airplay-offer", "airplay-offer", Names::Usual, "kitchen", |_| (), |v| v)),
+        s("view-speaker-airplay-floor", 0.0, |ui, _| speaker_view(ui, "airplay-floor", "airplay-floor", Names::Usual, "kitchen", |_| (), |v| v)),
+        s("view-speaker-airplay-carried", 0.0, |ui, _| speaker_view(ui, "airplay-carried", "airplay-carried", Names::Usual, "kitchen", |_| (), |v| v)),
+        s("view-speaker-airplay-failed", 0.0, |ui, _| speaker_view(ui, "airplay-failed", "airplay-failed", Names::Usual, "kitchen", |_| (), |v| v)),
+        s("view-speaker-airplay-three-ways", 0.0, |ui, _| speaker_view(ui, "airplay-three-ways", "airplay-three-ways", Names::Usual, "kitchen", |_| (), |v| v)),
+        s("view-speaker-airplay-exact-floor", 0.0, |ui, _| speaker_view(ui, "airplay-exact-floor", "airplay-floor", Names::Usual, "kitchen", |_| (), |v| v)),
+        s("view-help-airplay-realtime", 0.0, |ui, _| cant_hear(ui, "airplay-unconfirmed", "airplay-recovery", |s| {
+            s.playback.on_short = true;
+            s.playback.taking = Some(Ok(Taking::CantTell));
+        })),
         s("view-speaker-sonos-playing", 1420.0, speaker_kitchen),
         s("view-speaker-office", 1220.0, speaker_office),
         s("view-speaker-office-sonos", 1220.0, speaker_office_short),
@@ -270,10 +283,18 @@ fn speaker_view(
     f: impl FnOnce(&mut State),
     tune: impl FnOnce(SpeakerOptions) -> SpeakerOptions,
 ) {
-    let p = port(names, f);
     let mut scene = crate::model::samples::named(scenario);
-    let page = p.speaker(id).unwrap();
     let sid = crate::model::SpeakerId::new(id);
+    let p = port(names, |s| {
+        f(s);
+        if key.starts_with("airplay-") && key != "airplay-three-ways" {
+            let page = s.pages.iter_mut().find(|p| p.row.id == id).unwrap();
+            page.row.kind = SpeakerKind::HomePod;
+            page.details.model = None;
+            page.details.connection = Some(crate::model::text::t!(crate::model::Lang::English, KindAirPlay));
+        }
+    });
+    let page = p.speaker(id).unwrap();
     use crate::model::{samples::{seen, way}, situation::{Confirm, WayChoice}};
     if scene.speaker(&sid).is_none() { scene.speakers.push(seen(sid.clone(), &page.row.name)); }
     let speaker = scene.speakers.iter_mut().find(|s| s.id == sid).unwrap();
@@ -300,12 +321,18 @@ fn speaker_view(
         }
         _ => {}
     }
+    if key == "airplay-fixed" { speaker.ways.retain(|w| w.way == WayChoice::AirPlaySteady); }
     let mut v = tune(SpeakerOptions::new(p, id));
     if key == "exact-delay" {
         let way = speaker.ways.iter_mut().find(|w| w.way == speaker.way).unwrap();
         way.delay.own_ms = 200;
         way.delay.change_ms = -50;
         v.open_exact_delay(way);
+    }
+    if key == "airplay-exact-floor" {
+        let way = speaker.ways.iter().find(|w| w.way == speaker.way).unwrap();
+        v.open_exact_delay(way);
+        v.exact_delay.as_mut().unwrap().1.show_nearest(way.bounds().0);
     }
     if key == "busy" {
         scene.situation.confirm_in_panel = Some(Confirm::ChimeBusy { speaker: sid, who: None });

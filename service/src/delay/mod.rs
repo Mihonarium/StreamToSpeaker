@@ -408,7 +408,11 @@ pub struct Figure {
 impl Figure {
     /// The figure with `change_ms` removed (negative) or added.
     pub fn with_change(&self, change_ms: i32) -> u32 {
-        ((self.own_ms as i64 + change_ms as i64).max(0) as u32).max(self.floor_ms)
+        Self::adjusted(self.own_ms, self.floor_ms, change_ms)
+    }
+
+    pub(crate) fn adjusted(own_ms: u32, floor_ms: u32, change_ms: i32) -> u32 {
+        own_ms.saturating_add_signed(change_ms).max(floor_ms)
     }
 }
 

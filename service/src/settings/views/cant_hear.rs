@@ -213,6 +213,10 @@ impl ViewContent for CantHearView {
                     sentence(ui, &w!(lang, FirstDidntHearLouder, speaker = &name));
                     sentence(ui, &w!(lang, FirstHeardElsewhere, speaker = &name));
                 }
+                if check_room && standard(&w!(lang, HeardIt)).show(ui).clicked() {
+                    ask(Ask::Command(Command::FirstRunAction(FirstRunAction::Heard)));
+                    ask(Ask::Back);
+                }
                 if standard(&w!(lang, PlayAgain)).show(ui).clicked() {
                     ask(Ask::Command(Command::FirstRunAction(FirstRunAction::ChimeAgain)));
                 }
@@ -443,17 +447,21 @@ impl ViewContent for CantHearView {
             };
             match r {
                 Ok(Taking::CantTell) | Err(Taking::CantTell) => {
+                    let row = id.as_ref().and_then(|id| scene.speaker(id));
+                    let unconfirmed = c.on_short && row.is_some_and(|s| s.realtime.heard != Some(crate::airplay::record::Heard::Plays));
                     let again = |ui: &mut Ui, ask: &mut dyn FnMut(Ask)| {
-                        buttons(ui, |ui| {
-                            reconnect(ui, ask);
-                            if c.on_short && Button::standard(&w!(lang, SetTrySteady)).show(ui).clicked() {
-                                if let Some(id) = &id {
-                                    send(ask, Command::UseDelayChoice { speaker: id.clone(), choice: crate::model::facts::DelayChoice::Steady });
-                                }
+                        if unconfirmed && row.is_some_and(|s| s.offers(crate::model::situation::WayChoice::AirPlaySteady)) {
+                            if Button::standard(&w!(lang, SetTrySteady, speaker = &speaker)).max_width(ui.max_rect().width()).show(ui).clicked() {
+                                send(ask, Command::ChooseWay { speaker: row.unwrap().id.clone(), way: crate::model::situation::WayChoice::AirPlaySteady });
                             }
-                        });
+                        } else { reconnect(ui, ask); }
                     };
-                    if c.not_reached {
+                    if unconfirmed {
+                        if row.is_some_and(|s| s.offers(crate::model::situation::WayChoice::AirPlaySteady)) {
+                            all_good = false;
+                        }
+                        check_line(ui, Found::Unknown, &w!(lang, SetCheckCantTell, speaker = &speaker), Some(&w!(lang, SetRealtimeSilent)), |ui| again(ui, ask));
+                    } else if c.not_reached {
                         // An AirPlay speaker keeps time with this PC and
                         // connects back to it for that. One that hasn't
                         // is where the sound most likely stops: the step
@@ -605,6 +613,12 @@ impl ViewContent for CantHearView {
                         }
                     });
                 }
+            }
+        }
+        if let Some(row) = id.as_ref().and_then(|id| scene.speaker(id)).filter(|s| s.way != crate::model::situation::WayChoice::Native
+            && scene.connection != 0 && c.connected == Some(Ok(()))) {
+            if Button::standard(&w!(lang, HeardIt)).show(ui).clicked() {
+                send(ask, Command::HeardAirPlay { speaker: row.id.clone(), connection: scene.connection });
             }
         }
         if all_good && c.volume.is_some() {

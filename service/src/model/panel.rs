@@ -190,7 +190,10 @@ pub struct QuestionView {
 pub struct DelayControls {
     pub speaker: SpeakerId,
     pub head: DelayHead,
-    pub rows: [DelayRow; 2],
+    pub rows: Vec<DelayRow>,
+    pub recovery: Option<(String, Act)>,
+    pub offer: Option<Act>,
+    pub reset: Option<Act>,
     pub line: Option<String>,
     pub dimmed: bool,
 }
@@ -211,6 +214,7 @@ pub struct WayLine {
     pub chosen: bool,
     pub name: String,
     pub gives: Figured,
+    pub history: Vec<String>,
     pub command: Option<Command>,
     pub connecting: Option<Act>,
     pub spoken: String,
@@ -487,16 +491,15 @@ impl SpeakerSeen {
         self.ways.iter().find(|w| w.applies != Applies::Fixed).map(|w| w.way)
     }
 
-    pub(super) fn way_name(&self, lang: Lang, way: WayChoice, with_native: bool) -> String {
+    pub(super) fn way_name(&self, lang: Lang, way: WayChoice) -> String {
         match way {
             WayChoice::Native => match &self.kind {
                 SpeakerKind::Sonos | SpeakerKind::SonosPair | SpeakerKind::SonosGroup => t!(lang, KindSonos),
                 SpeakerKind::Other { maker: Some(maker) } => maker.clone(),
                 _ => t!(lang, Directly),
             },
-            _ if with_native => t!(lang, KindAirPlay),
-            WayChoice::AirPlayShort => t!(lang, LessDelay),
-            WayChoice::AirPlaySteady => t!(lang, Steadier),
+            WayChoice::AirPlayShort => t!(lang, RealTime),
+            WayChoice::AirPlaySteady => t!(lang, Buffered),
         }
     }
 
@@ -590,8 +593,10 @@ pub(crate) fn speaker_row(scene: &Scene, speaker: &SpeakerSeen) -> Row {
         RowState::PairWaiting { found, of } => Some(t!(lang, RowTipPairWaiting, speaker = &name, found = found, of = of)),
         RowState::RepairFirst => Some(t!(lang, RowTipRepairFirst, speaker = &name)),
         _ if marked => None,
+        _ if speaker.has_native() && speaker.way != WayChoice::Native =>
+            Some(t!(lang, PlayWithWay, speaker = &name, way = &speaker.way_name(lang, speaker.way))),
         _ if speaker.has_native() && speaker.ways.iter().any(|w| w.way != WayChoice::Native) =>
-            Some(t!(lang, SwitchByWay, speaker = &name, way = &speaker.way_name(lang, speaker.way, true))),
+            Some(t!(lang, SwitchByWay, speaker = &name, way = &speaker.way_name(lang, speaker.way))),
         _ => Some(t!(lang, SwitchToSpeaker, speaker = &name)),
     };
     let gear = if id.is_music_assistant() {
@@ -883,13 +888,13 @@ fn cancel_connecting(lang: Lang, speaker: &str) -> Act {
     ))
 }
 
-/// The panel's delay figure, with millisecond resolution below a second.
+/// A way's delay in seconds, with millisecond resolution.
 pub fn delay_figure(lang: Lang, delay: SpeakerDelay) -> String {
-    format_delay(lang, delay.total_ms(), delay.measured())
+    format_delay(lang, delay.total_ms(), delay.measured(), true)
 }
 
-fn format_delay(lang: Lang, ms: i64, measured: bool) -> String {
-    if ms < 1000 {
+fn format_delay(lang: Lang, ms: i64, measured: bool, seconds: bool) -> String {
+    if !seconds && ms < 1000 {
         if measured {
             t!(lang, SetMs, ms = ms)
         } else {
@@ -897,8 +902,8 @@ fn format_delay(lang: Lang, ms: i64, measured: bool) -> String {
         }
     } else {
         let seconds = Number {
-            value: (ms + 5) / 10,
-            scale: 2,
+            value: ms,
+            scale: 3,
         };
         if measured {
             t!(lang, Seconds, seconds = seconds)
@@ -906,6 +911,11 @@ fn format_delay(lang: Lang, ms: i64, measured: bool) -> String {
             t!(lang, FigureAbout, seconds = seconds)
         }
     }
+}
+
+pub(crate) fn lower_limit(lang: Lang, speaker: &str, way: &WaySeen) -> String {
+    let (min, _) = way.bounds();
+    t!(lang, LowerDelayLimit, speaker = speaker, delay = &format_delay(lang, min.into(), true, way.way != WayChoice::Native))
 }
 
 pub(crate) fn delay_about(scene: &Scene, id: &SpeakerId) -> About {
@@ -927,11 +937,13 @@ pub(crate) fn delay_about(scene: &Scene, id: &SpeakerId) -> About {
         || matches!(scene.situation.doing, Doing::Connecting | Doing::Trying)));
 
     let alternative = speaker.adjustable_way().filter(|_| current.applies == Applies::Fixed);
-    let head = delay_head(lang, speaker, &name, current, changing, dimmed, alternative);
+    let head = delay_head(lang, speaker, &name, current, changing, dimmed);
     let before = current.delay.change_ms;
     let at_limit = |step| press(current.range, before, step).after_ms == before;
-    let lower = at_limit(DelayStep::Remove(1));
-    let upper = at_limit(DelayStep::Add(1));
+    let (min_ms, max_ms) = current.bounds();
+    let target = (i64::from(current.delay.own_ms) + i64::from(before)).max(i64::from(current.adjustment_floor_ms));
+    let lower = target <= i64::from(min_ms) || at_limit(DelayStep::Remove(1));
+    let upper = target >= i64::from(max_ms) || at_limit(DelayStep::Add(1));
     let row = |remove| {
         let button = |ms| {
             let (step, spoken) = if remove {
@@ -966,7 +978,19 @@ pub(crate) fn delay_about(scene: &Scene, id: &SpeakerId) -> About {
                 && !(if remove { lower } else { upper }),
         }
     };
-    let line = match if here { scene.progress } else { Progress::Settled } {
+    let progress = if here { scene.progress } else { Progress::Settled };
+    let buffered = speaker.offers(WayChoice::AirPlaySteady);
+    let recovery = (speaker.realtime.back_to_buffered && buffered
+        && (speaker.way == WayChoice::AirPlayShort || changing.is_some_and(|p| p.way == WayChoice::AirPlayShort)))
+        .then(|| (t!(lang, NoSound), Act::new(t!(lang, BackToBuffered), Command::BackToBuffered(id.clone()))));
+    let offer = (here && !dimmed && current.way == WayChoice::AirPlayShort && buffered && current.offer.is_some())
+        .then(|| Act::new(t!(lang, SetTrySteady, speaker = &name), Command::UseBufferedOffer(id.clone())));
+    let reset = (!dimmed && current.applies != Applies::Fixed && target != i64::from(current.delay.own_ms.max(current.adjustment_floor_ms)) && progress == Progress::Settled && offer.is_none())
+        .then(|| Act::new(t!(lang, SetDefaultDelay, ms = current.delay.own_ms.max(current.adjustment_floor_ms)), Command::UseDefaultDelay(id.clone())));
+    let line = match progress {
+        _ if offer.is_some() => Some(t!(lang, CuttingOut, speaker = &name)),
+        _ if lower && current.applies != Applies::Fixed && current.way != WayChoice::Native =>
+            Some(lower_limit(lang, &name, current)),
         Progress::Live { to_go_ms } if to_go_ms < 0 => {
             Some(t!(lang, Removing, ms = to_go_ms.unsigned_abs()))
         }
@@ -982,7 +1006,7 @@ pub(crate) fn delay_about(scene: &Scene, id: &SpeakerId) -> About {
                 None => t!(lang, FixedSpeakerDelay, speaker = &name),
             })
         }
-        Progress::Settled if lower => Some(t!(lang, LowerDelayLimit, speaker = &name)),
+        Progress::Settled if lower => Some(lower_limit(lang, &name, current)),
         Progress::Settled if upper => Some(t!(lang, UpperDelayLimit, speaker = &name)),
         Progress::Settled
             if here && current.applies == Applies::Reconnect && scene.situation.doing == Doing::Playing =>
@@ -994,7 +1018,8 @@ pub(crate) fn delay_about(scene: &Scene, id: &SpeakerId) -> About {
     About::Delay(DelayControls {
         speaker: id.clone(),
         head,
-        rows: [row(true), row(false)],
+        rows: if current.applies == Applies::Fixed { vec![] } else { vec![row(true), row(false)] },
+        recovery, reset, offer,
         line,
         dimmed,
     })
@@ -1007,30 +1032,12 @@ fn delay_head(
     current: &WaySeen,
     changing: Option<&Picking>,
     dimmed: bool,
-    alternative: Option<WayChoice>,
 ) -> DelayHead {
-    // Keep the active or pending AirPlay line visible even if the saved preference is stale.
-    let has_native = speaker.has_native();
-    let airplay = [
-        changing.map(|p| p.way),
-        Some(current.way),
-        speaker.airplay,
-        Some(WayChoice::AirPlaySteady),
-        Some(WayChoice::AirPlayShort),
-    ]
-    .into_iter()
-    .flatten()
-    .find(|&way| way != WayChoice::Native && speaker.ways.iter().any(|w| w.way == way));
-    // A remedy that says “above” must lead to a visible, adjustable line.
-    let visible = speaker.ways.iter().filter(|w| {
-        !has_native || w.way == WayChoice::Native || Some(w.way) == airplay || Some(w.way) == alternative
-    });
-    let one_airplay_with_native = visible.clone().any(|w| w.way == WayChoice::Native)
-        && visible.clone().filter(|w| w.way != WayChoice::Native).count() == 1;
-    if visible.clone().count() <= 1 {
+    let visible = speaker.ways.iter();
+    if speaker.ways.len() == 1 && current.way == WayChoice::Native {
         DelayHead::One(Figured {
             before: t!(lang, SpeakerIs, speaker = name),
-            figure: delay_figure(lang, current.delay),
+            figure: format_delay(lang, current.delay.total_ms(), current.delay.measured(), false),
             after: t!(lang, BehindPictureEnd),
         })
     } else {
@@ -1048,23 +1055,34 @@ fn delay_head(
                     Figured {
                         before: String::new(),
                         figure: delay_figure(lang, w.delay),
-                        after: if one_airplay_with_native && w.way == WayChoice::AirPlaySteady {
+                        after: if w.way == WayChoice::AirPlaySteady {
                             t!(lang, BehindSteadier)
                         } else {
                             t!(lang, BehindPicture)
                         },
                     }
                 };
-                let way_name = speaker.way_name(lang, w.way, one_airplay_with_native);
-                let spoken = lang.join_parts(&[
+                let way_name = speaker.way_name(lang, w.way);
+                let mut history = Vec::new();
+                if w.way == WayChoice::AirPlayShort {
+                    if speaker.realtime.heard == Some(crate::airplay::record::Heard::Silent) {
+                        history.push(t!(lang, SilentLastTime, speaker = name));
+                    }
+                    if speaker.realtime.failed {
+                        history.push(t!(lang, RealtimeDidntStart, speaker = name));
+                    }
+                }
+                let mut parts = vec![
                     way_name.clone(),
                     [&gives.before[..], &gives.figure, &gives.after].concat(),
-                ]);
+                ];
+                parts.extend(history.iter().cloned());
+                let spoken = lang.join_parts(&parts);
                 WayLine {
                     way: w.way,
                     chosen,
                     name: way_name,
-                    gives,
+                    gives, history,
                     spoken,
                     connecting: pending
                         .filter(|p| p.can_cancel)

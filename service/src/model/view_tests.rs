@@ -35,8 +35,8 @@ fn windows_name_follows_the_named_speaker_and_device_presence() {
 #[test]
 fn short_and_cli_status_use_the_visible_panel_words() {
     for (sample, status, cli) in [
-        ("kitchen-playing", "Kitchen: Playing", "Kitchen: Playing · Sonos · about 150 ms delay · volume 32"),
-        ("kitchen-muted", "Kitchen: Playing, muted", "Kitchen: Playing, muted · Sonos · about 150 ms delay · muted"),
+        ("kitchen-playing", "Kitchen: Playing", "Kitchen: Playing · Sonos · about 0.15 s delay · volume 32"),
+        ("kitchen-muted", "Kitchen: Playing, muted", "Kitchen: Playing, muted · Sonos · about 0.15 s delay · muted"),
         ("office-playing", "Office: Playing", "Office: Playing · Office’s delay is about 150 ms. · volume 32"),
         ("pc-plain", "This PC · Speakers: Playing", "This PC · Speakers: Playing · volume 40"),
         ("pc-headphones-connected", "This PC · Headphones: Playing", "This PC · Headphones: Playing · volume 40"),
@@ -118,14 +118,19 @@ fn every_surface_word_is_used() {
     }
     for kind in [super::facts::SpeakerKind::HomePod, super::facts::SpeakerKind::HomePodPair, super::facts::SpeakerKind::AppleTv,
         super::facts::SpeakerKind::SonosGroup, super::facts::SpeakerKind::SonosPair, super::facts::SpeakerKind::Other { maker: None },
-        super::facts::SpeakerKind::Sendspin] {
+        super::facts::SpeakerKind::AirPlay, super::facts::SpeakerKind::Sendspin] {
         crate::settings::words::kind_short(Lang::English, &kind);
     }
     // The native menu is built on Windows. Count the words its production
     // menu builder requests, alongside the surfaces drawn by this test.
     let native_menu = include_str!("../shell/tray.rs").split("#[cfg(test)]").next().unwrap();
+    // The preview gallery and network-error diagnostics have their own rendering tests.
+    let gallery = [include_str!("../ui/gallery.rs"), include_str!("../ui/delay.rs")];
+    let diagnostics = include_str!("../airplay/ap2_session.rs").split("#[cfg(test)]\nmod tests").next().unwrap();
     let unused: Vec<_> = USED.with(|used| Key::ALL.iter()
         .filter(|k| !crate::settings::words::is_settings_key(**k) && !used.borrow().contains(k)
+            && !(format!("{k:?}").starts_with("Gallery") && gallery.iter().any(|s| s.contains(&format!("t!(Lang::English, {k:?}"))))
+            && !(format!("{k:?}").ends_with("Advice") && diagnostics.contains(&format!("t!(Lang::English, {k:?})")))
             && !native_menu.contains(&format!("t!(lang, {k:?})"))).collect());
     assert!(unused.is_empty(), "sentences no surface uses: {unused:?}");
 }
@@ -139,6 +144,10 @@ fn settings_file_notices_describe_what_the_app_can_recover() {
     assert!(read(LoadNotice { restored_from_backup: true, ..Default::default() }).contains("backup copy"));
     for (kind, cause) in [(crate::user_config::FailKind::Refused, "read-only"), (crate::user_config::FailKind::DiskFull, "disk is full")] {
         assert!(SaveProblem::Failed { why: String::new(), kind }.panel_text(lang).contains(cause));
+    }
+    for (field, expected) in [("delay_choice", "choice of Real time or Buffered"), ("realtime_answer", "answer about Real time")] {
+        let notice = LoadNotice { reset: vec![vec!["speaker_settings".into(), "k".into(), field.into()]], ..Default::default() };
+        assert!(read(notice).contains(expected));
     }
     let notice = LoadNotice { reset: ["show_as", "delay_change_ms", "tone", "volume_limit", "song_titles"].iter()
         .map(|field| vec!["speaker_settings".into(), "id".into(), (*field).into()]).collect(), reset_kept_as: Some("copy".into()), ..Default::default() };

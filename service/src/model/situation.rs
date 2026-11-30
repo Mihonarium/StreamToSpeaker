@@ -383,6 +383,7 @@ pub struct Picking {
 /// Why a switch didn't get ready.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PickWhy {
+    RealtimeFailed,
     NotResponding,
     NotFound,
     /// This PC has no network connection.

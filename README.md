@@ -68,7 +68,8 @@ lists the speakers it finds on your network. Choose a speaker here. Stream To
 Speaker changes the output device in Windows for you. If the speaker supports
 a test chime, the app asks whether you heard it. Choose **I heard it** to
 play this PC’s sound there. For a speaker without a chime, choose **Switch to**
-followed by its name. If the speaker can't play the sound, it moves to this PC
+followed by its name. For Kitchen, the welcome then says **Kitchen now plays
+this PC’s sound**. If the speaker can't play the sound, it moves to this PC
 and the app tells you why. The last step offers **Start
 when I sign in to Windows**. If no speaker shows up, **Speaker missing?**
 under the list helps. **Use this PC for now** opens the ordinary panel. If you
@@ -93,10 +94,11 @@ arrow (Show hidden icons). The welcome, the window and the pop-up you see
 when you first close the window show where to look. Click the icon to open
 the panel.
 
-- **At the top**: where the sound plays now, whether something is playing,
+- **At the top**: where the sound plays now, its status (such as **Playing**),
   and the volume there.
 - **The list**: This PC, then your speakers. Click a speaker to move the sound
-  there, or **This PC** to bring it back. When this PC has several output devices,
+  there, or **This PC** to bring it back. After a switch to Kitchen, the pop-up
+  says **Playing on Kitchen**. When this PC has several output devices,
   such as speakers and headphones, each is listed under **This PC**. Click one
   to move the sound there.
   A speaker's gear opens its page. A speaker the app can't find right now
@@ -105,9 +107,14 @@ the panel.
   video's sound can trail its picture; the panel shows about how much.
   *Sound lags the video?* **Less delay** takes off 25 or 100 ms. *Sound cutting out?*
   **More delay** adds some back. Where there is a choice, *How this PC sends sound to …*
-  lists the ways to reach the speaker, each with its delay: a Sonos with
-  AirPlay plays over either, and an AirPlay speaker offers **Less delay**
-  (about 0.3 s) or **Steadier** (about 2 s, and it breaks up less).
+  lists the ways to reach the speaker, each with its delay. With no saved delay settings,
+  HomePods and HomePod stereo pairs start on **Real time** at about 0.2 s.
+  A shairport-sync receiver that offers only AirPlay 1 starts on **Real time**
+  at about 0.3 s. All other AirPlay receivers start on **Buffered** at about
+  2 s, including other makers’ AirPlay 1 speakers. A Sonos listed with both
+  connections starts on **Sonos**. Choose **Real time**
+  for a shorter delay or **Buffered** if the sound cuts out. If you hear nothing
+  after choosing Real time, click **Back to Buffered**.
 - **Can't hear it?**, **Speaker missing?** and **Settings**.
 
 Opening the app from the Start menu shows the same controls in a window.

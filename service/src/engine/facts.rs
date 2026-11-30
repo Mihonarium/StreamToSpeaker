@@ -94,6 +94,10 @@ pub(crate) fn speaker_list(app: &App) -> Vec<SpeakerFacts> {
             if let Some(t) = twin {
                 let airplay = entry.id.clone();
                 if let Some(upnp) = out.iter_mut().find(|s| s.id == t) {
+                    if matches!(upnp.kind, SpeakerKind::Other { .. })
+                        && crate::delay::engine::airplay_family(&r) == crate::delay::Family::Sonos {
+                        upnp.kind = SpeakerKind::Sonos;
+                    }
                     upnp.twin = Some(airplay);
                     entry.twin = Some(t);
                 }
@@ -110,7 +114,11 @@ pub(crate) fn speaker_list(app: &App) -> Vec<SpeakerFacts> {
     }
     for m in app.manual_speakers() {
         let kind = match m.kind {
-            crate::manual_speakers::ManualKind::AirPlay => SpeakerKind::AirPlay,
+            crate::manual_speakers::ManualKind::AirPlay => match app.find_airplay_renderer(&m.id()) {
+                Some(r) if r.is_homepod() => SpeakerKind::HomePod,
+                Some(r) if r.is_apple_tv() => SpeakerKind::AppleTv,
+                _ => SpeakerKind::AirPlay,
+            },
             crate::manual_speakers::ManualKind::Upnp => SpeakerKind::Other { maker: None },
         };
         out.push(row(m.id(), m.display_name(), kind, m.address_label(), Presence::Found));

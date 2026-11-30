@@ -73,6 +73,7 @@ pub(crate) struct PlaceDriver {
     started: Instant,
     #[cfg(test)]
     offset: u64,
+    realtime_until: HashMap<SpeakerId, u64>,
     panel_open: bool,
     donation_showing: bool,
     list: Vec<SpeakerFacts>,
@@ -207,6 +208,7 @@ impl PlaceDriver {
             bound_as: None,
             recent_bindings: VecDeque::new(),
             seen: None,
+            realtime_until: HashMap::new(),
             panel_open: false,
             donation_showing: false,
             session: Default::default(),
@@ -287,6 +289,15 @@ impl PlaceDriver {
             PlaceInput::Event(e) => {
                 if let Event::Connected { gen, ended } = &e {
                     let job = self.jobs.get(gen)?;
+                    if job.realtime_start && matches!(ended, Ended::RealtimeFailed | Ended::Ready) {
+                        let id = self.app_id(&job.speaker, WayChoice::AirPlayShort);
+                        let failed = *ended != Ended::Ready;
+                        let mut cfg = self.app.user_config.lock().unwrap();
+                        if cfg.speaker_settings.get(&id).is_some_and(|s| s.realtime_start_failed) != failed {
+                            cfg.speaker_settings.entry(id).or_default().realtime_start_failed = failed;
+                            cfg.save();
+                        }
+                    }
                     let number = job.binding.number.load(Ordering::Acquire);
                     if *ended == Ended::Ready && number != 0 {
                         self.recent_bindings.push_front((number, job.speaker.clone()));

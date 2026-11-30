@@ -329,7 +329,7 @@ fn the_page_uses_the_panel_delay_commands_and_the_selected_ways_limits() {
         }
     }
     let mut h = speaker_in("kitchen", "pc-plain", |_| ());
-    h.click("AirPlay");
+    h.click("Buffered");
     assert_eq!(h.asks(), vec![Asked::Command(Command::ChooseWay { speaker: sid("kitchen"), way: crate::model::situation::WayChoice::AirPlaySteady })]);
 }
 
@@ -355,14 +355,19 @@ fn exact_delay_sets_the_displayed_total_and_the_reply_reports_the_limit() {
         h.settle();
     };
     refresh(&mut h);
-    for (target, expected_step, enter) in [("175", -25, false), ("99999", 99799, true)] {
+    for (target, expected_step, enter) in [("175", -25, false), ("99999", 1000, true)] {
         h.click("Type an exact delay…");
         let before = app.delay_status_of("kitchen");
         assert!(h.has(&before.delay_ms.to_string()));
         assert!(!h.view.holds_unused_text());
         h.type_text(target);
         assert!(h.has(target) && h.view.holds_unused_text(), "typing replaces the selected total");
-        if enter { h.key(egui::Key::Enter); } else { h.click("Set"); }
+        if enter {
+            assert!(h.has("The nearest delay Kitchen can use is 1200 ms."));
+            h.key(egui::Key::Enter);
+            assert!(h.asks().is_empty() && h.has("1200"));
+        }
+        h.click("Set");
         let command = Command::ChangeDelay { speaker: sid("kitchen"), step: DelayStep::SetTotal(expected_step) };
         assert_eq!(h.asks(), vec![Asked::Command(command.clone())]);
         assert!(h.has("Type an exact delay…"));
@@ -374,7 +379,7 @@ fn exact_delay_sets_the_displayed_total_and_the_reply_reports_the_limit() {
     assert!(h.has("Kitchen can’t play with more delay than this."));
     h.click("Type an exact delay…");
     h.click("Use the default: 200 ms");
-    let reset = Command::ChangeDelay { speaker: sid("kitchen"), step: DelayStep::Reset };
+    let reset = Command::UseDefaultDelay(sid("kitchen"));
     assert_eq!(h.asks(), vec![Asked::Command(reset.clone())]);
     driver.command(Surface::Panel, &reset).unwrap();
     refresh(&mut h);
@@ -385,11 +390,19 @@ fn exact_delay_sets_the_displayed_total_and_the_reply_reports_the_limit() {
 }
 
 #[test]
+fn carried_delay_is_explained_on_its_speaker_page() {
+    let mut h = speaker_in("kitchen", "airplay-carried", |_| ());
+    assert!(h.has("Kitchen’s delay comes from a setting carried over from an earlier version."));
+    h.click("Use the default delay");
+    assert_eq!(h.asks(), vec![Asked::Command(Command::ResetCarriedDelay(sid("kitchen")))]);
+}
+
+#[test]
 fn exact_delay_can_be_dismissed_and_is_hidden_for_a_fixed_way() {
     let mut h = speaker("kitchen");
     for escape in [true, false] {
         h.click("Type an exact delay…");
-        h.type_text("25");
+        h.type_text("125");
         if escape {
             h.key(egui::Key::Escape);
         } else {
@@ -1254,8 +1267,10 @@ fn cant_hear_offers_the_one_fix_of_the_first_broken_step() {
         s.playback.on_short = true;
     });
     let mut h = H::new(port.clone(), Box::new(CantHearView::new(port)), snap("kitchen-playing"));
-    h.click("Use “Steadier”");
-    assert_eq!(h.asks(), vec![Asked::Command(Command::UseDelayChoice { speaker: sid("kitchen"), choice: crate::model::facts::DelayChoice::Steady })]);
+    assert!(h.has("Some speakers accept Real time and play nothing."));
+    assert!(!h.shows("Everything this PC can check looks right."));
+    h.click("Switch Kitchen to Buffered");
+    assert_eq!(h.asks(), vec![Asked::Command(Command::ChooseWay { speaker: sid("kitchen"), way: crate::model::situation::WayChoice::AirPlaySteady })]);
     let port = scripted(|_| ());
     let mut h = H::new(port.clone(), Box::new(CantHearView::new(port)), snap("kitchen-playing"));
     assert!(h.shows("Everything this PC can check looks right."));
@@ -2122,6 +2137,8 @@ fn tab_goes_through_a_speakers_view_in_reading_order() {
 /// Every view in each of its states, for the test that every sentence of
 /// the table's Settings block is said: what they drew.
 pub(in crate::settings) fn say_everything() -> Vec<String> {
+    carried_delay_is_explained_on_its_speaker_page();
+    exact_delay_sets_the_displayed_total_and_the_reply_reports_the_limit();
     help_follows_the_failed_speaker_and_offers_its_own_action();
     missing_names_the_room_its_address_or_last_sighting_and_its_return();
     playback_help_names_the_pc_output_or_the_player_that_needs_attention();

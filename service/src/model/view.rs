@@ -200,7 +200,7 @@ pub fn refusal_text(lang: Lang, refusal: &Refusal, snap: &View) -> String {
         Refusal::MusicAssistantDelay => t!(lang, RefuseMaDelay, status = &snap.status),
         Refusal::FixedOnSteady { speaker } => {
             let name = snap.scene.speaker_name(speaker);
-            match snap.scene.speaker(speaker).and_then(|s| s.adjustable_way().map(|way| s.way_name(lang, way, false))) {
+            match snap.scene.speaker(speaker).and_then(|s| s.adjustable_way().map(|way| s.way_name(lang, way))) {
                 Some(way) => t!(lang, RefuseSteady, speaker = &name, way = &way),
                 None => t!(lang, FixedSpeakerDelay, speaker = &name),
             }
