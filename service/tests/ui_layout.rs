@@ -619,3 +619,19 @@ fn airplay_speaker_pages_fit_at_windows_scales() {
         }
     }
 }
+
+
+#[test]
+fn listening_check_pages_fit_from_100_to_300_percent() {
+    let pages = stream_to_speaker::settings::scenes();
+    let fonts = fonts();
+    let checks: Vec<_> = pages.iter().filter(|s| s.name.starts_with("delay-check-")).collect();
+    assert_eq!(checks.len(), 5);
+    for page in checks {
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0] {
+            let image = preview::render(page, &fonts, preview::Settings { mode: Mode::Light, scale, time: 0.25 })
+                .unwrap_or_else(|e| panic!("{} at {scale}: {e}", page.name));
+            assert_eq!(image.width, (page.size[0] * scale).round() as u32);
+        }
+    }
+}

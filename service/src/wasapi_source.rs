@@ -25,6 +25,7 @@ const FRAMES_PER_PACKET: usize = 441;
 
 /// Captured chunk straight from cpal: already i16 stereo @ native rate.
 struct CapturedChunk {
+    first_qpc: u64,
     samples: Vec<i16>,
     src_rate: u32,
     src_channels: u16,
@@ -50,6 +51,8 @@ pub struct WasapiLoopbackSource {
 
     /// Pending interleaved i16 stereo @ 44.1 kHz, waiting to be packetised.
     pending: Vec<i16>,
+    /// Start frame and capture time of each resampled chunk still in pending.
+    chunk_times: std::collections::VecDeque<(u64, u64)>,
     /// Reusable output buffer.
     scratch: Vec<i16>,
     /// Cumulative output frame counter.
@@ -134,6 +137,7 @@ impl WasapiLoopbackSource {
             last_l: 0.0,
             last_r: 0.0,
             frac: 0.0,
+            chunk_times: Default::default(),
             pending: Vec::with_capacity(FRAMES_PER_PACKET * 4),
             scratch: vec![0i16; FRAMES_PER_PACKET * WIRE_CHANNELS as usize],
             stream_position: 0,
@@ -189,6 +193,9 @@ impl WasapiLoopbackSource {
         if stereo.is_empty() {
             return;
         }
+
+        let start_frame = self.stream_position + (self.pending.len() / WIRE_CHANNELS as usize) as u64;
+        self.chunk_times.push_back((start_frame, chunk.first_qpc));
 
         // Step 2: linear-interpolation resample from src_rate -> 44_100.
         let ratio = (src_rate as f32) / (WIRE_SAMPLE_RATE as f32);
@@ -314,6 +321,12 @@ impl AudioSource for WasapiLoopbackSource {
         self.scratch.clear();
         self.scratch.extend(self.pending.drain(..target));
 
+        while self.chunk_times.get(1).is_some_and(|(frame, _)| *frame <= self.stream_position) {
+            self.chunk_times.pop_front();
+        }
+        let timestamp_qpc = self.chunk_times.front().map_or(0, |&(frame, at)| {
+            at + (self.stream_position - frame) * crate::qpc::query_performance_frequency() / u64::from(WIRE_SAMPLE_RATE)
+        });
         self.stream_position += FRAMES_PER_PACKET as u64;
         debug!(
             "wasapi-loopback emit: {} frames, pending={} samples",
@@ -325,7 +338,7 @@ impl AudioSource for WasapiLoopbackSource {
             samples: self.scratch.clone(),
             sample_rate: WIRE_SAMPLE_RATE,
             channels: WIRE_CHANNELS,
-            timestamp_qpc: crate::qpc::query_performance_counter(),
+            timestamp_qpc,
             stream_position: self.stream_position,
             flags: 0,
         })
@@ -388,15 +401,24 @@ fn build_loopback_stream(
 
     let err_fn = |e| warn!("wasapi-loopback stream error: {}", e);
 
+    // WASAPI timestamps the first captured sample. Carry it through the callback
+    // queue, resampler and packetizer instead of dating the packet when dequeued.
+    let first_qpc = |info: &cpal::InputCallbackInfo| {
+        let time = info.timestamp();
+        let age = time.callback.duration_since(&time.capture).unwrap_or_default();
+        crate::qpc::query_performance_counter().saturating_sub((age.as_secs_f64() * crate::qpc::query_performance_frequency() as f64) as u64)
+    };
     let stream = match sample_format {
         SampleFormat::F32 => device.build_input_stream(
             &stream_config,
-            move |data: &[f32], _: &cpal::InputCallbackInfo| {
+            move |data: &[f32], info: &cpal::InputCallbackInfo| {
+                let first_qpc = first_qpc(info);
                 let mut out = Vec::with_capacity(data.len());
                 for &v in data {
                     out.push(f32_to_i16(v));
                 }
                 let _ = tx.try_send(CapturedChunk {
+                    first_qpc,
                     samples: out,
                     src_rate,
                     src_channels,
@@ -407,9 +429,11 @@ fn build_loopback_stream(
         ),
         SampleFormat::I16 => device.build_input_stream(
             &stream_config,
-            move |data: &[i16], _: &cpal::InputCallbackInfo| {
+            move |data: &[i16], info: &cpal::InputCallbackInfo| {
+                let first_qpc = first_qpc(info);
                 let out = data.to_vec();
                 let _ = tx.try_send(CapturedChunk {
+                    first_qpc,
                     samples: out,
                     src_rate,
                     src_channels,
@@ -420,13 +444,15 @@ fn build_loopback_stream(
         ),
         SampleFormat::U16 => device.build_input_stream(
             &stream_config,
-            move |data: &[u16], _: &cpal::InputCallbackInfo| {
+            move |data: &[u16], info: &cpal::InputCallbackInfo| {
+                let first_qpc = first_qpc(info);
                 let mut out = Vec::with_capacity(data.len());
                 for &v in data {
                     let s: i16 = i16::from_sample(v);
                     out.push(s);
                 }
                 let _ = tx.try_send(CapturedChunk {
+                    first_qpc,
                     samples: out,
                     src_rate,
                     src_channels,

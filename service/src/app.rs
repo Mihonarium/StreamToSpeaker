@@ -191,6 +191,17 @@ impl ActiveSession {
         }
     }
 
+    pub(crate) fn delay_route(&self) -> crate::delay::check::Route {
+        use crate::delay::check::Route;
+        match self {
+            Self::Upnp(s) => Route::Upnp(s.profile),
+            Self::Sendspin(_) => Route::Sendspin,
+            Self::MusicAssistant(s) => Route::MusicAssistant(s.ip()),
+            Self::AirPlay(s) => Route::AirPlay(s.evidence_probe().read().way),
+            Self::AirPlay2(s) => Route::AirPlay(s.evidence_probe().read().way),
+        }
+    }
+
     /// Does this session drive the speaker selected as `id` (resolved to
     /// `target` for UPnP ids)?
     pub fn is_device(&self, id: &str, target: Option<&Renderer>) -> bool {
@@ -1225,6 +1236,7 @@ pub struct App {
     engine_connect_ended: Condvar,
     /// The session the chime plays on and its next frame.
     test_sound: Mutex<Option<(u64, usize)>>,
+    delay_check: Mutex<crate::delay::check::SessionCheck>,
     pub(crate) capture_tap: std::sync::OnceLock<crate::engine::place_driver::tap::Tap>,
     /// Devices refused the stream, in the order they first asked.
     refused: Mutex<Vec<RefusedDevice>>,
@@ -1787,6 +1799,7 @@ impl App {
             engine_connects: Mutex::new(EngineConnects::default()),
             engine_connect_ended: Condvar::new(),
             test_sound: Mutex::new(None),
+            delay_check: Mutex::default(),
             capture_tap: Default::default(),
             refused: Mutex::new(Vec::new()),
             allowed: Mutex::new(Vec::new()),
@@ -3872,6 +3885,7 @@ impl App {
                 noted: Noted::default(),
             }
         });
+        *self.delay_check.lock().unwrap() = Default::default();
         **guard = Some(session);
         let number = self.speaker_control.session_bound();
         // An AirPlay session replaces the last one's evidence; any other kind
@@ -6954,6 +6968,7 @@ impl App {
 
     /// Record the release while the session lock still identifies the binding.
     pub(crate) fn releasing(&self, mut session: ActiveSession, speaker: Option<crate::model::SpeakerId>) -> ReleasingSession {
+        *self.delay_check.lock().unwrap() = Default::default();
         match &mut session {
             ActiveSession::Upnp(s) => { s.stream_grant.take(); }
             _ => { self.push_grant.lock().unwrap().take(); }
@@ -7052,6 +7067,79 @@ impl App {
     // -------------------------------------------------------------------
     // Test sound, refused devices, advanced settings, Music Assistant's level, limits
     // -------------------------------------------------------------------
+
+    pub(crate) fn start_delay_check(&self, connection: u64, way: crate::model::situation::WayChoice) -> Option<crate::delay::check::Check> {
+        use crate::delay::check::{Check, Setting};
+        let status = self.delay_status()?;
+        use crate::model::situation::WayChoice;
+        let selected = match status.kind {
+            crate::delay::Kind::Upnp | crate::delay::Kind::Sendspin | crate::delay::Kind::MusicAssistant => WayChoice::Native,
+            _ if status.choice == Some(crate::delay::DelayChoice::Steady) => WayChoice::AirPlaySteady,
+            _ => WayChoice::AirPlayShort,
+        };
+        if status.progress != crate::delay::Progress::Done || way != selected { return None; }
+        let guard = self.session.lock().unwrap();
+        let session = guard.as_ref().filter(|s| self.session_number() == connection && s.stable_id() == status.id)?;
+        let setting = Setting { route: session.delay_route(), own_ms: status.figure.own_ms,
+            floor_ms: status.figure.floor_ms, change_ms: status.change_ms };
+        let check = Check::new(status.id, connection, way, setting);
+        self.delay_check.lock().unwrap().active = Arc::downgrade(&check.audio);
+        Some(check)
+    }
+
+    pub(crate) fn finish_delay_check(&self, check: &crate::delay::check::Check, heard: Option<crate::airplay::record::Heard>, result: Option<u32>) -> bool {
+        use crate::delay::check::{Measurement, Route};
+        {
+            let mut slot = self.delay_check.lock().unwrap();
+            if !slot.active.ptr_eq(&Arc::downgrade(&check.audio)) { return false; }
+            slot.active = Default::default();
+        }
+        let Some(status) = self.delay_status().filter(|s| s.id == check.id && s.change_ms == check.setting.change_ms
+            && s.progress == crate::delay::Progress::Done) else { return false };
+        let measured = result.map(|ms| Measurement { setting: check.setting, ms });
+        {
+            let guard = self.session.lock().unwrap();
+            let Some(session) = guard.as_ref() else { return false };
+            if self.session_number() != check.connection || session.delay_route() != check.setting.route { return false; }
+            if let Some(m) = measured {
+                if m.adjusted(None, status.figure.own_ms, status.figure.floor_ms, status.change_ms).is_none() { return false; }
+                if crate::airplay::discovery::is_instance_id(&check.id) {
+                    self.delay_check.lock().unwrap().temporary = Some((check.way, m));
+                }
+            }
+        }
+        let realtime = check.way == crate::model::situation::WayChoice::AirPlayShort;
+        if let (Some(answer), Route::AirPlay(way)) = (heard, check.setting.route) {
+            if answer == crate::airplay::record::Heard::Plays || realtime {
+                self.record_airplay_answer(&check.id, Some(way), realtime, answer);
+            }
+        }
+        if let Some(m) = measured.filter(|_| !crate::airplay::discovery::is_instance_id(&check.id)) {
+            let mut cfg = self.user_config.lock().unwrap();
+            cfg.speaker_settings.entry(check.id.clone()).or_default().tapped_delay.insert(check.way, m);
+            cfg.save();
+        }
+        true
+    }
+
+    pub(crate) fn tapped_delay_ms(&self, status: &crate::delay::DelayStatus, way: crate::model::situation::WayChoice, selected: bool) -> Option<u32> {
+        let measurement = if crate::airplay::discovery::is_instance_id(&status.id) {
+            self.delay_check.lock().unwrap().temporary.filter(|(w, _)| *w == way).map(|(_, m)| m)
+        } else {
+            self.user_config.lock().unwrap().speaker_settings.get(&status.id)?.tapped_delay.get(&way).copied()
+        }?;
+        let route = if selected {
+            self.session.lock().unwrap().as_ref().filter(|s| s.stable_id() == status.id).map(|s| s.delay_route())
+        } else { None };
+        if crate::airplay::discovery::is_instance_id(&status.id) && route.is_none() { return None; }
+        measurement.adjusted(route, status.figure.own_ms, status.figure.floor_ms, status.change_ms)
+    }
+
+    pub(crate) fn tick_audio(&self) -> Option<Arc<Mutex<crate::delay::check::TickAudio>>> {
+        let audio = self.delay_check.lock().unwrap().active.upgrade()?;
+        let playing = audio.lock().unwrap().playing(Instant::now());
+        playing.then_some(audio)
+    }
 
     /// Play the test sound on whatever plays now: two short notes mixed
     /// into the stream.
@@ -8629,6 +8717,75 @@ mod tests {
         drop(session);
         app.mix_test_sound(&mut samples, 2);
         assert!(samples.iter().any(|s| *s != 0));
+    }
+
+    #[test]
+    fn delay_check_replaces_pc_audio_at_the_hub_until_the_page_closes() {
+        use crate::model::situation::WayChoice;
+        let app = test_app();
+        bind(&app, upnp_session(""));
+        let run = app.start_delay_check(app.session_number(), WayChoice::Native).unwrap();
+        let receiver = app.hub.subscribe();
+        let audio = app.clone();
+        let worker = std::thread::spawn(move || {
+            let source = || -> anyhow::Result<Box<dyn crate::audio_source::AudioSource>> {
+                Ok(Box::new(crate::sine_source::SineSource::new()))
+            };
+            crate::audio_loop::run(audio, source().unwrap(), Box::new(source)).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let peak = || {
+            let frame = receiver.recv_deadline(deadline).unwrap();
+            frame.0.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs()).max().unwrap()
+        };
+        // A full-level tick after quiet. The 440 Hz test source peaks at 8191.
+        loop {
+            let n = peak();
+            if n == 10000 { break; }
+            assert!(n <= 4, "captured sound in the quiet lead-in: {n}");
+        }
+        drop(run);
+        while peak() <= 4 {}
+        assert!((8100..=8192).contains(&peak()), "the speaker gets the source again");
+        app.request_shutdown();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn delay_check_belongs_to_one_live_connection_and_adjustment() {
+        use crate::model::situation::WayChoice;
+        let app = test_app();
+        bind(&app, upnp_session(""));
+        let begin = || app.start_delay_check(app.session_number(), WayChoice::Native).unwrap();
+        let closed = begin();
+        assert!(app.tick_audio().is_some());
+        drop(closed);
+        assert!(app.tick_audio().is_none());
+
+        let stale = begin();
+        bind(&app, upnp_session(""));
+        assert!(app.tick_audio().is_none());
+        let current = begin();
+        assert!(!app.finish_delay_check(&stale, None, Some(1000)));
+        assert!(app.tick_audio().is_some());
+        assert!(app.finish_delay_check(&current, Some(crate::airplay::record::Heard::Plays), Some(260)));
+        assert!(app.tick_audio().is_none());
+        let saved = app.speaker_settings(&current.id).tapped_delay;
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[&WayChoice::Native].ms, 260);
+        assert_eq!(saved[&WayChoice::Native].setting, current.setting);
+
+        assert_eq!(app.tapped_delay_ms(&app.delay_status().unwrap(), WayChoice::Native, true), Some(260));
+        assert!(app.start_delay_check(app.session_number(), WayChoice::AirPlayShort).is_none());
+        let changed = begin();
+        app.change_delay(Some(&current.id), crate::delay::Request::Add(25)).unwrap();
+        assert!(!app.finish_delay_check(&changed, None, Some(990)));
+        assert_eq!(app.speaker_settings(&current.id).tapped_delay, saved);
+        assert_eq!(app.tapped_delay_ms(&app.delay_status().unwrap(), WayChoice::Native, true), Some(285));
+        let mut other = upnp_session("");
+        if let ActiveSession::Upnp(s) = &mut other { s.profile = StreamProfile::L16; }
+        bind(&app, other);
+        assert_eq!(app.tapped_delay_ms(&app.delay_status().unwrap(), WayChoice::Native, true), None);
     }
 
     #[test]

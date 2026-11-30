@@ -218,6 +218,64 @@ fn sid(id: &str) -> SpeakerId {
 // A speaker's view
 // -------------------------------------------------------------------------
 
+#[test]
+fn delay_check_uses_space_down_and_pointer_down_once_and_releases_on_a_switch() {
+    use crate::model::situation::WayChoice;
+    use std::time::{Duration, Instant};
+    let port = scripted(|_| ());
+    let mut page = SpeakerOptions::new(port.clone(), "kitchen");
+    let run = port.start_delay_check(1, WayChoice::Native).unwrap();
+    let audio = Arc::downgrade(&run.audio);
+    let now = Instant::now();
+    run.audio.lock().unwrap().replace(&mut vec![0; crate::WIRE_SAMPLE_RATE as usize * 2], now - Duration::from_secs(1), now);
+    page.check.phase = super::delay_check::Phase::Listening(run);
+    let mut h = H::new(port, Box::new(page), snap("kitchen-playing"));
+    let key = |pressed, repeat| Event::Key { key: egui::Key::Space, physical_key: None, pressed, repeat, modifiers: Default::default() };
+    h.run(vec![key(true, false)]);
+    assert!(h.has("1 of 8"));
+    h.run(vec![key(true, true)]);
+    h.run(vec![key(false, false)]);
+    assert!(h.has("1 of 8"));
+    let pos = h.find("Tap").unwrap().center();
+    let press = |pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.run(vec![Event::PointerMoved(pos), press(true)]);
+    assert!(h.has("2 of 8"));
+    h.run(vec![press(false)]);
+    assert!(h.has("2 of 8"));
+    h.snap = snap("pc-plain");
+    h.settle();
+    assert!(audio.upgrade().is_none());
+}
+
+#[test]
+fn delay_check_stops_on_exit_and_no_ticks_offers_the_right_action() {
+    for (scenario, realtime) in [("kitchen-playing", false), ("airplay-recovery", true)] {
+        let mut h = speaker_in("kitchen", scenario, |_| ());
+        h.click("Check the delay");
+        h.click("Start ticks");
+        assert!(h.has("0 of 8"));
+        h.click("Close");
+        assert!(!h.has("Tap"));
+        h.click("Check the delay");
+        h.click("Start ticks");
+        h.view.hidden();
+        h.settle();
+        assert!(!h.has("Tap"));
+        h.click("Check the delay");
+        h.click("Start ticks");
+        h.click("I hear no ticks");
+        if realtime {
+            assert!(h.asked.is_empty());
+            assert!(h.has("Switch Kitchen back to Buffered?"));
+            h.click("Back to Buffered");
+            assert_eq!(h.asked, [Asked::Command(Command::ChooseWay { speaker: sid("kitchen"), way: crate::model::situation::WayChoice::AirPlaySteady })]);
+        } else {
+            assert_eq!(h.asked, [Asked::Open(Open::CantHear(Some(sid("kitchen"))))]);
+        }
+    }
+    assert!(!speaker_in("office", "kitchen-playing", |_| ()).has("Check the delay"));
+}
+
 fn draw_confirmation(remove: bool, confirm: bool) -> Vec<Command> {
     use crate::shell::WindowContent;
     let port = scripted(|_| ());
@@ -2137,6 +2195,10 @@ fn tab_goes_through_a_speakers_view_in_reading_order() {
 /// Every view in each of its states, for the test that every sentence of
 /// the table's Settings block is said: what they drew.
 pub(in crate::settings) fn say_everything() -> Vec<String> {
+    for state in ["before", "three-taps", "result", "uneven", "no-ticks"] {
+        let (page, snap) = scenes::delay_check_example(state);
+        H::new(Arc::new(ScriptedSettings::new()), Box::new(page), Arc::new(snap));
+    }
     carried_delay_is_explained_on_its_speaker_page();
     exact_delay_sets_the_displayed_total_and_the_reply_reports_the_limit();
     help_follows_the_failed_speaker_and_offers_its_own_action();

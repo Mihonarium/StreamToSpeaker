@@ -295,6 +295,8 @@ pub struct ViewBar {
 /// carries what it needs (its port, its id) the way a window's content
 /// does; opening one never changes what plays.
 pub trait ViewContent {
+    /// Consume page-wide input before the back arrow and other focused controls see it.
+    fn page_input(&mut self, _ui: &egui::Ui) {}
     /// The bar's words.
     fn bar(&self, snap: &Snapshot) -> ViewBar;
     fn has_back(&self) -> bool { true }

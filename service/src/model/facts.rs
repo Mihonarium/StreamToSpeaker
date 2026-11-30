@@ -121,8 +121,8 @@ pub enum DelayFrom {
     /// What the speaker reported about itself: a latency of its own at or
     /// above what this PC asks for, or a Sendspin speaker's own buffer.
     Reported,
-    /// A sync check measured it.
-    Measured,
+    /// Listening estimate at the current adjustment. The control still edits the raw setting.
+    Measured(u32),
 }
 
 impl SpeakerDelay {
@@ -137,10 +137,7 @@ impl SpeakerDelay {
         i64::from(crate::delay::Figure::adjusted(self.own_ms, self.floor_ms, self.change_ms))
     }
 
-    /// Whether a sync check measured it.
-    pub fn measured(self) -> bool {
-        self.from == DelayFrom::Measured
-    }
+
 }
 
 /// What the app offers on a way of playing to a speaker after the sound

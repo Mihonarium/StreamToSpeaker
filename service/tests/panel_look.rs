@@ -2174,3 +2174,41 @@ fn the_contrast_theme_colours_the_playing_state_question_links_and_actions() {
     assert!(has_fill(&frame, CONTRAST.button));
     assert!(has_text(&frame, "Cancel", CONTRAST.button_text));
 }
+
+
+#[test]
+fn the_listening_check_shows_its_words_and_only_taps_mark_progress() {
+    use stream_to_speaker::settings::views::scenes::delay_check_example;
+    use stream_to_speaker::shell::ViewContent;
+    for (state, words) in [
+        ("before", vec!["Start ticks"]),
+        ("three-taps", vec!["Tap", "3 of 8", "I hear no ticks"]),
+        ("result", vec!["about 0.26 s delay", "Kitchen plays about 0.26 s after this PC."]),
+        ("uneven", vec!["The taps were too uneven to tell the delay.", "Try again"]),
+        ("no-ticks", vec!["Played nothing on Kitchen last time", "Back to Buffered"]),
+    ] {
+        for scale in [1.0, 1.25, 2.0, 3.0] {
+            let ctx = preview::context(stream_to_speaker::fonts::definitions(&[], &mut |_| None).0, Mode::Light);
+            let (mut page, snap) = delay_check_example(state);
+            let draw = |time, page: &mut dyn ViewContent| {
+                let output = ctx.run(preview::input(vec2(WIDTH, 2400.0), scale, time), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| page.show(ui, &snap, &mut |_| ()));
+                });
+                let mut texts = Vec::new();
+                for shape in output.shapes { collect(&shape.shape, &mut texts, &mut Vec::new()); }
+                texts
+            };
+            draw(0.0, &mut page);
+            let a = draw(0.1, &mut page);
+            for word in words.iter().copied().chain(["Check the delay", "Close"]) {
+                assert!(a.iter().any(|t| t.words == word && !t.cut && t.rect.right() <= WIDTH),
+                    "{state} at {scale}: missing or clipped {word}");
+            }
+            if state == "three-taps" {
+                let b = draw(0.85, &mut page);
+                let positions = |f: Vec<Text>| f.into_iter().map(|t| (t.words, t.rect)).collect::<Vec<_>>();
+                assert_eq!(positions(a), positions(b));
+            }
+        }
+    }
+}

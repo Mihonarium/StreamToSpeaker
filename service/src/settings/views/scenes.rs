@@ -25,6 +25,11 @@ const WIDTH: f32 = crate::surface::panel::WIDTH;
 pub fn scenes() -> Vec<Scene> {
     let s = |name, h: f32, draw| Scene { name, size: [WIDTH + 2.0 * MARGIN, h], draw };
     vec![
+        s("delay-check-before", 0.0, |ui, _| draw_delay_check(ui, "before")),
+        s("delay-check-three-taps", 0.0, |ui, _| draw_delay_check(ui, "three-taps")),
+        s("delay-check-result", 0.0, |ui, _| draw_delay_check(ui, "result")),
+        s("delay-check-uneven", 0.0, |ui, _| draw_delay_check(ui, "uneven")),
+        s("delay-check-no-ticks", 0.0, |ui, _| draw_delay_check(ui, "no-ticks")),
         s("view-speaker-airplay-fixed", 0.0, |ui, _| speaker_view(ui, "airplay-fixed", "kitchen-fixed-way", Names::Usual, "kitchen", |_| (), |v| v)),
         s("view-speaker-airplay-recovery", 0.0, |ui, _| speaker_view(ui, "airplay-recovery", "airplay-recovery", Names::Usual, "kitchen", |_| (), |v| v)),
         s("view-speaker-airplay-silence", 0.0, |ui, _| speaker_view(ui, "airplay-silence", "airplay-silence", Names::Usual, "kitchen", |_| (), |v| v)),
@@ -339,6 +344,48 @@ fn speaker_view(
     }
     let snapshot = crate::model::view::view(scene, None, false, 1);
     frame(ui, key, &mut v, &snapshot);
+}
+
+/// The same speaker page used in screenshots, text coverage and geometry tests.
+pub fn delay_check_example(state: &str) -> (SpeakerOptions, Snapshot) {
+    use super::delay_check::Phase;
+    use crate::model::facts::DelayFrom;
+    let silent = state == "no-ticks";
+    let mut scene = crate::model::samples::named(if silent { "airplay-recovery" } else { "airplay-three-ways" });
+    let kitchen = scene.speakers.iter_mut().find(|s| s.id.as_str() == "kitchen").unwrap();
+    if !silent { kitchen.way = crate::model::situation::WayChoice::Native; }
+    let way = kitchen.way;
+    scene.situation.speakers.iter_mut().find(|s| s.id == kitchen.id).unwrap().way = way;
+    let settings = port(Names::Usual, |s| {
+        let page = s.pages.iter_mut().find(|p| p.row.id == "kitchen").unwrap();
+        if silent { page.row.kind = SpeakerKind::HomePod; }
+    });
+    let mut view = SpeakerOptions::new(settings.clone(), "kitchen");
+    view.check.phase = match state {
+        "before" => Phase::Before,
+        "three-taps" => {
+            let mut run = settings.start_delay_check(scene.connection, way).unwrap();
+            run.taps = vec![std::time::Instant::now(); 3];
+            Phase::Listening(run)
+        }
+        "result" => {
+            kitchen.ways.iter_mut().find(|w| w.way == way).unwrap().delay.from = DelayFrom::Measured(260);
+            Phase::Result(260)
+        }
+        "uneven" => Phase::Uneven,
+        "no-ticks" => {
+            kitchen.realtime.heard = Some(crate::airplay::record::Heard::Silent);
+            kitchen.realtime.back_to_buffered = false;
+            Phase::Silent
+        }
+        _ => panic!("unknown check scene {state}"),
+    };
+    (view, crate::model::view::view(scene, None, false, 1))
+}
+
+fn draw_delay_check(ui: &mut Ui, state: &str) {
+    let (mut page, snap) = delay_check_example(state);
+    frame(ui, state, &mut page, &snap);
 }
 
 fn speaker_kitchen(ui: &mut Ui, _: &mut Stage) {

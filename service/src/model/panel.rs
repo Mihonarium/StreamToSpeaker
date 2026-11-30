@@ -890,7 +890,17 @@ fn cancel_connecting(lang: Lang, speaker: &str) -> Act {
 
 /// A way's delay in seconds, with millisecond resolution.
 pub fn delay_figure(lang: Lang, delay: SpeakerDelay) -> String {
-    format_delay(lang, delay.total_ms(), delay.measured(), true)
+    speaker_figure(lang, delay, true)
+}
+
+fn speaker_figure(lang: Lang, delay: SpeakerDelay, seconds: bool) -> String {
+    if let super::facts::DelayFrom::Measured(ms) = delay.from {
+        let hundredths = (u64::from(ms) + 5) / 10;
+        let value = format!("{}{}{:02}", hundredths / 100, lang.decimal_separator(), hundredths % 100);
+        t!(lang, FigureAbout, seconds = &value)
+    } else {
+        format_delay(lang, delay.total_ms(), false, seconds)
+    }
 }
 
 fn format_delay(lang: Lang, ms: i64, measured: bool, seconds: bool) -> String {
@@ -1037,7 +1047,7 @@ fn delay_head(
     if speaker.ways.len() == 1 && current.way == WayChoice::Native {
         DelayHead::One(Figured {
             before: t!(lang, SpeakerIs, speaker = name),
-            figure: format_delay(lang, current.delay.total_ms(), current.delay.measured(), false),
+            figure: speaker_figure(lang, current.delay, false),
             after: t!(lang, BehindPictureEnd),
         })
     } else {

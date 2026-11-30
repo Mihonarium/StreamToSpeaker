@@ -81,7 +81,7 @@ impl Lang {
         }
     }
 
-    fn decimal_separator(self) -> char {
+    pub(crate) fn decimal_separator(self) -> char {
         match self {
             Lang::English => '.',
             #[cfg(test)]
@@ -791,6 +791,17 @@ keys! {
     ListeningReported,
     SetChimeTip,
     SetChimeBusy,
+    SetCheckDelay,
+    SetCheckDelayIntro,
+    SetStartTicks,
+    SetTapAlong,
+    SetTap,
+    SetTapCount,
+    SetNoTicks,
+    SetTappedResult,
+    SetTapsUneven,
+    SetRetryTicks,
+    SetNoTicksBuffered,
     SetExactDelay,
     SetDelayValue,
     SetRealtimeSilent,
@@ -1788,6 +1799,17 @@ pub fn english(key: Key) -> Template {
         SetChimeBusy => text("{speaker} is playing something else. A test chime stops it, and it may not start again by itself."),
         SetDelayValue => text("Set"),
         SetDefaultDelay => text("Use the default: {ms} ms"),
+        SetCheckDelay => text("Check the delay"),
+        SetCheckDelayIntro => text("For a few seconds, {speaker} will play ticks instead of this PC’s sound so you can tap along."),
+        SetStartTicks => text("Start ticks"),
+        SetTapAlong => text("Tap the button or press the space bar each time you hear a tick."),
+        SetTap => text("Tap"),
+        SetTapCount => text("{count} of {total}"),
+        SetNoTicks => text("I hear no ticks"),
+        SetTappedResult => text("{speaker} plays {delay} after this PC."),
+        SetTapsUneven => text("The taps were too uneven to tell the delay."),
+        SetRetryTicks => text("Try again"),
+        SetNoTicksBuffered => text("Switch {speaker} back to Buffered?"),
         SetExactDelay => text("Type an exact delay…"),
         SetDelayKeysLink => text("Keyboard shortcuts for the delay…"),
         SetInactiveDelay => text("{speaker} isn’t playing now: you’ll hear a change the next time it plays."),

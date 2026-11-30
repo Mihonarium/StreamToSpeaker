@@ -230,26 +230,32 @@ impl PlaceDriver {
             }
             let status = match way {
                 WayChoice::Native => {
-                    let app_id = ids?.native.as_deref()?;
+                    // A Sonos group can bind its coordinator under another row.
+                    // Read the same active setting that a delay press edits.
+                    let bound = self.bound_as.as_ref().filter(|(_, _, row)| row == id && state.way == way);
+                    let app_id = bound.map(|(_, bound, _)| bound.as_str()).or_else(|| ids?.native.as_deref())?;
                     self.app.delay_status_of(app_id)
                 }
                 _ => self.airplay_preview(ap?, way),
             };
-            // Music Assistant sets its own delay. Its row offers no delay controls.
-            if let Some((range, applies)) = delay_range(&status) {
+            let mut delay = SpeakerDelay {
+                own_ms: status.figure.own_ms,
+                change_ms: status.change_ms,
+                floor_ms: status.figure.floor_ms,
+                from: match status.figure.from {
+                    delay::FigureFrom::Asked => DelayFrom::Asked,
+                    delay::FigureFrom::Reported => DelayFrom::Reported,
+                },
+            };
+            if let Some(ms) = self.app.tapped_delay_ms(&status, way, way == state.way) {
+                delay.from = DelayFrom::Measured(ms);
+            }
+            // Music Assistant owns the setting. Its page can still show a listening check.
+            let limits = delay_range(&status).or_else(|| (id.is_music_assistant() && matches!(delay.from, DelayFrom::Measured(_)))
+                .then_some((crate::model::facts::DelayRange { max_removed_ms: 0, max_added_ms: 0 }, crate::model::facts::Applies::Fixed)));
+            if let Some((range, applies)) = limits {
                 ways.push(WaySeen {
-                    way,
-                    // What it plays at as far as the app knows: the floor
-                    // and what its receiver adds included.
-                    delay: SpeakerDelay {
-                        own_ms: status.figure.own_ms,
-                        change_ms: status.change_ms,
-                        floor_ms: status.figure.floor_ms,
-                        from: match status.figure.from {
-                            delay::FigureFrom::Asked => DelayFrom::Asked,
-                            delay::FigureFrom::Reported => DelayFrom::Reported,
-                        },
-                    },
+                    way, delay,
                     adjustment_floor_ms: status.adjustment_floor_ms,
                     range,
                     applies,

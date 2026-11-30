@@ -37,6 +37,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod catch_up;
 pub mod engine;
+pub mod check;
 mod network;
 pub mod reconnect;
 pub mod upgrade;

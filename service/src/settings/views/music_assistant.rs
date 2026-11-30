@@ -26,12 +26,13 @@ pub struct MusicAssistantView {
     pub(super) unpairing: Option<String>,
     /// What a Music Assistant on another network needs, and when it was
     /// last asked for (in the window's seconds).
+    check: super::delay_check::DelayCheck,
     elsewhere: Option<(f64, Option<Elsewhere>)>,
 }
 
 impl MusicAssistantView {
     pub fn new(port: Arc<dyn SettingsPort>) -> Self {
-        MusicAssistantView { port, st: PageState::default(), elsewhere: None, unpairing: None }
+        MusicAssistantView { port, check: Default::default(), st: PageState::default(), elsewhere: None, unpairing: None }
     }
 
     fn paired_lines(&mut self, ui: &mut Ui, lang: crate::model::text::Lang, v: &MaView) {
@@ -146,10 +147,22 @@ impl ViewContent for MusicAssistantView {
         ViewBar { title: w!(lang, MaName), line: Some(state_words(lang, &v)), button: None }
     }
 
-    fn show(&mut self, ui: &mut Ui, _snap: &Snapshot, ask: &mut dyn FnMut(Ask)) {
+    fn hidden(&mut self) { self.check = Default::default(); }
+
+    fn page_input(&mut self, ui: &Ui) { self.check.page_input(ui); }
+
+    fn show(&mut self, ui: &mut Ui, snap: &Snapshot, ask: &mut dyn FnMut(Ask)) {
         let lang = self.port.lang();
         ui.spacing_mut().item_spacing.y = 8.0;
         let v = self.port.music_assistant();
+        let id = crate::model::SpeakerId::music_assistant();
+        let name = w!(lang, MaName);
+        if let Some(way) = snap.scene.speaker(&id).and_then(|s| s.ways.first()) {
+            if matches!(way.delay.from, crate::model::facts::DelayFrom::Measured(_)) {
+                sentence(ui, &w!(lang, SetTappedResult, speaker = &name, delay = &crate::model::panel::delay_figure(lang, way.delay)));
+            }
+        }
+        self.check.show(ui, snap, &id, &name, self.port.as_ref(), ask);
         sentence(ui, &w!(lang, SetMaLeadExperimental));
         let Some(offer) = v.offer else {
             marked(ui, Mark::Info, Tone::Secondary, &w!(lang, SetMaOffForRun), &[]);

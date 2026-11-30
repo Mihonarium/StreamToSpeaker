@@ -12,6 +12,7 @@ mod about;
 mod advanced;
 mod cant_hear;
 mod devices;
+mod delay_check;
 mod first_run;
 pub(crate) use first_run::FirstRunPage;
 mod missing;

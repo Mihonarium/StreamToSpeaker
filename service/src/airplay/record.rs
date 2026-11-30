@@ -36,7 +36,7 @@ pub enum Stream {
 }
 
 /// One way of sending sound to an AirPlay speaker.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct AirPlayWay {
     pub transport: Transport,
     pub stream: Stream,

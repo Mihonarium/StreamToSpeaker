@@ -87,6 +87,7 @@ pub fn show_view(
     st: &mut ViewState,
     depth: usize,
 ) -> ViewOutput {
+    view.page_input(ui);
     let mut out = ViewOutput::default();
     crate::ui::look::follow_input(ui.ctx());
     let t = Theme::of(ui.ctx());

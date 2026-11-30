@@ -1056,15 +1056,15 @@ fn figures_ways_and_a_press() {
         (149, 0, false, "about 149 ms"),
         (1975, 0, false, "about 1.975 s"),
         (2000, 0, false, "about 2 s"),
-        (2000, 0, true, "2 s"),
-        (150, 0, true, "150 ms"),
-        (1, -25, true, "0 ms"),
+        (2000, 0, true, "about 2.00 s"),
+        (150, 0, true, "about 0.15 s"),
+        (1, -25, true, "about 0.00 s"),
     ] {
         s.speakers[0].ways[0].delay = SpeakerDelay {
             own_ms,
             change_ms,
             floor_ms: 0,
-            from: if measured { DelayFrom::Measured } else { DelayFrom::Asked },
+            from: if measured { DelayFrom::Measured(own_ms.saturating_add_signed(change_ms)) } else { DelayFrom::Asked },
         };
         let DelayHead::One(f) = delay(view(&s).about).head else {
             panic!()
@@ -1077,7 +1077,7 @@ fn figures_ways_and_a_press() {
         way(AirPlaySteady, 2000),
     ];
     for (from, expected) in [(DelayFrom::Asked, "about 0.135 s"), (DelayFrom::Reported, "about 0.135 s"),
-        (DelayFrom::Measured, "0.135 s")] {
+        (DelayFrom::Measured(135), "about 0.14 s")] {
         s.speakers[0].ways[1].delay = SpeakerDelay { own_ms: 135, floor_ms: 0, change_ms: 0, from };
         assert_eq!(way_lines(&s)[1].gives.figure, expected);
     }

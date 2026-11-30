@@ -23,11 +23,12 @@ pub struct SpeakerOptions {
     st: PageState,
     saved_at: Option<f64>,
     gone: bool,
+    pub(super) check: super::delay_check::DelayCheck,
 }
 
 impl SpeakerOptions {
     pub fn new(port: Arc<dyn SettingsPort>, id: &str) -> Self {
-        Self { port, id: id.into(), exact_delay: None, st: PageState::default(), saved_at: None, gone: false }
+        Self { port, id: id.into(), exact_delay: None, st: PageState::default(), saved_at: None, gone: false, check: Default::default() }
     }
 
     pub(super) fn open_exact_delay(&mut self, way: &crate::model::scene::WaySeen) {
@@ -67,6 +68,7 @@ impl ViewContent for SpeakerOptions {
         ui.spacing_mut().item_spacing.y = 8.0;
         super::parts::save_warning(ui, snap, ask);
         let Some(v) = self.port.speaker(&self.id) else {
+            self.check = Default::default();
             sentence(ui, &w!(lang, SetSpeakerGone));
             if !self.gone { self.gone = true; ask(Ask::Back); }
             return;
@@ -163,6 +165,7 @@ impl ViewContent for SpeakerOptions {
         let carried = snap.scene.speaker(&id).is_some_and(|s| s.carried_delay && s.way != WayChoice::Native);
         if let About::Delay(d) = &mut about {
             if carried { d.reset = None; }
+            if !matches!(self.check.phase, super::delay_check::Phase::Closed) { d.recovery = None; }
         }
         if let About::Delay(d) = &about {
             thin(ui);
@@ -171,6 +174,7 @@ impl ViewContent for SpeakerOptions {
                 if matches!(c, Command::UseDefaultDelay(_)) { self.exact_delay = None; }
                 ask(Ask::Command(c));
             }
+            self.check.show(ui, snap, &id, name, self.port.as_ref(), ask);
             let way = snap.scene.speaker(&id).and_then(|s| s.ways.iter().find(|w| w.way == s.way && w.applies != Applies::Fixed));
             if let Some(way) = way {
                 if self.exact_delay.as_ref().is_some_and(|(opened, _)| *opened != way.way) {
@@ -202,6 +206,7 @@ impl ViewContent for SpeakerOptions {
         } else {
             self.exact_delay = None;
         }
+        if !matches!(about, About::Delay(_)) { self.check.show(ui, snap, &id, name, self.port.as_ref(), ask); }
         if let Some((bass, treble)) = v.tone {
             thin(ui);
             widgets::strong(ui, &w!(lang, SetTone), size::BODY);
@@ -280,6 +285,10 @@ impl ViewContent for SpeakerOptions {
             widgets::copy_button(ui, &mut self.st, "details", &w!(lang, SetCopy), &w!(lang, SetCopied), &text);
         }
     }
+
+    fn hidden(&mut self) { self.check = Default::default(); }
+
+    fn page_input(&mut self, ui: &Ui) { self.check.page_input(ui); }
 
     fn holds_unused_text(&self) -> bool {
         self.exact_delay.as_ref().is_some_and(|(_, editor)| editor.has_edit()) || self.port.speaker(&self.id).and_then(|v| v.show_as)

@@ -367,6 +367,9 @@ pub enum AutoConnect {
 /// Settings that apply to one speaker.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SpeakerSettings {
+    /// The listening check for each way, including the setting and actual transport.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub tapped_delay: HashMap<crate::model::situation::WayChoice, crate::delay::check::Measurement>,
     /// The network where this speaker was last found.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<crate::engine::place::NetId>,
@@ -1184,7 +1187,7 @@ impl LoadNotice {
                 [table, id, field, ..] if table == "speaker_settings" => {
                     let speaker = name_of(id).unwrap_or_else(|| t!(lang, NoticeUnnamedSpeaker));
                     let setting = match field.as_str() {
-                        "delay_change_ms" | "steady_delay_change_ms" | "airplay_heard_delay" => t!(lang, NoticeSpeakerDelay),
+                        "tapped_delay" | "delay_change_ms" | "steady_delay_change_ms" | "airplay_heard_delay" => t!(lang, NoticeSpeakerDelay),
                         "delay_choice" => t!(lang, NoticeDelayChoice),
                         "realtime_answer" => t!(lang, NoticeRealtimeAnswer),
                         "show_as" => t!(lang, NoticeSpeakerName),
@@ -1349,6 +1352,7 @@ const SPEAKER_LABELS: &[(&str, &str, bool)] = &[
     ("delay_change_ms", "What was removed from or added to its delay", false),
     ("steady_delay_change_ms", "What was removed from or added to its delay", false),
     ("delay_choice", "Real time or Buffered", false),
+    ("tapped_delay", "Check the delay", true),
     ("airplay_heard_delay", "AirPlay delay", false),
     ("realtime_answer", "What you heard with Real time", false),
     ("level", "The volume last used with it", false),
@@ -2570,6 +2574,10 @@ mod tests {
                         firmware: Some("os=27.3 airplay=1010.1".into()),
                     }),
                 }],
+                tapped_delay: [(crate::model::situation::WayChoice::Native, crate::delay::check::Measurement {
+                    setting: crate::delay::check::Setting { route: crate::delay::check::Route::Sendspin, own_ms: 500, floor_ms: 100, change_ms: -50 },
+                    ms: 260,
+                })].into(),
                 realtime_answer: Some(crate::airplay::record::Heard::Silent),
                 realtime_start_failed: true,
                 airplay_heard_delay: true,
@@ -2750,6 +2758,13 @@ mod tests {
             &["sendspin", "server_pairings", "*", "server_id"],
             &["sendspin", "server_pairings", "*", "psk"],
             &["sendspin", "player_pairings", "*", "psk"],
+            // A listening estimate needs its value and the whole setting it was taken at.
+            &["speaker_settings", "*", "tapped_delay", "*", "ms"],
+            &["speaker_settings", "*", "tapped_delay", "*", "setting"],
+            &["speaker_settings", "*", "tapped_delay", "*", "setting", "route"],
+            &["speaker_settings", "*", "tapped_delay", "*", "setting", "own_ms"],
+            &["speaker_settings", "*", "tapped_delay", "*", "setting", "floor_ms"],
+            &["speaker_settings", "*", "tapped_delay", "*", "setting", "change_ms"],
             // A saved resend ratio needs both counts.
             &["speaker_settings", "*", "airplay_resend_ratio", "requested"],
             &["speaker_settings", "*", "airplay_resend_ratio", "originals"],
