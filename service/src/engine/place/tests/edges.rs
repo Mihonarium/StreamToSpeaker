@@ -188,7 +188,7 @@ fn at_the_edges() {
                 assert!(dos.iter().all(|d| !matches!(d, Do::Windows(_))));
                 let s = r.sit();
                 assert_eq!(s.spot, Spot::Speaker(id(K)));
-                assert!(s.standing.contains(&Standing::OnlySomeApps { none_playing: true }));
+                assert!(s.standing.contains(&Standing::OnlySomeApps { none_playing: true, apps: vec![] }));
             },
         },
         Row {
@@ -386,7 +386,7 @@ fn changing_the_pc_default_keeps_the_chosen_apps_on_their_speaker() {
     r.wait(4_000);
     let s = r.sit();
     assert_eq!(s.doing, Doing::Playing);
-    assert!(s.standing.contains(&Standing::OnlySomeApps { none_playing: false }));
+    assert!(s.standing.contains(&Standing::OnlySomeApps { none_playing: false, apps: vec!["Chosen game".into()] }));
     assert!(note(&r).is_none());
     assert!(r.take().iter().all(|action| !matches!(action, Do::Windows(_) | Do::Silence { then: Some(_), .. })));
     r.w.settings.only_some_apps = false;

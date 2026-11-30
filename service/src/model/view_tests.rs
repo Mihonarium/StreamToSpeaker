@@ -36,7 +36,7 @@ fn windows_name_follows_the_named_speaker_and_device_presence() {
 fn short_and_cli_status_use_the_visible_panel_words() {
     for (sample, status, cli) in [
         ("kitchen-playing", "Kitchen: Playing", "Kitchen: Playing · Sonos · about 150 ms delay · volume 32"),
-        ("kitchen-muted", "Kitchen: Playing", "Kitchen: Playing · Sonos · about 150 ms delay · muted"),
+        ("kitchen-muted", "Kitchen: Playing, muted", "Kitchen: Playing, muted · Sonos · about 150 ms delay · muted"),
         ("office-playing", "Office: Playing", "Office: Playing · Office’s delay is about 150 ms. · volume 32"),
         ("pc-plain", "This PC · Speakers: Playing", "This PC · Speakers: Playing · volume 40"),
         ("pc-headphones-connected", "This PC · Headphones: Playing", "This PC · Headphones: Playing · volume 40"),

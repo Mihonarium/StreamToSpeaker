@@ -67,7 +67,7 @@ impl PlaceDriver {
         let binding = Arc::new(cancel::Binding::new(job.speaker.clone(), job.welcome_level, app.user_pick_count(), move || {
             let _ = answers.send(PlaceInput::Answered(gen));
         }));
-        let switching = matches!(job.purpose, Purpose::Way | Purpose::Switch | Purpose::TryAgain);
+        let switching = matches!(job.purpose, Purpose::Way | Purpose::Switch | Purpose::TryAgain | Purpose::Resume);
         let attempt = Arc::new(Attempt { binding, speaker: job.speaker.clone(), resumes: parked.is_some(), switching, mixed_chime: Mutex::new(None) });
         self.jobs.insert(gen, attempt.clone());
         let speaker = job.speaker.clone();
@@ -168,6 +168,13 @@ impl Worker {
         }
         if cancel::cancelled() {
             return Err(SUPERSEDED.into());
+        }
+        if job.purpose == Purpose::Resume {
+            if let Some((_, number)) = own.as_ref().filter(|(id, _)| id == target) {
+                if app.play_held_stream(*number) {
+                    return Ok(Ended::Ready);
+                }
+            }
         }
         if job.purpose == Purpose::Chime {
             app.chime_beside(target, !job.look_first, job.welcome_level, job.in_window)?;

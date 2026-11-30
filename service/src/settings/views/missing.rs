@@ -22,6 +22,7 @@ use crate::settings::words::{self, w};
 use crate::settings::SettingsPort;
 
 pub struct MissingView {
+    target: Option<crate::model::SpeakerId>,
     port: Arc<dyn SettingsPort>,
     address: String,
     /// *Add* was pressed: a speaker found one way is added at once.
@@ -44,6 +45,7 @@ impl MissingView {
     pub fn new(port: Arc<dyn SettingsPort>) -> Self {
         port.act(Act::ResetProbe);
         MissingView {
+            target: None,
             port,
             address: String::new(),
             adding: false,
@@ -55,6 +57,11 @@ impl MissingView {
             added: None,
             focus_address: false,
         }
+    }
+
+    pub fn for_target(mut self, target: Option<crate::model::SpeakerId>) -> Self {
+        self.target = target;
+        self
     }
 
     /// Opened to add a speaker by its address: the keyboard in its field.
@@ -92,6 +99,26 @@ impl ViewContent for MissingView {
         let lang = self.port.lang();
         ui.spacing_mut().item_spacing.y = 8.0;
         let v = self.port.speakers();
+        if let Some((id, speaker)) = self.target.as_ref().and_then(|id| Some((id, self.port.speaker(id.as_str())?))) {
+            let name = snap.scene.speaker_name(id);
+            let row = snap.panel.list.rows.iter().find(|r| r.place.speaker().as_ref() == Some(id));
+            if matches!(row.map(|r| &r.state), Some(RowState::PairWaiting { .. })) {
+                // The pair's member count is shown below.
+            } else if row.is_some_and(|r| r.state == RowState::NotFound) || row.is_none() && matches!(speaker.row.presence, Presence::NotFound { .. }) {
+                if let Some(address) = speaker.details.address.as_deref().filter(|_| speaker.row.added_by_address) {
+                    check_line(ui, Mark2::Bad, &w!(lang, SetMissingByAddress, speaker = &name, address = address),
+                        Some(&w!(lang, SetMissingByAddressLine)), |_| ());
+                } else {
+                    let last = match speaker.row.presence {
+                        Presence::NotFound { last_seen: Some(when) } => Some(w!(lang, SetMissingLastFound, when = &words::seen(lang, when))),
+                        _ => None,
+                    };
+                    check_line(ui, Mark2::Bad, &w!(lang, SetMissingNotFound, speaker = &name), last.as_deref(), |_| ());
+                }
+            } else {
+                check_line(ui, Mark2::Good, &w!(lang, SetMissingFoundAgain, speaker = &name), None, |_| ());
+            }
+        }
         sentence(ui, &w!(lang, SetShowsUpWhen));
         pairs_waiting(ui, lang, snap);
         // Where the app looks.
@@ -360,6 +387,34 @@ impl CheckView {
     }
 }
 
+fn network_place(lang: crate::model::Lang, place: &NetworkPlace) -> String {
+    match &place.network {
+        Some(net) => w!(lang, SetNetworkNamed, adapter = &place.adapter, network = net, address = &place.address),
+        None => w!(lang, SetNetworkPlain, adapter = &place.adapter, address = &place.address),
+    }
+}
+
+pub(super) fn network_warning(ui: &mut Ui, port: &dyn SettingsPort, ask: &mut dyn FnMut(Ask), line: &FindLine) {
+    let lang = port.lang();
+    match line {
+        FindLine::Vpn { vpn, only } => {
+            check_line(ui, Mark2::Warning, &w!(lang, SetFindVpn, network = &network_place(lang, vpn)), Some(&w!(lang, SetFindVpnLine, adapter = &only.name)), |ui| {
+                if Button::standard(&w!(lang, SetLookOnlyOn, adapter = &only.name)).show(ui).clicked() {
+                    port.act(Act::LookOnlyOn(only.key.clone()));
+                }
+            })
+        }
+        FindLine::Profile { network, private: false } => {
+            check_line(ui, Mark2::Warning, &w!(lang, SetFindPublic, network = network), Some(&w!(lang, SetFindPublicLine)), |ui| {
+                if Button::standard(&w!(lang, SetOpenNetworkSettings)).show(ui).clicked() {
+                    ask(Ask::Open(crate::model::command::Open::NetworkSettings));
+                }
+            })
+        }
+        _ => {}
+    }
+}
+
 impl ViewContent for CheckView {
     fn bar(&self, _snap: &Snapshot) -> ViewBar {
         ViewBar { title: w!(self.port.lang(), SetCheckStepByStep), ..Default::default() }
@@ -373,30 +428,11 @@ impl ViewContent for CheckView {
             return;
         }
         let c = self.port.discovery_check();
-        let place = |p: &NetworkPlace| match &p.network {
-            Some(net) => w!(lang, SetNetworkNamed, adapter = &p.adapter, network = net, address = &p.address),
-            None => w!(lang, SetNetworkPlain, adapter = &p.adapter, address = &p.address),
-        };
         for line in &c.lines {
             match line {
-                FindLine::LookingOn { place: p, .. } => check_line(ui, Mark2::Good, &w!(lang, SetFindLooking, network = &place(p)), None, |_| ()),
-                FindLine::Vpn { vpn, only } => {
-                    check_line(ui, Mark2::Warning, &w!(lang, SetFindVpn, network = &place(vpn)), Some(&w!(lang, SetFindVpnLine, adapter = &only.name)), |ui| {
-                        if Button::standard(&w!(lang, SetLookOnlyOn, adapter = &only.name)).show(ui).clicked() {
-                            self.port.act(Act::LookOnlyOn(only.key.clone()));
-                        }
-                    })
-                }
+                FindLine::LookingOn { place: p, .. } => check_line(ui, Mark2::Good, &w!(lang, SetFindLooking, network = &network_place(lang, p)), None, |_| ()),
+                FindLine::Vpn { .. } | FindLine::Profile { private: false, .. } => network_warning(ui, self.port.as_ref(), ask, line),
                 FindLine::Profile { network, private: true } => check_line(ui, Mark2::Good, &w!(lang, SetFindPrivate, network = network), None, |_| ()),
-                // A caution: the app doesn't read Windows Firewall, which
-                // is stricter on a public network.
-                FindLine::Profile { network, private: false } => {
-                    check_line(ui, Mark2::Warning, &w!(lang, SetFindPublic, network = network), Some(&w!(lang, SetFindPublicLine)), |ui| {
-                        if Button::standard(&w!(lang, SetOpenNetworkSettings)).show(ui).clicked() {
-                            ask(Ask::Open(crate::model::command::Open::NetworkSettings));
-                        }
-                    })
-                }
                 FindLine::AirPlaySearchFailed => {
                     check_line(ui, Mark2::Warning, &w!(lang, SetFindAirPlayFailed), Some(&w!(lang, SetFindAirPlayFailedLine)), |_| ())
                 }

@@ -206,8 +206,18 @@ impl PlaceDriver {
         if let Some(p) = power {
             self.event(Event::Power(p), w, now);
         }
+        if !w.playback_on_pc() || obs.ours.is_none() {
+            self.apps_on_ours = None;
+        }
         if system.is_none() {
             let sessions = self.platform.sessions.sessions();
+            if let Some(ours) = obs.ours.as_ref().filter(|_| w.playback_on_pc()) {
+                let mut names: Vec<_> = sessions.iter().filter(|s| !s.system_sounds && s.output == *ours)
+                    .map(|s| s.app.clone()).collect();
+                names.sort();
+                names.dedup();
+                self.apps_on_ours = Some(names);
+            }
             *self.app.sounding_apps.lock().unwrap() = sessions.iter()
                 .filter(|s| !s.system_sounds && Some(&s.output) == obs.ours.as_ref()
                     && s.peak > place::numbers::LEVEL_THRESHOLD)

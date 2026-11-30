@@ -209,6 +209,26 @@ fn remembered() -> UserConfig {
 }
 
 #[test]
+fn upgrading_with_reconnect_off_keeps_the_speaker_available_and_starts_on_this_pc() {
+    let fake = FakeRenderer::start(answer);
+    let mut cfg = UserConfig::in_memory();
+    cfg.last_speaker_id = Some(DEN.into());
+    cfg.auto_reconnect_on_launch = false;
+    let mut r = Rig::new(&fake, cfg);
+    r.advance(3_500);
+    assert_eq!(r.driver.core.kept().place, None);
+    assert_eq!(r.driver.core.kept().named, Some(id()));
+    assert_eq!(r.default(), output(SPEAKERS));
+    r.pick();
+    r.settle();
+    assert_eq!(r.driver.core.kept().place, Some(id()));
+    let saved = r.app.user_config.lock().unwrap().clone();
+    drop(r);
+    let restarted = Rig::new(&fake, saved);
+    assert_eq!(restarted.driver.core.kept().place, Some(id()));
+}
+
+#[test]
 fn panel_switch_moves_windows_only_when_ready_and_keeps_both_settings() {
     let (fake, reached, go) = held_renderer("Play");
     let mut r = Rig::new(&fake, UserConfig::in_memory());
@@ -1030,17 +1050,24 @@ fn chosen_apps_reach_the_bound_speaker_without_moving_either_default() {
     r.windows.app_plays("Local", SPEAKERS, Some(0.6));
     r.advance(3_500);
     assert!(r.driver.bound().is_none());
-    assert!(r.driver.situation().standing.contains(&Standing::OnlySomeApps { none_playing: true }));
+    assert!(r.driver.situation().standing.contains(&Standing::OnlySomeApps { none_playing: true, apps: vec![] }));
+    r.windows.app_plays("Video", OURS, Some(0.0));
+    r.windows.app_plays("System", OURS, Some(0.4));
     r.windows.app_plays("Music", OURS, Some(0.6));
     r.driver.look();
     r.advance(3_250);
     r.settle();
     assert_eq!(r.driver.bound().unwrap().0, DEN);
     assert_eq!(r.driver.situation().doing, Doing::Playing);
-    assert!(r.driver.situation().standing.contains(&Standing::OnlySomeApps { none_playing: false }));
+    assert!(r.driver.situation().standing.contains(&Standing::OnlySomeApps { none_playing: false, apps: vec!["music".into()] }));
+    let scene = r.driver.scene();
+    assert_eq!(scene.apps_on_ours, Some(vec!["Music".into(), "Video".into()]));
+    assert_eq!(crate::model::panel::panel(&scene).place.state.text, "Playing · Music");
     r.send(Command::StayOnThisPc);
     r.settle();
     assert!(r.windows.switches().is_empty());
+    r.windows.choose_in_windows(OURS);
+    assert_eq!(r.driver.scene().apps_on_ours, None);
 }
 
 #[test]
@@ -1367,6 +1394,10 @@ fn a_standalone_speakers_notice_stays_with_one_device_through_allow_undo_and_clo
     assert!(r.app.check_stream_client(a).is_err());
     let first = panel(&r.driver.scene()).notice.unwrap();
     assert!(first.text.contains("Unknown device (192.0.2.71)"));
+    assert_eq!(first.link.as_ref().unwrap().label, "Allow this device");
+    assert!(first.text.contains("Once allowed, it gets the sound when Den plays, until this app closes."));
+    assert!(first.text.contains("every speaker whenever the app runs, until you turn it off in Settings"));
+    assert_eq!(first.other_links[0].label, "Let any device on this network get this PC’s sound");
     assert!(r.app.check_stream_client(b).is_err());
     let more = panel(&r.driver.scene()).notice.unwrap();
     assert_eq!(first.link, more.link);
@@ -1374,13 +1405,14 @@ fn a_standalone_speakers_notice_stays_with_one_device_through_allow_undo_and_clo
     assert!(matches!(more.other_links[1].command, Command::Open(crate::model::Open::SpeakerSettings(_))));
     r.send(first.link.unwrap().command);
     let allowed = panel(&r.driver.scene()).notice.unwrap();
-    assert!(allowed.text.contains("until this app closes"));
+    assert!(allowed.text.contains("until this app closes") && allowed.text.contains("stop allowing it in Den’s settings"));
+    assert!(matches!(allowed.other_links[0].command, Command::Reconnect(_)));
     assert!(r.app.check_stream_client(a).is_ok() && r.app.check_stream_client(b).is_err());
     r.send(allowed.link.unwrap().command);
     r.send(more.other_links[0].command.clone());
     assert!(r.app.check_stream_client(b).is_ok());
     let any = panel(&r.driver.scene()).notice.unwrap();
-    assert!(any.text.contains("Anyone on this network"));
+    assert!(any.text.contains("Any device on this network can get this PC’s sound without asking."));
     r.send(any.link.unwrap().command);
     assert!(r.app.check_stream_client(b).is_err());
     r.send(any.close.unwrap().command);
@@ -1406,15 +1438,19 @@ fn a_refused_room_keeps_its_name_when_a_search_lists_it_in_the_group() {
     den.zone_name = Some("Den".into());
     den.group_members = vec!["Bedroom".into()];
     den.group_member_ids = vec!["uuid:bedroom".into()];
+    den.reported_members = Some((std::time::Instant::now(), vec![ip]));
     den.hidden_devices = vec![(ip, "Bedroom".into())];
     assert_eq!(den.display_name(), "Den + Bedroom");
     discovery.replace(vec![den]);
+    let scene = r.driver.scene();
+    assert!(scene.notices.listening.as_ref().unwrap().part_of, "a fresh topology explains the first refusal");
     // The joined room asks again after its own row has gone.
     assert!(r.app.check_stream_client(ip).is_err());
     let port = Arc::new(PortCore::new(view(r.driver.scene(), None, false, 1)));
     r.app.engine_port.set(Arc::downgrade(&port)).unwrap();
     let settings = AppSettings::new(r.app.clone());
     let refused = settings.privacy().refused.unwrap().pop().unwrap();
+    assert!(refused.part_of);
     assert_eq!(refused.name.as_deref(), Some("Bedroom"));
     assert_eq!(refused.group_of, Some((DEN.into(), "Den".into())));
     let check = settings.playback_check();
@@ -1798,4 +1834,50 @@ fn a_late_call_move_keeps_the_headset_until_calls_return() {
     assert_eq!(windows.calls_output(), Some(output(HEADPHONES)));
     assert!(app.user_config.lock().unwrap().calls_back.is_none());
     driver.input(PlaceInput::Stop);
+}
+
+#[test]
+fn play_on_the_paused_speaker_resumes_our_uri_and_reconnects_when_needed() {
+    for (owns, refuse_play, reconnects) in [(true, false, false), (false, false, true), (true, true, true)] {
+        let uri = Mutex::new(String::new());
+        let refuse = Arc::new(AtomicBool::new(false));
+        let refusal = refuse.clone();
+        let fake = FakeRenderer::start(move |req| {
+            match req.soap_action() {
+                Some("SetAVTransportURI") => *uri.lock().unwrap() = req.soap_arg("CurrentURI").unwrap(),
+                Some("GetMediaInfo") => {
+                    let held = uri.lock().unwrap();
+                    let current = if owns { held.as_str() } else { "other-source" };
+                    return Reply::soap_ok(AV_TRANSPORT, "GetMediaInfo", &[("CurrentURI", current)]);
+                }
+                Some("Play") if refusal.swap(false, Ordering::Relaxed) => return Reply::soap_fault(701, "Not available"),
+                _ => {}
+            }
+            answer(req)
+        });
+        let mut r = Rig::new(&fake, UserConfig::in_memory());
+        r.pick();
+        r.settle();
+        r.windows.app_plays("Game", OURS, Some(0.5));
+        r.driver.look();
+        for _ in 0..4 { r.advance(250); }
+        r.app.note_transport(crate::gena::TransportChange { state: Some("PAUSED_PLAYBACK".into()), uri: None, title: None });
+        r.driver.look();
+        let before = fake.soap_actions().len();
+        refuse.store(refuse_play, Ordering::Relaxed);
+        r.driver.command(Surface::Phone, &Command::PlayOnSpeaker(id())).unwrap();
+        r.settle();
+        let actions = fake.soap_actions();
+        let after = &actions[before..];
+        let check = after.iter().position(|a| a == "GetMediaInfo").unwrap();
+        let set = after.iter().position(|a| a == "SetAVTransportURI");
+        let play = after.iter().rposition(|a| a == "Play").unwrap();
+        assert!(check < play);
+        assert_eq!(set.is_some(), reconnects, "{after:?}");
+        if let Some(set) = set {
+            assert!(check < set && set < play);
+            if !owns { assert!(!after[..set].iter().any(|a| a == "Play")); }
+        }
+        assert!(!r.driver.situation().standing.contains(&Standing::PausedAtSpeaker { speaker: id() }));
+    }
 }

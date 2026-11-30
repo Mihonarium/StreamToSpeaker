@@ -57,6 +57,7 @@ pub const WIDTH: f32 = 328.0;
 pub struct Contents<'a> {
     pub kind: PopupKind,
     pub seq: u64,
+    failure: bool,
     title: &'a str,
     sentence: Option<&'a str>,
     yes: Option<&'a Act>,
@@ -69,12 +70,12 @@ impl<'a> Contents<'a> {
     pub fn from_view(view: &'a Snapshot) -> Option<Self> {
         if let Some(q) = &view.confirmation {
             let v = &q.what;
-            return Some(Self { kind: PopupKind::Confirmation, seq: q.seq, title: &v.title,
+            return Some(Self { failure: false, kind: PopupKind::Confirmation, seq: q.seq, title: &v.title,
                 sentence: Some(&v.sentence), yes: Some(&v.yes), no: Some(&v.no), link: None, close: &v.no.command });
         }
         let p = view.popup.as_ref()?;
         let v = &p.what;
-        Some(Self { kind: PopupKind::Notification, seq: p.seq, title: &v.title,
+        Some(Self { failure: view.scene.situation.popups.popup.as_ref().is_some_and(|p| p.what.failure()), kind: PopupKind::Notification, seq: p.seq, title: &v.title,
             sentence: v.sentence.as_deref(), yes: v.button.as_ref(), no: None, link: v.link.as_ref(), close: &v.close.command })
     }
 }
@@ -84,6 +85,7 @@ impl<'a> Contents<'a> {
 pub struct Slots {
     last: [Option<u64>; 2],
     active: Option<(PopupKind, u64)>,
+    covered: Option<u64>,
 }
 
 impl Slots {
@@ -91,7 +93,14 @@ impl Slots {
         let candidate = Contents::from_view(view);
         let key = candidate.map(|p| (p.kind, p.seq));
         if self.active != key {
-            self.active = key.filter(|(kind, seq)| self.last[*kind as usize].is_none_or(|last| *seq > last));
+            if let Some((PopupKind::Notification, seq)) = self.active {
+                if matches!(key, Some((PopupKind::Confirmation, _))) { self.covered = Some(seq); }
+            }
+            let visible_again = self.covered.filter(|seq| view.popup.as_ref().is_some_and(|p| p.seq == *seq));
+            self.covered = visible_again;
+            self.active = key.filter(|(kind, seq)| self.last[*kind as usize].is_none_or(|last| *seq > last)
+                || *kind == PopupKind::Notification && visible_again == Some(*seq));
+            if matches!(self.active, Some((PopupKind::Notification, _))) { self.covered = None; }
             if let Some((kind, seq)) = self.active {
                 self.last[kind as usize] = Some(seq);
             }
@@ -130,7 +139,13 @@ pub fn card(ui: &mut Ui, content: Contents<'_>, lang: crate::model::Lang) -> (f3
             });
         });
         ui.add_space(3.0);
-        ui.add(egui::Label::new(egui::RichText::new(content.title).font(t.strong(15.0)).color(t.c.text)).wrap());
+        let title = ui.add(egui::Label::new(egui::RichText::new(content.title).font(t.strong(15.0)).color(t.c.text)).wrap());
+        if content.kind == PopupKind::Notification {
+            ui.ctx().accesskit_node_builder(title.id, |node| {
+                node.set_live(if content.failure { egui::accesskit::Live::Assertive } else { egui::accesskit::Live::Polite });
+                if let Some(line) = content.sentence { node.set_name(format!("{} {line}", content.title)); }
+            });
+        }
         if let Some(sentence) = content.sentence {
             ui.add_space(2.0);
             ui.scope(|ui| {
@@ -203,6 +218,7 @@ mod tests {
         let engine = ScriptedEngine::new("kitchen-playing");
         let mut slots = Slots::default();
         let mut scene = engine.snapshot().scene.clone();
+        let original = slots.current(&engine.snapshot()).unwrap().seq;
         scene.situation.popups.confirmation = samples::named("question").situation.popups.confirmation;
         engine.publish(scene.clone());
         let v = engine.snapshot();
@@ -215,6 +231,7 @@ mod tests {
         let v = engine.snapshot();
         let p = slots.current(&v).unwrap();
         assert_eq!(p.kind, PopupKind::Notification);
+        assert_eq!(p.seq, original);
         slots.act(&engine, p.yes.unwrap().command.clone());
         assert!(slots.current(&v).is_none());
         scene.situation.popups.popup.as_mut().unwrap().seq += 1;
@@ -249,7 +266,11 @@ mod tests {
     fn clicking_the_first_close_link_quits_from_the_notification() {
         use crate::model::fake::ScriptedEngine;
         use crate::ui::{preview, theme::Mode};
-        for (sample, expected) in [("kitchen-playing", "Quit (sound returns to this PC)"), ("pc-plain", "Quit the app")] {
+        for (sample, expected) in [
+            ("kitchen-playing", "Quit (sound returns to this PC)"),
+            ("pc-plain", "Quit the app"),
+            ("apps-panel-playing", "Quit, leaving selected apps silent"),
+        ] {
             let port = ScriptedEngine::new(sample);
             port.send(Surface::Panel, Command::PanelShown(true));
             port.send(Surface::Panel, Command::PanelShown(false));
@@ -264,7 +285,7 @@ mod tests {
             let draw = |ctx: &egui::Context, p: &mut super::super::passes::Passes| { popup_pass(ctx, p, content, snap.lang); };
             let output = ctx.run(input(), |ctx| draw(ctx, &mut passes));
             let pos = output.shapes.iter().find_map(|s| match &s.shape {
-                egui::Shape::Text(t) if t.galley.text() == expected => Some(t.pos + t.galley.size()/2.0),
+                egui::Shape::Text(t) if t.galley.text() == expected && !t.galley.elided => Some(t.pos + t.galley.size()/2.0),
                 _ => None,
             }).unwrap();
             let mut click = input();
@@ -309,4 +330,23 @@ mod tests {
         assert_eq!(r.right, 1548 - 12);
     }
 
+}
+
+#[cfg(test)]
+#[test]
+fn a_popup_announces_its_title_and_sentence_at_the_right_priority() {
+    use crate::model::fake::ScriptedEngine;
+    use crate::ui::{preview, theme::Mode};
+    for (sample, priority) in [("kitchen-playing", egui::accesskit::Live::Polite),
+        ("pc-kitchen-stopped-responding", egui::accesskit::Live::Assertive)] {
+        let snap = ScriptedEngine::new(sample).snapshot();
+        let content = Contents::from_view(&snap).unwrap();
+        let words = content.sentence.map_or_else(|| content.title.into(), |line| format!("{} {line}", content.title));
+        let ctx = preview::context(crate::fonts::definitions(&[], &mut |_| None).0, Mode::Light);
+        ctx.enable_accesskit();
+        let out = ctx.run(preview::input(egui::vec2(WIDTH, 300.0), 1.0, 0.0), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| card(ui, content, snap.lang));
+        });
+        assert!(out.platform_output.accesskit_update.unwrap().nodes.iter().any(|(_,n)| n.name() == Some(&words) && n.live() == Some(priority)));
+    }
 }

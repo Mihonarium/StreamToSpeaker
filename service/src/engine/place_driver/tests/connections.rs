@@ -293,6 +293,31 @@ pub(super) fn airplay_rig(receiver: &FakeRaop, cfg: UserConfig, upnp: Option<Arc
 }
 
 #[test]
+fn play_on_the_paused_speaker_starts_a_new_airplay_stream() {
+    let receiver = FakeRaop::start(|_| Answer::Normal);
+    let mut r = airplay_rig(&receiver, UserConfig::in_memory(), None);
+    let speaker = SpeakerId::new("airplay:0A1B2C3D4E5F");
+    r.send(Command::Switch { place: Place::Speaker(speaker.clone()), way: None });
+    r.settle();
+    r.windows.app_plays("Game", OURS, Some(0.5));
+    r.driver.look();
+    for _ in 0..4 { r.advance(250); }
+    r.driver.input(PlaceInput::Event(Event::Speaker { id: speaker.clone(), signal: SpeakerSignal::PausedAtSpeaker }));
+    assert!(r.driver.situation().standing.contains(&Standing::PausedAtSpeaker { speaker: speaker.clone() }));
+    let number = r.driver.bound().unwrap().1;
+    let records = || receiver.requests().into_iter().filter(|q| q.method == "RECORD").count();
+    let before = records();
+    r.send(Command::PlayOnSpeaker(speaker.clone()));
+    r.settle();
+    assert_eq!(r.driver.situation().place_speaker(), Some(&speaker));
+    assert!(!r.driver.situation().standing.contains(&Standing::PausedAtSpeaker { speaker }));
+    assert_ne!(r.driver.bound().unwrap().1, number);
+    assert_eq!(records(), before + 1);
+    r.send(Command::StayOnThisPc);
+    r.settle();
+}
+
+#[test]
 fn an_airplay_password_request_depends_on_what_was_typed_for_this_connect() {
     use crate::model::{command::FirstRunAction, situation::PickWhy};
     let receiver = FakeRaop::start(|_| Answer::Reply(crate::airplay::fake_raop::Reply::status(401, "Unauthorized")

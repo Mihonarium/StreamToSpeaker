@@ -39,6 +39,7 @@ socket2 = { version = "0.5", features = ["all"] }
 if-addrs = "0.13"
 byteorder = "1"
 url = "2"
+unicode-segmentation = "1"
 # Persisted user preferences live in %APPDATA%\StreamToSpeaker\config.json
 # (last selected speaker, onboarding dismissal). Tiny surface, serde is
 # the obvious fit.
@@ -152,6 +153,7 @@ windows = { version = "0.58", features = [
     # (title/artist/album) for the opt-in metadata-forwarding feature.
     "Foundation",
     "Media_Control",
+    "UI_Notifications",
     # Core Audio for the platform seam (src/platform/win.rs): Windows'
     # outputs, their names and levels, and which apps play where.
     "Win32_Media_Audio",

@@ -19,10 +19,14 @@ pub struct PopupView {
 }
 
 pub fn popup(scene: &Scene) -> Option<Shown<PopupView>> {
-    let lang = scene.lang;
     let shown = scene.situation.popups.popup.as_ref()?;
+    Some(Shown { seq: shown.seq, since_ms: shown.since_ms, what: popup_words(scene, &shown.what) })
+}
+
+pub(super) fn popup_words(scene: &Scene, what: &Popup) -> PopupView {
+    let lang = scene.lang;
     let mut link = None;
-    let (title, sentence, button) = match &shown.what {
+    let (title, sentence, button) = match what {
         Popup::WindowClosed => {
             let words = window_words(scene);
             link = Some(words.quit);
@@ -80,17 +84,7 @@ pub fn popup(scene: &Scene) -> Option<Shown<PopupView>> {
             (v.title, Some(v.sentence), v.button)
         }
     };
-    Some(Shown {
-        seq: shown.seq,
-        since_ms: shown.since_ms,
-        what: PopupView {
-            title,
-            sentence,
-            button,
-            link,
-            close: Act::new(t!(lang, Close), Command::ClosePopup),
-        },
-    })
+    PopupView { title, sentence, button, link, close: Act::new(t!(lang, Close), Command::ClosePopup) }
 }
 
 pub fn confirmation(scene: &Scene) -> Option<Shown<QuestionView>> {
@@ -120,6 +114,9 @@ pub struct Tray {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MenuEntry {
+    pub group_start: bool,
+    pub enabled: bool,
+    pub status: Option<String>,
     pub label: String,
     pub checked: bool,
     pub command: Option<Command>,
@@ -128,6 +125,9 @@ pub struct MenuEntry {
 impl MenuEntry {
     fn new(label: String, command: Option<Command>) -> Self {
         Self {
+            group_start: false,
+            enabled: command.is_some(),
+            status: None,
             label,
             checked: false,
             command,
@@ -135,6 +135,9 @@ impl MenuEntry {
     }
     fn place(label: String, place: Place, checked: bool) -> Self {
         Self {
+            group_start: false,
+            enabled: true,
+            status: None,
             label,
             checked,
             command: (!checked).then(|| switch(place)),
@@ -156,6 +159,9 @@ pub fn tray(scene: &Scene) -> Tray {
         menu.extend(scene.outputs.iter().map(|output| {
             let checked = !accent && scene.situation.pc_output.as_ref() == Some(&output.id);
             MenuEntry {
+                group_start: false,
+                enabled: true,
+                status: None,
                 label: t!(lang, PcOutputEntry, output = &scene.output_label(output)),
                 checked,
                 command: (!checked).then(|| Command::SwitchOutput(output.id.clone())),
@@ -164,19 +170,24 @@ pub fn tray(scene: &Scene) -> Tray {
     } else {
         menu.push(MenuEntry::place(t!(lang, ThisPc), Place::ThisPc, !accent));
     }
-    menu.extend(scene.ordered_speakers().into_iter().filter(|s| !s.row_state(scene).grey()).map(|s| {
-        MenuEntry::place(
-            s.row_name(scene),
-            Place::of_speaker(&s.id),
-            scene.situation.place_speaker() == Some(&s.id),
-        )
+    menu.extend(scene.ordered_speakers().into_iter().map(|s| {
+        let row = super::panel::speaker_row(scene, s);
+        MenuEntry {
+            group_start: false, enabled: !row.grey, label: row.name, status: row.text, checked: row.marked,
+            command: row.command.filter(|_| !row.marked),
+        }
     }));
+    menu[2].group_start = true;
+    let settings = menu.len();
     menu.push(MenuEntry::new(
         t!(lang, Settings),
         Some(Command::Open(Open::Settings)),
     ));
+    menu[settings].group_start = true;
     menu.push(MenuEntry::new(
-        if accent && !scene.situation.only_some_apps {
+        if scene.situation.only_some_apps {
+            t!(lang, QuitLeavingAppsSilent)
+        } else if accent {
             t!(lang, QuitAndPlayOnPc)
         } else {
             t!(lang, Quit)
@@ -205,7 +216,7 @@ pub fn tray(scene: &Scene) -> Tray {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowWords {
-    pub strip: String,
+    pub strip: Option<String>,
     pub title: String,
     pub sentence: String,
     pub quit: Act,
@@ -213,13 +224,15 @@ pub struct WindowWords {
 
 pub fn window_words(scene: &Scene) -> WindowWords {
     let lang = scene.lang;
-    let quit = if scene.situation.place_speaker().is_some() && !scene.situation.only_some_apps {
+    let quit = if scene.situation.only_some_apps {
+        t!(lang, QuitLeavingAppsSilent)
+    } else if scene.situation.place_speaker().is_some() {
         t!(lang, QuitAndPlayOnPc)
     } else {
         t!(lang, QuitTheApp)
     };
     WindowWords {
-        strip: t!(lang, WindowStrip),
+        strip: (!scene.situation.window_close_explained).then(|| t!(lang, WindowStrip)),
         title: t!(lang, AppStillRunning),
         sentence: t!(lang, IconByClock),
         quit: Act::new(quit, Command::Quit),

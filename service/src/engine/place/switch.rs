@@ -186,9 +186,11 @@ impl Core {
             self.stream_off(out);
             self.stream = Stream::Released;
         }
+        if self.popup.as_ref().is_some_and(|(p, _)| p.what.failure()) { self.popup = None; }
         let gen = self.next_gen();
         let purpose = match by {
             SwitchBy::Switch | SwitchBy::FirstRun => Purpose::Switch,
+            SwitchBy::TryAgain if self.paused_at_speaker && self.place.as_ref() == Some(&k) => Purpose::Resume,
             SwitchBy::TryAgain => Purpose::TryAgain,
             SwitchBy::Way => Purpose::Way,
         };
@@ -203,7 +205,7 @@ impl Core {
             look_first: !take_over,
             in_window: who.in_window,
         }));
-        self.switch = Some(Switching { gen, welcome_level, speaker: k, way, by, who, windows_prev });
+        self.switch = Some(Switching { gen, resuming: purpose == Purpose::Resume, welcome_level, speaker: k, way, by, who, windows_prev });
     }
 
     /// A person's switch to This PC (on `output`, or on This PC's output).
@@ -477,6 +479,12 @@ impl Core {
             return;
         }
         let why = match ended {
+            Ended::Ready if s.resuming && self.place.as_ref() == Some(&s.speaker) => {
+                self.paused_at_speaker = false;
+                self.stream = Stream::On { since_wall: now.wall };
+                self.rec(&s.speaker).last_try = None;
+                return;
+            }
             Ended::Ready => return self.take_effect(s, w, now, out),
             Ended::Busy { who } if self.ask_before_taking => {
                 self.rec(&s.speaker).busy = Some(who.clone());

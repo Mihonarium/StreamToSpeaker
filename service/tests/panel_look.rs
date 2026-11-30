@@ -258,14 +258,14 @@ fn expected(p: &Panel, tab: bool) -> Vec<(String, bool, Option<Command>)> {
     let pc = &p.list.this_pc;
     if !tab || pc.marked {
         v.push((
-            pc.name.clone(),
+            pc.spoken.clone(),
             tab || pc.command.is_some(),
             pc.command.clone(),
         ));
     }
     if !tab {
         for r in &pc.outputs {
-            v.push((r.name.clone(), true, Some(r.command.clone())));
+            v.push((r.spoken.clone(), true, Some(r.command.clone())));
         }
     }
     let row = |v: &mut Vec<_>, r: &Row| {
@@ -316,7 +316,7 @@ fn expected(p: &Panel, tab: bool) -> Vec<(String, bool, Option<Command>)> {
             v.push(action(&q.yes, true));
             v.push(action(&q.no, true));
         }
-        About::Line { link: Some(a), .. } => v.push(action(a, true)),
+        About::Line { link: Some(a), .. } | About::Search(SearchLine { link: Some(a), .. }) => v.push(action(a, true)),
         _ => {}
     }
     if let Some(n) = &p.notice {
@@ -412,9 +412,9 @@ fn control_columns_and_amount_rows() {
             assert_eq!(get(&f, &v.mute_spoken).rect.center().x, 24.0);
         }
         let pc = &p.list.this_pc;
-        plate(get(&f, &pc.name).rect);
-        for r in pc.outputs.iter().filter(|r| f.out.controls.iter().any(|c| c.name == r.name)) {
-            plate(get(&f, &r.name).rect);
+        plate(get(&f, &pc.spoken).rect);
+        for r in pc.outputs.iter().filter(|r| f.out.controls.iter().any(|c| c.name == r.spoken)) {
+            plate(get(&f, &r.spoken).rect);
         }
         for r in p.list.rows.iter().filter(|r| f.out.controls.iter().any(|c| c.name == r.spoken)) {
             plate(get(&f, &r.spoken).rect);
@@ -471,6 +471,8 @@ fn text_runs_share_the_grid() {
         let f = h.settle();
         let b = buttons(&h.view, &f);
         let mut starts = vec![16.0, 46.0];
+        // A stacked status starts after its warning mark.
+        if h.view.list.rows.iter().any(|row| row.mark.is_some() && f.out.controls.iter().any(|c| c.name == row.spoken && c.rect.height() >= 48.0)) { starts.push(66.0); }
         if let About::Delay(DelayControls {
             head: DelayHead::Ways { lines, .. },
             ..
@@ -570,10 +572,15 @@ fn clean(f: &Frame, p: &Panel, name: &str, orphans: bool) {
                 u.rect
             );
         }
+        let names_twins = p.place.name.split_once(" (").is_some_and(|(_, suffix)|
+            suffix.strip_suffix(')').is_some_and(|s| s.parse::<std::net::IpAddr>().is_ok()));
         if f.out.parts[..2].iter().any(|r| r.contains(t.rect.center()))
-            || ways_label == Some(&t.words)
+            || ways_label == Some(&t.words) && !names_twins
         {
             assert_eq!(t.rows.len(), 1, "{name}: {:?} wrapped", t.words);
+        }
+        if ways_label == Some(&t.words) && names_twins {
+            assert!(!t.cut && t.rows.len() <= 2, "{name}: the full room and address fit");
         }
         if orphans && t.rows.len() > 1 && t.words.split_whitespace().count() >= 3 {
             assert!(
@@ -604,22 +611,34 @@ fn bounds_wrapping_and_truncation() {
     each(|name, h| {
         let f = h.settle();
         clean(&f, &h.view, name, true);
+        // A name can retain one more grapheme at a different pixel scale.
+        // Compare the full name and whether it needed cutting at each scale.
+        let original = |t: &Text| {
+            if let Some((left, right)) = t.words.split_once('…').filter(|(l, r)| !l.is_empty() && !r.is_empty()) {
+                let names = std::iter::once(&h.view.place.name).chain(h.view.list.rows.iter().map(|r| &r.name))
+                    .chain(h.view.list.this_pc.outputs.iter().map(|o| &o.name));
+                if let Some(full) = names.into_iter().find(|n| n.starts_with(left) && n.ends_with(right)) {
+                    return (full.clone(), true);
+                }
+            }
+            (t.words.clone(), t.cut)
+        };
         if h.scale == 1.0 {
-            normal = f
-                .texts
-                .iter()
-                .map(|t| (t.words.clone(), t.rows.len(), t.cut))
-                .collect();
+            normal = f.texts.iter().map(|t| {
+                let (words, cut) = original(t);
+                (words, t.rows.len(), cut)
+            }).collect();
         } else {
             assert_eq!(f.texts.len(), normal.len(), "{name} at {}", h.scale);
             for (t, (words, lines, cut)) in f.texts.iter().zip(&normal) {
-                assert_eq!(&t.words, words, "{name} at {}", h.scale);
+                let (actual, elided) = original(t);
+                assert_eq!(&actual, words, "{name} at {}", h.scale);
                 assert!(
                     t.rows.len() <= *lines,
                     "{name} at {}: {words} gained a line",
                     h.scale
                 );
-                if !*cut && t.cut {
+                if !*cut && elided {
                     // With the preview fonts this name ends at 344 points at
                     // 175%. Office-style gear hit targets start at 342.
                     assert_eq!(
@@ -703,6 +722,7 @@ fn lengthen(p: &mut Panel) {
     }
     let pc = &mut p.list.this_pc;
     longer(&mut pc.name);
+    longer(&mut pc.spoken);
     longer(&mut pc.output);
     if let Some(s) = &mut pc.tooltip {
         longer(s);
@@ -710,6 +730,7 @@ fn lengthen(p: &mut Panel) {
     for o in &mut pc.outputs {
         longer(&mut o.name);
         longer(&mut o.tooltip);
+        longer(&mut o.spoken);
     }
     for r in &mut p.list.rows {
         longer_row(r);
@@ -766,7 +787,7 @@ fn lengthen(p: &mut Panel) {
             longer_act(&mut q.yes);
             longer_act(&mut q.no);
         }
-        About::Line { text, link } => {
+        About::Line { text, link } | About::Search(SearchLine { text, link, .. }) => {
             longer(text);
             if let Some(a) = link {
                 longer_act(a);
@@ -955,7 +976,7 @@ fn short_window_pins_pc_and_scrolls_to_the_last_speaker() {
         assert!(!parts[3].is_positive());
         assert_eq!(parts[4].height(), 44.0);
         assert!(f.out.natural_height > 640.0);
-        let pc = get(&f, &h.view.list.this_pc.name).rect;
+        let pc = get(&f, &h.view.list.this_pc.spoken).rect;
         assert_eq!(pc.top() - parts[1].top(), 8.0);
         let last = h.view.list.rows.last().unwrap().clone();
         assert!(f.out.controls.iter().all(|c| c.name != last.spoken));
@@ -969,21 +990,21 @@ fn short_window_pins_pc_and_scrolls_to_the_last_speaker() {
             after = h.frame(vec![]);
         }
         assert_eq!(after.out.parts, parts);
-        assert_eq!(get(&after, &h.view.list.this_pc.name).rect, pc);
+        assert_eq!(get(&after, &h.view.list.this_pc.spoken).rect, pc);
         let row = get(&after, &last.spoken);
         assert!(parts[1].contains_rect(row.rect));
         assert_eq!(h.click(row.rect.center()), vec![last.command.unwrap()]);
         // The click opened the part about the place: the list is shorter.
         let parts = h.settle().out.parts;
         // Drag the thumb back through its own gutter; the pinned row stays put.
-        let start = pos2(380.0, parts[1].bottom() - 8.0);
+        let start = pos2(375.0, parts[1].bottom() - 8.0);
         h.frame(vec![Event::PointerMoved(start)]);
         h.frame(vec![press(start, true)]);
         let top = pos2(start.x, parts[1].top() + 45.0);
         h.frame(vec![Event::PointerMoved(top)]);
         h.frame(vec![press(top, false)]);
         let back = h.settle();
-        assert_eq!(get(&back, &h.view.list.this_pc.name).rect, pc);
+        assert_eq!(get(&back, &h.view.list.this_pc.spoken).rect, pc);
         assert!(back
             .out
             .controls
@@ -1102,14 +1123,14 @@ fn row_navigation_type_ahead_and_activation() {
         (Key::ArrowDown, &rows[3].spoken),
         (Key::End, &rows.last().unwrap().spoken),
         (Key::ArrowDown, &rows.last().unwrap().spoken),
-        (Key::Home, &h.view.list.this_pc.name.clone()),
+        (Key::Home, &h.view.list.this_pc.spoken.clone()),
     ] {
         let f = h.key(key, Modifiers::NONE);
         h.at(&f, name);
     }
     for key in [Key::ArrowUp, Key::ArrowRight, Key::ArrowLeft] {
         let f = h.key(key, Modifiers::NONE);
-        h.at(&f, &h.view.list.this_pc.name);
+        h.at(&f, &h.view.list.this_pc.spoken);
     }
     for text in ["o", "f"] {
         let f = h.frame(vec![Event::Text(text.into())]);
@@ -1120,7 +1141,7 @@ fn row_navigation_type_ahead_and_activation() {
     h.at(&f, "Office");
     h.frame += 20; // start a new prefix after a second
     let f = h.key(Key::Home, Modifiers::NONE);
-    h.at(&f, &h.view.list.this_pc.name);
+    h.at(&f, &h.view.list.this_pc.spoken);
     for r in &rows[2..4] {
         let f = h.frame(vec![Event::Text("k".into())]);
         h.at(&f, &r.spoken);
@@ -1177,7 +1198,7 @@ fn focus_place_and_scroll_the_keyboard_row_into_view() {
     h.cap = 640.0;
     h.state.focus_place();
     let f = h.frame(vec![]);
-    h.at(&f, &h.view.list.this_pc.name);
+    h.at(&f, &h.view.list.this_pc.spoken);
     let last = &h.view.list.rows.last().unwrap().spoken.clone();
     assert!(f.out.controls.iter().all(|c| &c.name != last));
     h.key(Key::End, Modifiers::NONE);
@@ -1186,22 +1207,22 @@ fn focus_place_and_scroll_the_keyboard_row_into_view() {
     assert!(f.out.parts[1].contains_rect(get(&f, last).rect));
     h.state.focus_place();
     let f = h.frame(vec![]);
-    h.at(&f, &h.view.list.this_pc.name);
+    h.at(&f, &h.view.list.this_pc.spoken);
 
     let mut h = named("pc-outputs-open", 1.0);
     h.state.focus_place();
     h.settle();
     for o in h.view.list.this_pc.outputs.clone() {
         let f = h.key(Key::ArrowDown, Modifiers::NONE);
-        h.at(&f, &o.name);
+        h.at(&f, &o.spoken);
         let f = h.key(Key::Space, Modifiers::NONE);
         assert_eq!(f.out.commands, [o.command]);
-        h.at(&f, &o.name);
+        h.at(&f, &o.spoken);
     }
     h.view.list.this_pc.marked = false;
     h.state.focus_place();
     let f = h.frame(vec![]);
-    h.at(&f, &h.view.list.this_pc.name);
+    h.at(&f, &h.view.list.this_pc.spoken);
 }
 
 #[test]
@@ -1327,7 +1348,8 @@ fn pointing_at_offices_words_leaves_its_gear_at_rest() {
             .collect::<Vec<_>>()
     };
     let rest = shapes_inside(&f);
-    assert!(rest.iter().any(|s| matches!(s, Shape::Path(_))));
+    let colors = stream_to_speaker::ui::theme::Theme::of(&h.ctx).c;
+    assert!(rest.iter().any(|s| matches!(s, Shape::Circle(c) if c.stroke.color == colors.text_secondary)));
     let pointed = h.frame(vec![Event::PointerMoved(pos2(54.0, row.center().y))]);
     assert!(pointed
         .shapes
@@ -1343,7 +1365,7 @@ fn pointing_at_offices_words_leaves_its_gear_at_rest() {
 }
 
 #[test]
-fn a_notice_that_comes_while_the_pointer_is_on_the_panel_waits_until_it_leaves() {
+fn a_notice_waits_while_aiming_and_shows_after_a_rest() {
     for scale in SCALES {
         let mut h = named("kitchen-playing", scale);
         let before = h.settle();
@@ -1359,8 +1381,7 @@ fn a_notice_that_comes_while_the_pointer_is_on_the_panel_waits_until_it_leaves()
                 assert_eq!(get(&f, &c.name).rect, c.rect, "{} moved", c.name);
             }
         }
-        // It leaves the panel: the line shows, the panel taller by it.
-        h.frame(vec![Event::PointerGone]);
+        h.frame += 20;
         let f = h.settle();
         let shown = f.out.parts[3];
         assert!(shown.is_positive());
@@ -1372,6 +1393,47 @@ fn a_notice_that_comes_while_the_pointer_is_on_the_panel_waits_until_it_leaves()
         h.state.focus_place();
         let f = h.frame(vec![Event::PointerMoved(at)]);
         assert_eq!(f.out.parts[3].height(), shown.height());
+    }
+}
+
+#[test]
+fn the_update_notice_fits_and_both_listening_choices_are_readable() {
+    for scale in SCALES {
+        for sample in ["kitchen-playing", "pc-plain"] {
+            let mut scene = samples::named(sample);
+            for (ready, stopped) in [(false, false), (true, false), (true, true)] {
+                let mut offer = samples::offer(true);
+                if ready {
+                    offer.progress = stream_to_speaker::update_install::Progress::Ready { version: offer.version.clone() };
+                }
+                if stopped {
+                    offer.stopped = Some(stream_to_speaker::update_install::Stop::SetupCancelled);
+                }
+                scene.notices.update = Some(offer);
+                let mut window = named(sample, scale);
+                window.view = panel(&scene);
+                let frame = window.settle();
+                let part = frame.out.parts[3];
+                let words = &window.view.notice.as_ref().unwrap().text;
+                let text = frame.texts.iter().find(|t| t.words == *words).unwrap();
+                assert!(!text.cut && part.contains_rect(text.rect), "{sample} at {scale}: {words}");
+                let title = if ready { "Version 0.2.1 is ready to install." } else { "Version 0.2.1 is available." };
+                assert!(text.rows[0].starts_with(title), "{sample} at {scale}: the title wraps");
+                let labels: &[&str] = if ready { &["Install"] } else { &["Update now", "Remind me next week"] };
+                for &label in labels {
+                    let link = frame.texts.iter().find(|t| t.words == label).unwrap();
+                    assert!(!link.cut && part.contains_rect(get(&frame, label).rect));
+                    assert!(text.row_rects.iter().all(|r| !r.intersect(link.rect).is_positive()), "{sample} at {scale}: {label} overlaps update text");
+                }
+            }
+        }
+        for (sample, label) in [("listening-refused", "Allow Kitchen Sub"), ("listening-unknown", "Allow this device")] {
+            let frame = named(sample, scale).settle();
+            for action in [label, "Let any device on this network get this PC’s sound"] {
+                let painted = frame.texts.iter().find(|t| t.words == action).unwrap();
+                assert!(!painted.cut, "{sample} at {scale}: {action}");
+            }
+        }
     }
 }
 
@@ -1418,7 +1480,7 @@ fn the_answer_to_a_click_on_the_notice_shows_at_once() {
         // Another kind of line still waits until the pointer leaves.
         h.view.notice = panel(&samples::named("notice-update")).notice;
         let waiting = h.settle();
-        assert!(waiting.out.controls.iter().all(|c| c.name != "Hide for a week"));
+        assert!(waiting.out.controls.iter().all(|c| c.name != "Remind me next week"));
     }
 }
 
@@ -1483,8 +1545,8 @@ fn a_closed_notice_leaves_its_place_empty_until_the_pointer_leaves() {
         let mut h = named("notice-update", scale);
         let before = h.settle();
         let n = h.view.notice.clone().unwrap();
-        let close = get(&before, spoken(n.close.as_ref().unwrap())).rect.center();
-        assert_eq!(h.click(close), [n.close.as_ref().unwrap().command.clone()]);
+        let close = get(&before, spoken(&n.other_links[0])).rect.center();
+        assert_eq!(h.click(close), [n.other_links[0].command.clone()]);
         // The model has no line now; the pointer is still on its ×.
         h.view.notice = None;
         let f = h.settle();
@@ -1498,7 +1560,7 @@ fn a_closed_notice_leaves_its_place_empty_until_the_pointer_leaves() {
         h.view.notice = Some(next);
         let still_empty = h.settle();
         assert_eq!(still_empty.out.parts, f.out.parts);
-        assert!(!still_empty.out.controls.iter().any(|c| c.name == "Hide for a week"));
+        assert!(!still_empty.out.controls.iter().any(|c| c.name == "Remind me next week"));
         h.view.notice = None;
         // Once the pointer is elsewhere, the panel is shorter by the line.
         h.frame(vec![Event::PointerGone]);
@@ -1682,15 +1744,20 @@ fn what_the_part_brings_under_a_still_pointer_takes_no_click_until_it_moves() {
     for scale in SCALES {
         let mut h = on_small("thirty-speakers", scale);
         let before = h.settle();
-        let office = h.view.list.rows.iter().find(|r| r.name == "Office").unwrap().clone();
-        // Near the bottom of Office's row, over its name: once the part
-        // opens and Office is lifted above it, *Cancel* is there.
-        let r = get(&before, &office.spoken).rect;
-        let at = pos2(56.0, r.bottom() - 3.0);
-        assert_eq!(h.click(at), vec![office.command.clone().unwrap()]);
-        h.view = connecting_to("office");
+        // Click the row that occupies Cancel's eventual position. Its
+        // identity depends on the height of the connecting message.
+        let mut probe = on_small("thirty-speakers", scale);
+        let office = get(&probe.settle(), "Office").rect.center();
+        probe.click(office);
+        probe.view = connecting_to("office");
+        let at = get(&probe.settle(), "Cancel connecting to Office").rect.center();
+        let row = h.view.list.rows.iter().find(|r| before.out.controls.iter()
+            .any(|c| c.name == r.spoken && c.rect.contains(at))).unwrap().clone();
+        let stream_to_speaker::model::Place::Speaker(id) = &row.place else { panic!() };
+        assert_eq!(h.click(at), vec![row.command.clone().unwrap()]);
+        h.view = connecting_to(id.as_str());
         let f = h.settle();
-        let cancel = get(&f, "Cancel connecting to Office").rect;
+        let cancel = get(&f, &format!("Cancel connecting to {}", row.name)).rect;
         assert!(cancel.contains(at), "{cancel:?} doesn't hold {at:?} at {scale}");
         // The second click of a double-click: nothing.
         assert_eq!(h.click(at), vec![]);
@@ -1727,11 +1794,12 @@ fn the_part_about_the_place_gives_rows_back_only_once_the_pointer_leaves() {
 }
 
 #[test]
-fn a_speaker_found_while_the_pointer_is_on_the_panel_gets_its_row_when_it_leaves() {
+fn a_speaker_found_while_aiming_gets_its_row_after_a_rest() {
     for scale in SCALES {
         let mut h = named("twelve-speakers", scale);
         let before = h.settle();
-        h.frame(vec![Event::PointerMoved(before.out.parts[1].center())]);
+        let at = get(&before, &h.view.list.rows[0].spoken).rect.center();
+        h.frame(vec![Event::PointerMoved(at)]);
         // Found now, and first by name.
         let mut s = samples::named("twelve-speakers");
         let attic = samples::id("attic");
@@ -1750,10 +1818,11 @@ fn a_speaker_found_while_the_pointer_is_on_the_panel_gets_its_row_when_it_leaves
                 assert_eq!(get(&f, &c.name).rect, c.rect, "{} moved", c.name);
             }
         }
-        // The pointer leaves: it has its row.
-        h.frame(vec![Event::PointerGone]);
+        h.frame += 20;
         let f = h.settle();
-        assert!(f.out.controls.iter().any(|c| c.name == row.spoken));
+        assert!(get(&f, &row.spoken).rect.contains(at));
+        assert!(h.click(at).is_empty());
+        assert_eq!(h.click(at + vec2(4.0, 0.0)), [row.command.unwrap()]);
     }
 }
 
@@ -1785,11 +1854,13 @@ fn narrator_gets_places_state_volume_and_notice_actions_in_the_egui_tree() {
         assert_eq!(n.toggled(), Some(if row.marked { Toggled::True } else { Toggled::False }));
         assert_eq!(n.is_disabled(), row.grey);
     }
-    for row in &h.view.list.this_pc.outputs { node(&row.name); }
+    for row in &h.view.list.this_pc.outputs {
+        assert_eq!(node(&row.spoken).1.toggled(), Some(Toggled::False));
+    }
     let n = h.view.notice.as_ref().unwrap();
     assert_eq!(node(&n.text).1.role(), Role::Label);
     assert_eq!(node(spoken(n.link.as_ref().unwrap())).1.role(), Role::Link);
-    let (close, _) = node(spoken(n.close.as_ref().unwrap()));
+    let (close, _) = node(spoken(&n.other_links[0]));
     let volume = h.view.place.volume.clone().unwrap();
     let (slider, widget) = node(&volume.spoken);
     assert_eq!(widget.role(), Role::Slider);
@@ -1807,16 +1878,16 @@ fn narrator_gets_places_state_volume_and_notice_actions_in_the_egui_tree() {
 fn a_release_replaced_during_a_press_only_snoozes_the_version_clicked() {
     let mut h = named("notice-update", 1.0);
     let f = h.settle();
-    let at = get(&f,"Hide for a week").rect.center();
+    let at = get(&f,"Remind me next week").rect.center();
     h.frame(vec![Event::PointerMoved(at), press(at,true)]);
     let notice = h.view.notice.as_mut().unwrap();
     notice.text = "A newer release with a longer notice. ".repeat(5);
-    notice.close.as_mut().unwrap().command = Command::HideUpdate("3.0.0".into());
+    notice.other_links[0].command = Command::HideUpdate("3.0.0".into());
     assert_eq!(h.frame(vec![]).out.parts, f.out.parts);
     assert_eq!(h.frame(vec![press(at,false)]).out.commands, [Command::HideUpdate("0.2.1".into())]);
-    assert!(!h.settle().out.controls.iter().any(|c| c.name == "Hide for a week"));
+    assert!(!h.settle().out.controls.iter().any(|c| c.name == "Remind me next week"));
     h.frame(vec![Event::PointerGone]);
-    assert!(get(&h.settle(), "Hide for a week").rect.is_positive());
+    assert!(get(&h.settle(), "Remind me next week").rect.is_positive());
 }
 
 #[test]
@@ -1835,4 +1906,156 @@ fn a_press_on_a_scrolled_speaker_keeps_its_destination_through_discovery() {
     h.view.list.rows.reverse();
     assert_eq!(get(&h.frame(vec![]), &row.spoken).rect.center(), at);
     assert_eq!(h.frame(vec![press(at, false)]).out.commands, [row.command.unwrap()]);
+}
+
+#[test]
+fn typing_room_space_and_digits_reaches_the_room_before_space_activates_it() {
+    let mut h = named("thirty-speakers", 1.0);
+    h.state.focus_place();
+    h.settle();
+    h.frame(vec![Event::Text("Room".into())]);
+    let space = h.frame(vec![key_event(Key::Space, Modifiers::NONE, true), Event::Text(" ".into())]);
+    assert!(space.out.commands.is_empty());
+    h.frame(vec![key_event(Key::Space, Modifiers::NONE, false), Event::Text("15".into())]);
+    let wanted = h.view.list.rows.iter().find(|r| r.name == "Room 15").unwrap().command.clone().unwrap();
+    h.frame += 20;
+    assert_eq!(h.key(Key::Space, Modifiers::NONE).out.commands, [wanted]);
+}
+
+#[test]
+fn a_warning_is_reachable_even_when_an_information_notice_would_wait() {
+    let mut h = named("thirty-speakers-on-room-15-notice", 1.0);
+    h.cap = 480.0;
+    assert!(!h.settle().out.parts[3].is_positive());
+    use stream_to_speaker::model::command::NoticeKind;
+    for kind in [NoticeKind::SettingsLoad, NoticeKind::SettingsSave, NoticeKind::RefusedInGroup, NoticeKind::RestartPending, NoticeKind::AdapterOff] {
+        h.view.notice.as_mut().unwrap().kind = kind;
+        assert!(h.settle().out.parts[3].is_positive(), "{kind:?}");
+    }
+}
+
+#[test]
+fn the_pc_caption_shows_the_return_output_and_the_selected_output_only_once() {
+    let mut h = named("pc-outputs-open", 1.25);
+    let f = h.settle();
+    let pc = &h.view.list.this_pc;
+    assert!(pc.marked && !pc.outputs.is_empty());
+    assert!(!f.texts.iter().any(|t| t.words == pc.output && get(&f, &pc.spoken).rect.contains(t.rect.center())));
+    let mut s = samples::named("kitchen-playing");
+    s.outputs = samples::named("pc-outputs-open").outputs;
+    h.view = panel(&s);
+    let f = h.settle();
+    let pc = &h.view.list.this_pc;
+    assert!(f.texts.iter().any(|t| t.words == pc.output && get(&f, &pc.spoken).rect.contains(t.rect.center())));
+}
+
+#[test]
+fn the_pc_hint_and_empty_search_are_centred_under_the_list() {
+    for (sample, words) in [("pc-plain", "Click a speaker to play this PC’s sound on it."), ("none-found", "No speakers found on the network.")] {
+        let frame = named(sample, 1.25).settle();
+        let line = frame.texts.iter().find(|t| t.words == words).unwrap().rect;
+        let block = if sample == "none-found" { line.union(get(&frame, "Why?").rect) } else { line };
+        assert!((block.center().y - frame.out.parts[2].center().y).abs() < 2.0);
+    }
+}
+
+#[test]
+fn a_long_name_gets_its_own_line_above_its_status() {
+    let mut h = named("long-names", 1.25);
+    let f = h.settle();
+    let row = h.view.list.rows.iter().find(|r| r.name.contains("Dining Room + Kitchen")).unwrap();
+    let bounds = get(&f, &row.spoken).rect;
+    let name = f.texts.iter().find(|t| t.words == row.name && bounds.contains(t.rect.center())).unwrap();
+    let status = f.texts.iter().find(|t| Some(&t.words) == row.text.as_ref() && bounds.contains(t.rect.center())).unwrap();
+    assert!(bounds.height() >= 48.0 && status.rect.top() >= name.rect.bottom() - 1.0);
+}
+
+#[test]
+fn a_long_speaker_row_keeps_whole_characters_at_both_ends() {
+    for cluster in ["e\u{301}", "👩🏽‍💻", "室"] {
+        let mut h = named("long-names", 1.25);
+        let row = h.view.list.rows.iter_mut().find(|r| r.grey).unwrap();
+        row.name = cluster.repeat(90);
+        let spoken = row.spoken.clone();
+        let f = h.settle();
+        let bounds = get(&f, &spoken).rect;
+        let (start, end) = f.texts.iter().filter(|t| bounds.contains(t.rect.center()))
+            .find_map(|t| t.words.split_once('…')).unwrap();
+        for kept in [start, end] {
+            assert!(!kept.is_empty() && kept.replace(cluster, "").is_empty(), "{kept}");
+        }
+    }
+}
+
+#[test]
+fn a_notice_that_arrives_under_the_pointer_blocks_a_click_until_it_moves_three_points() {
+    let mut h = named("kitchen-playing", 1.25);
+    let before = h.settle();
+    let row = h.view.list.rows.iter().find(|r| r.name == "Office").unwrap().clone();
+    let at = get(&before, &row.spoken).rect.center();
+    h.frame(vec![Event::PointerMoved(at)]);
+    h.view.notice = panel(&samples::named("notice-update")).notice;
+    h.frame += 20;
+    assert!(h.settle().out.parts[3].is_positive());
+    assert!(h.click(at + vec2(2.0, 0.0)).is_empty());
+    assert_eq!(h.click(at + vec2(4.0, 0.0)), [row.command.unwrap()]);
+}
+
+#[test]
+fn the_limit_explanation_stays_visible_after_a_keyboard_push() {
+    let mut h = named("kitchen-volume-limit", 1.0);
+    let v = h.view.place.volume.clone().unwrap();
+    h.settle();
+    h.tab_to(&v.mute_spoken, Modifiers::NONE);
+    h.tab_to(&v.spoken, Modifiers::NONE);
+    h.key(Key::ArrowRight, Modifiers::NONE);
+    let frame = h.settle();
+    assert!(frame.texts.iter().any(|t| Some(&t.words) == v.tip.as_ref()));
+}
+
+#[test]
+fn a_clipped_heading_keeps_its_full_name_for_hover_and_accessibility() {
+    use egui::accesskit::Role;
+    let mut h = named("kitchen-playing", 1.25);
+    h.ctx.enable_accesskit();
+    let title = "Living Room and Dining Room Speakers on the Upstairs Landing (192.168.1.7)";
+    h.view.place.name = title.into();
+    let first = h.settle();
+    let heading = first.texts.iter().find(|t| t.words.starts_with("Living Room") && t.words.ends_with("(192.168.1.7)") && t.words.contains('…')).unwrap();
+    assert!(!heading.cut);
+    assert!(first.tree.unwrap().nodes.iter().any(|(_, n)| n.role() == Role::Label && n.name() == Some(title)));
+    h.frame(vec![Event::PointerMoved(heading.rect.center())]);
+    h.frame += 25;
+    assert!(h.settle().texts.iter().any(|t| t.words == title && !t.cut));
+}
+
+#[test]
+fn a_limited_track_has_dots_only_above_its_tick() {
+    let dots = |frame: Frame| frame.shapes.into_iter().filter_map(|shape| match shape {
+        Shape::Circle(c) if c.radius == 1.0 && c.center.y > 65.0 && c.center.y < 100.0 => Some(c.center.x),
+        _ => None,
+    }).collect::<Vec<_>>();
+    let mut limited = named("kitchen-volume-limit", 1.0);
+    let positions = dots(limited.settle());
+    assert!(positions.len() >= 4 && positions.windows(2).all(|p| (p[1] - p[0] - 4.0).abs() < 0.01));
+    limited.view.place.volume.as_mut().unwrap().limit = None;
+    assert!(dots(limited.settle()).is_empty());
+}
+
+#[test]
+fn reduced_motion_keeps_the_playing_bars_still_and_in_the_playing_colour() {
+    let mut h = named("kitchen-playing", 1.0);
+    let bars = |f: Frame| f.shapes.into_iter().filter_map(|s| match s {
+        Shape::Rect(r) if r.rect.left() < 40.0 && r.rect.top() > 35.0 && r.rect.bottom() < 70.0 && r.rect.width() < 4.0 => Some((r.rect, r.fill)),
+        _ => None,
+    }).collect::<Vec<_>>();
+    h.ctx.style_mut(|s| s.animation_time = 0.0);
+    let a = bars(h.settle());
+    assert_eq!(a.len(), 4);
+    h.frame += 6;
+    assert_eq!(a, bars(h.frame(vec![])));
+    h.ctx.style_mut(|s| s.animation_time = 0.083);
+    let moving = bars(h.frame(vec![]));
+    assert_ne!(a, moving);
+    assert!(moving.iter().all(|(_, colour)| *colour == a[0].1));
 }

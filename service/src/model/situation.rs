@@ -423,7 +423,7 @@ pub enum Standing {
     AppElsewhere { app: String, output: PcOutputId },
     /// *Only send some apps to the speaker* is on and a speaker is the
     /// place; `none_playing` while no app is playing there.
-    OnlySomeApps { none_playing: bool },
+    OnlySomeApps { none_playing: bool, apps: Vec<String> },
     /// The app's sound output is missing from Windows: the sound stays on
     /// this PC and every speaker's row reads *Repair first*.
     OutputMissing,
@@ -444,6 +444,7 @@ pub enum Standing {
     /// The speaker was paused or stopped with its own controls while sound
     /// that no player's pause stops goes on: it is sent and not heard.
     PausedAtSpeaker { speaker: SpeakerId },
+    PausedPlayer { speaker: SpeakerId, app: String },
     /// The app can't read this PC's sound while it is sent to `speaker`:
     /// the speaker is silent until the app can read it again.
     CantReadSound { speaker: SpeakerId },
@@ -509,6 +510,10 @@ pub enum Popup {
 }
 
 impl Popup {
+    pub fn failure(&self) -> bool {
+        matches!(self, Self::Note(n) if n.failure()) || matches!(self, Self::DidntGetReady { .. } | Self::NoSpeakerChosen)
+    }
+
     /// Whether the pop-up carries a button (it then stays longer).
     pub fn has_button(&self) -> bool {
         match self {
@@ -579,8 +584,18 @@ pub struct Shown<T> {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Popups {
     pub popup: Option<Shown<Popup>>,
+    /// The latest pop-up Windows held, kept for the panel until dismissed.
+    pub missed: Option<MissedPopup>,
     /// A confirmation for a switch from the tray menu or Windows' list.
     pub confirmation: Option<Shown<Confirm>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MissedPopup {
+    pub what: Popup,
+    pub at: LocalTime,
+    pub place: Option<SpeakerId>,
+    pub only_some_apps: bool,
 }
 
 /// The step of first run the window shows.
@@ -632,6 +647,7 @@ pub struct Situation {
     /// The routing setting also shows this question.
     pub confirm_under_routing: Option<RoutingQuestion>,
     pub popups: Popups,
+    pub window_close_explained: bool,
     pub first_run: Option<FirstRunStep>,
 }
 

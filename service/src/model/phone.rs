@@ -268,6 +268,7 @@ pub fn doable(cmd: &Command) -> bool {
     matches!(
         cmd,
         Command::Switch { .. }
+            | Command::PlayOnSpeaker(_)
             | Command::TryAgain(_)
             | Command::CancelSwitch
             | Command::StayOnThisPc
@@ -294,7 +295,7 @@ pub fn done_here(view: &View, cmd: &Command) -> bool {
     };
     let switches_to = match cmd {
         Command::Switch { place, .. } => place.speaker(),
-        Command::TryAgain(k) => Some(k.clone()),
+        Command::PlayOnSpeaker(k) | Command::TryAgain(k) => Some(k.clone()),
         _ => None,
     };
     doable(cmd) && !switches_to.is_some_and(|k| asks_first(&k))
@@ -431,7 +432,7 @@ impl<'a> Page<'a> {
                 let offers = self.offers(link.iter());
                 (None, Some(Message { title: None, text: tapped(self.lang, text), warn: false, offers }))
             }
-            About::Empty => (None, None),
+            About::Empty | About::Search(_) => (None, None),
         };
         let pc = &panel.list.this_pc;
         let mut places = vec![Entry {
@@ -445,7 +446,11 @@ impl<'a> Page<'a> {
             spoken: pc.tooltip.clone().unwrap_or_else(|| pc.name.clone()),
         }];
         places.extend(panel.list.rows.iter().map(entry));
-        let search = match &panel.list.search {
+        let search = match &panel.about {
+            About::Search(s) => Some(s),
+            _ => panel.list.search.as_ref(),
+        };
+        let search = match search {
             Some(s) => Some(Search { text: s.text.clone(), offers: self.offers(s.link.iter()) }),
             None => None,
         };

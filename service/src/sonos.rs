@@ -421,9 +421,14 @@ fn label(r: &mut Renderer, uuid: &str, groups: &[ZoneGroup], hidden: &HashMap<st
     }
 }
 
+fn remember_members(r: &mut Renderer, g: &ZoneGroup) {
+    let addresses = g.members.iter().filter(|m| m.uuid != g.coordinator_uuid).filter_map(|m| location_ip(&m.location)).collect();
+    r.reported_members = Some((std::time::Instant::now(), addresses));
+}
+
 /// The other rooms of the group `g` that `r` coordinates: their names and
 /// ids, and which devices identified by discovery still belong to it.
-fn name_members(r: &mut Renderer, g: &ZoneGroup) {
+pub(crate) fn name_members(r: &mut Renderer, g: &ZoneGroup) {
     let others = || g.members.iter().filter(|m| m.uuid != g.coordinator_uuid);
     r.group_members = others().filter(|m| !m.invisible).map(|m| m.zone_name.clone()).collect();
     r.group_member_ids = others().filter(|m| !m.invisible).map(|m| format!("uuid:{}", m.uuid)).collect();
@@ -438,6 +443,7 @@ fn name_members(r: &mut Renderer, g: &ZoneGroup) {
 /// True when its rooms changed. The addresses admitted for streaming stay
 /// those `r` named when it was chosen.
 pub(crate) fn follow_group(r: &mut Renderer, g: &ZoneGroup) -> bool {
+    remember_members(r, g);
     let before = r.group_members.clone();
     name_members(r, g);
     r.group_members != before
@@ -543,12 +549,18 @@ pub fn apply_topology<'g>(
     for r in renderers.iter_mut() {
         let Some(udn) = r.udn.as_deref() else { continue };
         let uuid = bare_uuid(udn).to_string();
+        r.reported_members = None;
         r.hidden_devices.clear();
         r.confirmed_members.clear();
         r.group_member_addrs.clear();
         match own_word(r).and_then(|w| w.topology) {
             // It was asked this scan: its names are its own.
-            Some(own) => label(r, &uuid, own, &hidden),
+            Some(own) => {
+                label(r, &uuid, own, &hidden);
+                if let Some(group) = own.iter().find(|g| g.coordinator_uuid == uuid) {
+                    remember_members(r, group);
+                }
+            }
             // Only this scan's one topology names it, and any device on
             // the network can serve one, so these names can come from
             // another device. They only label the row: whether it is
@@ -697,6 +709,17 @@ fn annotate_with(
         let key = unit_key(r)?;
         Some(OwnWord { report: *words.get(&key)?, topology: fresh.get(&key).map(|own| &**own) })
     });
+    // The unit that supplied a system topology was already asked. Its own
+    // report also identifies members when no second query was needed.
+    for r in renderers.iter_mut() {
+        let source = read.iter().find(|(url, ip, _)| r.ip == *ip && r.zone_group_topology_control_url.as_ref() == Some(url));
+        if let Some((_, _, groups)) = source {
+            let uuid = r.udn.as_deref().map(bare_uuid);
+            if let Some(group) = groups.iter().find(|g| Some(g.coordinator_uuid.as_str()) == uuid) {
+                remember_members(r, group);
+            }
+        }
+    }
     read.iter()
         .map(|(url, ip, groups)| TopologySource { control_url: url.clone(), addr: *ip, units: units_of(groups) })
         .collect()
@@ -897,6 +920,7 @@ fn resolve_with(
         target.zone_name = Some(m.zone_name.clone());
         target.stereo_pair = m.stereo_pair;
     }
+    if group.coordinator_uuid == uuid { remember_members(&mut target, group); }
     name_members(&mut target, group);
     target.group_member_addrs = confirmed_addresses(&target, group);
     target
@@ -1073,6 +1097,7 @@ mod tests {
             group_member_addrs: Vec::new(),
             group_member_ids: Vec::new(),
             confirmed_members: Vec::new(),
+            reported_members: None,
             hidden_devices: Vec::new(),
             model_name: None,
             udn_conflict: false,
@@ -1485,6 +1510,7 @@ mod tests {
         hosts.sort();
         let mut admitted = renderers[0].group_member_addrs.clone();
         admitted.sort();
+        assert!(renderers[0].reported_members.as_ref().unwrap().1.contains(&kitchen));
         assert_eq!(admitted, hosts);
         assert_eq!(hosts, ["192.168.1.11".parse::<IpAddr>().unwrap(), "192.168.1.13".parse().unwrap()]);
     }

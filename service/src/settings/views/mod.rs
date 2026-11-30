@@ -58,7 +58,7 @@ impl Views for SettingsViews {
         Some(match open {
             Open::SpeakerSettings(id) => Box::new(SpeakerOptions::new(port, id.as_str())),
             Open::Settings => Box::new(SettingsView::new(port)),
-            Open::SpeakerMissing => Box::new(MissingView::new(port)),
+            Open::SpeakerMissing(target) => Box::new(MissingView::new(port).for_target(target.clone())),
             Open::AddByAddress => Box::new(MissingView::new(port).to_add()),
             Open::CantHear(target) => Box::new(CantHearView::for_speaker(port, target.clone())),
             Open::MusicAssistantSettings | Open::MusicAssistantHowTo => Box::new(MusicAssistantView::new(port)),

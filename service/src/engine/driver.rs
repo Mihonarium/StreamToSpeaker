@@ -64,7 +64,12 @@ impl Engine {
             let mut cfg = app.user_config.lock().unwrap();
             let updated = std::mem::take(&mut cfg.closed_for_update);
             if updated || cfg.last_version_seen.is_none() {
-                cfg.last_version_seen.get_or_insert_with(|| crate::display_version().to_string());
+                if cfg.last_version_seen.is_none() {
+                    let used_before = cfg.last_speaker_id.is_some() || cfg.onboarding_dismissed
+                        || !cfg.speaker_settings.is_empty() || !cfg.manual_speakers.is_empty()
+                        || !cfg.airplay_passwords.is_empty() || !cfg.airplay_pairings.is_empty();
+                    cfg.last_version_seen = Some(if used_before { "0.1.0" } else { crate::display_version() }.into());
+                }
                 cfg.save();
             }
             start_kind(previous, updated)
@@ -384,6 +389,20 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         engine.quit();
+    }
+
+    #[test]
+    fn the_first_start_distinguishes_a_fresh_install_from_a_used_legacy_config() {
+        for used in [false, true] {
+            let mut cfg = UserConfig::in_memory();
+            cfg.onboarding_dismissed = used;
+            let app = App::with_settings(App::test_config(), cfg, None, None);
+            let engine = Engine::start(app.clone(), FakePlatform::new().platform()).unwrap();
+            assert_eq!(engine.snapshot().scene.notices.updated_to.is_some(), used);
+            app.version_seen();
+            assert_eq!(app.updated_to(), None);
+            engine.quit();
+        }
     }
 
     #[test]

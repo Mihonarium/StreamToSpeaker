@@ -206,7 +206,7 @@ pub const LISTEN_FAST_EVERY_MS: u64 = 15_000;
 pub const LISTEN_FAST_FOR_MS: u64 = 2 * 60_000;
 /// …then this often…
 pub const LISTEN_SLOW_EVERY_MS: u64 = 60_000;
-/// …until this long after the move (announcements are heard throughout).
+/// …until this long after the move. While it is still the selected speaker and away, keep asking.
 pub const LISTEN_FOR_MS: u64 = 30 * 60_000;
 
 /// A connection this PC made within this before a speaker stopped

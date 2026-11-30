@@ -51,18 +51,45 @@ impl ViewContent for AboutView {
 
 pub(crate) struct UpdateWords {
     pub title: String,
-    pub lines: Vec<String>,
+    lines: Vec<UpdateLine>,
     pub buttons: Vec<(String, Act)>,
+}
+
+enum UpdateLine {
+    Interruption(String),
+    Stopped(String),
+    Detail(String),
+}
+
+impl UpdateWords {
+    pub fn lines(&self) -> impl Iterator<Item = &str> {
+        self.lines.iter().map(|line| match line {
+            UpdateLine::Interruption(s) | UpdateLine::Stopped(s) | UpdateLine::Detail(s) => s.as_str(),
+        })
+    }
+
+    pub fn panel_text(&self) -> String {
+        let interruption = self.lines.iter().find_map(|line| match line {
+            UpdateLine::Interruption(s) => Some(s.as_str()),
+            _ => None,
+        });
+        let stopped = self.lines.iter().find_map(|line| match line {
+            UpdateLine::Stopped(s) => Some(s.as_str()),
+            _ => None,
+        });
+        std::iter::once(self.title.as_str()).chain(interruption).chain(stopped).collect::<Vec<_>>().join(" ")
+    }
 }
 
 pub(crate) fn update_words(lang: crate::model::text::Lang, u: &Updates) -> UpdateWords {
     use crate::model::text::Key::*;
+    use UpdateLine::{Detail, Interruption, Stopped};
     use UpdateState as State;
     use UpdateStopped as Stop;
-    let sound = || match &u.speaker {
+    let sound = || Interruption(match &u.speaker {
         Some(s) => w!(lang, SetClosesForSetup, speaker = s),
         None => w!(lang, SetClosesForSetupPc),
-    };
+    });
     let offered = match &u.state {
         State::Available { version, .. } => Some(version.clone()),
         _ => None,
@@ -72,6 +99,7 @@ pub(crate) fn update_words(lang: crate::model::text::Lang, u: &Updates) -> Updat
     let skip = |version: &str| (SetSkipVersion, Act::SkipVersion(version.to_owned()));
     let check = (SetCheckNow, Act::CheckNow);
     let install = (SetInstall, Act::Install);
+    let discard = (DiscardUpdate, Act::CancelInstall);
     let cancel = (SetCancel, Act::CancelInstall);
     let mut lines = Vec::new();
     let (title, mut buttons) = match &u.state {
@@ -80,20 +108,20 @@ pub(crate) fn update_words(lang: crate::model::text::Lang, u: &Updates) -> Updat
         State::Skipped { version } => (w!(lang, SetSkippedVersion, version = version), vec![check.clone()]),
         State::Checking => (w!(lang, SetChecking), vec![]),
         State::UpToDate { at } => {
-            lines.push(w!(lang, SetCheckedAt, when = &words::seen(lang, *at)));
+            lines.push(Detail(w!(lang, SetCheckedAt, when = &words::seen(lang, *at))));
             (w!(lang, SetUpToDate), vec![check.clone()])
         }
         State::Failed { why } => {
-            lines.push(why.clone());
+            lines.push(Stopped(why.clone()));
             (w!(lang, SetUpdateFailed), vec![check.clone()])
         }
         State::Available { version, at } => {
             let buttons = if u.installs_here {
-                lines.extend([w!(lang, SetUpdateHow), sound()]);
+                lines.extend([sound(), Detail(w!(lang, SetUpdateHow))]);
                 vec![now.clone(), (SetWhatsNew, Act::WhatsNew), skip(version)]
             } else {
                 if let Some(at) = at {
-                    lines.push(w!(lang, SetCheckedAt, when = &words::seen(lang, *at)));
+                    lines.push(Detail(w!(lang, SetCheckedAt, when = &words::seen(lang, *at))));
                 }
                 vec![page.clone(), skip(version)]
             };
@@ -111,16 +139,16 @@ pub(crate) fn update_words(lang: crate::model::text::Lang, u: &Updates) -> Updat
         }
         State::CheckingSignature { version } => (w!(lang, SetCheckingSignature, version = version), vec![cancel.clone()]),
         State::ReadyToInstall { version } => {
-            lines.extend([w!(lang, SetInstallHow), sound()]);
-            (w!(lang, NoticeUpdate, version = version), vec![install.clone(), cancel.clone()])
+            lines.extend([sound(), Detail(w!(lang, SetInstallHow))]);
+            (w!(lang, NoticeUpdate, version = version), vec![install.clone(), discard.clone()])
         }
         State::Starting { version } => (w!(lang, SetStartingSetup, version = version), vec![cancel.clone()]),
         State::SetupOpen { version } => {
-            lines.extend([w!(lang, SetSetupHow), sound()]);
+            lines.extend([Detail(w!(lang, SetSetupHow)), sound()]);
             (w!(lang, SetSetupOpen, version = version), vec![])
         }
         State::NotSigned { version } => {
-            lines.push(w!(lang, SetNotSignedLine));
+            lines.push(Detail(w!(lang, SetNotSignedLine)));
             (w!(lang, SetNotSigned, version = version), vec![check.clone(), skip(version)])
         }
     };
@@ -143,13 +171,19 @@ pub(crate) fn update_words(lang: crate::model::text::Lang, u: &Updates) -> Updat
             Stop::OtherPublisher { version } => (w!(lang, SetOtherPublisher, version = version), vec![page, skip(version)]),
             Stop::CouldntCheck { why } => (w!(lang, SetUpdateCouldntCheck, why = why), retry()),
             Stop::WrongVersion { version } => (w!(lang, SetUpdateWrongVersion, version = version), vec![check]),
-            Stop::SetupDidntStart { why } => (w!(lang, SetSetupDidntStart, why = why), vec![install, cancel]),
-            Stop::SetupCancelled => (w!(lang, SetSetupCancelled), vec![install, cancel]),
-            Stop::SetupStoppedEarly { code } => (w!(lang, SetSetupStoppedEarly, code = &code.to_string()), vec![install, cancel]),
-            Stop::SetupFailed { code: Some(code) } => (w!(lang, SetSetupFailed, code = &code.to_string()), vec![install, cancel, page]),
-            Stop::SetupFailed { code: None } => (w!(lang, SetSetupUnknown), vec![install, cancel]),
+            Stop::SetupDidntStart { why } => (w!(lang, SetSetupDidntStart, why = why), vec![install, discard]),
+            Stop::SetupCancelled => (w!(lang, SetSetupCancelled), vec![install, discard]),
+            Stop::SetupStoppedEarly { code } => (w!(lang, SetSetupStoppedEarly, code = &code.to_string()), vec![install, discard]),
+            Stop::SetupFailed { code: Some(code) } => (w!(lang, SetSetupFailed, code = &code.to_string()), vec![install, discard, page]),
+            Stop::SetupFailed { code: None } => (w!(lang, SetSetupUnknown), vec![install, discard]),
         };
-        lines = vec![line];
+        lines = vec![Stopped(line)];
+        if choices.iter().any(|(_, act)| matches!(act, Act::UpdateNow(_) | Act::Install)) {
+            lines.push(sound());
+            if choices.iter().any(|(_, act)| matches!(act, Act::UpdateNow(_))) {
+                lines.push(Detail(w!(lang, SetUpdateHow)));
+            }
+        }
         buttons = choices;
     }
     UpdateWords { title, lines, buttons: buttons.into_iter().map(|(k, act)| (words::tr(lang, k, &[]), act)).collect() }
@@ -172,7 +206,7 @@ fn updates(ui: &mut Ui, lang: crate::model::text::Lang, u: &Updates, port: &dyn 
     let words = update_words(lang, u);
     repaint_update(ui, &u.state);
     plain(ui, &words.title);
-    for line in &words.lines {
+    for line in words.lines() {
         sentence(ui, line);
     }
     if words.buttons.is_empty() {

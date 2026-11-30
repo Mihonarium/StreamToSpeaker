@@ -66,8 +66,9 @@ except on an AirPlay 2 speaker's buffered stream, which is AAC.
 The first time the app opens, it asks where this PC's sound should play and
 lists the speakers it finds on your network. Click one: the app plays a short
 chime on it and asks whether you heard it. Choose **I heard it**, and this
-PC's sound plays there until you switch it. The last step offers **Start
-when I sign in to Windows**. If no speaker shows up, **Speaker missing?**
+PC's sound plays there. If the speaker can't play the sound, it moves to this
+PC and the app tells you why. The last step offers **Start when I sign in
+to Windows**. If no speaker shows up, **Speaker missing?**
 under the list helps.
 
 <p align="center">
@@ -86,8 +87,8 @@ open the panel:
 - **At the top**: where the sound plays now, whether something is playing,
   and the volume there.
 - **The list**: This PC, then your speakers. Click a speaker to move the sound
-  there, or **This PC** to bring it back. The arrow on This PC's row chooses
-  which of the PC's own outputs plays, such as its speakers or headphones.
+  there, or **This PC** to bring it back. When this PC has several output
+  devices, click one under **This PC** to play there.
   A speaker's gear opens its page. A speaker the app can't find right now
   says **Not found**, and **Why?** next to it opens **Speaker missing?**.
 - **The delay.** A speaker plays the sound a moment after the PC, so a
@@ -101,15 +102,16 @@ open the panel:
 
 Opening the app from the Start menu shows the same controls in a window.
 Closing the window doesn't stop the sound. A right click on the icon opens a
-menu to switch speakers, open Settings or quit; quitting puts the sound back
-on this PC.
+menu to switch speakers, open Settings or quit. Quitting returns the usual
+sound output to this PC. Apps set to the Stream To Speaker output device go
+silent.
 
 The sound stays on a speaker until you switch it. If the speaker can't play
 it (it stopped responding, someone else started playing on it, or this PC
 moved to another network), the app moves the sound to this PC and says why.
-It never moves the sound to a speaker by itself. Connecting headphones also
-takes the sound off the speaker: when Windows switches to them, they play
-it, as if you had clicked This PC.
+It never moves the sound to a speaker by itself. When you send all sound to a speaker,
+connecting headphones moves the sound to them even if Windows hasn't already
+switched. When they disconnect, the sound stays on this PC.
 
 Windows' volume keys and slider set the speaker's volume. On Sonos and other
 UPnP speakers it works the other way too: the speaker's own buttons move
@@ -169,18 +171,27 @@ Each of these is off until you turn it on, except the pop-ups:
   speakers, and sets the volume and the delay. Anyone on your network who has
   the link can control the app; **Make a new link** stops the old one
   working.
-- **Play calls on the speaker too**, for call apps that use Windows' default communication
-  device (Windows keeps a separate default output for calls). Calls in a
-  browser go where the rest of the sound goes.
-- **Send only selected apps to the speaker**: the rest keep playing on this PC.
-  To select an app, set its output device in Windows to the one with "Stream
-  To Speaker" in its name; **Select apps in Windows…** opens Windows' page for that.
-  Those apps are silent while Stream To Speaker isn't running.
+- **Use the speaker as the default communication device** moves the output
+  device Windows uses for calls. Even with this off, a browser or call app
+  using the usual output device plays on the speaker when you select it.
+- **Send only selected apps to the speaker** keeps the rest on this PC.
+  Play sound in an app, then use **Select apps in Windows…** to choose the
+  output device with "Stream To Speaker" in its name. Settings lists the apps
+  Windows sees using that device now. To undo an app's choice, set its output
+  device to Default in Windows. Turning off this switch keeps those choices.
+  Selected apps are silent whenever Stream To Speaker isn't running. Turn on
+  **Start when I sign in to Windows** to have it open for them at sign-in.
 - **Start when I sign in to Windows**: the app starts in the system tray without
   opening its window.
 - **Switch back to this PC after 30 minutes with nothing playing.**
 - **Show pop-ups about where the sound is playing** (on).
-  Pop-ups about a speaker that can't play always show.
+  Pop-ups about a failure or in response to an action still appear. A pop-up
+  stays while the pointer rests on it. A speaker failure stays visible until
+  you dismiss it, open the panel, or the situation changes. When Windows
+  asks for quiet, including during a full-screen game or a
+  presentation, the panel keeps the latest pop-up. When Windows accepts
+  pop-ups again, one that still applies can appear. A “Playing on” reminder
+  stays on the panel if the moment has passed.
 - **Let Music Assistant play this PC's sound**: see below.
 - **Let scripts and home automation control this app**: see
   [Phone, scripts and the command line](#phone-scripts-and-the-command-line).
@@ -190,7 +201,10 @@ options for speakers that don’t play right with the usual settings. Expand
 it to see which values have changed or to reset them. You can undo the reset
 until you change an advanced setting or leave Settings.
 
-**About** shows the version and the daily update check.
+**About** shows the version and the daily update check. When you can update
+from the panel, it says what installation interrupts. Choose **Update now**
+to start the download and see its progress in **About**. If Setup is already
+downloaded and ready, **Install** starts it.
 
 ## Music Assistant and Sendspin speakers (experimental)
 
@@ -343,10 +357,14 @@ The sound:
   default the picked speaker, confirmed members of its group and this PC can
   fetch it while the speaker plays. When the sound is on **This PC**, nobody
   can fetch it. **Settings** lists devices that asked and lets you allow them.
-  While a speaker plays, the panel also offers **Allow** and **Undo**.
-  Turning on **Let any device on this network get this PC's sound** lets anyone on the
-  network who knows the stream address hear what this PC plays while streaming
-  is enabled, including sound captured from your Windows output.
+  When a device asks, you can allow just that device with the current speaker.
+  **Let any device on this network get this PC's sound** allows every device on the
+  network to get the sound without asking, whenever the app runs. It applies
+  to every speaker and stays on until you turn it off in Settings. The panel
+  offers **Undo** for either choice. When a speaker lists the device as part
+  of its group, the panel says so. Allow a device only if you
+  recognize it as part of that speaker. You can stop allowing an individual
+  device on the speaker’s page.
 - The phone link and the scripts key each let whoever has them control the
   app on your network. They are kept with the speakers' passwords and
   pairings in `%APPDATA%\StreamToSpeaker\config.json`, encrypted for your

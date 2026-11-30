@@ -54,7 +54,7 @@ impl ViewContent for SpeakerOptions {
         let row = self.row(snap);
         let lang = snap.lang;
         let v = self.port.speaker(&self.id);
-        let title = v.as_ref().map(|v| v.row.name.clone()).unwrap_or_else(|| snap.scene.speaker_name(&SpeakerId::new(&self.id)));
+        let title = row.map(|r| r.name.clone()).or_else(|| v.as_ref().map(|v| v.row.name.clone())).unwrap_or_else(|| snap.scene.speaker_name(&SpeakerId::new(&self.id)));
         let line = if self.playing(snap) { Some(w!(lang, Playing)) }
             else if let Some(row) = row { row.text.clone() }
             else if v.is_some_and(|v| matches!(v.row.presence, Presence::NotFound { .. })) { Some(w!(lang, RowNotFoundShort)) }
@@ -71,8 +71,9 @@ impl ViewContent for SpeakerOptions {
             return;
         };
         let id = SpeakerId::new(&self.id);
-        let name = v.row.name.as_str();
         let row = self.row(snap);
+        let bare = v.row.name.as_str();
+        let name = row.map_or(bare, |r| r.name.as_str());
         let missing = row.map_or(matches!(v.row.presence, Presence::NotFound { .. }), |r| r.state == RowState::NotFound);
         // A pair waiting for one of its HomePods can't be switched to yet:
         // its page leads where that is explained.
@@ -86,19 +87,16 @@ impl ViewContent for SpeakerOptions {
                 // What keeps a speaker from being found: the link its row
                 // has in the panel.
                 if page_link(&w!(lang, Why)).accessible_name(w!(lang, MissingWhySpoken, speaker = name)).show(ui).clicked() {
-                    ask(Ask::Open(Open::SpeakerMissing));
+                    ask(Ask::Open(Open::SpeakerMissing(Some(id.clone()))));
                 }
             } else {
+                if let Some(link) = row.filter(|r| r.state == RowState::NotResponding).and_then(|r| r.link.as_ref()) {
+                    if page_link(&link.label).accessible_name(link.spoken.as_deref().unwrap_or(&link.label)).show(ui).clicked() { ask(Ask::Command(link.command.clone())); }
+                }
                 if !here {
                     let command = row.and_then(|r| r.command.as_ref());
                     let label = w!(lang, SwitchToSpeaker, speaker = name);
-                    let short = w!(lang, SetSwitch);
-                    let font = Theme::of(ui.ctx()).font(size::BODY);
-                    let pair_width = ui.fonts(|fonts| [&label, &chime].into_iter().map(|s|
-                        fonts.layout_no_wrap(s.clone(), font.clone(), egui::Color32::PLACEHOLDER).size().x
-                    ).sum::<f32>()) + 4.0 * crate::ui::theme::space::M + 8.0;
-                    let label_fit = if !can_chime || pair_width <= ui.available_width() { &label } else { &short };
-                    if page_button(label_fit).accessible_name(&label).enabled(command.is_some()).show(ui).clicked() {
+                    if page_button(&label).max_width(ui.max_rect().width()).enabled(command.is_some()).show(ui).clicked() {
                         ask(Ask::Command(command.unwrap().clone()));
                     }
                 }
@@ -110,6 +108,14 @@ impl ViewContent for SpeakerOptions {
 
         if let Some(g) = &v.group {
             sentence(ui, &group_words(lang, g));
+        }
+
+        if !missing && !waiting {
+            let reach = match v.row.kind {
+                SpeakerKind::Sonos | SpeakerKind::SonosPair | SpeakerKind::SonosGroup => w!(lang, SetSonosMoreRooms),
+                _ => w!(lang, SetOneAtATime),
+            };
+            widgets::note(ui, &reach);
         }
 
         // The engine can discover that a speaker is busy after the initial click.
@@ -130,6 +136,25 @@ impl ViewContent for SpeakerOptions {
         if let Some(secret) = snap.scene.situation.secret_for(&id) {
             let label = match secret { Secret::Code => w!(lang, SetEnterCode), Secret::Password => w!(lang, SetEnterPassword) };
             if page_button(&label).show(ui).clicked() { ask(Ask::Open(Open::Pair(id.clone()))); }
+        }
+        if let Some(value) = &v.show_as {
+            if snap.scene.speakers.iter().any(|other| other.id != id && other.display_name(lang) == bare) {
+                let help = if can_chime && !missing && !waiting { w!(lang, SetTwinNames, name = bare) }
+                    else { w!(lang, SetTwinNameOnly, name = bare) };
+                sentence(ui, &help);
+            }
+            let label = w!(lang, SetNameInApp);
+            ui.horizontal(|ui| {
+                plain(ui, &label);
+                if self.saved_at.is_some_and(|at| ui.input(|i| i.time) - at < 2.0) {
+                    widgets::note(ui, &w!(lang, SetNameSaved));
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+                }
+            });
+            if let Some(n) = edit_field(ui, &mut self.st, "name-here", &label, value) {
+                self.port.act(Act::ShowAs(self.id.clone(), n));
+                self.saved_at = Some(ui.input(|i| i.time));
+            }
         }
         // The Delay part is there while the speaker's delay can be seen or
         // set: a speaker with no known way of playing has none to show.
@@ -190,33 +215,13 @@ impl ViewContent for SpeakerOptions {
             widgets::note(ui, &w!(lang, SetTitlesLine, speaker = name));
             gap(ui);
         }
-        let reach = match v.row.kind {
-            SpeakerKind::Sonos | SpeakerKind::SonosPair | SpeakerKind::SonosGroup => w!(lang, SetSonosMoreRooms),
-            _ => w!(lang, SetOneAtATime),
-        };
-        widgets::note(ui, &reach);
-        gap(ui);
         let owner = v.group.as_ref().map_or(name, |g| g.leader.as_str());
         self.devices(ui, lang, owner, &v.allowed, snap);
-        if let Some(value) = &v.show_as {
-            let label = w!(lang, SetNameInApp);
-            ui.horizontal(|ui| {
-                plain(ui, &label);
-                if self.saved_at.is_some_and(|at| ui.input(|i| i.time) - at < 2.0) {
-                    widgets::note(ui, &w!(lang, SetNameSaved));
-                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
-                }
-            });
-            if let Some(n) = edit_field(ui, &mut self.st, "name-here", &label, value) {
-                self.port.act(Act::ShowAs(self.id.clone(), n));
-                self.saved_at = Some(ui.input(|i| i.time));
-            }
-        }
         thin(ui);
         let remove = missing || v.row.added_by_address;
         let hidden = self.port.speakers().hidden.iter().any(|r| r.id == self.id);
         buttons(ui, |ui| {
-            if !remove && page_button(&w!(lang, SetResetSettings)).show(ui).clicked() {
+            if page_button(&w!(lang, SetResetSettings)).show(ui).clicked() {
                 ask(Ask::Dialog(Box::new(ConfirmSettings { port: self.port.clone(), id: id.clone(), name: name.into(), remove: false })));
             }
             let hide = if hidden { w!(lang, SetShowInList) } else { w!(lang, SetHideFromList) };
@@ -225,8 +230,7 @@ impl ViewContent for SpeakerOptions {
             }
             if remove {
                 let label = w!(lang, SetRemoveNamed, speaker = name);
-                let short = w!(lang, SetRemove);
-                if page_button(widgets::fitting(ui, &label, &short)).accessible_name(&label).show(ui).clicked() {
+                if page_button(&label).max_width(ui.max_rect().width()).show(ui).clicked() {
                     ask(Ask::Dialog(Box::new(ConfirmSettings { port: self.port.clone(), id: id.clone(), name: name.into(), remove: true })));
                 }
             }

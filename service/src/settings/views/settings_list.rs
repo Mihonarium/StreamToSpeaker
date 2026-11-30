@@ -21,6 +21,7 @@ pub struct SettingsView {
     port: Arc<dyn SettingsPort>,
     st: PageState,
     pub(super) advanced: super::advanced::AdvancedGroup,
+    just_turned_off_apps: bool,
     recording: Option<Recording>,
     rejected_keys: Option<RejectedKeys>,
 }
@@ -38,7 +39,7 @@ enum Recording {
 
 impl SettingsView {
     pub fn new(port: Arc<dyn SettingsPort>) -> Self {
-        SettingsView { port, st: PageState::default(), advanced: Default::default(), recording: None, rejected_keys: None }
+        SettingsView { port, st: PageState::default(), advanced: Default::default(), just_turned_off_apps: false, recording: None, rejected_keys: None }
     }
 
     fn end_recording(&mut self) {
@@ -63,6 +64,7 @@ fn setting(ui: &mut Ui, label: &str, help: Option<String>, value: bool) -> Optio
 
 impl ViewContent for SettingsView {
     fn hidden(&mut self) {
+        self.just_turned_off_apps = false;
         self.end_recording();
         self.advanced = Default::default();
     }
@@ -84,7 +86,7 @@ impl ViewContent for SettingsView {
             UpdateState::SetupOpen { .. } | UpdateState::NotSigned { .. } | UpdateState::Checking) {
             let words = super::about::update_words(lang, u);
             super::about::repaint_update(ui, &u.state);
-            let under = words.lines.join(" ");
+            let under = words.lines().collect::<Vec<_>>().join(" ");
             let under = (!under.is_empty()).then_some(under.as_str());
             if let Some((label, act)) = words.buttons.into_iter().next() {
                 if control_line(ui, &words.title, under, |ui| page_button(&label).show(ui).clicked()) {
@@ -150,9 +152,15 @@ impl ViewContent for SettingsView {
         if let Some(mode) = g.what_plays {
             let some = mode == WhatPlays::OnlySentApps;
             // What the switch does by itself, then what the person does in Windows.
-            let help = format!("{} {}", w!(lang, SetSomeAppsRest), w!(lang, SetSomeAppsHelp));
+            let mut help = w!(lang, SetSomeAppsRest);
+            if some { help = format!("{help} {}", w!(lang, SetSomeAppsHelp)); }
             if let Some(on) = setting(ui, &w!(lang, SetOnlySomeApps), Some(help), some) {
+                self.just_turned_off_apps = !on;
                 self.port.act(Act::WhatPlays(if on { WhatPlays::OnlySentApps } else { WhatPlays::Everything }));
+            }
+            if some {
+                selected_apps_silence(ui, lang, matches!(g.start_at_sign_in, Some(Ok(true))));
+                if let Some(line) = open_apps_line(snap) { sentence(ui, &line); }
             }
             if let Some(routing) = snap.scene.situation.confirm_under_routing.filter(|_| !some) {
                 if let crate::model::panel::About::Question(q) = &snap.panel.about {
@@ -172,7 +180,10 @@ impl ViewContent for SettingsView {
                     });
                 }
             }
-            if some && page_button(&w!(lang, ChooseApps)).show(ui).clicked() { ask(Ask::Open(Open::VolumeMixer)); }
+            if !some && self.just_turned_off_apps {
+                sentence(ui, &w!(lang, SetSomeAppsStillSet));
+            }
+            if (some || self.just_turned_off_apps) && page_button(&w!(lang, ChooseApps)).show(ui).clicked() { ask(Ask::Open(Open::VolumeMixer)); }
             gap(ui);
         }
         if let Some(start) = &g.start_at_sign_in {
@@ -225,10 +236,20 @@ impl ViewContent for SettingsView {
             if page_link(&w!(lang, SetNavAbout)).show(ui).clicked() { ask(Ask::View(Box::new(AboutView::new(self.port.clone())))); }
         });
         let some = g.what_plays.map_or(snap.scene.situation.only_some_apps, |mode| mode == WhatPlays::OnlySentApps);
-        let label = if snap.scene.situation.place_speaker().is_some() && !some { w!(lang, QuitAndPlayOnPc) } else { w!(lang, Quit) };
+        let label = if some { w!(lang, QuitLeavingAppsSilent) } else if snap.scene.situation.place_speaker().is_some() { w!(lang, QuitAndPlayOnPc) } else { w!(lang, Quit) };
         if page_button(&label).show(ui).clicked() { ask(Ask::Command(crate::model::Command::Quit)); }
-        if some { crate::settings::widgets::note(ui, &w!(lang, SetQuitChosenApps)); }
     }
+}
+
+pub(super) fn open_apps_line(snap: &Snapshot) -> Option<String> {
+    let apps = snap.scene.apps_on_ours.as_ref()?;
+    Some(if apps.is_empty() { w!(snap.lang, SetSomeAppsOpenNone) }
+         else { w!(snap.lang, SetSomeAppsOpen, apps = &apps.join(", ")) })
+}
+
+pub(super) fn selected_apps_silence(ui: &mut Ui, lang: crate::model::text::Lang, starts_at_sign_in: bool) {
+    let line = if starts_at_sign_in { w!(lang, SetSomeAppsSilent) } else { w!(lang, SetSomeAppsSilentSignIn) };
+    marked(ui, Mark::Warning, Tone::Secondary, &line, &[]);
 }
 
 pub(super) fn retry_revocation(ui: &mut Ui, lang: crate::model::text::Lang, a: &ListeningPermission) -> bool {

@@ -70,11 +70,12 @@ impl Core {
             })
             .collect();
         let confirm_in_panel = self.confirm.as_ref().filter(|c| !c.by_clock).map(|c| c.what.clone());
-        let popups = if self.panel_open {
+        let mut popups = if self.panel_open {
             Popups::default()
         } else {
             Popups {
-                popup: self.popup.as_ref().map(|(p, _)| p.clone()),
+                missed: None,
+                popup: self.popup.as_ref().filter(|(_, timer)| !matches!(timer, popups::Timer::Waiting)).map(|(p, _)| p.clone()),
                 confirmation: self
                     .confirm
                     .as_ref()
@@ -82,6 +83,7 @@ impl Core {
                     .map(|c| Shown { seq: c.seq, what: c.what.clone(), since_ms: c.since_ms }),
             }
         };
+        popups.missed.clone_from(&self.missed_popup);
         let first_run = match &self.first_run {
             FirstRun::Off => None,
             FirstRun::One => Some(FirstRunStep::One),
@@ -106,6 +108,7 @@ impl Core {
             confirm_in_panel,
             confirm_under_routing: self.confirm.as_ref().and_then(|c| c.routing),
             popups,
+            window_close_explained: self.window_close_explained,
             first_run,
         }
     }
@@ -197,7 +200,8 @@ impl Core {
         if let (Some(k), false) = (&self.place, self.device_missing) {
             if w.settings.only_some_apps {
                 if w.playback_on_pc() {
-                    standing.push(Standing::OnlySomeApps { none_playing: !self.detector.audible_on(&OutputRef::Ours) });
+                    let apps = self.detector.apps_on(&OutputRef::Ours, now.mono_ms).iter().map(|app| app.as_str().to_owned()).collect();
+                    standing.push(Standing::OnlySomeApps { none_playing: !self.detector.audible_on(&OutputRef::Ours), apps });
                 }
             } else if let Some((app, output)) = w.outputs.iter().find_map(|o| {
                 let at = OutputRef::Pc(o.id.clone());
@@ -223,6 +227,8 @@ impl Core {
             }
             if self.paused_at_speaker && matches!(self.stream, Stream::On { .. }) {
                 standing.push(Standing::PausedAtSpeaker { speaker: k.clone() });
+            } else if let Some(player) = w.players.iter().find(|p| p.status == PlayerStatus::Paused && self.passed_pause.contains(&p.id)) {
+                standing.push(Standing::PausedPlayer { speaker: k.clone(), app: player.name.clone().unwrap_or_else(|| player.app.as_str().into()) });
             }
             // What the app sends while it can't read this PC's sound is
             // silence.

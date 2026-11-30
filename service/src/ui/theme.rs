@@ -316,6 +316,16 @@ pub fn apply(ctx: &egui::Context, mode: Mode) {
     ctx.style_mut(|style| style_for(style, &theme));
 }
 
+const ANIMATION_TIME: f32 = 0.083;
+
+#[cfg(any(windows, test))]
+pub(crate) fn follow_motion(ctx: &egui::Context, enabled: bool) {
+    ctx.style_mut(|style| {
+        style.animation_time = if enabled { ANIMATION_TIME } else { 0.0 };
+        style.scroll_animation = if enabled { Default::default() } else { egui::style::ScrollAnimation::none() };
+    });
+}
+
 /// egui's style, set to the theme.
 pub fn style_for(style: &mut egui::Style, t: &Theme) {
     use egui::style::{Selection, TextCursorStyle, WidgetVisuals, Widgets};
@@ -396,7 +406,7 @@ pub fn style_for(style: &mut egui::Style, t: &Theme) {
     // so a list that scrolls says so, wider under the pointer.
     s.scroll = egui::style::ScrollStyle { dormant_handle_opacity: 0.45, floating_width: 2.0, bar_width: 6.0, ..egui::style::ScrollStyle::floating() };
     // Windows' own controls change state in about 80 ms.
-    style.animation_time = 0.083;
+    style.animation_time = ANIMATION_TIME;
 }
 
 /// Draw the keyboard focus ring around `rect`: two lines, so it shows on
@@ -413,6 +423,16 @@ pub fn focus_ring(painter: &egui::Painter, rect: egui::Rect, rounding: f32, outs
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn animation_and_scroll_follow_the_desktop_switch() {
+        let ctx = egui::Context::default();
+        for enabled in [false, true] {
+            follow_motion(&ctx, enabled);
+            assert_eq!(ctx.style().animation_time > 0.0, enabled);
+            assert_eq!(ctx.style().scroll_animation.duration.max > 0.0, enabled);
+        }
+    }
 
     #[test]
     fn apply_stores_the_theme_for_the_parts() {

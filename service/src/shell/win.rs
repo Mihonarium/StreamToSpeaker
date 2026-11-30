@@ -77,6 +77,14 @@ impl Desktop for WindowsDesktop {
         read_dword(PERSONALIZE, "SystemUsesLightTheme") != Some(1)
     }
 
+    fn animations_enabled(&self) -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION};
+        let mut enabled = 1i32;
+        // Windows writes one BOOL. Keep animations enabled if the setting is unavailable.
+        unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut enabled).cast(), 0) };
+        enabled != 0
+    }
+
     fn apps_are_dark(&self) -> bool {
         read_dword(PERSONALIZE, "AppsUseLightTheme") == Some(0)
     }

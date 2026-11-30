@@ -324,9 +324,9 @@ pub trait Views {
     /// The view `open` asks for, if it is one of the panel's:
     /// `Open::SpeakerSettings(id)` (a speaker's options, one per row, so
     /// two ways to one speaker are two views), `Open::Settings`,
-    /// `Open::SpeakerMissing`, `Open::CantHear(_)`,
+    /// `Open::SpeakerMissing(None)`, `Open::CantHear(_)`,
     /// `Open::MusicAssistantSettings`, `Open::MusicAssistantHowTo`, and
-    /// `Open::Update` (About, where the update shows as it goes).
+    /// `Open::Update(_)` or `Open::InstallUpdate` (About, where the update shows as it goes).
     fn view(&self, open: &Open, snap: &Snapshot) -> Option<Box<dyn ViewContent>>;
 }
 
@@ -496,6 +496,7 @@ pub trait Desktop {
     fn taskbar_is_dark(&self) -> bool;
     /// Apps are set to dark.
     fn apps_are_dark(&self) -> bool;
+    fn animations_enabled(&self) -> bool { true }
     /// Put the panel's window at `rect` with `mode`'s look; true once it is
     /// there (moving a window to a monitor of another scale may take
     /// Windows a frame or two).

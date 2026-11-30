@@ -252,11 +252,10 @@ impl PanelWindow {
 
     pub fn everyday(&mut self, ui: &mut egui::Ui, snap: &crate::model::Snapshot) -> Drawn {
         let cap = self.cap.unwrap_or(f32::INFINITY) - 2.0;
-        let (_, minimum, with_notice) = crate::surface::panel::limits(ui, &snap.panel, &self.state);
+        let (_, minimum) = crate::surface::panel::heights(ui, &snap.panel, &self.state);
         let mut out = if minimum > cap + 0.5 {
-            egui::ScrollArea::vertical().id_salt("whole-flyout").max_height(cap)
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                .show(ui, |ui| crate::surface::panel::show(ui, &snap.panel, &mut self.state, with_notice)).inner
+            crate::surface::panel::page_scroll(ui, &snap.panel, &mut self.state, cap)
+                .show(ui, |ui| crate::surface::panel::show(ui, &snap.panel, &mut self.state, f32::INFINITY)).inner
         } else {
             crate::surface::panel::show(ui, &snap.panel, &mut self.state, cap)
         };
@@ -651,7 +650,11 @@ mod tests {
                             .then_some(rect.center())
                     });
                 }
-                if frame == 1 { assert!(at.is_none()); }
+                if frame == 1 {
+                    assert!(at.is_none());
+                    assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                        if t.galley.text() == "Room 15" && s.clip_rect.contains_rect(egui::Rect::from_min_size(t.pos, t.galley.size())))));
+                }
             }
             assert!(commands.contains(&action.command), "{commands:?}");
         }

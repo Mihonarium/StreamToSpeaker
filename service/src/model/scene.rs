@@ -19,6 +19,8 @@ pub struct Scene {
     pub situation: Situation,
     /// The Windows sign-in entry, read while the final welcome page is visible.
     pub start_at_sign_in: bool,
+    /// Apps Windows sees using our output device, while its usual output devices are on the PC.
+    pub apps_on_ours: Option<Vec<String>>,
     /// Windows' enabled outputs, in list order.
     pub outputs: Vec<PcOutput>,
     /// Visible speakers, in list order.
@@ -81,7 +83,7 @@ pub enum RepairNow {
 }
 
 impl SpeakerSeen {
-    pub(super) fn display_name(&self, lang: Lang) -> Cow<'_, str> {
+    pub(crate) fn display_name(&self, lang: Lang) -> Cow<'_, str> {
         if self.id.is_music_assistant() {
             Cow::Owned(t!(lang, MaName))
         } else {
@@ -174,14 +176,14 @@ impl Scene {
             t!(self.lang, MaName)
         } else {
             self.speaker(id)
-                .map(|s| s.name.clone())
+                .map(|s| s.row_name(self))
                 .or_else(|| self.unlisted.iter().find(|(k, _)| k == id).map(|(_, name)| name.clone()))
                 .unwrap_or_else(|| t!(self.lang, KindSpeaker))
         }
     }
 
     /// The place in the middle of a sentence.
-    pub(super) fn place_name(&self) -> String {
+    pub(crate) fn place_name(&self) -> String {
         match &self.situation.spot {
             Spot::ThisPc(_) => t!(self.lang, ThisPcInSentence),
             Spot::Speaker(id) => self.speaker_name(id),

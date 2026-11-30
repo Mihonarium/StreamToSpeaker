@@ -318,7 +318,8 @@ fn one_popup_and_one_confirmation_at_most() {
     // The confirmation waits 30 minutes at most; the note has no clock.
     r.wait_long(31 * 60_000);
     let s = r.sit();
-    assert_eq!(s.popups, Popups::default());
+    assert_eq!(s.popups.confirmation, None);
+    assert_eq!(s.popups.popup.as_ref(), Some(&second));
     assert!(s.note.is_some());
 }
 
@@ -415,6 +416,7 @@ fn closing_the_window_explains_the_tray_once_across_restarts() {
     r.open_panel();
     r.close_panel();
     r.w.settings.notes = false;
+    assert!(!r.sit().window_close_explained);
     r.cmd(Command::WindowClosed).unwrap();
     assert_eq!(popup(&r), Some(Popup::WindowClosed));
     assert_eq!(r.core.kept().place, Some(id(K)));
@@ -426,6 +428,7 @@ fn closing_the_window_explains_the_tray_once_across_restarts() {
     r.cmd(Command::WindowClosed).unwrap();
     assert_eq!(popup(&r), None);
     let mut restarted = Rig::with(serde_json::from_str(&saved).unwrap(), world());
+    assert!(restarted.sit().window_close_explained);
     restarted.cmd(Command::WindowClosed).unwrap();
     assert_eq!(popup(&restarted), None);
 }
@@ -438,4 +441,84 @@ fn a_new_playback_popup_replaces_the_window_hint() {
     assert_eq!(popup(&r), Some(Popup::WindowClosed));
     r.speaker(K, SpeakerSignal::JoinedGroup { room: "Bedroom".into() });
     assert_eq!(popup(&r), Some(Popup::AlsoPlayingIn { room: "Bedroom".into() }));
+}
+
+#[test]
+fn the_pointer_pauses_only_its_own_popup_and_leaves_time_to_read() {
+    let mut r = Rig::playing_on_kitchen();
+    r.w.popup_settings.minimum_seconds = 25;
+    r.speaker(K, SpeakerSignal::JoinedGroup { room: "Bedroom".into() });
+    let seq = r.sit().popups.popup.unwrap().seq;
+    r.wait(24_000);
+    r.cmd_from(Surface::Notification, Command::PopupPointed { seq, inside: true }).unwrap();
+    r.wait(30_000);
+    assert!(popup(&r).is_some());
+    r.cmd_from(Surface::Notification, Command::PopupPointed { seq: seq - 1, inside: false }).unwrap();
+    r.wait(6_000);
+    assert!(popup(&r).is_some());
+    r.cmd_from(Surface::Notification, Command::PopupPointed { seq, inside: false }).unwrap();
+    r.wait(3_000);
+    assert!(popup(&r).is_some());
+    r.wait(1_000);
+    assert!(popup(&r).is_none());
+}
+
+#[test]
+fn a_quiet_desktop_keeps_a_joined_rooms_message_on_the_panel_after_playback_ends() {
+    let mut r = Rig::playing_on_kitchen();
+    r.w.popup_settings.quiet_desktop = true;
+    r.speaker(K, SpeakerSignal::JoinedGroup { room: "Bedroom".into() });
+    let joined = Popup::AlsoPlayingIn { room: "Bedroom".into() };
+    assert!(popup(&r).is_none());
+    assert_eq!(r.sit().popups.missed.unwrap().what, joined);
+    r.silence(SPOTIFY);
+    r.wait(5_000);
+    r.w.popup_settings.quiet_desktop = false;
+    r.wait(1);
+    assert!(popup(&r).is_none());
+    r.cmd(Command::PanelShown(true)).unwrap();
+    assert_eq!(r.sit().popups.missed.unwrap().what, joined);
+    r.core.dismiss_missed_popup();
+    assert!(r.sit().popups.missed.is_none());
+}
+
+#[test]
+fn a_reminder_from_a_quiet_desktop_stays_in_the_panel_and_a_current_room_gets_its_full_time() {
+    let mut r = Rig::on_kitchen();
+    r.wait_long(11 * 60_000);
+    r.w.popup_settings.quiet_desktop = true;
+    r.play(SPOTIFY);
+    r.wait(4_000);
+    assert!(popup(&r).is_none());
+    assert_eq!(r.sit().popups.missed.unwrap().what, Popup::PlayingOn { speaker: id(K) });
+    r.w.popup_settings.quiet_desktop = false;
+    r.wait(1);
+    assert!(popup(&r).is_none());
+
+    r.w.popup_settings.quiet_desktop = true;
+    r.speaker(K, SpeakerSignal::JoinedGroup { room: "Bedroom".into() });
+    let joined = Popup::AlsoPlayingIn { room: "Bedroom".into() };
+    r.wait(20_000);
+    assert_eq!(r.sit().popups.missed.unwrap().what, joined);
+    r.w.popup_settings.quiet_desktop = false;
+    r.wait(1);
+    r.wait(7_000);
+    assert_eq!(popup(&r), Some(joined));
+    r.wait(2_000);
+    assert!(popup(&r).is_none());
+}
+
+#[test]
+fn a_failure_stays_until_dismissed_or_windows_needs_a_quiet_desktop() {
+    let mut r = moved();
+    r.wait(30_000);
+    assert!(popup(&r).is_some());
+    r.w.popup_settings.quiet_desktop = true;
+    r.wait(1);
+    assert!(popup(&r).is_none());
+    assert!(matches!(r.sit().popups.missed.unwrap().what, Popup::Note(_)));
+    r.wait(17_000);
+    r.w.popup_settings.quiet_desktop = false;
+    r.wait(1);
+    assert!(matches!(popup(&r), Some(Popup::Note(_))));
 }

@@ -165,6 +165,7 @@ pub struct NoticeFacts {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListeningNotice {
+    pub part_of: bool,
     pub speaker: SpeakerId,
     pub session: u64,
     pub address: crate::stream_gate::Peer,

@@ -564,13 +564,6 @@ impl App {
         self.eq_preview(&eq);
     }
 
-    /// Whether song titles go to the speaker that plays: its own choice,
-    /// or the app-wide setting it had before.
-    pub(crate) fn song_titles_for_playing(&self) -> bool {
-        let id = self.session.lock().unwrap().as_ref().map(|s| s.stable_id());
-        let uc = self.user_config.lock().unwrap();
-        id.and_then(|id| uc.speaker_settings.get(&id).and_then(|s| s.song_titles)).unwrap_or(uc.forward_now_playing)
-    }
 }
 
 impl SettingsPort for AppSettings {
@@ -646,7 +639,7 @@ impl SettingsPort for AppSettings {
             matches!(row.kind, SpeakerKind::AirPlay | SpeakerKind::AppleTv),
             |r| r.transport() == Some(crate::airplay::Transport::RaopLegacy),
         );
-        let song_titles = titles.then(|| stored.song_titles.unwrap_or(app.is_forward_now_playing()));
+        let song_titles = titles.then(|| app.song_titles_for(id));
         let tone = self.tone_of(id);
         let connection = match &row.kind {
             SpeakerKind::Sonos | SpeakerKind::SonosPair | SpeakerKind::SonosGroup if twin.is_some() => "Sonos / AirPlay",
@@ -795,7 +788,8 @@ impl SettingsPort for AppSettings {
                                 .or_else(|| app.speaker_name(&id)).unwrap_or_else(|| w!(self.lang(), KindSpeaker));
                             (id, name)
                         });
-                        Some(Refused { temporary: !r.identity.known(), name: (r.name != address).then_some(r.name), address, at, group_of })
+                        let part_of = r.speaker.as_ref().is_some_and(|key| app.reported_member(key, r.address));
+                        Some(Refused { part_of, temporary: !r.identity.known(), name: (r.name != address).then_some(r.name), address, at, group_of })
                     })
                     .collect(),
             ),

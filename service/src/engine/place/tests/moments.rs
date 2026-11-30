@@ -296,7 +296,9 @@ fn the_speaker_can_play_again() {
     let mut rig = Rig::playing_on_kitchen();
     rig.speaker(K, SpeakerSignal::NotResponding);
     rig.wait(30_000);
-    assert_eq!(popup(&rig), None, "set-up: the pop-up of the move has gone");
+    assert!(matches!(popup(&rig), Some(Popup::Note(ref n)) if n.failure()));
+    rig.cmd(Command::ClosePopup).unwrap();
+    assert_eq!(popup(&rig), None, "the person dismissed the failure");
     rig.take();
 
     rig.speaker(K, SpeakerSignal::Responding);
@@ -460,6 +462,10 @@ fn the_places_speaker_goes_away_while_nothing_plays() {
     // and the note has nothing left to say.
     let mut rig = Rig::on_kitchen();
     rig.speaker(K, SpeakerSignal::NotResponding);
+    rig.wait_long(39 * 60_000);
+    rig.take();
+    rig.wait_long(60_000);
+    assert!(rig.take().contains(&Do::Look(id(K))));
     rig.speaker(K, SpeakerSignal::Responding);
     assert_eq!((rig.sit().spot, rig.sit().away, rig.sit().note), (Spot::Speaker(id(K)), None, None));
     rig.play(SPOTIFY);
@@ -719,7 +725,8 @@ fn pause_is_pressed_on_the_speaker_itself() {
     rig.wait(6_000);
     let s = rig.sit();
     assert_eq!((s.spot.clone(), s.doing), (Spot::Speaker(id(K)), Doing::NothingPlaying));
-    assert_eq!((s.note.clone(), popup(&rig), s.standing.clone()), (None, None, Vec::new()));
+    assert_eq!((s.note.clone(), popup(&rig), s.standing.clone()),
+        (None, None, vec![Standing::PausedPlayer { speaker: id(K), app: SPOTIFY.into() }]));
 
     // The player starts again by the usual routes, and plays on Kitchen.
     rig.take();

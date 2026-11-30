@@ -311,6 +311,7 @@ impl PlaceDriver {
                 .collect(),
             connections,
             settings,
+            popup_settings: self.platform.desk.popup_settings(),
             screen_reader: self.platform.desk.screen_reader(),
             panel_open: self.panel_open,
             music_assistant_playing: ma_playing,

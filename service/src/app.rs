@@ -3022,18 +3022,14 @@ impl App {
                         std::thread::sleep(Duration::from_millis(100));
                     }
 
-                    if !app.song_titles_for_playing() {
-                        // Reset so re-enabling re-sends the current track.
-                        last_sent = None;
-                        continue;
-                    }
-
                     // Grab a detached metadata handle (RAOP only) under a
                     // brief session lock, then release it — the network send
                     // below must NOT hold the session mutex (the GUI polls
                     // it every repaint; a slow send would freeze the UI).
-                    let handle = app.session.lock().unwrap().as_ref().and_then(|s| s.metadata_handle());
-                    let Some(handle) = handle else {
+                    let receiver = app.session.lock().unwrap().as_ref().and_then(|s| {
+                        s.metadata_handle().map(|handle| (s.stable_id(), handle))
+                    });
+                    let Some((_, handle)) = receiver.filter(|(id, _)| app.song_titles_for(id)) else {
                         last_sent = None;
                         continue;
                     };
@@ -5397,6 +5393,11 @@ impl App {
     // Per-speaker settings
     // -------------------------------------------------------------------
 
+    pub(crate) fn song_titles_for(&self, id: &str) -> bool {
+        let config = self.user_config.lock().unwrap();
+        config.speaker_settings.get(id).and_then(|s| s.song_titles).unwrap_or(config.forward_now_playing)
+    }
+
     pub fn speaker_settings(&self, id: &str) -> SpeakerSettings {
         self.user_config
             .lock()
@@ -5953,7 +5954,7 @@ impl App {
         for r in list.iter_mut() {
             let unit = r.udn.as_deref().map(|u| u.trim_start_matches("uuid:").to_string());
             if let Some(g) = groups.iter().find(|g| Some(&g.coordinator_uuid) == unit.as_ref()) {
-                crate::sonos::follow_group(r, g);
+                crate::sonos::name_members(r, g);
             }
         }
         if !list.iter().any(|r| r.stable_id() == id) {
@@ -6311,6 +6312,19 @@ impl App {
         Some(TakenOff::Stopped)
     }
 
+    /// Play the current transport only if this binding still owns its URI.
+    pub(crate) fn play_held_stream(&self, number: u64) -> bool {
+        let (avt, uri) = {
+            let guard = self.session.lock().unwrap();
+            let Some(ActiveSession::Upnp(r)) = guard.as_ref().filter(|_| self.session_number() == number) else { return false };
+            (r.renderer.av_transport_control_url.clone(), r.stream_uri.clone())
+        };
+        let _asking = crate::engine::cancel::asking_speaker();
+        if !upnp::get_media_info(&avt).is_ok_and(|(current, _)| current == uri)
+            || crate::engine::cancel::cancelled() || self.session_number() != number { return false; }
+        upnp::play(&avt).is_ok()
+    }
+
     /// Give the bound UPnP speaker its stream again from the start: the
     /// same address with its metadata, then Play, so that nothing it held
     /// from before (a long pause, the stream taken off) plays first.
@@ -6619,6 +6633,20 @@ impl App {
         Ok(())
     }
 
+    /// A coordinator can identify a possible member for the person deciding
+    /// whether to allow it. Its report alone grants no access to the sound.
+    pub(crate) fn reported_member(&self, key: &str, address: Peer) -> bool {
+        if address.scope != 0 { return false; }
+        let listed = self.discovery.as_ref().and_then(|d| d.find_by_id(key));
+        let session = self.session.lock().unwrap();
+        let playing = match session.as_ref() {
+            Some(s @ ActiveSession::Upnp(room)) if s.stable_id() == key => Some(&room.renderer),
+            _ => None,
+        };
+        listed.as_ref().into_iter().chain(playing).filter_map(|r| r.reported_members.as_ref())
+            .max_by_key(|(at, _)| at).is_some_and(|(_, members)| members.iter().any(|ip| canonical_ip(*ip) == address.ip))
+    }
+
     fn note_refused(&self, address: Peer, offer: Option<u64>) {
         let owner = self.stream_gate.offered_by(offer);
         let (speaker, session) = owner.map_or((None, 0), |(s, n)| (Some(s), n));
@@ -6873,6 +6901,7 @@ impl App {
         let permission = allowed.iter().find(|(_,device,_)| device.address == first.address);
         let more = waiting.iter().filter(|address| !allowed.iter().any(|(_,d,_)| d.address == **address)).count();
         Some(crate::model::facts::ListeningNotice {
+            part_of: self.reported_member(key, first.address),
             speaker: place.clone(), session, address: first.address,
             name: (first.name != first.address.to_string()).then_some(first.name),
             allowed: permission.is_some(), any,
@@ -8165,6 +8194,7 @@ mod tests {
                 group_member_addrs: Vec::new(),
                 group_member_ids: Vec::new(),
                 confirmed_members: Vec::new(),
+                reported_members: None,
                 hidden_devices: Vec::new(),
                 host_addrs: vec![ip],
                 model_name: None,

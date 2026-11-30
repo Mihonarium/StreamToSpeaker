@@ -105,6 +105,7 @@ pub(crate) struct PlaceDriver {
     /// The name Windows shows for each app heard so far, by the name of
     /// its program's file, which is what the rules know it by.
     app_names: HashMap<String, String>,
+    apps_on_ours: Option<Vec<String>>,
     pass: Option<pass::Worker>,
     /// A `--player` request waits while a change of Windows' output is told
     /// apart: a person who is choosing an output goes first.
@@ -141,7 +142,7 @@ impl PlaceDriver {
                         .map_or_else(|| SpeakerId::new(id), |(ids, _)| ids.id.clone())
                 });
                 let mut kept = Kept {
-                    place: named.clone().filter(|_| !cfg.chose_this_pc),
+                    place: named.clone().filter(|_| !cfg.chose_this_pc && cfg.auto_reconnect_on_launch),
                     first_run_done: cfg.onboarding_dismissed || named.is_some(),
                     pc_output: cfg.pc_output.as_deref().map(PcOutputId::new),
                     named,
@@ -213,6 +214,7 @@ impl PlaceDriver {
             ma_before_mute: None,
             ma_connected: None,
             app_names: HashMap::new(),
+            apps_on_ours: None,
             pass,
             held: VecDeque::new(),
             held_answers: Vec::new(),
@@ -369,6 +371,6 @@ impl PlaceDriver {
 
 impl Do {
     fn starts_pick(&self) -> bool {
-        matches!(self, Do::Connect(Job { purpose: Purpose::Switch | Purpose::Way | Purpose::TryAgain, .. }))
+        matches!(self, Do::Connect(Job { purpose: Purpose::Switch | Purpose::Way | Purpose::TryAgain | Purpose::Resume, .. }))
     }
 }

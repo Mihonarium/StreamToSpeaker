@@ -37,7 +37,7 @@ pub fn appearance(tray: &crate::model::by_clock::Tray) -> (Arcs, Badge) {
 pub fn app_mark(ui: &egui::Ui) -> egui::TextureHandle {
     let id = egui::Id::new("popup-app-icon");
     if let Some(image) = ui.ctx().data(|d| d.get_temp(id)) { return image; }
-    let pixels = tray_icon(Arcs::Ink, Badge::None, false).chunks_exact(4)
+    let pixels = tray_icon(Arcs::Green, Badge::None, false).chunks_exact(4)
         .map(|rgba| egui::Color32::from_white_alpha(rgba[3])).collect();
     let image = egui::ColorImage { size: [SIDE as usize; 2], pixels };
     let texture = ui.ctx().load_texture("app-mark", image, egui::TextureOptions::LINEAR);
@@ -82,5 +82,26 @@ mod tests {
         assert!(t.starts_with("Stream To Speaker – Living Room"));
         assert!(t.ends_with('…'));
         assert_eq!(tooltip("Stream To Speaker – Kitchen · Playing"), "Stream To Speaker – Kitchen · Playing");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_tray_places_have_distinct_silhouettes_at_sixteen_pixels() {
+    let alpha = |image: &[u8], x: usize, y: usize| {
+        let mut total = 0u32;
+        for dy in 0..2 {
+            for dx in 0..2 { total += u32::from(image[((2*y+dy)*32 + 2*x+dx)*4 + 3]); }
+        }
+        total / 4
+    };
+    for dark in [false, true] {
+        for badge in [Badge::None, Badge::Attention] {
+            let pc = tray_icon(Arcs::Ink, badge, dark);
+            let speaker = tray_icon(Arcs::Green, badge, dark);
+            let extra = (0..16).flat_map(|x| (0..16).map(move |y| (x,y)))
+                .filter(|&(x,y)| alpha(speaker,x,y) > 100 && alpha(pc,x,y) < 25).count();
+            assert!(extra >= 10, "{extra} distinct speaker pixels");
+        }
     }
 }

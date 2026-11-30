@@ -50,6 +50,7 @@ pub fn scenes() -> Vec<Scene> {
         Scene { name: "window-settings", size: [424.0, 0.0], draw: |ui, _| ordinary(ui, "kitchen-playing", Some(crate::model::Open::Settings)) },
         Scene { name: "popup-window-closed-speaker", size: [368.0, 0.0], draw: |ui, _| closed(ui, "kitchen-playing") },
         Scene { name: "popup-window-closed-pc", size: [368.0, 0.0], draw: |ui, _| closed(ui, "pc-plain") },
+        Scene { name: "apps-popup-window-closed", size: [368.0, 0.0], draw: |ui, _| closed(ui, "apps-panel-playing") },
     ]);
     // The window at its tallest on 1366 × 768 at 125 % (the work area less
     // its title bar) and at its smallest.
@@ -222,7 +223,8 @@ fn menu_of(ui: &mut Ui, caption: &str, sample: &str) {
             ui.set_width(260.0);
             ui.spacing_mut().item_spacing.y = 0.0;
             for e in &snap.tray.menu {
-                MenuItem::new(&e.label).checked(e.checked).enabled(e.command.is_some() || e.checked).show(ui);
+                if e.group_start { crate::ui::menu::menu_separator(ui); }
+                MenuItem::new(&e.label).status(e.status.as_deref()).checked(e.checked).enabled(e.enabled).show(ui);
             }
         });
     });

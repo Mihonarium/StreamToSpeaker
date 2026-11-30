@@ -86,6 +86,7 @@ pub enum Command {
     SwitchOutput(PcOutputId),
     /// *Try Kitchen again*: a switch to that speaker, tried once.
     TryAgain(SpeakerId),
+    PlayOnSpeaker(SpeakerId),
     /// *Cancel* while a switch connects: the sound stays where it is.
     CancelSwitch,
     /// The answer to the confirmation that shows (*Switch to Kitchen* or
@@ -96,6 +97,7 @@ pub enum Command {
     CloseNote,
     /// The × of a pop-up by the clock: only the pop-up goes.
     ClosePopup,
+    PopupPointed { seq: u64, inside: bool },
     /// A way or base delay chosen in the delay block or a row's menu: for
     /// the place's speaker a switch to that way, for another speaker the
     /// way its next switch uses.
@@ -177,6 +179,7 @@ pub enum ListeningAction { Allow, AllowAny, UndoAllow, UndoAny, Hide }
 /// The notice line's entries, in precedence order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum NoticeKind {
+    MissedPopup,
     RestartPending,
     AdapterOff,
     RefusedInGroup,
@@ -201,7 +204,7 @@ pub enum Open {
     /// The "Can't hear it?" check, for a speaker when there is one.
     CantHear(Option<SpeakerId>),
     /// The "Can't find your speaker?" check.
-    SpeakerMissing,
+    SpeakerMissing(Option<SpeakerId>),
     AddByAddress,
     /// The code or password dialog of a speaker.
     Pair(SpeakerId),

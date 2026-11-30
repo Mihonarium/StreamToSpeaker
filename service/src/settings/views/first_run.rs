@@ -59,13 +59,13 @@ fn show_note(ui: &mut Ui, note: &NoteView, ask: &mut dyn FnMut(Ask)) {
     }
 }
 
-fn question(ui: &mut Ui, snap: &Snapshot, speaker: &SpeakerId, ask: &mut dyn FnMut(Ask)) {
+fn question(ui: &mut Ui, snap: &Snapshot, speaker: &SpeakerId) -> Option<Command> {
     if let Some(failure) = snap.scene.situation.pick_failed.as_ref().filter(|p|
         &p.speaker == speaker && (p.by == crate::model::situation::SwitchBy::FirstRun
             || matches!(snap.scene.situation.first_run, Some(FirstRunStep::Two { .. })))) {
         let (title, _) = crate::model::notes::didnt_get_ready(&snap.scene, speaker, failure.why);
         plain(ui, &title);
-        return;
+        return None;
     }
     let Some(q) = snap
         .scene
@@ -74,10 +74,10 @@ fn question(ui: &mut Ui, snap: &Snapshot, speaker: &SpeakerId, ask: &mut dyn FnM
         .as_ref()
         .filter(|q| q.speaker() == speaker)
     else {
-        return;
+        return None;
     };
     let About::Question(words) = &snap.panel.about else {
-        return;
+        return None;
     };
     let line = if matches!(q, Confirm::ChimeBusy { .. }) {
         t!(
@@ -89,14 +89,17 @@ fn question(ui: &mut Ui, snap: &Snapshot, speaker: &SpeakerId, ask: &mut dyn FnM
         format!("{} {}", words.title, words.sentence)
     };
     plain(ui, &line);
-    ui.horizontal(|ui| {
+    let answer = ui.horizontal(|ui| {
+        let mut answer = None;
         for a in [&words.yes, &words.no] {
             if page_button(&a.label).show(ui).clicked() {
-                ask(Ask::Command(a.command.clone()));
+                answer = Some(a.command.clone());
             }
         }
-    });
+        answer
+    }).inner;
     gap(ui);
+    answer
 }
 
 pub(super) fn chime_volume(
@@ -167,19 +170,20 @@ impl ViewContent for FirstRunPage {
             FirstRunStep::One => {
                 let can_chime = snap.scene.speakers.iter().any(|s| snap.scene.situation.speaker(&s.id)
                     .is_some_and(|r| r.can_chime && !r.state.grey()));
-                if snap.scene.situation.standing.contains(&Standing::OutputMissing)
-                    || snap.scene.repair == crate::model::scene::RepairNow::Running {
-                    show_note(ui, &crate::model::notes::repair(&snap.scene), ask);
-                } else if !snap.scene.speakers.is_empty() {
-                    plain(ui, &if can_chime { t!(lang, FirstPickChime) } else if snap.scene.situation.only_some_apps { t!(lang, ClickSpeakerApps) } else { t!(lang, ClickSpeaker) });
-                }
                 ui.scope(|ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    let commands = self.picker.show(ui, snap, |ui, id| {
+                    let commands = self.picker.show(ui, snap, |ui, has_rows| {
+                        if snap.scene.situation.standing.contains(&Standing::OutputMissing)
+                            || snap.scene.repair == crate::model::scene::RepairNow::Running {
+                            show_note(ui, &crate::model::notes::repair(&snap.scene), ask);
+                        } else if has_rows {
+                            plain(ui, &if can_chime { t!(lang, FirstPickChime) } else if snap.scene.situation.only_some_apps { t!(lang, ClickSpeakerApps) } else { t!(lang, ClickSpeaker) });
+                        }
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                    }, |ui, id| {
                         ui.scope(|ui| {
                             ui.spacing_mut().item_spacing.y = 6.0;
-                            question(ui, snap, id, ask);
-                        });
+                            question(ui, snap, id)
+                        }).inner
                     });
                     for c in commands {
                         match c {
@@ -198,7 +202,7 @@ impl ViewContent for FirstRunPage {
                 if Button::primary(&t!(lang, SwitchToSpeaker, speaker = &name)).text_size(size::BODY).show(ui).clicked() {
                     action(ask, FirstRunAction::UseWithoutChecking);
                 }
-                question(ui, snap, speaker, ask);
+                if let Some(c) = question(ui, snap, speaker) { ask(Ask::Command(c)); }
             }
             FirstRunStep::Two {
                 speaker,
@@ -220,7 +224,7 @@ impl ViewContent for FirstRunPage {
                         ask(Ask::Open(Open::CantHear(Some(speaker.clone()))));
                     }
                 });
-                question(ui, snap, speaker, ask);
+                if let Some(c) = question(ui, snap, speaker) { ask(Ask::Command(c)); }
                 gap(ui);
                 chime_volume(ui, snap, &name, *level, *limit, ask);
                 ui.horizontal(|ui| {
@@ -251,6 +255,9 @@ impl ViewContent for FirstRunPage {
                 }
                 if self.tray { plain(ui, &t!(lang, FirstIcon)); }
                 gap(ui);
+                if snap.scene.situation.only_some_apps {
+                    super::settings_list::selected_apps_silence(ui, lang, snap.scene.start_at_sign_in);
+                }
                 if let Some(on) =
                     switch_line(ui, &t!(lang, SetStartAtSignIn), snap.scene.start_at_sign_in)
                 {
@@ -281,7 +288,7 @@ impl ViewContent for FirstRunPage {
         match self.step {
             FirstRunStep::One => {
                 for (label, page) in [
-                    (t!(snap.lang, SpeakerMissing), Open::SpeakerMissing),
+                    (t!(snap.lang, SpeakerMissing), Open::SpeakerMissing(None)),
                     (t!(snap.lang, Settings), Open::Settings),
                 ] {
                     if page_link(&label).show(ui).clicked() {

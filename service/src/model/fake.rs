@@ -129,6 +129,7 @@ impl Port for ScriptedEngine {
                 let n = &mut scene.notices;
                 match command {
                     Command::HideUpdate(ref v) if n.update.as_ref().is_some_and(|u| u.version == *v) => n.update = None,
+                    Command::DismissNotice(NoticeKind::MissedPopup) => scene.situation.popups.missed = None,
                     Command::DismissNotice(NoticeKind::SettingsLoad) => n.settings_load = None,
                     Command::DismissNotice(NoticeKind::Updated) => n.updated_to = None,
                     Command::DismissNotice(NoticeKind::Donation) => n.donation_due = false,

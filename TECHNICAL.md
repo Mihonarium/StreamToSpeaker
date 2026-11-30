@@ -159,10 +159,10 @@ Repair runs from the folder its own program is in. Setup:
    of the same home or office), and one for networks Windows treats as
    public, from addresses on this PC's own subnets only (`LocalSubnet`), so
    that a speaker in the same hotel room plays. Everyone else on those
-   subnets can reach the app too; which of them gets the sound this PC
-   plays is the app's *Let any device on this network get this PC's sound* setting: with
-   it off, only the speaker the sound goes to (and the devices the person
-   allows). Windows' own question about the app, answered at home, leaves
+   subnets can reach the app too. The
+   *Let any device on this network get this PC's sound* switch in Settings
+   controls who may fetch audio. It is off by default. Windows' own question
+   about the app, answered at home, leaves
    Block rules for public networks, and a Block rule wins over every Allow
    rule: Setup removes those (enabled inbound Block rules for the program,
    one for TCP and one for UDP, for any port and address, in no group) and
@@ -268,18 +268,28 @@ Speaker (not running)" (`endpoint_name.rs`).
 | `--web` | Turns on *Control from your phone* for this run: the phone page and the HTTP/JSON API, behind a secret link ([HTTP API](#http-api)). Combines with any mode; with `--headless` the link is printed once at start, to a console that a service may not have. |
 | `--web-link` | Prints the phone page's link and exits (making its key if there is none yet). Run it as the account the app runs under, with the app's `--port` and `--advertise-ip`. |
 
-The speaker gets the sound from `/stream.raw`. With *Let any device on this
-network get this PC's sound* off in Settings, the stream is available during
-speaker setup or playback to this PC, the selected speaker and its allowed
-devices, including confirmed Sonos group members. The API is available with either switch in Settings, *Control from
-your phone* or *Let scripts and home automation control this app*, or with
+By default, `/stream.raw` is available during a speaker session to this PC,
+the speaker, its confirmed group members and devices allowed for that session.
+The panel identifies addresses reported in the coordinator’s own group
+topology when explaining a refused request. The stream still requires an
+independently confirmed member or an explicit permission.
+Turning on *Let any device on this network get this PC's sound* in Settings
+makes the stream available to any network device whenever the app runs. The
+API is available with either switch in Settings, *Control from your phone*
+or *Let scripts and home automation control this app*, or with
 `--web` ([HTTP API](#http-api)).
 
 ## Speaker selection
 
-The panel's list and the icon's menu update as discovery runs. `--player` names a
-speaker of any kind. The app starts anyway and decides after the first speaker search
-(the first UPnP sweep is published, or 5 s; a speaker
+The panel and welcome lists keep their order during a press or while the
+pointer is moving over them. After a one-second rest they show the latest
+discovery results. A row that moves under the pointer waits for more than
+three points of movement before accepting a click. The system tray menu
+includes each listed speaker and its current status. Unavailable speakers are
+disabled.
+
+`--player` names a speaker of any kind. The app starts anyway and decides
+after the first speaker search (the first UPnP sweep is published, or 5 s; a speaker
 added by address is taken at once), then from whatever is listed when
 something first matches, unless someone picks another first. An address
 (with or without a port) matches addresses only. A name: the full name
@@ -291,7 +301,10 @@ one, then a speaker used before, then list order. A partial or shared match is l
 connecting fails, the window says so; it is tried again when it comes back
 to the list. `--list-speakers` searches, prints every way to reach each
 speaker, including hidden speakers, and exits. At startup the engine
-restores the last place. Without `--player`, a headless run in a terminal
+restores the last place. On the first start after a 0.1.x update, a saved
+speaker starts as the place only if reconnect at launch was on and This PC
+wasn't selected. The speaker stays available in the list.
+Without `--player`, a headless run in a terminal
 also offers a numbered prompt when there is something to choose from
 (`r` searches again). The speaker used last time comes first when listed.
 Enter takes it. After 15 s without an answer to that offer, the place stays
@@ -426,9 +439,14 @@ then at most once every 24 hours, the app GETs
 WinHTTP — the OS HTTPS stack, so the system certificate store and proxy
 apply and no TLS library is bundled. The request carries only a
 `User-Agent` with the app version. If the release tag is newer (strict
-semver), Settings and About say which version is available, with a button
-that opens its release page; nothing is downloaded or installed
-automatically. About also has *Check now*, *Skip this version* and the
+semver), the panel announces the version. For an in-place update, the panel
+says what installation interrupts. *Update now* starts the download and opens
+About to show progress. Windows checks Setup's signature. Settings and About
+explain when Setup starts and what it interrupts. Setup starts if preparation
+takes less than a minute and the app is in the foreground.
+Otherwise *Install* starts it when the person is ready. Copies without
+in-place installation offer the download page. About also has *Check now*,
+*Skip this version* and the
 switch *Check for updates once a day* (`check_for_updates`); the skipped
 version and the switch persist in `config.json`.
 
@@ -513,11 +531,10 @@ refuse requests a browser marks as coming from another site (`Origin` /
 read the stream through DNS rebinding.
 
 `/stream.raw` and the speakers' event callbacks take no key: speakers can't
-send one. Who may fetch the stream is decided by the app instead
-(`stream_gate.rs`). With *Let any device on this network get this PC's sound*
-off in Settings, this PC, the selected speaker and its allowed devices can get
-the stream during speaker setup or playback. With it on, this PC always has
-access and other devices have access while streaming is enabled.
+send one. With *Let any device on this network get this PC's sound* off in Settings
+(the default), `stream_gate.rs` requires a speaker session and admits this PC,
+the speaker, confirmed group members and allowed devices. With the switch on,
+any network device can fetch the stream whenever the app runs.
 
 ## Continuous integration
 

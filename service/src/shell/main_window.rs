@@ -15,7 +15,8 @@ use crate::ui::theme::Theme;
 
 pub const WIDTH: f32 = panel::WIDTH;
 pub const TITLE_HEIGHT: f32 = 32.0;
-pub(super) const MIN_HEIGHT: f32 = grid::PLACE + grid::RULE + grid::ROW + grid::MIN_SCROLL + 2.0 * grid::TIGHT;
+pub(super) const MIN_HEIGHT: f32 = grid::PLACE + 3.0 * grid::RULE + grid::ABOUT + grid::FOOT
+    + grid::ROW + grid::MIN_SCROLL + 2.0 * grid::TIGHT;
 pub type OpenView = (Box<dyn ViewContent>, ViewState);
 
 /// Only the ordinary window owns pages. A hand-off from the tray closes
@@ -124,7 +125,7 @@ impl MainWindow {
     pub fn natural_height(&self, ui: &Ui, snap: &Snapshot, tray: bool) -> f32 {
         panel::heights(ui, &snap.panel, &self.panel).0
             + if tray {
-                Strip::new(ui, snap).height()
+                snap.window.strip.as_deref().map_or(0.0, |words| Strip::new(ui, words).height())
             } else {
                 0.0
             }
@@ -145,7 +146,7 @@ impl MainWindow {
                 return Body { natural: page.natural_height, commands: Vec::new(), asks: page.asks };
             }
         }
-        let strip = tray.then(|| Strip::new(ui, snap));
+        let strip = snap.window.strip.as_deref().filter(|_| tray).map(|words| Strip::new(ui, words));
         let strip_h = strip.as_ref().map_or(0.0, Strip::height);
         let (full, minimum) = panel::heights(ui, &snap.panel, &self.panel);
         let mut body = Body {
@@ -162,6 +163,11 @@ impl MainWindow {
                 body.asks.push(Ask::Back);
             }
         } else {
+            let strip = strip.filter(|_| body.natural <= height + 0.5);
+            let strip_h = strip.as_ref().map_or(0.0, Strip::height);
+            let whole = minimum > height + 0.5;
+            if !self.geometry.shown { self.panel.reveal_place(); }
+            let page = whole.then(|| panel::page_scroll(ui, &snap.panel, &mut self.panel, height));
             let draw = |ui: &mut Ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 // Fill behind the footer’s rounded flyout corners right up to the window edge.
@@ -172,8 +178,8 @@ impl MainWindow {
                     0.0,
                     Theme::of(ui.ctx()).c.chrome,
                 );
-                if !self.geometry.shown { self.panel.reveal_place(); }
-                let mut out = panel::show(ui, &snap.panel, &mut self.panel, height - strip_h);
+                let cap = if whole { f32::INFINITY } else { height - strip_h };
+                let mut out = panel::show(ui, &snap.panel, &mut self.panel, cap);
                 if self.geometry.shown && !self.minimized { self.panel.report_donation(ui, &mut out); }
                 body.commands = out.commands;
                 if let Some(strip) = strip {
@@ -182,12 +188,8 @@ impl MainWindow {
             };
             // Below the smallest scrolling list (e.g. on a short display),
             // keep the footer and its controls reachable as well.
-            if minimum + strip_h > height + 0.5 {
-                egui::ScrollArea::vertical()
-                    .id_salt("whole-panel")
-                    .max_height(height)
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                    .show(ui, draw);
+            if let Some(page) = page {
+                page.show(ui, draw);
             } else {
                 draw(ui);
             }
@@ -209,10 +211,10 @@ struct Strip {
     words: std::sync::Arc<egui::Galley>,
 }
 impl Strip {
-    fn new(ui: &Ui, snap: &Snapshot) -> Self {
+    fn new(ui: &Ui, words: &str) -> Self {
         let t = Theme::of(ui.ctx());
         let mut job = egui::text::LayoutJob::simple_singleline(
-            snap.window.strip.clone(),
+            words.into(),
             t.font(12.0),
             t.c.text_secondary,
         );
@@ -377,6 +379,23 @@ mod tests {
     use crate::shell::{Desktop, FakeDesktop, ShellOptions, Views};
 
     #[test]
+    fn a_short_window_keeps_the_chosen_room_visible_through_its_sizing_passes() {
+        let snap = ScriptedEngine::new("thirty-speakers-on-room-15-notice").snapshot();
+        let mut win = MainWindow::new(Some(MIN_HEIGHT), None);
+        let ctx = crate::ui::preview::context(crate::fonts::definitions(&[], &mut |_| None).0, crate::ui::theme::Mode::Light);
+        for pass in 0..8 {
+            win.geometry.shown = pass >= 5;
+            let out = ctx.run(crate::ui::preview::input(vec2(WIDTH, MIN_HEIGHT), 1.25, pass as f64 * 0.1), |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| win.draw(ui, &snap, true, MIN_HEIGHT));
+            });
+            assert!(!out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                if Some(t.galley.text()) == snap.window.strip.as_deref())));
+            assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                if t.galley.text() == "Room 15" && s.clip_rect.contains_rect(Rect::from_min_size(t.pos, t.galley.size())))), "pass {pass}");
+        }
+    }
+
+    #[test]
     fn the_first_shown_frame_keeps_room_25_and_its_successor_after_resizing() {
         use crate::model::panel::About;
         let mut snap = (*ScriptedEngine::new("thirty-speakers-on-room-15").snapshot()).clone();
@@ -390,7 +409,7 @@ mod tests {
                 loop {
                     line.push_str("The sound is playing on a speaker. ");
                     snap.panel.about = About::Line { text: line.clone(), link: None };
-                    let minimum = panel::heights(ui, &snap.panel, &win.panel).1 + Strip::new(ui, &snap).height();
+                    let minimum = panel::heights(ui, &snap.panel, &win.panel).1;
                     if minimum > 500.0 { assert!(minimum < 640.0); break; }
                 }
             });
@@ -568,6 +587,7 @@ mod tests {
         let mut g = Geometry::new(None, pointer_monitor(&mut d));
         let mut native = super::super::eframe_model::Window::made(g.builder(), false);
         let cmds = g.update(900.0, &d.monitors, None, None, 1.0);
+        assert!(cmds.contains(&ViewportCommand::MinInnerSize(vec2(WIDTH, 507.0))));
         // The other screen has 720 logical points of work area.
         assert!(cmds.contains(&ViewportCommand::InnerSize(vec2(WIDTH, 688.0))));
         let pos = cmds
@@ -608,16 +628,16 @@ mod tests {
         g.update(
             550.0,
             &d.monitors,
-            Some(inner(480.0)),
-            Some(rect(480.0)),
+            Some(inner(520.0)),
+            Some(rect(520.0)),
             1.5,
         );
-        assert_eq!(g.chosen, Some(480.0));
+        assert_eq!(g.chosen, Some(520.0));
         let cmds = g.update(
             800.0,
             &d.monitors,
-            Some(inner(480.0)),
-            Some(rect(480.0)),
+            Some(inner(520.0)),
+            Some(rect(520.0)),
             1.5,
         );
         assert!(!cmds
@@ -725,7 +745,7 @@ mod tests {
                     .frame(egui::Frame::none())
                     .show(ctx, |ui| {
                         let natural = panel::heights(ui, &snap.panel, &window.panel).0;
-                        let hint = Strip::new(ui, &snap).height();
+                        let hint = Strip::new(ui, snap.window.strip.as_deref().unwrap()).height();
                         assert_eq!(window.draw(ui, &snap, false, 900.0).natural, natural);
                         assert_eq!(window.draw(ui, &snap, true, 900.0).natural, natural + hint);
                     });

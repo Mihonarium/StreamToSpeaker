@@ -616,11 +616,12 @@ impl Core {
     /// since, start again.
     fn play_from_speaker(&mut self, w: &World, out: &mut Vec<Do>) {
         self.paused_at_speaker = false;
+        if !trials::T3_PLAY_ON_SPEAKER_STARTS_PLAYER { return; }
         let players: Vec<PlayerId> = std::mem::take(&mut self.passed_pause)
             .into_iter()
             .filter(|id| w.players.iter().any(|p| &p.id == id && p.status == PlayerStatus::Paused))
             .collect();
-        if trials::T3_PLAY_ON_SPEAKER_STARTS_PLAYER && !players.is_empty() {
+        if !players.is_empty() {
             out.push(Do::Play(players));
         }
     }
@@ -717,7 +718,8 @@ impl Core {
         let t = now.mono_ms;
         let mut done = Vec::new();
         for (k, l) in self.listening.iter_mut() {
-            if t.saturating_sub(l.since_ms) >= LISTEN_FOR_MS {
+            let waiting_here = self.place.as_ref() == Some(k) && self.recs.get(k).is_some_and(|r| r.away.is_some());
+            if !waiting_here && t.saturating_sub(l.since_ms) >= LISTEN_FOR_MS {
                 done.push(k.clone());
                 continue;
             }

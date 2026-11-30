@@ -776,6 +776,16 @@ impl App {
             .ok_or_else(|| format!("no Sendspin speaker with id {:?}", id))
     }
 
+    fn sendspin_titles(self: &Arc<Self>, id: &str, title: fn(&App) -> Option<crate::now_playing::NowPlaying>) -> NowPlayingFn {
+        let app = Arc::downgrade(self);
+        let id = id.to_owned();
+        Arc::new(move || {
+            let app = app.upgrade()?;
+            if !app.song_titles_for(&id) { return None; }
+            title(&app).map(|song| (song.title, song.artist, song.album))
+        })
+    }
+
     /// Bring up a session to a Sendspin speaker.
     pub(crate) fn start_sendspin_player(
         self: &Arc<Self>,
@@ -787,16 +797,6 @@ impl App {
         let name = renderer.friendly_name.clone();
         // What was added to this speaker's delay (nothing can be removed).
         let extra = self.delay_for_sendspin(id);
-        let weak = Arc::downgrade(self);
-        // Track metadata from the OS media session, only while the
-        // existing "forward now-playing" setting is on.
-        let now_playing: NowPlayingFn = Arc::new(move || {
-            let app = weak.upgrade()?;
-            if !app.user_config.lock().unwrap().forward_now_playing {
-                return None;
-            }
-            app.title_now().map(|np| (np.title, np.artist, np.album))
-        });
         let cfg = PlayerSessionConfig {
             renderer,
             server_name: format!("{} on {}", PRODUCT_NAME, machine_name()),
@@ -804,7 +804,7 @@ impl App {
             samples_rx: self.hub.subscribe(),
             extra_latency_ms: extra,
             pairing: None,
-            now_playing: Some(now_playing),
+            now_playing: Some(self.sendspin_titles(id, App::title_now)),
             connect_timeout: Duration::from_secs(5),
         };
         let level = self.sendspin_start_level(id);
@@ -988,6 +988,34 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sendspin_metadata_follows_live_edits_to_this_speaker() {
+        use crate::settings::{real::AppSettings, Act, SettingsPort};
+        let app = App::for_tests();
+        let renderer = server::SendspinRenderer {
+            instance: "Living-Room".into(), friendly_name: "Den".into(),
+            ip: "192.0.2.7".parse().unwrap(), port: 8927, path: "/sendspin".into(),
+        };
+        let id = renderer.stable_id();
+        let discovery = SendspinDiscoveryState::new();
+        discovery.insert(renderer);
+        *app.sendspin.discovery.lock().unwrap() = Some(discovery);
+        app.user_config.lock().unwrap().sendspin.enabled = true;
+        let port = AppSettings::new(app.clone());
+        let row_id = port.speaker(&id).unwrap().row.id;
+        let titles = app.sendspin_titles(&id, |_| Some(crate::now_playing::NowPlaying {
+            title: "Song".into(), artist: "Artist".into(), album: "Album".into(),
+        }));
+        app.user_config.lock().unwrap().forward_now_playing = true;
+        assert!(titles().is_some());
+        port.act(Act::SongTitles(row_id.clone(), false));
+        port.act(Act::SongTitles("sendspin:office".into(), true));
+        assert_eq!(titles(), None);
+        app.user_config.lock().unwrap().forward_now_playing = false;
+        port.act(Act::SongTitles(row_id, true));
+        assert_eq!(titles(), Some(("Song".into(), "Artist".into(), "Album".into())));
+    }
 
     fn prompt_view(id: &str, kind: PairPromptKind) -> PairPromptView {
         PairPromptView { id: id.into(), name: id.into(), kind, lost_credential: false, identity_changed: false, until: None }

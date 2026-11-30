@@ -65,6 +65,7 @@ pub struct World {
     pub settings: SettingsWorld,
     /// A screen reader runs (Windows' flag, or Narrator's process).
     pub screen_reader: bool,
+    pub popup_settings: crate::platform::PopupSettings,
     /// The panel is open: nothing shows by the clock meanwhile.
     pub panel_open: bool,
     /// Music Assistant plays this PC's sound (while it is the place).
@@ -83,7 +84,7 @@ impl World {
         self.default_output == Some(OutputRef::Ours) || self.multimedia_output == Some(OutputRef::Ours)
     }
 
-    pub(super) fn playback_on_pc(&self) -> bool {
+    pub(crate) fn playback_on_pc(&self) -> bool {
         matches!(self.default_output, Some(OutputRef::Pc(_))) && matches!(self.multimedia_output, Some(OutputRef::Pc(_)))
     }
 }
@@ -371,6 +372,7 @@ pub enum Purpose {
     Retry,
     /// *Try … again*.
     TryAgain,
+    Resume,
     /// Another way of the place's speaker.
     Way,
     /// A test chime only.

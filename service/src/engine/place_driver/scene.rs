@@ -26,10 +26,22 @@ impl PlaceDriver {
         // The rules know an app by the name of its program's file; people
         // read the name Windows shows for it.
         for s in &mut situation.standing {
-            if let crate::model::situation::Standing::AppElsewhere { app, .. } = s {
-                if let Some(name) = self.app_names.get(app.as_str()) {
-                    *app = name.clone();
+            use crate::model::situation::Standing;
+            let display_name = |app: &mut String| {
+                if let Some(name) = self.app_names.get(app) { app.clone_from(name); }
+            };
+            match s {
+                Standing::AppElsewhere { app, .. } => display_name(app),
+                Standing::OnlySomeApps { apps, .. } => {
+                    if apps.iter().any(String::is_empty) {
+                        apps.clear();
+                    } else {
+                        apps.iter_mut().for_each(display_name);
+                        apps.sort();
+                        apps.dedup();
+                    }
                 }
+                _ => {}
             }
         }
         let place = situation.place_speaker();
@@ -112,6 +124,7 @@ impl PlaceDriver {
             attempt: self.core.switch_generation(),
             lang: self.lang,
             start_at_sign_in: matches!(situation.first_run, Some(crate::model::situation::FirstRunStep::Three { .. })) && crate::autostart::is_enabled(),
+            apps_on_ours: self.apps_on_ours.clone().filter(|_| w.playback_on_pc() && obs.ours.is_some()),
             situation,
             speakers,
             unlisted,

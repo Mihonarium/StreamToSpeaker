@@ -119,7 +119,7 @@ TASKBARS = {
     "dark": {"ink": "#c9ccf4", "green": "#3ddc84", "ring": "#202020"},
 }
 PLACES = {
-    "pc": lambda t: arcs(t["ink"], 17),
+    "pc": lambda t: arcs(t["ink"], 17, (1,)),
     "connecting": lambda t: arcs(t["green"], 17, (1, 0.35, 0.15)),
     "speaker": lambda t: arcs(t["green"], 17),
 }

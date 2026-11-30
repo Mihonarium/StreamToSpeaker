@@ -16,15 +16,21 @@ use crate::{
 };
 use egui::{vec2, Id, Key, Pos2, Rect, Response, Sense, Ui, WidgetInfo, WidgetType};
 
-pub(super) fn height(list: &ListPart) -> f32 {
-    2.0 * TIGHT + ROW + under_pc(list).sum::<f32>()
+pub(super) fn height(ui: &Ui, list: &ListPart) -> f32 {
+    2.0 * TIGHT + ROW + under_pc(ui, list).sum::<f32>()
 }
 
 /// The heights of what scrolls under This PC's row, in order.
-fn under_pc(list: &ListPart) -> impl Iterator<Item = f32> + '_ {
+fn under_pc<'a>(ui: &'a Ui, list: &'a ListPart) -> impl Iterator<Item = f32> + 'a {
     let outputs = list.this_pc.outputs.iter().map(|_| SHORT_ROW);
-    let rows = list.rows.iter().map(|_| ROW);
+    let rows = list.rows.iter().map(|row| Entry::Speaker(row).height(ui));
     outputs.chain(rows).chain(list.search.iter().map(|_| SHORT_ROW))
+}
+
+pub(super) fn selected_position(ui: &Ui, list: &ListPart) -> (f32, f32) {
+    let Some(index) = list.rows.iter().position(|r| r.marked) else { return (0.0, ROW) };
+    (ROW + under_pc(ui, list).take(list.this_pc.outputs.len() + index).sum::<f32>(),
+        Entry::Speaker(&list.rows[index]).height(ui))
 }
 
 /// The least the list part takes where it scrolls: This PC and two rows
@@ -42,13 +48,13 @@ pub(super) fn least_beside_a_notice() -> f32 {
 /// The list part's height in `room`: all of it where it fits; otherwise
 /// This PC and as many whole rows under it as fit, so that where the list
 /// scrolls it opens on no row cut in half.
-pub(super) fn fit(list: &ListPart, room: f32) -> f32 {
-    let full = height(list);
+pub(super) fn fit(ui: &Ui, list: &ListPart, room: f32) -> f32 {
+    let full = height(ui, list);
     if full <= room {
         return full;
     }
     let pinned = 2.0 * TIGHT + ROW;
-    let heights: Vec<_> = under_pc(list).collect();
+    let heights: Vec<_> = under_pc(ui, list).collect();
     let selected = list.rows.iter().position(|r| r.marked).map(|i| i + list.this_pc.outputs.len());
     let start = opening_row(&heights, selected, room - pinned);
     let mut used = pinned;
@@ -96,9 +102,10 @@ impl Entry<'_> {
             Self::Speaker(r) => &r.name,
         }
     }
-    fn height(&self) -> f32 {
+    fn height(&self, ui: &Ui) -> f32 {
         match self {
             Self::Output(_) => SHORT_ROW,
+            Self::Speaker(r) => PlaceRow::from(*r).height(ui),
             _ => ROW,
         }
     }
@@ -165,40 +172,43 @@ impl Keyboard {
                 .unwrap_or(marked);
         };
         let mut to = i;
-        ui.input(|input| {
+        ui.input_mut(|input| {
+            let mut consume_space = false;
+            let space_text = input.events.iter().any(|e| matches!(e, egui::Event::Text(s) if s.contains(' ')));
             for event in &input.events {
-                match event {
-                    egui::Event::Key {
-                        key, pressed: true, ..
-                    } => match key {
-                        Key::ArrowUp => to = to.saturating_sub(1),
-                        Key::ArrowDown => to = (to + 1).min(entries.len() - 1),
-                        Key::Home => to = 0,
-                        Key::End => to = entries.len() - 1,
-                        _ => {}
-                    },
-                    egui::Event::Text(text) => {
-                        for ch in text.chars().filter(|ch| ch.is_alphabetic()) {
-                            let letter = ch.to_lowercase().to_string();
-                            if input.time - self.typed_at >= 1.0 || self.prefix == letter {
-                                self.prefix.clear();
-                            }
-                            let start = to + usize::from(self.prefix.is_empty());
-                            self.prefix.push_str(&letter);
-                            self.typed_at = input.time;
-                            if let Some(j) = (start..start + entries.len())
-                                .map(|j| j % entries.len())
-                                .find(|&j| {
-                                    entries[j].name().to_lowercase().starts_with(&self.prefix)
-                                })
-                            {
-                                to = j;
-                            }
+                let text = match event {
+                    egui::Event::Key { key: Key::Space, pressed: true, .. } if !space_text => " ",
+                    egui::Event::Text(text) => text.as_str(),
+                    egui::Event::Key { key, pressed: true, .. } => {
+                        match key {
+                            Key::ArrowUp => to = to.saturating_sub(1),
+                            Key::ArrowDown => to = (to + 1).min(entries.len() - 1),
+                            Key::Home => to = 0,
+                            Key::End => to = entries.len() - 1,
+                            _ => {}
                         }
+                        continue;
                     }
-                    _ => {}
+                    _ => continue,
+                };
+                for ch in text.chars().filter(|ch| !ch.is_control()) {
+                    if input.time - self.typed_at >= 1.0 { self.prefix.clear(); }
+                    if ch == ' ' {
+                        if self.prefix.is_empty() { continue; }
+                        consume_space = true;
+                    }
+                    let letter = ch.to_lowercase().to_string();
+                    if self.prefix == letter { self.prefix.clear(); }
+                    let start = to + usize::from(self.prefix.is_empty());
+                    self.prefix.push_str(&letter);
+                    self.typed_at = input.time;
+                    if let Some(j) = (start..start + entries.len()).map(|j| j % entries.len())
+                        .find(|&j| entries[j].name().to_lowercase().starts_with(&self.prefix)) {
+                        to = j;
+                    }
                 }
             }
+            if consume_space { input.consume_key(egui::Modifiers::NONE, Key::Space); }
         });
         let id = entries[to].id(list);
         if i != to {
@@ -266,7 +276,7 @@ struct Item<'a> {
     command: Option<&'a Command>,
 }
 impl Item<'_> {
-    fn plate(&self, ui: &mut Ui, r: Rect, focus: RowFocus, t: &Theme, out: &mut Drawn) -> bool {
+    fn plate(&self, ui: &mut Ui, r: Rect, focus: RowFocus, t: &Theme, out: &mut Drawn) -> Response {
         let active = self.command.is_some();
         let resp = focus.hit(ui, r, active);
         resp.widget_info(|| {
@@ -307,11 +317,7 @@ impl Item<'_> {
             focus_ring(ui.painter(), r, ROUND, false, t);
         }
         out.record(ui, &resp, self.spoken, active, self.command);
-        let clicked = resp.clicked() && active;
-        if let Some(tip) = self.tooltip {
-            resp.on_hover_text(tip);
-        }
-        clicked
+        resp
     }
 }
 struct PlaceRow<'a> {
@@ -347,14 +353,14 @@ impl<'a> From<&'a PcRow> for PlaceRow<'a> {
         Self {
             item: Item {
                 label: &r.name,
-                spoken: &r.name,
+                spoken: &r.spoken,
                 tooltip: r.tooltip.as_deref(),
                 marked: r.marked,
                 command: r.command.as_ref(),
             },
             kind: RowIcon::Pc,
             grey: false,
-            text: Some(&r.output),
+            text: (!r.marked || r.outputs.is_empty()).then_some(&r.output),
             mark: None,
             link: None,
             action: None,
@@ -365,9 +371,24 @@ fn plate(origin: Pos2, h: f32) -> Rect {
     rect(origin, INSET, NEAR, EDGE - INSET, h - 2.0 * NEAR)
 }
 impl PlaceRow<'_> {
+    fn height(&self, ui: &Ui) -> f32 {
+        if self.text.is_none() || matches!(self.kind, RowIcon::Pc | RowIcon::Display | RowIcon::Headphones) {
+            return ROW;
+        }
+        let t = Theme::of(ui.ctx());
+        let status = self.text.map_or(0.0, |s| width(ui, s, t.font(CAPTION)))
+            + self.mark.map_or(0.0, |_| MARK + TIGHT)
+            + self.link.map_or(0.0, |a| width(ui, &a.label, t.font(CAPTION)) + TIGHT);
+        let font = if self.item.marked { t.strong(BODY) } else { t.font(BODY) };
+        if width(ui, self.item.label, font) > END - TEXT - status - GUTTER {
+            crate::ui::theme::space::ROW_HEIGHT
+        } else { ROW }
+    }
+
     fn draw(self, ui: &mut Ui, origin: Pos2, focus: RowFocus, t: &Theme, out: &mut Drawn) {
-        self.item.plate(ui, plate(origin, ROW), focus, t, out);
-        let cy = ROW / 2.0;
+        let h = self.height(ui);
+        let row = self.item.plate(ui, plate(origin, h), focus, t, out);
+        let cy = h / 2.0;
         icon(self.kind).paint_flyout(
             ui.painter(),
             square(origin + vec2(ICON, cy), GLYPH),
@@ -387,6 +408,7 @@ impl PlaceRow<'_> {
                 0.0
             }
         });
+        let stacked = h > ROW;
         let text_end = END
             - link_w
             - if self.link.is_some() && self.text.is_some() {
@@ -398,44 +420,41 @@ impl PlaceRow<'_> {
             one(
                 ui,
                 job(s, t.font(CAPTION), t.c.text_secondary),
-                text_end - TEXT - NAME_MIN - GUTTER - mark_w,
+                text_end - TEXT - if stacked { mark_w } else { NAME_MIN + GUTTER + mark_w },
             )
         });
         let text_w = text.as_ref().map_or(0.0, |g| g.size().x.ceil());
-        let state_start = text_end - text_w - mark_w;
-        let name_end = if state_start < END {
+        let state_start = if stacked { TEXT } else { text_end - text_w - mark_w };
+        let status_y = if stacked { cy + 10.0 } else { cy };
+        let name_end = if !stacked && state_start < END {
             state_start - GUTTER
         } else {
             // Without status text, the name can use the space up to the gear slot.
             ACTION - HIT / 2.0
         };
-        label(
-            ui,
-            line(origin, TEXT, name_end, cy, BODY_LINE),
-            self.item.label,
-            if self.item.marked {
-                t.strong(BODY)
-            } else {
-                t.font(BODY)
-            },
-            if self.grey {
-                t.c.text_secondary
-            } else {
-                t.c.text
-            },
-        );
+        let name_box = line(origin, TEXT, name_end, if stacked { cy - 10.0 } else { cy }, BODY_LINE);
+        let font = if self.item.marked { t.strong(BODY) } else { t.font(BODY) };
+        let color = if self.grey { t.c.text_secondary } else { t.c.text };
+        let name = speaker_name(ui, self.item.label, font, color, name_box.width());
+        if let Some(tip) = self.item.tooltip {
+            row.on_hover_text(tip);
+        } else if name.text() != self.item.label {
+            row.on_hover_text(self.item.label);
+        }
+        paint(ui, name_box, name);
         if let Some(m) = self.mark {
-            mark(ui, m, origin + vec2(state_start + MARK / 2.0, cy), MARK, t);
+            mark(ui, m, origin + vec2(state_start + MARK / 2.0, status_y), MARK, t);
         }
         if let Some(g) = text {
             paint(
                 ui,
-                line(origin, text_end - text_w, text_end, cy, CAP_LINE),
+                line(origin, state_start + mark_w, state_start + mark_w + text_w, status_y, CAP_LINE),
                 g,
             );
         }
         if let Some(a) = self.link {
-            let words = line(origin, END - link_w, END, cy, LINK_HIT);
+            let x = if stacked { state_start + mark_w + text_w + TIGHT } else { END - link_w };
+            let words = line(origin, x, x + link_w, status_y, LINK_HIT);
             draw_link(
                 ui,
                 focus.action(ui, words, "link"),
@@ -454,11 +473,7 @@ impl PlaceRow<'_> {
                 a,
                 glyph,
                 if gear { GEAR } else { MARK },
-                if gear && !self.item.marked {
-                    t.c.text_disabled
-                } else {
-                    t.c.text_secondary
-                },
+                t.c.text_secondary,
                 t,
             );
         }
@@ -474,6 +489,7 @@ fn rows(
     t: &Theme,
     out: &mut Drawn,
 ) {
+    let heights: Vec<_> = entries.iter().map(|e| e.height(ui)).collect();
     let mut y = origin.y;
     // Stable row IDs also distinguish two gears with the same spoken name.
     let mut next = |h: f32, draw: &mut dyn FnMut(&mut Ui, Pos2)| {
@@ -484,21 +500,21 @@ fn rows(
         draw(&mut u, o);
         y += h;
     };
-    for entry in entries {
+    for (entry, height) in entries.iter().zip(heights) {
         let id = entry.id(list_id);
         let focus = RowFocus { id, tab: id == tab };
         match entry {
             Entry::Pc(_) => unreachable!("This PC is pinned above the scroll area"),
-            Entry::Speaker(row) => next(ROW, &mut |u, o| {
+            Entry::Speaker(row) => next(height, &mut |u, o| {
                 PlaceRow::from(*row).draw(u, o, focus, t, out)
             }),
             Entry::Output(row) => next(SHORT_ROW, &mut |ui, o| {
                 let r = plate(o, SHORT_ROW);
                 let resp = focus.hit(ui, r, row.available);
                 resp.widget_info(|| {
-                    WidgetInfo::selected(WidgetType::SelectableLabel, row.available, row.marked, &row.name)
+                    WidgetInfo::selected(WidgetType::SelectableLabel, row.available, row.marked, &row.spoken)
                 });
-                let l = look_as(ui, &resp, &row.name);
+                let l = look_as(ui, &resp, &row.spoken);
                 let r = ui.painter().round_rect_to_pixels(r);
                 if l.hovered {
                     ui.painter().rect_filled(
@@ -524,7 +540,7 @@ fn rows(
                     t.font(SMALL),
                     t.c.text,
                 );
-                out.record(ui, &resp, &row.name, row.available, Some(&row.command));
+                out.record(ui, &resp, &row.spoken, row.available, Some(&row.command));
                 resp.on_hover_text(&row.tooltip);
             }),
         }
@@ -571,6 +587,8 @@ fn search_line(u: &mut Ui, o: Pos2, s: &crate::model::panel::SearchLine, t: &The
 pub(crate) struct ChimePicker {
     keyboard: Keyboard,
     held: Vec<Row>,
+    search: Option<crate::model::panel::SearchLine>,
+    aim: super::panel::Aim,
     area: Option<Rect>,
 }
 
@@ -579,7 +597,8 @@ impl ChimePicker {
         &mut self,
         ui: &mut Ui,
         snap: &crate::model::Snapshot,
-        mut question: impl FnMut(&mut Ui, &crate::model::SpeakerId),
+        intro: impl FnOnce(&mut Ui, bool),
+        mut question: impl FnMut(&mut Ui, &crate::model::SpeakerId) -> Option<Command>,
     ) -> Vec<Command> {
         use crate::model::{command::FirstRunAction, panel::speaker_row, text::t};
         let scene = &snap.scene;
@@ -588,47 +607,57 @@ impl ChimePicker {
         let mut rows: Vec<_> = speakers.iter().map(|s| {
             let mut row = speaker_row(scene, s);
             // A click on a speaker without a chime asks whether to switch.
-            row.spoken = if scene.situation.speaker(&s.id).is_some_and(|r| r.can_chime) {
-                t!(snap.lang, ChimeOnSpeaker, speaker = &row.name)
-            } else {
-                row.name.clone()
-            };
-            row.tooltip = Some(row.spoken.clone());
+            if !row.grey {
+                row.spoken = if scene.situation.speaker(&s.id).is_some_and(|r| r.can_chime) {
+                    t!(snap.lang, ChimeOnSpeaker, speaker = &row.name)
+                } else {
+                    row.name.clone()
+                };
+                row.tooltip = Some(row.spoken.clone());
+            }
             row.marked = false;
             row.command = (!row.grey).then(|| Command::FirstRunAction(FirstRunAction::Chime(s.id.clone())));
             row
         }).collect();
-        let aimed = self.area.zip(ui.input(|i| i.pointer.hover_pos())).is_some_and(|(r,p)| r.contains(p));
-        if aimed {
+        let aimed = self.area.is_some_and(|r| ui.input(|i| i.pointer.hover_pos().is_some_and(|p| r.contains(p)) ||
+            (i.pointer.any_down() || i.pointer.any_released()) && i.pointer.press_origin().is_some_and(|p| r.contains(p))));
+        let hold = self.aim.frame(ui, aimed);
+        let search = crate::model::panel::first_run_search(scene);
+        let refresh = aimed && !hold && (self.held != rows || self.search != search);
+        if !hold { self.search = search; }
+        if hold {
             rows = self.held.iter().map(|old| rows.iter().find(|r| r.place == old.place).cloned()
                 .unwrap_or_else(|| Row { command: None, grey: true, ..old.clone() })).collect();
         }
         self.held.clone_from(&rows);
+        intro(ui, !rows.is_empty());
         let top = ui.cursor().min;
         let entries: Vec<_> = rows.iter().map(Entry::Speaker).collect();
+        let mut out = Drawn { commands: Vec::new(), controls: Vec::new(), parts: [Rect::NOTHING; 5], natural_height: 0.0 };
         if let Some(failure) = scene.situation.pick_failed.as_ref().filter(|p|
             p.by == crate::model::situation::SwitchBy::FirstRun && scene.speaker(&p.speaker).is_none()) {
-            question(ui, &failure.speaker);
+            out.commands.extend(question(ui, &failure.speaker));
         }
         let tab = (!rows.is_empty()).then(|| self.keyboard.tab_row(ui, &entries));
-        let mut out = Drawn { commands: Vec::new(), controls: Vec::new(), parts: [Rect::NOTHING; 5], natural_height: 0.0 };
+
         for (row, entry) in rows.iter().zip(entries) {
             let Some(speaker_id) = row.place.speaker() else { continue };
             let id = entry.id(ui.id());
-            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), entry.height(ui)), Sense::hover());
             let mut place = PlaceRow::from(row);
             place.action = None;
             place.draw(ui, r.min - vec2(LEFT, 0.0), RowFocus { id, tab: Some(id) == tab }, &theme, &mut out);
             if matches!(&scene.situation.confirm_in_panel, Some(crate::model::situation::Confirm::ChimeBusy { speaker: target, .. }) if target == &speaker_id)
                 || scene.situation.pick_failed.as_ref().is_some_and(|p| p.by == crate::model::situation::SwitchBy::FirstRun && p.speaker == speaker_id) {
-                question(ui, &speaker_id);
+                out.commands.extend(question(ui, &speaker_id));
             }
         }
-        if let Some(search) = crate::model::panel::first_run_search(scene) {
+        if let Some(search) = &self.search {
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), SHORT_ROW), Sense::hover());
             search_line(ui, r.min - vec2(LEFT, 0.0), &search, &theme, &mut out);
         }
         self.area = Some(Rect::from_min_max(top, egui::pos2(ui.max_rect().right(), ui.cursor().top())));
+        self.aim.finish(ui, &mut out, refresh, false);
         out.commands
     }
 }
@@ -637,10 +666,10 @@ impl ChimePicker {
 /// the list's lower edge, after that edge moved up by `grew` points while
 /// the list was scrolled to `offset`: the least scroll that does it. `None`
 /// where that row stays in view anyway, or wasn't in view before.
-fn keep_offset(entries: &[Entry<'_>], place: &crate::model::state::Place, offset: f32, viewport: f32, grew: f32) -> Option<f32> {
+fn keep_offset(ui: &Ui, entries: &[Entry<'_>], place: &crate::model::state::Place, offset: f32, viewport: f32, grew: f32) -> Option<f32> {
     let mut top = 0.0;
     for e in entries {
-        let bottom = top + e.height();
+        let bottom = top + e.height(ui);
         if matches!(e, Entry::Speaker(r) if r.place == *place) {
             let was_in_view = top >= offset - 0.5 && top < offset + viewport + grew;
             return (was_in_view && bottom > offset + viewport + 0.5).then_some(bottom - viewport);
@@ -654,8 +683,8 @@ fn keep_offset(entries: &[Entry<'_>], place: &crate::model::state::Place, offset
 /// with the row after it: from the top of a row, so that no row is cut in
 /// half at either edge of `viewport` points. `None` while it is in view
 /// unscrolled.
-fn reveal_offset(entries: &[Entry<'_>], viewport: f32) -> Option<f32> {
-    let heights: Vec<_> = entries.iter().map(Entry::height).collect();
+fn reveal_offset(ui: &Ui, entries: &[Entry<'_>], viewport: f32) -> Option<f32> {
+    let heights: Vec<_> = entries.iter().map(|e| e.height(ui)).collect();
     let start = opening_row(&heights, entries.iter().position(Entry::marked), viewport);
     Some(heights[..start].iter().sum())
 }
@@ -700,7 +729,7 @@ pub(super) fn draw(
         t,
         out,
     );
-    let content_h = height(list) - ROW - 2.0 * TIGHT;
+    let content_h = height(ui, list) - ROW - 2.0 * TIGHT;
     let viewport = rect(
         r.min,
         0.0,
@@ -735,9 +764,9 @@ pub(super) fn draw(
         .drag_to_scroll(false)
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
     if reveal {
-        area = area.vertical_scroll_offset(reveal_offset(&entries[1..], viewport.height()).unwrap_or(0.0));
+        area = area.vertical_scroll_offset(reveal_offset(ui, &entries[1..], viewport.height()).unwrap_or(0.0));
     } else if let Some(to) = keep.and_then(|(place, grew)| {
-        keep_offset(&entries[1..], place, state.keyboard.offset, viewport.height(), *grew)
+        keep_offset(ui, &entries[1..], place, state.keyboard.offset, viewport.height(), *grew)
     }) {
         area = area.vertical_scroll_offset(to);
     }
@@ -799,28 +828,21 @@ fn scroll_bar(ui: &mut Ui, viewport: Rect, content: f32, offset: f32, t: &Theme)
     let h = viewport.height();
     let thumb_h = (h * h / content).round().max(BAR).min(h - RULE);
     let ratio = (h - thumb_h) / (content - h);
-    let track = rect(viewport.min, EDGE, 0.0, BAR, h);
-    let thumb = rect(track.min, 0.0, offset * ratio, BAR, thumb_h);
-    ui.painter().rect_filled(
-        ui.painter().round_rect_to_pixels(thumb),
-        BAR / 2.0,
-        t.c.control_strong.gamma_multiply(0.45),
-    );
-    let response = ui.interact(
-        track,
-        ui.id().with("scroll-thumb"),
-        Sense {
-            focusable: false,
-            ..Sense::click_and_drag()
-        },
-    );
+    let track = rect(viewport.min, WIDTH - GAP, 0.0, GAP, h);
+    let response = ui.interact(track, ui.id().with("scroll-thumb"), Sense {
+        focusable: false, ..Sense::click_and_drag()
+    });
+    let active = response.dragged() || ui.input(|i| i.pointer.hover_pos().is_some_and(|p| track.contains(p)));
+    let w = if active { TIGHT } else { BAR };
+    let thumb = rect(track.min, (GAP - w) / 2.0, offset * ratio, w, thumb_h);
+    ui.painter().rect_filled(ui.painter().round_rect_to_pixels(thumb), w / 2.0, t.c.control_strong.gamma_multiply(0.45));
     let delta = if response.dragged() {
         response.drag_delta().y
     } else if let Some(p) = response
         .interact_pointer_pos()
-        .filter(|p| response.clicked() && !thumb.contains(*p))
+        .filter(|p| response.clicked() && !thumb.y_range().contains(p.y))
     {
-        p.y - thumb.center().y
+        (p.y - thumb.center().y).signum() * h * ratio
     } else {
         return;
     };
@@ -838,16 +860,21 @@ mod tests {
     fn two_outputs_and_104_points_open_on_two_whole_speakers() {
         use crate::model::{panel, samples};
         let list = panel::panel(&samples::named("many-speakers-far")).list;
-        let pinned = 2.0 * TIGHT + ROW;
-        let view = fit(&list, pinned + 104.0) - pinned;
-        assert_eq!(list.this_pc.outputs.len(), 2);
-        assert_eq!(view, 2.0 * ROW);
-        let rows: Vec<_> = list.this_pc.outputs.iter().map(Entry::Output)
-            .chain(list.rows.iter().map(Entry::Speaker)).collect();
-        let selected = rows.iter().position(Entry::marked).unwrap();
-        let offset = reveal_offset(&rows, view).unwrap();
-        let top: f32 = rows[..selected].iter().map(Entry::height).sum();
-        let bottom: f32 = rows[..selected + 2].iter().map(Entry::height).sum();
-        assert_eq!((offset, offset + view), (top, bottom));
+        let ctx = crate::ui::preview::context(crate::fonts::definitions(&[], &mut |_| None).0, crate::ui::theme::Mode::Light);
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let pinned = 2.0 * TIGHT + ROW;
+                let view = fit(ui, &list, pinned + 104.0) - pinned;
+                assert_eq!(list.this_pc.outputs.len(), 2);
+                assert_eq!(view, 2.0 * ROW);
+                let rows: Vec<_> = list.this_pc.outputs.iter().map(Entry::Output)
+                    .chain(list.rows.iter().map(Entry::Speaker)).collect();
+                let selected = rows.iter().position(Entry::marked).unwrap();
+                let offset = reveal_offset(ui, &rows, view).unwrap();
+                let top: f32 = rows[..selected].iter().map(|e| e.height(ui)).sum();
+                let bottom: f32 = rows[..selected + 2].iter().map(|e| e.height(ui)).sum();
+                assert_eq!((offset, offset + view), (top, bottom));
+            });
+        });
     }
 }

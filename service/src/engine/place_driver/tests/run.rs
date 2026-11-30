@@ -102,18 +102,24 @@ fn only_changed_views_publish_and_commands_answer_with_the_current_arc() {
     let v = r.views.recv_timeout(WAIT).unwrap();
     assert_eq!(v.version, 1);
     assert!(v.scene.notices.updated_to.is_some());
+    assert!(v.scene.apps_on_ours.is_none());
+    // The first session poll distinguishes "no apps" from "not checked yet".
+    let mut polled = (*v).clone();
+    polled.version += 1;
+    polled.scene.apps_on_ours = Some(Vec::new());
+    assert_eq!(*r.views.recv_timeout(WAIT).unwrap(), polled);
     for _ in 0..4 {
         assert_eq!(r.levels.recv_timeout(WAIT).unwrap(), 0.0);
     }
     assert!(r.views.is_empty());
     r.windows.set_output_on(MONITOR, true);
     let next = r.views.recv_timeout(WAIT).unwrap();
-    assert_eq!(next.version, 2);
+    assert_eq!(next.version, polled.version + 1);
     assert!(next.scene.outputs.iter().any(|o| o.id == output(MONITOR)));
     let (result, reset) = r.command(Command::DismissNotice(NoticeKind::Updated));
     assert_eq!(result, Ok(Effect::Done));
     assert!(reset.scene.notices.updated_to.is_none());
-    assert_eq!(reset.version, 3);
+    assert_eq!(reset.version, next.version + 1);
     assert!(Arc::ptr_eq(&reset, &r.views.recv_timeout(WAIT).unwrap()));
     assert!(Arc::ptr_eq(
         &reset,

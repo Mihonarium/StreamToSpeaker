@@ -59,6 +59,8 @@ pub struct Renderer {
     /// renderer coordinates. Empty ⇒ standalone (or non-Sonos). Filled
     /// by `sonos::apply_topology`.
     pub group_members: Vec<String>,
+    /// Addresses this coordinator listed in its own topology, for naming requests.
+    pub reported_members: Option<(Instant, Vec<IpAddr>)>,
     /// Addresses reported by the coordinator and independently confirmed by those members.
     pub group_member_addrs: Vec<IpAddr>,
     /// Sonos only: the ids (`uuid:RINCON_…`) of the OTHER rooms of the
@@ -506,6 +508,7 @@ impl Renderer {
             group_member_addrs: Vec::new(),
             group_member_ids: Vec::new(),
             confirmed_members: Vec::new(),
+            reported_members: None,
             hidden_devices: Vec::new(),
             host_addrs: vec![ip],
             model_name: Some("Sonos One".into()),
@@ -974,6 +977,7 @@ fn parse_device_description(xml: &str, base_url: &str, ip: IpAddr, urls: Service
         group_member_addrs: Vec::new(),
         group_member_ids: Vec::new(),
         confirmed_members: Vec::new(),
+        reported_members: None,
         hidden_devices: Vec::new(),
         host_addrs: vec![ip],
         model_name,
@@ -1076,6 +1080,7 @@ mod tests {
             group_member_addrs: Vec::new(),
             group_member_ids: Vec::new(),
             confirmed_members: Vec::new(),
+            reported_members: None,
             hidden_devices: Vec::new(),
             host_addrs: vec![ip],
             model_name: Some("Model".into()),

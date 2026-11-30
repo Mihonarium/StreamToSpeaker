@@ -76,6 +76,31 @@ pub(super) fn one(ui: &Ui, mut text: LayoutJob, width: f32) -> Arc<Galley> {
     text.wrap = TextWrapping::truncate_at_width(width.max(0.0));
     ui.fonts(|f| f.layout_job(text))
 }
+/// Keep both ends of a speaker name, including whole emoji and combining marks.
+pub(super) fn speaker_name(ui: &Ui, name: &str, font: FontId, color: Color32, room: f32) -> Arc<Galley> {
+    use unicode_segmentation::UnicodeSegmentation;
+    let layout = |s: &str| ui.fonts(|f| f.layout_no_wrap(s.to_owned(), font.clone(), color));
+    let full = layout(name);
+    if full.size().x <= room { return full; }
+    let bounds: Vec<_> = name.grapheme_indices(true).map(|(i, _)| i).chain([name.len()]).collect();
+    let count = bounds.len() - 1;
+    let mut best = layout("…");
+    let (mut low, mut high) = (1usize, count.saturating_sub(1));
+    while low <= high {
+        let keep = low + (high - low) / 2;
+        let left = keep.div_ceil(2);
+        let candidate = format!("{}…{}", &name[..bounds[left]], &name[bounds[count - (keep - left)]..]);
+        let line = layout(&candidate);
+        if line.size().x <= room {
+            best = line;
+            low = keep + 1;
+        } else {
+            high = keep - 1;
+        }
+    }
+    best
+}
+
 pub(super) fn width(ui: &Ui, words: &str, font: FontId) -> f32 {
     ui.fonts(|f| {
         f.layout_no_wrap(words.to_owned(), font, Color32::PLACEHOLDER)

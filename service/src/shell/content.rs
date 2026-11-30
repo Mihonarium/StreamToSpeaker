@@ -274,7 +274,7 @@ mod tests {
             (Open::MusicAssistantSettings, "Music Assistant"),
             (Open::MusicAssistantHowTo, "Music Assistant"),
             (Open::CantHear(None), "Can’t hear it?"),
-            (Open::SpeakerMissing, "Speaker missing?"),
+            (Open::SpeakerMissing(None), "Speaker missing?"),
             (Open::AddByAddress, "Speaker missing?"),
         ] {
             let view = views.view(&open, &playing).unwrap_or_else(|| panic!("{open:?}: no view"));

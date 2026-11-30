@@ -229,7 +229,7 @@ pub struct Details {
 #[derive(Clone, Debug, PartialEq)]
 pub struct GeneralView {
     pub what_plays: Option<WhatPlays>,
-    /// *Play calls on the speaker too*.
+    /// Whether the default communication device follows the speaker.
     pub play_calls: Option<bool>,
     /// *Start when I sign in to Windows*, or why it can't be read
     /// or set.
@@ -332,6 +332,7 @@ pub struct ListeningPermission {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Refused {
+    pub part_of: bool,
     /// Allowing it lasts for this run because its identity cannot be verified.
     pub temporary: bool,
     /// The device's name, when it said one.

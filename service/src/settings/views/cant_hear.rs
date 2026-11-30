@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use egui::Ui;
 
-use crate::model::command::{Command, VolumeOwner};
+use crate::model::command::{Command, Open, VolumeOwner};
 use crate::model::panel::Sign;
 use crate::model::Snapshot;
 use crate::model::state::SpeakerId;
@@ -54,6 +54,50 @@ fn volume_owner(id: &SpeakerId) -> VolumeOwner {
     }
 }
 
+fn check_other_speaker(ui: &mut Ui, snap: &Snapshot, target: &SpeakerId, port: &dyn SettingsPort, ask: &mut dyn FnMut(Ask)) {
+    let scene = &snap.scene;
+    let lang = scene.lang;
+    let name = scene.speaker_name(target);
+    let place = scene.place_name();
+    let checking = if scene.situation.only_some_apps {
+        w!(lang, SetCheckAppsNotOnSpeaker, place = &place, speaker = &name)
+    } else {
+        w!(lang, SetCheckNotOnSpeaker, place = &place, speaker = &name)
+    };
+    check_line(ui, Found::Info, &checking, None, |_| ());
+    let state = snap.panel.list.rows.iter().find(|r| r.place.speaker().as_ref() == Some(target)).map(|r| &r.state);
+    use crate::model::situation::RowState;
+    if let Some(n) = scene.situation.note.as_ref().filter(|n| n.shows() && n.cause.speaker() == target) {
+        let note = crate::model::notes::note(scene, n);
+        check_line(ui, if n.failure() { Found::Bad } else { Found::Good }, &note.title, Some(&note.sentence), |ui| {
+            if let Some(a) = note.button {
+                if Button::standard(&a.label).max_width(ui.available_width()).show(ui).clicked() { ask(Ask::Command(a.command)); }
+            }
+        });
+    } else if state.is_none() || state == Some(&RowState::NotFound) {
+        check_line(ui, Found::Bad, &w!(lang, SpeakerNotFound, speaker = &name), None, |ui| {
+            if Button::standard(&w!(lang, SpeakerMissing)).show(ui).clicked() {
+                ask(Ask::Open(Open::SpeakerMissing(Some(target.clone()))));
+            }
+        });
+    } else if state == Some(&RowState::NotResponding) {
+        check_line(ui, Found::Bad, &w!(lang, NotRespondingTitle, speaker = &name), Some(&w!(lang, SetCheckTargetLine, speaker = &name)), |ui| {
+            if Button::standard(&w!(lang, TrySpeakerAgain, speaker = &name)).max_width(ui.available_width()).show(ui).clicked() {
+                ask(Ask::Command(Command::TryAgain(target.clone())));
+            }
+        });
+    } else {
+        check_line(ui, Found::Info, &w!(lang, SetCheckSwitchToFollow, speaker = &name), None, |ui| {
+            if Button::standard(&w!(lang, SwitchToSpeaker, speaker = &name)).enabled(state.is_some_and(|s| !s.grey())).max_width(ui.available_width()).show(ui).clicked() {
+                ask(Ask::Command(Command::Switch { place: crate::model::Place::of_speaker(target), way: None }));
+            }
+        });
+    }
+    if matches!(state, None | Some(RowState::NotFound | RowState::NotResponding)) {
+        for line in &port.discovery_check().lines { super::missing::network_warning(ui, port, ask, line); }
+    }
+}
+
 impl Drop for CantHearView {
     fn drop(&mut self) {
         self.hidden();
@@ -90,12 +134,28 @@ impl ViewContent for CantHearView {
                 return;
             }
         }
+        let scene = &snap.scene;
+        if let Some(target) = self.target.as_ref().filter(|id| Some(*id) != scene.situation.place_speaker()) {
+            check_other_speaker(ui, snap, target, self.port.as_ref(), ask);
+            return;
+        }
         let c = self.port.playback_check();
         // The speaker the sound is on, for the actions that go to it.
         let id: Option<SpeakerId> = snap.scene.situation.place_speaker().cloned();
         // A test chime is offered where the place can play one.
-        let chimes = id.as_ref().filter(|id| snap.scene.situation.speaker(id).is_some_and(|s| s.can_chime));
+        let chimes = id.as_ref().filter(|_| scene.situation.away.is_none()).filter(|id| snap.scene.situation.speaker(id).is_some_and(|s| s.can_chime));
         let Some(speaker) = c.speaker.clone() else {
+            use crate::model::situation::Doing;
+            if matches!(scene.situation.doing, Doing::OutputWontPlay | Doing::NothingToPlayOn) {
+                if let Some(output) = snap.panel.place.output.as_ref().filter(|_| scene.situation.doing == Doing::OutputWontPlay) {
+                    check_line(ui, Found::Bad, &w!(lang, SetCheckOutputWontPlay, output = output), Some(&w!(lang, SetCheckOutputWontPlayLine)), |ui| {
+                        if Button::standard(&w!(lang, OpenWindowsSound)).show(ui).clicked() { ask(Ask::Open(Open::SoundSettings)); }
+                    });
+                } else {
+                    check_line(ui, Found::Bad, &w!(lang, NothingToPlayOn), Some(&w!(lang, SetCheckNothingToPlayOnLine)), |_| ());
+                }
+                return;
+            }
             // Windows kept its own output when a speaker was picked: the
             // panel's note, with the ways out.
             let wanted = snap.scene.situation.standing.iter().find_map(|s| match s {
@@ -122,8 +182,32 @@ impl ViewContent for CantHearView {
             driver_again(ui, self.port.as_ref(), false);
             return;
         };
+        let speaker = id.as_ref().and_then(|id| scene.speaker(id))
+            .filter(|s| s.name == speaker).map_or(speaker, |s| scene.speaker_name(&s.id));
+        if let (Some(away), Some(id)) = (scene.situation.away, &id) {
+            use crate::model::situation::Away;
+            let title = match away {
+                Away::NotFound => w!(lang, SpeakerNotFound, speaker = &speaker),
+                Away::NotResponding => w!(lang, DidntRespond, speaker = &speaker),
+                Away::NoNetwork => w!(lang, NoNetworkConnection),
+            };
+            let next = if scene.situation.only_some_apps { w!(lang, ChosenAppsWhenStarting, speaker = &speaker) }
+                else { w!(lang, MoveWhenSoundStarts, speaker = &speaker) };
+            check_line(ui, Found::Bad, &title, Some(&next), |ui| {
+                if Button::standard(&w!(lang, TrySpeakerAgain, speaker = &speaker)).max_width(ui.available_width()).show(ui).clicked() {
+                    ask(Ask::Command(Command::TryAgain(id.clone())));
+                }
+            });
+        }
+        if let Some(app) = snap.scene.situation.standing.iter().find_map(|s| match s {
+            Standing::PausedPlayer { app, .. } => Some(app), _ => None,
+        }) {
+            check_line(ui, Found::Bad, &w!(lang, SetCheckPausedApp, speaker = &speaker, app = app),
+                Some(&w!(lang, SetCheckPausedAppLine, app = app)), |_| ());
+            return;
+        }
         sentence(ui, &w!(lang, SetCheckLead));
-        let mut all_good = true;
+        let mut all_good = scene.situation.away.is_none();
         let send = |ask: &mut dyn FnMut(Ask), c: Command| ask(Ask::Command(c));
         // 1. Something plays.
         if let Some(r) = &c.playing {
@@ -136,7 +220,7 @@ impl ViewContent for CantHearView {
                     all_good = false;
                     let quiet = if snap.scene.situation.only_some_apps { w!(lang, NothingPlaying) } else { w!(lang, ReadyLine) };
                     let detail = snap.scene.situation.standing.iter().any(|s| matches!(s, Standing::OnlySomeApps { .. }))
-                        .then(|| w!(lang, OnlyChosenApps));
+                        .then(|| super::settings_list::open_apps_line(snap)).flatten();
                     check_line(ui, Found::Bad, &quiet, detail.as_deref(), |ui| {
                         if let Some(id) = chimes {
                             if Button::standard(&w!(lang, PlayTestChime)).show(ui).clicked() {
@@ -374,9 +458,17 @@ impl ViewContent for CantHearView {
                     // The panel's note, and its way out.
                     all_good = false;
                     check_line(ui, Found::Bad, &w!(lang, SetCheckPaused, speaker = &speaker), Some(&w!(lang, PausedBySpeaker)), |ui| {
-                        if Button::standard(&w!(lang, SwitchToPc)).show(ui).clicked() {
-                            send(ask, Command::Switch { place: crate::model::state::Place::ThisPc, way: None });
-                        }
+                        buttons(ui, |ui| {
+                            if let Some(id) = &id {
+                                if Button::standard(&w!(lang, PlayOnSpeaker, speaker = &speaker)).max_width(ui.max_rect().width()).show(ui).clicked() {
+                                    send(ask, Command::PlayOnSpeaker(id.clone()));
+                                }
+                            }
+                            if Button::standard(&w!(lang, SwitchToPc)).show(ui).clicked() {
+                                send(ask, Command::Switch { place: crate::model::state::Place::ThisPc, way: None });
+                            }
+                        });
+
                     });
                 }
                 Err(Taking::Yes) => {}

@@ -523,7 +523,7 @@ fn notices_and_bars_wrap_cleanly_in_the_panel_and_in_dialogs() {
         // The panel's notice line, each of them, also with words a third
         // longer: its words and its link stay in its part and clear of
         // each other, and of the × after them.
-        for sample in ["listening-refused", "listening-allowed", "listening-any", "listening-unknown", "notice-update", "notice-update-here", "notice-updated", "notice-donation", "notice-not-looking-listed"] {
+        for sample in ["listening-refused", "listening-allowed", "listening-any", "listening-unknown", "listening-part-unnamed", "listening-unknown-v4", "notice-update", "notice-update-here", "notice-updated", "notice-donation", "notice-not-looking-listed"] {
             let base = panel(&samples::named(sample));
             let words = base.notice.as_ref().unwrap().text.clone();
             for text in [words.clone(), longer(&words)] {

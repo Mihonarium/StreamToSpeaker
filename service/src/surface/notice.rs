@@ -48,9 +48,10 @@ impl<'a> Layout<'a> {
         let mut y = center;
         let mut height = height;
         for a in &n.other_links {
-            let w = width(ui, &a.label, t.font(SMALL)).min(end - TEXT);
+            let w = width(ui, &a.label, t.font(SMALL)).min(end - LEFT);
             if right + GAP + w > end {
-                right = TEXT;
+                // A long action on its own row can also use the icon column.
+                right = if w > end - TEXT { LEFT } else { TEXT };
                 y += SMALL_LINE + TIGHT;
                 height += SMALL_LINE + TIGHT;
             } else { right += GAP; }
@@ -63,6 +64,11 @@ impl<'a> Layout<'a> {
             link: (x, NOTE_PAD + center, w),
             h: 2.0 * NOTE_PAD + height,
         }
+    }
+
+    pub(super) fn warning(&self) -> bool {
+        use crate::model::command::NoticeKind::*;
+        matches!(self.n.kind, RestartPending | AdapterOff | RefusedInGroup | SettingsSave | SettingsLoad | MissedPopup)
     }
 
     pub(super) fn height(&self) -> f32 {

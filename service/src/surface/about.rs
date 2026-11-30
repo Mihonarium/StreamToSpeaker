@@ -31,7 +31,7 @@ pub(super) enum Layout<'a> {
         close: Option<&'a Act>,
         h: f32,
     },
-    Line(Arc<Galley>, Option<&'a Act>),
+    Line(Arc<Galley>, Option<&'a Act>, bool),
     Empty,
 }
 fn ink(dim: bool, normal: Color32, t: &Theme) -> Color32 {
@@ -47,7 +47,7 @@ impl<'a> Layout<'a> {
     pub(super) fn new(ui: &Ui, about: &'a About, t: &Theme) -> Self {
         match about {
             About::Empty => Self::Empty,
-            About::Line { text, link } => Self::Line(
+            About::Line { text, link } | About::Search(SearchLine { text, link, .. }) => Self::Line(
                 wrapped(
                     ui,
                     job(text, t.font(SMALL), t.c.text_secondary),
@@ -56,6 +56,7 @@ impl<'a> Layout<'a> {
                     false,
                 ),
                 link.as_ref(),
+                matches!(about, About::Search(s) if s.spinner),
             ),
             About::Note(n) => Self::box_layout(
                 ui,
@@ -163,7 +164,7 @@ impl<'a> Layout<'a> {
     pub(super) fn content_height(&self) -> f32 {
         (match self {
                 Self::Box { h, .. } => h + 2.0 * GAP,
-                Self::Line(g, a) => {
+                Self::Line(g, a, _) => {
                     LINE_TOP + g.size().y + if a.is_some() { GAP + LINK_HIT } else { 0.0 } + GUTTER
                 }
                 Self::Delay { table_y, tail, .. } => {
@@ -177,8 +178,11 @@ impl<'a> Layout<'a> {
         let o = r.min;
         match self {
             Self::Empty => {}
-            Self::Line(g, a) => {
-                paragraph(ui, o, TEXT, LINE_TOP, g);
+            Self::Line(g, a, spinning) => {
+                let content = g.size().y + if a.is_some() { GAP + LINK_HIT } else { 0.0 };
+                let top = ((r.height() - content) * 0.5).round();
+                if *spinning { spinner(ui, o + vec2(ICON, top + SMALL_LINE * 0.5), t.c.accent); }
+                paragraph(ui, o, TEXT, top, g);
                 if let Some(a) = a {
                     let w = width(ui, &a.label, t.font(SMALL)).min(END - TEXT);
                     link(
@@ -187,7 +191,7 @@ impl<'a> Layout<'a> {
                             o,
                             TEXT,
                             TEXT + w,
-                            LINE_TOP + g.size().y + GAP + SMALL_LINE / 2.0,
+                            top + g.size().y + GAP + LINK_HIT / 2.0,
                             LINK_HIT,
                         ),
                         0.0,

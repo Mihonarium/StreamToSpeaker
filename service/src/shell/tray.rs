@@ -76,6 +76,7 @@ fn build_menu(entries: &[MenuEntry], stalled: Option<(Lang, bool)>) -> Result<(M
     let mut commands = Vec::new();
     let mut ticked = Vec::new();
     for e in entries {
+        if e.group_start { menu.append(&tray_icon::menu::PredefinedMenuItem::separator())?; }
         if e.command == Some(Command::Quit) {
             if let Some((lang, can_restart)) = stalled {
                 let (status, restart) = crate::model::view::window_cant_draw_lines(lang, can_restart);
@@ -85,8 +86,9 @@ fn build_menu(entries: &[MenuEntry], stalled: Option<(Lang, bool)>) -> Result<(M
                 }
             }
         }
-        let text = menu_text(&e.label);
-        let enabled = e.command.is_some() || e.checked;
+        let mut text = menu_text(&e.label);
+        if let Some(status) = &e.status { text.push('\t'); text.push_str(&menu_text(status)); }
+        let enabled = e.enabled;
         let id = if e.checked {
             let item = CheckMenuItem::new(text, enabled, true, None);
             menu.append(&item)?;
@@ -212,7 +214,7 @@ mod tests {
         for can_restart in [true, false] {
             let (menu, _, _) = build_menu(&view.tray.menu, Some((view.lang, can_restart))).unwrap();
             let items = menu.items();
-            assert_eq!(items.len(), view.tray.menu.len() + 1 + usize::from(can_restart));
+            assert_eq!(items.len(), view.tray.menu.len() + 3 + usize::from(can_restart));
             let MenuItemKind::MenuItem(status) = &items[items.len() - 2 - usize::from(can_restart)] else { panic!() };
             assert_eq!(status.text(), t!(view.lang, WindowCantDraw));
             assert!(!status.is_enabled());
@@ -225,14 +227,27 @@ mod tests {
         let view = ScriptedEngine::new("kitchen-playing").snapshot();
         let (menu, commands, ticked) = build_menu(&view.tray.menu, None).unwrap();
         assert_eq!(ticked.len(), view.tray.menu.iter().filter(|e| e.checked).count());
-        assert_eq!(menu.items().len(), view.tray.menu.len());
-        for (item, entry) in menu.items().iter().zip(&view.tray.menu) {
-            let (text, checked, enabled) = match item {
-                MenuItemKind::MenuItem(i) => (i.text(), false, i.is_enabled()),
-                MenuItemKind::Check(i) => (i.text(), i.is_checked(), i.is_enabled()),
+        assert_eq!(menu.items().len(), view.tray.menu.len() + 2);
+        use tray_icon::menu::ContextMenu;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetMenuStringW, MF_BYPOSITION};
+        let items = menu.items();
+        let mut items = items.iter().enumerate();
+        for entry in &view.tray.menu {
+            if entry.group_start { assert!(matches!(items.next().unwrap().1, MenuItemKind::Predefined(_))); }
+            let (position, item) = items.next().unwrap();
+            let (checked, enabled) = match item {
+                MenuItemKind::MenuItem(i) => (false, i.is_enabled()),
+                MenuItemKind::Check(i) => (i.is_checked(), i.is_enabled()),
                 _ => panic!("unexpected native menu item"),
             };
-            assert_eq!((text, checked, enabled), (entry.label.clone(), entry.checked, entry.command.is_some() || entry.checked));
+            let expected = entry.status.as_ref().map_or_else(|| menu_text(&entry.label),
+                |s| format!("{}\t{}", menu_text(&entry.label), menu_text(s)));
+            let mut buffer = vec![0u16; expected.encode_utf16().count() + 1];
+            // Read the whole Win32 label, including its status column.
+            let len = unsafe { GetMenuStringW(menu.hpopupmenu() as _, position as u32,
+                buffer.as_mut_ptr(), buffer.len() as i32, MF_BYPOSITION) };
+            assert_eq!(String::from_utf16_lossy(&buffer[..len as usize]), expected);
+            assert_eq!((checked, enabled), (entry.checked, entry.enabled));
             assert_eq!(commands.iter().find(|(id, _)| id == item.id()).map(|(_, c)| c), entry.command.as_ref());
         }
     }

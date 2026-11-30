@@ -100,6 +100,7 @@ struct Tries {
 #[derive(Clone, Debug, PartialEq)]
 struct Switching {
     gen: u64,
+    resuming: bool,
     welcome_level: Option<u8>,
     speaker: SpeakerId,
     way: WayChoice,
@@ -251,7 +252,8 @@ pub struct Core {
     paused_at_speaker: bool,
     seq: u64,
     /// What shows by the clock, and until when.
-    popup: Option<(Shown<Popup>, u64)>,
+    popup: Option<(Shown<Popup>, popups::Timer)>,
+    missed_popup: Option<crate::model::situation::MissedPopup>,
     /// Sound started after a break: a speaker that plays it says so by the
     /// clock.
     after_break: bool,
@@ -357,6 +359,7 @@ impl Core {
             paused_at_speaker: false,
             seq: 0,
             popup: None,
+            missed_popup: None,
             after_break: false,
             joined: None,
             recs,
@@ -608,7 +611,7 @@ impl Core {
             let quiet_from = self.quiet_from();
             due.push(self.mono_at(quiet_from.plus_ms(SWITCH_BACK_AFTER_WALL_MS)));
         }
-        if let Some((_, until)) = &self.popup {
+        if let Some((_, popups::Timer::Until(until))) = &self.popup {
             due.push(*until);
         }
         if let Some(c) = &self.confirm {
@@ -692,7 +695,7 @@ impl Core {
             out.push(Do::Save);
         }
         self.sync_pass_through(w, out);
-        self.expire_popups(now);
+        self.expire_popups(w, now);
         // One save at most, at the end.
         let saves = out.iter().filter(|d| matches!(d, Do::Save)).count();
         if saves > 1 {
@@ -723,6 +726,8 @@ impl Core {
                 Some(_) => app_window,
                 None => true,
             },
+            Command::PlayOnSpeaker(_) => app_window || from == Surface::Phone,
+            Command::PopupPointed { .. } => from == Surface::Notification,
             Command::CloseNote | Command::ClosePopup => app_window || from == Surface::Notification,
             Command::FirstRunAction(_)
             | Command::RepairOutput
@@ -780,6 +785,10 @@ impl Core {
                 self.switch_to_pc(Some(o.clone()), w, now, out);
                 Ok(Effect::Done)
             }
+            Command::PlayOnSpeaker(k) => {
+                if !self.paused_at_speaker || self.place.as_ref() != Some(k) { return Err(Refusal::ControlChanged); }
+                self.switch_request(k.clone(), None, SwitchBy::TryAgain, who, false, w, now, out)
+            }
             Command::TryAgain(k) => self.switch_request(k.clone(), None, SwitchBy::TryAgain, who, false, w, now, out),
             Command::CancelSwitch => {
                 // The attempt is dropped; nothing else changes.
@@ -835,6 +844,10 @@ impl Core {
                         out.push(Do::Save);
                     }
                 }
+                Ok(Effect::Done)
+            }
+            Command::PopupPointed { seq, inside } => {
+                self.point_popup(*seq, *inside, now);
                 Ok(Effect::Done)
             }
             Command::ClosePopup => {

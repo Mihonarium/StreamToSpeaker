@@ -47,6 +47,7 @@ fn popup_id(kind: PopupKind, seq: u64) -> ViewportId {
 
 /// A small window that must not take the focus, while it shows.
 struct OpenPopup {
+    pointed: bool,
     kind: PopupKind,
     seq: u64,
     height: Option<f32>,
@@ -399,6 +400,7 @@ impl Shell {
             });
             theme::apply(ctx, mode);
         }
+        theme::follow_motion(ctx, self.desktop.animations_enabled());
         self.dark_taskbar = self.desktop.taskbar_is_dark();
         if self.windows.main.is_some() { self.monitors = self.desktop.monitors(); }
     }
@@ -675,10 +677,14 @@ impl Shell {
     /// Draw the small windows that must not take the focus; place a new
     /// one, then show it without activating it.
     fn popup_frames(&mut self, ctx: &egui::Context, snap: &Snapshot) {
-        let Some(content) = self.slots.current(snap) else { self.popup = None; return };
+        let content = self.slots.current(snap);
+        if let Some(old) = self.popup.as_ref().filter(|p| p.pointed && content.is_none_or(|c| (p.kind, p.seq) != (c.kind, c.seq))) {
+            self.port.send(Surface::Notification, Command::PopupPointed { seq: old.seq, inside: false });
+        }
+        let Some(content) = content else { self.popup = None; return };
         let (kind, seq) = (content.kind, content.seq);
         if self.popup.as_ref().is_none_or(|p| (p.kind, p.seq) != (kind, seq)) {
-            self.popup = Some(OpenPopup { kind, seq, height: None, rect: None, style: None });
+            self.popup = Some(OpenPopup { pointed: false, kind, seq, height: None, rect: None, style: None });
         }
         let p = self.popup.as_mut().unwrap();
         let size = egui::vec2(super::popup::WIDTH, p.height.unwrap_or(160.0));
@@ -699,6 +705,11 @@ impl Shell {
         }
         let mut passes = Passes::default();
         ctx.show_viewport_immediate(id, popup_builder(kind, size, p.rect.is_some()).with_icon(app_icon()), |ctx, _| {
+            let inside = ctx.input(|i| i.pointer.hover_pos().is_some_and(|pos| i.screen_rect().contains(pos)));
+            if kind == PopupKind::Notification && p.pointed != inside {
+                p.pointed = inside;
+                self.port.send(Surface::Notification, Command::PopupPointed { seq, inside });
+            }
             p.height = Some(popup_pass(ctx, &mut passes, content, snap.lang));
         });
         if let Some(command) = passes.commands.into_iter().next() {

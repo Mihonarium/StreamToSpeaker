@@ -358,6 +358,26 @@ fn a_speaker_that_asks_for_its_code_is_never_available_again_by_itself() {
 }
 
 #[test]
+fn resuming_a_speaker_keeps_the_level_and_names_the_player_until_it_plays() {
+    let mut r = Rig::playing_on_kitchen();
+    r.sound(GAME);
+    r.wait(4_000);
+    r.speaker(K, SpeakerSignal::PausedAtSpeaker);
+    assert_eq!(r.sit().standing, vec![Standing::PausedAtSpeaker { speaker: id(K) }]);
+    r.cmd(Command::PlayOnSpeaker(id(K))).unwrap();
+    r.take();
+    r.end(Purpose::Resume, Ended::Ready);
+    let actions = r.take();
+    assert!(asks_no_player(&actions) && !actions.iter().any(|a| matches!(a, Do::Windows(_) | Do::SetLevel { .. })));
+    let paused = vec![Standing::PausedPlayer { speaker: id(K), app: "Spotify".into() }];
+    assert_eq!(r.sit().standing, paused);
+    r.speaker(K, SpeakerSignal::PlayingOurStream);
+    assert_eq!(r.sit().standing, paused);
+    r.play(SPOTIFY);
+    assert!(r.sit().standing.is_empty());
+}
+
+#[test]
 fn the_speakers_own_pause_and_play_are_passed_on() {
     run(&[
         Row {
@@ -428,7 +448,7 @@ fn the_speakers_own_pause_and_play_are_passed_on() {
                 r.silence(GAME);
                 r.wait(6_000);
             },
-            then: |r, _| assert!(r.sit().standing.is_empty()),
+            then: |r, _| assert!(r.sit().standing.iter().any(|s| matches!(s, Standing::PausedPlayer { speaker, .. } if *speaker == id(K)))),
         },
         Row {
             name: "play pressed on the speaker starts the players its pause stopped only where that is counted on",
@@ -603,7 +623,10 @@ fn the_note_follows_whether_the_speaker_can_play_again() {
             when: |r| r.speaker(K, SpeakerSignal::Responding),
             then: |r, _| {
                 assert!(note(r).expect("the note still stands").available_again);
-                assert_eq!(popup(r), None, "nothing by the clock");
+                assert_eq!(popup(r), note(r).map(Popup::Note), "the visible failure updates when the speaker answers");
+                r.wait(16_000);
+                assert_eq!(popup(r), None, "the recovery has a reading time");
+                assert!(note(r).unwrap().available_again);
             },
         },
         Row {

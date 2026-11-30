@@ -57,6 +57,7 @@ pub fn scene() -> Scene {
         connection: 1, attempt: None,
         lang: Lang::English,
         start_at_sign_in: true,
+        apps_on_ours: Some(Vec::new()),
         situation: Situation {
             only_some_apps: false,
             spot: Spot::Speaker(kitchen()),
@@ -78,6 +79,7 @@ pub fn scene() -> Scene {
             confirm_in_panel: None,
             confirm_under_routing: None,
             popups: Popups::default(),
+            window_close_explained: false,
             first_run: None,
         },
         outputs: vec![output],
@@ -400,7 +402,7 @@ pub fn named(name: &str) -> Scene {
             s.situation.doing = Doing::NothingPlaying;
             s.situation
                 .standing
-                .push(Standing::OnlySomeApps { none_playing: true });
+                .push(Standing::OnlySomeApps { none_playing: true, apps: vec![] });
         }
         "kitchen-muted" => s.volume.place.as_mut().unwrap().muted = true,
         "kitchen-full-volume" => s.volume.place = Some(Level::at(100)),
@@ -511,14 +513,20 @@ pub fn named(name: &str) -> Scene {
                 _ => {}
             }
         }
-        "listening-refused" | "listening-allowed" | "listening-any" | "listening-unknown" => {
-            let address = if name == "listening-unknown" { "fe80::1234:abcd:5678:90ab%12" } else { "192.168.1.51" };
+        "listening-refused" | "listening-allowed" | "listening-any" | "listening-unknown" | "listening-part-unnamed" | "listening-unknown-v4" => {
+            let address = if name == "listening-unknown" { "fe80::1234:abcd:5678:90ab%12" } else if name == "listening-unknown-v4" { "192.168.1.34" } else { "192.168.1.51" };
             s.notices.listening = Some(super::facts::ListeningNotice {
                 speaker: k, session: 3, address: address.parse().unwrap(),
-                name: (name != "listening-unknown").then(|| "Kitchen Sub".into()),
+                part_of: !name.starts_with("listening-unknown"),
+                name: (!name.starts_with("listening-unknown") && name != "listening-part-unnamed").then(|| "Kitchen Sub".into()),
                 temporary: name == "listening-unknown", any: name == "listening-any", allowed: name == "listening-allowed",
                 more: usize::from(name == "listening-refused") * 2, ambiguous: false,
             });
+        }
+        "notice-quiet-popup" => {
+            on_pc(&mut s);
+            s.situation.popups.missed = Some(MissedPopup { what: Popup::PlayingOn { speaker: k.clone() },
+                at: LocalTime::new(14, 5), place: Some(k), only_some_apps: false });
         }
         "notice-update" => s.notices.update = Some(offer(false)),
         "notice-update-here" => s.notices.update = Some(offer(true)),
@@ -662,9 +670,11 @@ fn apps(name: &str) -> Scene {
         _ => panic!("unknown apps sample {name}"),
     };
     s.situation.only_some_apps = true;
+    s.apps_on_ours = Some(vec!["Music".into()]);
     if s.situation.place_speaker().is_some() {
         s.situation.standing.push(Standing::OnlySomeApps {
             none_playing: s.situation.doing == Doing::NothingPlaying,
+            apps: if name == "apps-panel-playing" { vec!["Music".into()] } else { vec![] },
         });
     }
     s
@@ -749,8 +759,8 @@ macro_rules! with_sample_names {
             "thirty-speakers-on-kitchen",
             "thirty-speakers-connecting-room-7",
             "thirty-speakers-on-room-7",
-            "listening-refused", "listening-allowed", "listening-any", "listening-unknown",
-            "notice-update",
+            "listening-refused", "listening-allowed", "listening-any", "listening-unknown", "listening-part-unnamed", "listening-unknown-v4",
+            "notice-quiet-popup", "notice-update",
             "notice-update-here",
             "notice-updated",
             "notice-donation",

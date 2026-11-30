@@ -55,7 +55,7 @@ impl Remote for AppRemote {
     fn act(&self, act: &str) -> Result<(), Declined> {
         let view = self.0.engine_view().ok_or_else(not_running)?;
         match phone::act(&view, act) {
-            Some(command) => self.0.command_and_wait(Surface::Api, command),
+            Some(command) => self.0.command_and_wait(Surface::Phone, command),
             None => Err(Declined::Refused(phone::act_gone(view.lang))),
         }
     }
@@ -109,6 +109,29 @@ mod tests {
 
     fn snapshot(sample: &str) -> crate::model::Snapshot {
         view(samples::named(sample), Some(&samples::kitchen()), false, 1)
+    }
+
+    #[test]
+    fn the_phone_page_sends_its_paused_speaker_button_from_the_phone() {
+        use crate::model::{command::ticket, Effect, Outcome, PortCore, situation::Standing};
+        let mut scene = samples::named("kitchen-playing");
+        let kitchen = samples::kitchen();
+        scene.situation.standing.push(Standing::PausedAtSpeaker { speaker: kitchen.clone() });
+        let port = Arc::new(PortCore::new(view(scene, None, false, 1)));
+        let app = App::for_tests();
+        assert!(app.engine_port.set(Arc::downgrade(&port)).is_ok());
+        let snapshot = port.snapshot();
+        app.set_command_sink(Box::new(move |from, cmd| {
+            assert_eq!((from, cmd), (Surface::Phone, Command::PlayOnSpeaker(kitchen.clone())));
+            let (reply, ticket) = ticket();
+            reply.send(Outcome { result: Ok(Effect::Done), snapshot: snapshot.clone() });
+            ticket
+        }));
+        let page = for_app(app);
+        let buttons = page.status().unwrap().message.unwrap().offers.buttons;
+        assert_eq!(buttons.len(), 1);
+        assert_eq!(buttons[0].label, "Play on Kitchen");
+        page.act(&buttons[0].act).unwrap();
     }
 
     #[test]

@@ -1217,7 +1217,7 @@ const SETTING_LABELS: &[(&str, &str, bool)] = &[
     ("sound_place", "Where this PC's sound plays", false),
     ("switch_back_after_quiet", "Switch back to this PC after 30 minutes with nothing playing", true),
     ("only_some_apps", "Send only selected apps to the speaker", true),
-    ("play_calls", "Play calls on the speaker too", true),
+    ("play_calls", "Use the speaker as the default communication device", true),
     ("delay_shortcuts", "Keyboard shortcuts for the delay", true),
     ("delay_keys", "Keyboard shortcuts for the delay", true),
     ("notes_by_clock", "Show pop-ups about where the sound is playing", true),
@@ -2955,7 +2955,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.json");
         let text = r#"{"last_speaker_id":"uuid:RINCON_1","onboarding_dismissed":true,
-            "always_minimise_to_tray":true,"show_lab":true,"auto_reconnect_on_launch":false,
+            "always_minimise_to_tray":true,"auto_reconnect_on_launch":false,
             "auto_reconnect_on_drop":false,"forward_now_playing":true}"#;
         std::fs::write(&path, text).unwrap();
         let mut c = UserConfig::load_from(&path);

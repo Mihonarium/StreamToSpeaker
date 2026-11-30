@@ -88,9 +88,13 @@ fn words(scene: &Scene, n: &Note, name: &str) -> (String, String) {
             ahead_title(lang, name, &n.cause),
             match ahead {
                 Ahead::InAFewSeconds if scene.situation.only_some_apps => t!(lang, ChosenAppsMoveSoon),
-                Ahead::WhenSoundStarts if scene.situation.only_some_apps => t!(lang, ChosenAppsWhenStarting),
+                Ahead::WhenSoundStarts if matches!(n.cause, Cause::Disconnected { .. }) => {
+                    if scene.situation.only_some_apps { t!(lang, AppsDisconnectedWhenStarting, speaker = name) }
+                    else { t!(lang, DisconnectedWhenStarting, speaker = name) }
+                }
+                Ahead::WhenSoundStarts if scene.situation.only_some_apps => t!(lang, ChosenAppsWhenStarting, speaker = name),
                 Ahead::InAFewSeconds => t!(lang, MoveInSeconds),
-                Ahead::WhenSoundStarts => t!(lang, MoveWhenSoundStarts),
+                Ahead::WhenSoundStarts => t!(lang, MoveWhenSoundStarts, speaker = name),
             },
         );
     }
@@ -369,7 +373,7 @@ pub(super) fn standing(scene: &Scene) -> Option<NoteView> {
                 speaker = &scene.speaker_name(speaker)
             ),
             t!(lang, PausedBySpeaker),
-            switch_to_pc(lang),
+            Act::new(t!(lang, PlayOnSpeaker, speaker = &scene.speaker_name(speaker)), Command::PlayOnSpeaker(speaker.clone())),
         )
     } else if let Some(Standing::CallOn { speaker }) = conditions
         .iter()

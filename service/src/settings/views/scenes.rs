@@ -25,7 +25,7 @@ const WIDTH: f32 = crate::surface::panel::WIDTH;
 pub fn scenes() -> Vec<Scene> {
     let s = |name, h: f32, draw| Scene { name, size: [WIDTH + 2.0 * MARGIN, h], draw };
     vec![
-        s("view-speaker-sonos-playing", 1380.0, speaker_kitchen),
+        s("view-speaker-sonos-playing", 1420.0, speaker_kitchen),
         s("view-speaker-office", 1220.0, speaker_office),
         s("view-speaker-office-sonos", 1220.0, speaker_office_short),
         s("view-speaker-needs-code", 1080.0, speaker_needs_code),
@@ -36,10 +36,14 @@ pub fn scenes() -> Vec<Scene> {
         s("view-speaker-sonos-group", 1260.0, speaker_living),
         s("view-speaker-fixed-delay", 1180.0, speaker_den),
         s("view-speaker-sendspin", 1100.0, speaker_desk),
-        s("view-speaker-all-bands", 1820.0, speaker_bands),
+        s("view-speaker-all-bands", 0.0, speaker_bands),
         s("view-speaker-details", 1500.0, speaker_details),
         s("view-speaker-amount", 1420.0, speaker_exact_delay),
         s("view-speaker-busy-chime", 1510.0, speaker_busy),
+        s("view-speaker-shared-name", 1500.0, |ui, _| {
+            let mut v = SpeakerOptions::new(port(Names::Usual, |_| ()), "kitchen");
+            frame(ui, "speaker-shared-name", &mut v, &snap("twins"));
+        }),
         s("view-speaker-long-name", 1500.0, speaker_long),
         s("view-speaker-chinese-name", 1460.0, speaker_chinese),
         s("view-settings-all-off", 0.0, settings_start),
@@ -54,9 +58,9 @@ pub fn scenes() -> Vec<Scene> {
             s.privacy.permissions.push(ListeningPermission { speaker: String::new(), speaker_name: String::new(),
                 device: Allowed { name: Some("Desk radio".into()), address: "192.168.1.80".into() }, scope: ListeningScope::UntilClose, unsaved: false });
         })),
-        s("view-speaker-refused", 1380.0, speaker_kitchen),
+        s("view-speaker-refused", 1420.0, speaker_kitchen),
         s("view-speaker-allowed", 1600.0, speaker_allowed),
-        s("view-settings-update-offered", 1080.0, settings_update),
+        s("view-settings-update-offered", 1150.0, settings_update),
         s("view-settings-update-ready", 1080.0, |ui, _| settings_view(ui, "settings-update-ready", |s| {
             starting(s);
             s.about.updates.installs_here = true;
@@ -110,6 +114,17 @@ pub fn scenes() -> Vec<Scene> {
         s("view-cant-hear-files-changed", 960.0, |ui, _| cant_hear_driver_result(ui, "cant-hear-files-changed", crate::platform::ReinstallFailure::FilesChanged)),
         s("view-cant-hear-no-record", 960.0, |ui, _| cant_hear_driver_result(ui, "cant-hear-no-record", crate::platform::ReinstallFailure::NoRecord)),
         s("view-cant-hear-driver-again-failed", 960.0, cant_hear_driver_failed),
+        s("view-cant-hear-failed-speaker", 560.0, |ui, _| {
+            let mut v = CantHearView::for_speaker(port(Names::Usual, |_| ()), Some(crate::model::samples::kitchen()));
+            frame(ui, "cant-hear-failed-speaker", &mut v, &snap("pc-kitchen-stopped-responding"));
+        }),
+        s("view-cant-hear-output-wont-play", 420.0, |ui, _| {
+            cant_hear(ui, "cant-hear-output-wont-play", "pc-output-wont-play", |s| s.playback.speaker = None);
+        }),
+        s("view-missing-garage", 1040.0, |ui, _| {
+            let mut v = MissingView::new(port(Names::Usual, |_| ())).for_target(Some(crate::model::SpeakerId::new("garage")));
+            frame(ui, "missing-garage", &mut v, &snap("kitchen-playing"));
+        }),
         s("view-cant-hear-on-this-pc", 360.0, cant_hear_pc),
         s("view-music-assistant-off", 520.0, ma_off),
         s("view-music-assistant-setting-up", 1120.0, ma_setting_up),
@@ -756,7 +771,7 @@ fn speaker_allowed(ui: &mut Ui, _: &mut Stage) {
     speaker_view(ui, "allowed", "kitchen-playing", Names::Usual, "kitchen", |s| {
         s.pages[0].allowed.push(Allowed { name: Some("Kitchen Sub".into()), address: "192.168.1.51".into() });
         s.privacy.refused.as_mut().unwrap().push(Refused {
-            temporary: false,
+            part_of: false, temporary: false,
             name: None,
             address: "192.168.1.53".into(),
             at: Seen::Yesterday(LocalTime::new(22, 10)),

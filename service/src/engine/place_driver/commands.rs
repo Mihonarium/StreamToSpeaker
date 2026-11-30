@@ -160,6 +160,10 @@ impl PlaceDriver {
                 app.snooze_update_banner(version);
                 Ok(Effect::Done)
             }
+            Command::DismissNotice(crate::model::command::NoticeKind::MissedPopup) => {
+                self.core.dismiss_missed_popup();
+                Ok(Effect::Done)
+            }
             Command::DismissNotice(_) => Ok(Effect::Done),
             Command::DelayOffer { speaker, take } => {
                 let id = self.command_id(speaker);
