@@ -482,6 +482,17 @@ fn pc_row(scene: &Scene) -> PcRow {
     }
 }
 
+impl SpeakerKind {
+    pub(crate) fn native_connection(&self, lang: Lang) -> String {
+        match self {
+            Self::Sonos | Self::SonosPair | Self::SonosGroup => t!(lang, KindSonos),
+            Self::Other { maker: Some(maker) } if !maker.trim().is_empty() => maker.clone(),
+            Self::Sendspin => t!(lang, KindSendspin),
+            _ => t!(lang, SetUpnpKind),
+        }
+    }
+}
+
 impl SpeakerSeen {
     fn has_native(&self) -> bool {
         self.ways.iter().any(|w| w.way == WayChoice::Native)
@@ -491,13 +502,9 @@ impl SpeakerSeen {
         self.ways.iter().find(|w| w.applies != Applies::Fixed).map(|w| w.way)
     }
 
-    pub(super) fn way_name(&self, lang: Lang, way: WayChoice) -> String {
+    pub(crate) fn way_name(&self, lang: Lang, way: WayChoice) -> String {
         match way {
-            WayChoice::Native => match &self.kind {
-                SpeakerKind::Sonos | SpeakerKind::SonosPair | SpeakerKind::SonosGroup => t!(lang, KindSonos),
-                SpeakerKind::Other { maker: Some(maker) } => maker.clone(),
-                _ => t!(lang, Directly),
-            },
+            WayChoice::Native => self.kind.native_connection(lang),
             WayChoice::AirPlayShort => t!(lang, RealTime),
             WayChoice::AirPlaySteady => t!(lang, Buffered),
         }
@@ -1016,7 +1023,8 @@ pub(crate) fn delay_about(scene: &Scene, id: &SpeakerId) -> About {
     let buffered = speaker.offers(WayChoice::AirPlaySteady);
     let recovery = (speaker.realtime.back_to_buffered && buffered
         && (speaker.way == WayChoice::AirPlayShort || changing.is_some_and(|p| p.way == WayChoice::AirPlayShort)))
-        .then(|| (t!(lang, NoSound), Act::new(t!(lang, BackToBuffered), Command::BackToBuffered(id.clone()))));
+        .then(|| (t!(lang, NoSound), Act::new(t!(lang, BackToBufferedShort), Command::BackToBuffered(id.clone()))
+            .spoken(t!(lang, BackToBuffered))));
     let offer = (here && !dimmed && current.way == WayChoice::AirPlayShort && buffered && current.offer.is_some())
         .then(|| Act::new(t!(lang, SetTrySteady, speaker = &name), Command::UseBufferedOffer(id.clone())));
     let reset = (!dimmed && current.applies != Applies::Fixed && target != i64::from(current.delay.own_ms.max(current.adjustment_floor_ms)) && progress == Progress::Settled && offer.is_none())

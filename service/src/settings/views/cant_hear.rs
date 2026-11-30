@@ -524,7 +524,7 @@ impl ViewContent for CantHearView {
                     all_good = false;
                     // The same speaker by AirPlay: the choice the panel's
                     // own ways make.
-                    let airplay = id.as_ref().and_then(|id| Some((id, snap.scene.speaker(id)?.airplay_way()?)));
+                    let airplay = id.as_ref().and_then(|id| snap.scene.speaker(id)).and_then(|s| Some((s, s.airplay_way()?)));
                     check_line(ui, Found::Bad, &w!(lang, SetCheckNotAsking, speaker = &speaker), None, |ui| {
                         // What the app knows that may be why, under the
                         // step it belongs to, each with its way out; then
@@ -554,10 +554,11 @@ impl ViewContent for CantHearView {
                         }
                         buttons(ui, |ui| {
                             reconnect(ui, ask);
-                            if *two_ways && Button::standard(&w!(lang, SwitchByWay, speaker = &speaker, way = &w!(lang, KindAirPlay)))
+                            let way_name = airplay.map_or_else(|| w!(lang, KindAirPlay), |(s, way)| s.way_name(lang, way));
+                            if *two_ways && Button::standard(&w!(lang, SwitchByWay, speaker = &speaker, way = &way_name))
                                 .max_width(ui.max_rect().width()).show(ui).clicked() {
                                 match airplay {
-                                    Some((id, way)) => send(ask, Command::ChooseWay { speaker: id.clone(), way }),
+                                    Some((s, way)) => send(ask, Command::ChooseWay { speaker: s.id.clone(), way }),
                                     None => self.port.act(Act::TryAirPlay),
                                 }
                             }

@@ -284,9 +284,10 @@ impl DelayNote {
                 let real = t!(Lang::English, RealTime);
                 let buffered = t!(Lang::English, Buffered);
                 let (new, old) = if *to_short { (real, buffered) } else { (buffered, real) };
-                let mut s = format!("{new} starts with {}.", word(*now_ms));
+                let mut s = t!(Lang::English, GalleryChoiceStarts, way = &new, change = &word(*now_ms));
                 if let Some(o) = change_words(*other_ms) {
-                    s.push_str(&format!(" {old} keeps its {o}."));
+                    s.push(' ');
+                    s.push_str(&t!(Lang::English, GalleryChoiceKeeps, way = &old, change = &o));
                 }
                 plain(s)
             }
@@ -1180,14 +1181,14 @@ mod tests {
         );
         assert_eq!(
             w(DelayNote::SteadyOffer { steady_ms: 2000, short_ms: 300 }, "Office", SONOS),
-            "Office is about 2 s late on Buffered. For video, use Real time (about 0.3 s)."
+            "Office is about 2 s late on AirPlay · Buffered. For video, use AirPlay · Real time (about 0.3 s)."
         );
         assert_eq!(w(DelayNote::MostRemoved, "Kitchen", SONOS), "Kitchen allows at most 200 ms removed.");
         assert_eq!(w(DelayNote::MostAdded, "Kitchen", SONOS), "Kitchen allows at most 1000 ms added.");
         let steady = Limits { max_removed_ms: 1000, max_added_ms: 1000 };
         assert_eq!(
             w(DelayNote::SteadyMostRemoved, "Office", steady),
-            "On Buffered, Office allows at most 1000 ms removed. For less delay, use Real time."
+            "On AirPlay · Buffered, Office allows at most 1000 ms removed. For less delay, use AirPlay · Real time."
         );
         assert_eq!(w(DelayNote::AsLittleAsItCan, "Desk Speaker", SONOS), "Desk Speaker already plays with as little delay as it can.");
         assert_eq!(w(DelayNote::Removing { to_go_ms: 75 }, "Kitchen", SONOS), "Removing… 75 ms to go");
@@ -1196,11 +1197,11 @@ mod tests {
         assert_eq!(w(DelayNote::Reconnecting, "Office", SONOS), "Reconnecting Office…");
         assert_eq!(
             w(DelayNote::ChoiceSwitched { to_short: true, now_ms: 0, other_ms: -300 }, "Office", SONOS),
-            "Real time starts with nothing removed or added. Buffered keeps its 300 ms removed."
+            "AirPlay · Real time starts with nothing removed or added. AirPlay · Buffered keeps its 300 ms removed."
         );
         assert_eq!(
             w(DelayNote::ChoiceSwitched { to_short: true, now_ms: -100, other_ms: -300 }, "Office", SONOS),
-            "Real time starts with 100 ms removed. Buffered keeps its 300 ms removed."
+            "AirPlay · Real time starts with 100 ms removed. AirPlay · Buffered keeps its 300 ms removed."
         );
         assert_eq!(
             w(DelayNote::DropoutsAdd { times: 3, minutes: 10 }, "Kitchen", SONOS),
@@ -1208,7 +1209,7 @@ mod tests {
         );
         assert_eq!(
             w(DelayNote::DropoutsSteady { times: 3, minutes: 10 }, "Office", SONOS),
-            "Office dropped out 3 times in 10 minutes. Buffered may help."
+            "Office dropped out 3 times in 10 minutes. AirPlay · Buffered may help."
         );
         assert_eq!(
             w(DelayNote::Newcomer, "Kitchen", SONOS),

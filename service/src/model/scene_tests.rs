@@ -1017,7 +1017,7 @@ fn way_lines(s: &Scene) -> Vec<WayLine> {
         label,
         format!(
             "How this PC sends sound to {}",
-            s.speaker_name(&s.speakers[0].id)
+            s.speaker_name(s.situation.place_speaker().unwrap())
         )
     );
     lines
@@ -1028,9 +1028,10 @@ fn airplay_controls_say_what_the_listener_can_do() {
     let d = make("airplay-recovery");
     let (prefix, action) = d.recovery.unwrap();
     assert_eq!((prefix.as_str(), action.label.as_str()), ("No sound?", "Back to Buffered"));
+    assert_eq!(action.spoken.as_deref(), Some("Back to AirPlay · Buffered"));
     let d = make("airplay-offer");
     assert_eq!(d.line.as_deref(), Some("Kitchen’s sound keeps cutting out."));
-    assert_eq!(d.offer.unwrap().label, "Switch Kitchen to Buffered");
+    assert_eq!(d.offer.unwrap().label, "Switch Kitchen to AirPlay · Buffered");
     let mut connecting = super::samples::named("airplay-offer");
     connecting.situation.doing = Doing::Connecting;
     let panel = super::panel::panel(&connecting);
@@ -1046,6 +1047,32 @@ fn airplay_controls_say_what_the_listener_can_do() {
         assert_eq!(lines[0].history, [words]);
         assert!(lines[0].command.is_some());
     }
+}
+
+#[test]
+fn every_offered_way_names_its_connection() {
+    let real = "AirPlay · Real time";
+    let buffered = "AirPlay · Buffered";
+    for (kind, native) in [
+        (SpeakerKind::Sonos, "Sonos"),
+        (SpeakerKind::Other { maker: Some("Denon".into()) }, "Denon"),
+        (SpeakerKind::Other { maker: None }, "UPnP"),
+        (SpeakerKind::Other { maker: Some("  ".into()) }, "UPnP"),
+    ] {
+        let mut scene = named("airplay-upnp");
+        scene.speakers.iter_mut().find(|s| s.id == kitchen()).unwrap().kind = kind;
+        let lines = way_lines(&scene);
+        assert_eq!(lines.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), [native, real, buffered]);
+        for line in lines { assert!(line.spoken.starts_with(&format!("{} · about ", line.name))); }
+    }
+    let names = |id| {
+        let About::Delay(d) = view(&named(id)).about else { panic!("expected delay") };
+        let DelayHead::Ways { lines, .. } = d.head else { panic!("expected choices") };
+        lines.into_iter().map(|line| line.name).collect::<Vec<_>>()
+    };
+    assert_eq!(names("airplay-homepod"), [real, buffered]);
+    assert_eq!(names("homepod-steady-only"), [buffered]);
+    assert!(matches!(delay(view(&scene()).about).head, DelayHead::One(_)));
 }
 
 #[test]
@@ -1088,7 +1115,7 @@ fn figures_ways_and_a_press() {
     assert!(lines[0].chosen && lines[0].command.is_none());
     assert_eq!(
         lines[2].spoken,
-        "Buffered · about 2 s delay · cuts out less"
+        "AirPlay · Buffered · about 2 s delay · cuts out less"
     );
     assert_eq!(
         lines[2].command,
@@ -1109,12 +1136,6 @@ fn figures_ways_and_a_press() {
     assert_eq!(way_lines(&s)[0].gives.figure, "about 0.125 s");
     s.speakers[0].airplay = Some(AirPlayShort);
     assert_eq!(way_lines(&s)[1].way, AirPlayShort);
-    s.speakers[0].kind = SpeakerKind::Other {
-        maker: Some("Denon".into()),
-    };
-    assert_eq!(way_lines(&s)[0].name, "Denon");
-    s.speakers[0].kind = SpeakerKind::Other { maker: None };
-    assert_eq!(way_lines(&s)[0].name, "Directly");
     s.situation.picking = Some(Picking {
         way: AirPlayShort,
         by: SwitchBy::Way,
@@ -1122,7 +1143,7 @@ fn figures_ways_and_a_press() {
     });
     let lines = way_lines(&s);
     assert!(lines.iter().all(|l| l.command.is_none()));
-    assert_eq!(lines[1].spoken, "Real time · Connecting…");
+    assert_eq!(lines[1].spoken, "AirPlay · Real time · Connecting…");
     assert_button(
         lines[1].connecting.as_ref(),
         Some(("Cancel", Command::CancelSwitch)),
@@ -1133,8 +1154,8 @@ fn figures_ways_and_a_press() {
     s.speakers[0].ways.remove(0);
     s.speakers[0].way = AirPlaySteady;
     let lines = way_lines(&s);
-    assert_eq!(lines[0].name, "Real time");
-    assert_eq!(lines[1].name, "Buffered");
+    assert_eq!(lines[0].name, "AirPlay · Real time");
+    assert_eq!(lines[1].name, "AirPlay · Buffered");
     assert!(lines[1].chosen);
 }
 
@@ -1190,10 +1211,10 @@ fn delay_limits_fixed_progress_and_dimmed_states() {
     // Both Short and Sonos can change the delay. Only the first should be suggested.
     let mut three = s.clone();
     three.speakers[0].ways.insert(0, way(WayChoice::AirPlayShort, 125));
-    assert!(refusal(&three, &kitchen()).contains("Choose “Real time”"));
+    assert!(refusal(&three, &kitchen()).contains("Choose “AirPlay · Real time”"));
     let d = delay(view(&three).about);
-    assert_eq!(d.line.as_deref(), Some("To change the delay, choose Real time above."));
-    assert!(way_lines(&three).iter().any(|l| l.name == "Real time" && l.command == Some(Command::ChooseWay {
+    assert_eq!(d.line.as_deref(), Some("To change the delay, choose AirPlay · Real time above."));
+    assert!(way_lines(&three).iter().any(|l| l.name == "AirPlay · Real time" && l.command == Some(Command::ChooseWay {
         speaker: kitchen(), way: WayChoice::AirPlayShort,
     })));
     for (progress, expected) in [
@@ -1398,7 +1419,7 @@ fn rows_show_the_state_and_its_actions() {
     s.speakers[0].way = WayChoice::AirPlaySteady;
     assert_eq!(
         view(&s).list.rows[0].tooltip.as_deref(),
-        Some("Play on Kitchen with Buffered")
+        Some("Play on Kitchen with AirPlay · Buffered")
     );
     s.situation.spot = Spot::Speaker(kitchen());
     assert!(view(&s).list.rows[0].command.is_none());
@@ -1730,11 +1751,15 @@ fn no_speaker_chosen_names_the_list_in_the_panel_and_the_icon_in_the_popup() {
 fn popup_words_and_actions() {
     let mut s = scene();
     assert!(by_clock::popup(&s).is_none());
+    s.speakers[0].ways.push(way(WayChoice::AirPlaySteady, 2000));
     for (popup, title, sentence, button) in [
         (Popup::PlayingOn { speaker: kitchen() }, "Playing on Kitchen", None, Some(("Switch to this PC", to_pc()))),
         (Popup::OtherDevicePlaying { speaker: kitchen(), name: Some("Office".into()), address: "192.0.2.7".parse().unwrap() }, "Office is playing the stream too", Some("You picked Kitchen. Open Stream To Speaker to stop it or allow it."), None),
         (Popup::AlsoPlayingIn { room: "Bedroom".into() }, "Now also playing in Bedroom", Some("Bedroom was grouped with Kitchen in the Sonos app."), None),
         (Popup::DidntGetReady { speaker: kitchen(), why: PickWhy::Refused }, "Kitchen refused the connection", Some("The sound is still on Kitchen."), None),
+        (Popup::DidntGetReady { speaker: kitchen(), why: PickWhy::RealtimeFailed }, "AirPlay · Real time couldn’t start on Kitchen",
+            Some("The sound is still on Kitchen."), Some(("Play on Kitchen with AirPlay · Buffered",
+            Command::Switch { place: Place::of_speaker(&kitchen()), way: Some(WayChoice::AirPlaySteady) }))),
         (Popup::NoSpeakerChosen, "No speaker chosen", Some("The sound is still on Kitchen. Click the app’s icon in the system tray to choose a speaker."), None),
         (Popup::CallOn { speaker: kitchen() }, "A microphone is in use", Some("If this is a call, you will hear the other person late on Kitchen."), Some(("Switch to this PC", to_pc()))),
     ] {
@@ -2102,7 +2127,6 @@ const NEVER: &[&str] = &[
     "packet",
     "listener",
     "ppm",
-    "upnp",
     "raop",
     "et=4",
     "coordinator",

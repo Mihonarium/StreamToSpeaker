@@ -386,11 +386,13 @@ pub fn named(name: &str) -> Scene {
             w.delay.change_ms = -(w.range.max_removed_ms as i32);
         }
         "airplay-recovery" | "airplay-silence" | "airplay-offer" | "airplay-floor" | "airplay-carried"
-        | "airplay-failed" | "airplay-three-ways" | "pc-airplay-failed" => {
+        | "airplay-failed" | "airplay-homepod" | "airplay-three-ways" | "airplay-upnp" | "pc-airplay-failed" => {
             let sp = speaker_mut(&mut s, &k);
             use crate::delay;
-            let sonos = name == "airplay-three-ways";
-            let (base, floor, max) = if sonos {
+            let native = matches!(name, "airplay-three-ways" | "airplay-upnp");
+            let (base, floor, max) = if name == "airplay-upnp" {
+                (delay::SHORT_BASE_MS, delay::AIRPLAY_MIN_MS, delay::SHORT_MAX_MS)
+            } else if native {
                 (delay::SHORT_BASE_MS, delay::SONOS_RAOP_FLOOR_MS, delay::SHORT_MAX_MS)
             } else {
                 (delay::HOMEPOD_BASE_MS, delay::HOMEPOD_MINI_FLOOR_MS, delay::HOMEPOD_MAX_MS)
@@ -410,7 +412,7 @@ pub fn named(name: &str) -> Scene {
             sp.way = if silent || sp.realtime.failed { WayChoice::AirPlaySteady } else { short.way };
             let mut steady = way(WayChoice::AirPlaySteady, delay::STEADY_BASE_MS);
             steady.applies = Applies::Fixed;
-            if sonos {
+            if native {
                 steady.delay.floor_ms = floor;
                 steady.adjustment_floor_ms = floor;
                 steady.range = DelayRange { max_removed_ms: delay::STEADY_BASE_MS - delay::STEADY_MIN_MS,
@@ -419,8 +421,9 @@ pub fn named(name: &str) -> Scene {
             }
             sp.ways = vec![short, steady];
             sp.kind = SpeakerKind::HomePod;
-            if sonos {
-                sp.kind = SpeakerKind::Sonos;
+            if name == "airplay-homepod" { sp.name = "HomePod".into(); }
+            if native {
+                sp.kind = if name == "airplay-upnp" { SpeakerKind::Other { maker: None } } else { SpeakerKind::Sonos };
                 let mut native = way(WayChoice::Native, delay::UPNP_OWN_MS);
                 native.delay.change_ms = -50;
                 native.range = DelayRange { max_removed_ms: delay::UPNP_REMOVE_MAX_MS, max_added_ms: delay::UPNP_ADD_MAX_MS };
@@ -827,6 +830,8 @@ macro_rules! with_sample_names {
             "airplay-carried",
             "airplay-failed",
             "airplay-three-ways",
+            "airplay-upnp",
+            "airplay-homepod",
             "pc-airplay-failed",
             "kitchen-change-stops-sound",
             "kitchen-away",

@@ -2,7 +2,11 @@
 //!
 //!     cargo run --example ui_preview -- --out DIR [--fonts DIR]
 //!         [--theme light,dark,contrast] [--scale 100,150] [--time SECONDS] [--list]
-//!         [SCENE | PREFIX* ...]
+//!         [--phone-ways SAMPLE] [SCENE | PREFIX* ...]
+//!
+//! The optional phone picture uses Node with Playwright and Chromium to draw the
+//! actual phone page. Set PHONE_PREVIEW_CHANNEL=chrome to use installed Chrome.
+//! It crops the connection choices from the named model sample.
 //!
 //! Each picture is written as `DIR/<scene>.<theme>.<scale>.png`. `--fonts`
 //! names a folder holding the fonts by their Windows file names
@@ -26,6 +30,7 @@ struct Args {
     time: f64,
     list: bool,
     patterns: Vec<String>,
+    phone_ways: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -37,6 +42,7 @@ fn parse_args() -> Result<Args, String> {
         time: 0.25,
         list: false,
         patterns: vec![],
+        phone_ways: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -44,6 +50,7 @@ fn parse_args() -> Result<Args, String> {
         match arg.as_str() {
             "--out" => a.out = Some(value("--out")?.into()),
             "--fonts" => a.fonts = Some(value("--fonts")?.into()),
+            "--phone-ways" => a.phone_ways = Some(value("--phone-ways")?),
             "--theme" => {
                 a.modes = value("--theme")?
                     .split(',')
@@ -95,22 +102,33 @@ fn main() -> ExitCode {
             if !e.is_empty() {
                 eprintln!("ui_preview: {e}");
             }
-            eprintln!("usage: ui_preview --out DIR [--fonts DIR] [--theme light,dark,contrast] [--scale 100,150] [--time S] [--list] [SCENE|PREFIX* ...]");
+            eprintln!("usage: ui_preview --out DIR [--fonts DIR] [--theme light,dark,contrast] [--scale 100,150] [--time S] [--list] [--phone-ways SAMPLE] [SCENE|PREFIX* ...]");
             return ExitCode::from(2);
         }
     };
     let all = stream_to_speaker::ui::scenes();
     let chosen = match preview::select(&all, &args.patterns) {
+        Ok(_) if args.phone_ways.is_some() && args.patterns.is_empty() => vec![],
         Ok(c) => c,
         Err(e) => {
             eprintln!("ui_preview: {e}");
             return ExitCode::FAILURE;
         }
     };
+    let phone_sample = if let Some(name) = &args.phone_ways {
+        let Some(sample) = stream_to_speaker::model::samples::all().into_iter().find(|s| s.name == name) else {
+            eprintln!("ui_preview: no phone sample named {name}");
+            return ExitCode::FAILURE;
+        };
+        Some(sample)
+    } else {
+        None
+    };
     if args.list {
         for s in &chosen {
             println!("{}  {}×{}", s.name, s.size[0], s.size[1]);
         }
+        if let Some(sample) = phone_sample { println!("phone-ways-{}", sample.name); }
         return ExitCode::SUCCESS;
     }
     let Some(out) = args.out else {
@@ -164,8 +182,24 @@ fn main() -> ExitCode {
             });
         }
     });
-    let failures = failures.into_inner().unwrap();
-    println!("ui_preview: wrote {} pictures to {}", written.into_inner().unwrap(), out.display());
+    let mut failures = failures.into_inner().unwrap();
+    let mut written = written.into_inner().unwrap();
+    if let Some(sample) = phone_sample {
+        let view = stream_to_speaker::model::view::view(sample.scene, None, false, 1);
+        let status = stream_to_speaker::model::phone::status(&view);
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/phone_ways.cjs");
+        let scales = args.scales.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+        for mode in args.modes {
+            let result = std::process::Command::new("node").arg(&script).arg(&out).arg(sample.name)
+                .arg(mode.name()).arg(&scales).arg(serde_json::to_string(&status).unwrap()).status();
+            match result {
+                Ok(exit) if exit.success() => written += args.scales.len(),
+                Ok(exit) => failures.push(format!("phone-ways-{}.{}: {exit}", sample.name, mode.name())),
+                Err(e) => failures.push(format!("phone-ways-{}: {e}", sample.name)),
+            }
+        }
+    }
+    println!("ui_preview: wrote {written} pictures to {}", out.display());
     if failures.is_empty() {
         ExitCode::SUCCESS
     } else {

@@ -296,8 +296,8 @@ fn delay_check_stops_on_exit_and_no_ticks_offers_the_right_action() {
         h.click("I hear no ticks");
         if realtime {
             assert!(h.asked.is_empty());
-            assert!(h.has("Switch Kitchen back to Buffered?"));
-            h.click("Back to Buffered");
+            assert!(h.has("Switch Kitchen back to AirPlay · Buffered?"));
+            h.click("Back to AirPlay · Buffered");
             assert_eq!(h.asked, [Asked::Command(Command::ChooseWay { speaker: sid("kitchen"), way: crate::model::situation::WayChoice::AirPlaySteady })]);
         } else {
             assert_eq!(h.asked, [Asked::Open(Open::CantHear(Some(sid("kitchen"))))]);
@@ -417,7 +417,7 @@ fn the_page_uses_the_panel_delay_commands_and_the_selected_ways_limits() {
         }
     }
     let mut h = speaker_in("kitchen", "pc-plain", |_| ());
-    h.click("Buffered");
+    h.click("AirPlay · Buffered");
     assert_eq!(h.asks(), vec![Asked::Command(Command::ChooseWay { speaker: sid("kitchen"), way: crate::model::situation::WayChoice::AirPlaySteady })]);
 }
 
@@ -1321,7 +1321,7 @@ fn cant_hear_offers_the_one_fix_of_the_first_broken_step() {
     let mut h = H::new(port.clone(), Box::new(CantHearView::new(port)), snap("kitchen-playing"));
     h.click("Try Kitchen again");
     assert_eq!(h.asks(), vec![Asked::Command(Command::Reconnect(crate::model::samples::kitchen()))]);
-    h.click("Switch to Kitchen by AirPlay");
+    h.click("Switch to Kitchen by AirPlay · Buffered");
     assert_eq!(h.asks(), vec![Asked::Command(Command::ChooseWay { speaker: crate::model::samples::kitchen(), way: crate::model::situation::WayChoice::AirPlaySteady })]);
     assert!(!h.shows("volume"), "the check stops at the first broken step");
     // Music Assistant that hasn't started this PC's sound: the panel's
@@ -1353,9 +1353,9 @@ fn cant_hear_offers_the_one_fix_of_the_first_broken_step() {
         s.playback.on_short = true;
     });
     let mut h = H::new(port.clone(), Box::new(CantHearView::new(port)), snap("kitchen-playing"));
-    assert!(h.has("Some speakers accept Real time and play nothing."));
+    assert!(h.has("Some speakers accept AirPlay · Real time and play nothing."));
     assert!(!h.shows("Everything this PC can check looks right."));
-    h.click("Switch Kitchen to Buffered");
+    h.click("Switch Kitchen to AirPlay · Buffered");
     assert_eq!(h.asks(), vec![Asked::Command(Command::ChooseWay { speaker: sid("kitchen"), way: crate::model::situation::WayChoice::AirPlaySteady })]);
     let port = scripted(|_| ());
     let mut h = H::new(port.clone(), Box::new(CantHearView::new(port)), snap("kitchen-playing"));

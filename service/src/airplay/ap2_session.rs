@@ -2796,7 +2796,7 @@ mod tests {
             let fault = rig.faults.get().unwrap();
             assert_eq!((fault.code, fault.retryable), ("encoder_failed", retryable), "round {round}");
             if !retryable {
-                assert!(fault.to_string().contains("Real time on the speaker’s page"), "{fault}");
+                assert!(fault.to_string().contains("AirPlay · Real time on the speaker’s page"), "{fault}");
             }
         }
     }
@@ -2850,8 +2850,8 @@ mod tests {
         assert!(neutral.contains("could not open UDP port 319") && !neutral.contains("program"), "{neutral}");
         let firewall = text(&refused, None, none, false);
         assert!(firewall.contains("Windows Firewall") && !firewall.contains("private"), "{firewall}");
-        assert!(text(&refused, None, follows_us, false).contains("Real time on the speaker’s page"));
-        assert!(text(&refused, None, follows_us, true).contains("Real time on the HomePod’s page"));
+        assert!(text(&refused, None, follows_us, false).contains("AirPlay · Real time on the speaker’s page"));
+        assert!(text(&refused, None, follows_us, true).contains("AirPlay · Real time on the HomePod’s page"));
         assert!(!text(&refused, None, locked, false).contains("Firewall"));
     }
 

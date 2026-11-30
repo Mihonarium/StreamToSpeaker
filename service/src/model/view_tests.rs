@@ -37,6 +37,7 @@ fn short_and_cli_status_use_the_visible_panel_words() {
     for (sample, status, cli) in [
         ("kitchen-playing", "Kitchen: Playing", "Kitchen: Playing · Sonos · about 0.15 s delay · volume 32"),
         ("kitchen-muted", "Kitchen: Playing, muted", "Kitchen: Playing, muted · Sonos · about 0.15 s delay · muted"),
+        ("airplay-upnp", "Kitchen: Playing", "Kitchen: Playing · AirPlay · Real time · about 0.3 s delay · volume 32"),
         ("office-playing", "Office: Playing", "Office: Playing · Office’s delay is about 150 ms. · volume 32"),
         ("pc-plain", "This PC · Speakers: Playing", "This PC · Speakers: Playing · volume 40"),
         ("pc-headphones-connected", "This PC · Headphones: Playing", "This PC · Headphones: Playing · volume 40"),
@@ -45,6 +46,19 @@ fn short_and_cli_status_use_the_visible_panel_words() {
         let v = view(samples::named(sample), None, false, 1);
         assert_eq!(v.status, status, "{sample}");
         assert_eq!(v.cli_status, cli, "{sample}");
+    }
+}
+
+#[test]
+fn tray_and_phone_name_all_three_connections_to_an_unknown_maker() {
+    let view = view(samples::named("airplay-upnp"), None, false, 1);
+    let ways = super::phone::status(&view).delay.unwrap().ways.unwrap();
+    assert_eq!(ways.options.len(), 3);
+    for (option, name) in ways.options.iter().zip(["UPnP", "AirPlay · Real time", "AirPlay · Buffered"]) {
+        assert_eq!(option.name, name);
+        assert_eq!(option.spoken, format!("{name} · {}", option.gives));
+        let entry = view.tray.menu.iter().find(|entry| entry.label == option.spoken).unwrap();
+        assert_eq!(entry.checked, option.chosen);
     }
 }
 
@@ -146,7 +160,7 @@ fn settings_file_notices_describe_what_the_app_can_recover() {
     for (kind, cause) in [(crate::user_config::FailKind::Refused, "read-only"), (crate::user_config::FailKind::DiskFull, "disk is full")] {
         assert!(SaveProblem::Failed { why: String::new(), kind }.panel_text(lang).contains(cause));
     }
-    for (field, expected) in [("delay_choice", "choice of Real time or Buffered"), ("realtime_answer", "answer about Real time")] {
+    for (field, expected) in [("delay_choice", "choice of AirPlay · Real time or AirPlay · Buffered"), ("realtime_answer", "answer about AirPlay · Real time")] {
         let notice = LoadNotice { reset: vec![vec!["speaker_settings".into(), "k".into(), field.into()]], ..Default::default() };
         assert!(read(notice).contains(expected));
     }

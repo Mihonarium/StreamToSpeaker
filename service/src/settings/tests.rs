@@ -501,7 +501,7 @@ fn every_sentence_of_the_settings_block_is_said_and_none_is_left_unfilled() {
             }
         }
     }
-    for expected in ["Set", "Use the default: 150 ms", "Try Kitchen again", "Switch to Kitchen by AirPlay", "Switch Kitchen to Buffered",
+    for expected in ["Set", "Use the default: 150 ms", "Try Kitchen again", "Switch to Kitchen by AirPlay · Buffered", "Switch Kitchen to AirPlay · Buffered",
         "Show a new code",
         "Kitchen plays nothing from this PC while Setup installs the update."] {
         assert!(drawn.iter().any(|t| t == expected), "missing {expected:?}");

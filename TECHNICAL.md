@@ -375,14 +375,15 @@ The panel shows the engine’s delay for each way, including the receiver’s ow
 Settings has keyboard shortcuts. What was removed or added is kept for each
 speaker, more exactly for each way of reaching it (a Sonos played over
 AirPlay has its own), and applies every time it plays (`service/src/delay/`).
-How a change reaches the speaker depends on how it is reached:
+The panel names the native UPnP connection **Sonos**, the maker’s name, or **UPnP**
+when the maker is unknown. How a delay change applies depends on the connection.
 
 | Speaker and way | Delay before adjustments | Range for a new setting | A change applies |
 |---|---|---|---|
 | Sonos and other UPnP speakers | 200 ms (the speaker's prebuffer, ~150-200 ms) | up to 200 ms removed, 1000 ms added | while it plays: the stream drops or repeats single frames, a few per packet, without a gap (choose *At once* in Advanced settings for a short skip) |
-| AirPlay, **Real time** | 300 ms before applying the receiver’s floor | 20–999 ms, subject to the receiver’s floor | by connecting again |
-| AirPlay speaker or HomePod, **Buffered** | 2000 ms | 1000–3000 ms on the general realtime stream, subject to the receiver’s floor | by connecting again on realtime, fixed at 2 s on the AirPlay 2 buffered stream |
-| HomePod on **Real time**, or a HomePod stereo pair | 200 ms | the HomePod’s floor to 2000 ms | by connecting again |
+| **AirPlay · Real time** | 300 ms before applying the receiver’s floor | 20–999 ms, subject to the receiver’s floor | by connecting again |
+| AirPlay speaker or HomePod, **AirPlay · Buffered** | 2000 ms | 1000–3000 ms on the general realtime stream, subject to the receiver’s floor | by connecting again on realtime, fixed at 2 s on the AirPlay 2 buffered stream |
+| HomePod on **AirPlay · Real time**, or a HomePod stereo pair | 200 ms | the HomePod’s floor to 2000 ms | by connecting again |
 | Sendspin speaker | what it reports (500 ms until it does) | up to 2000 ms added | by connecting again |
 | Music Assistant | set in Music Assistant | — | — |
 
@@ -392,21 +393,21 @@ With fresh settings, the following figures give the sync depth sent and the dela
 
 | Receiver on a realtime stream | Starting way | Sync depth sent | Delay shown |
 |---|---|---:|---:|
-| HomePod or HomePod stereo pair, pinned profile | Real time | 200 | 200 |
-| Apple TV, AirPort Express or other Apple receiver | Buffered | 1750 | 2000 |
-| shairport-sync, AirPlay 1 only | Real time | 50 | 300 |
-| shairport-sync announcing AirPlay 2 | Buffered | 1750 | 2000 |
-| Sonos over AirPlay, other makers’ AirPlay 1 or 2 speakers, or unknown receiver | Buffered | 2000 | 2000 |
-| Other maker’s AirPlay 1 speaker reporting 50 ms of latency | Buffered | 1950 | 2000 |
+| HomePod or HomePod stereo pair, pinned profile | AirPlay · Real time | 200 | 200 |
+| Apple TV, AirPort Express or other Apple receiver | AirPlay · Buffered | 1750 | 2000 |
+| shairport-sync, AirPlay 1 only | AirPlay · Real time | 50 | 300 |
+| shairport-sync announcing AirPlay 2 | AirPlay · Buffered | 1750 | 2000 |
+| Sonos over AirPlay, other makers’ AirPlay 1 or 2 speakers, or unknown receiver | AirPlay · Buffered | 2000 | 2000 |
+| Other maker’s AirPlay 1 speaker reporting 50 ms of latency | AirPlay · Buffered | 1950 | 2000 |
 
 - A RAOP `Audio-Latency` report sets a floor on the displayed delay and replaces
   the family offset, even when the report is zero.
   On a general realtime stream with a 250 ms offset, an older setting of 300 ms
   sends 300 ms and shows 550 ms. A saved heard-delay target of 300 ms sends
   50 ms and shows 300 ms.
-- On AirPlay 2, **Real time** uses the realtime stream. **Buffered** uses
+- On AirPlay 2, **AirPlay · Real time** uses the realtime stream. **AirPlay · Buffered** uses
   the buffered stream where available. An Apple TV with fresh settings or
-  AirPlay 1 support plays **Buffered** over realtime at the same delay.
+  AirPlay 1 support plays **AirPlay · Buffered** over realtime at the same delay.
   A speaker that refused buffered SETUP, or every anchor while its clock
   reached this PC, also uses realtime from the next connection for a week
   or until its firmware changes. *Never use AirPlay 2’s buffered stream*
@@ -415,7 +416,7 @@ With fresh settings, the following figures give the sync depth sent and the dela
 - Apple TVs and HomePods that offer AirPlay 2 are tried over AirPlay 2
   first, with AirPlay 1 after an error; other speakers that offer both get
   AirPlay 1 first.
-- On **Real time**, a Sonos using AirPlay 1 has a provisional 200 ms floor
+- On **AirPlay · Real time**, a Sonos using AirPlay 1 has a provisional 200 ms floor
   until it reports a positive latency. A pinned HomePod uses its reported
   render time plus 50 ms, or an estimate of 120 ms for a mini and 135 ms
   for other HomePods. A pair uses the larger member floor.

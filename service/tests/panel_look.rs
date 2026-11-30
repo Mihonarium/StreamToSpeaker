@@ -644,6 +644,28 @@ fn airplay_delay_controls_fit_at_three_hundred_percent() {
 }
 
 #[test]
+fn unknown_maker_way_rows_fit_from_100_to_300_percent() {
+    for percent in (100..=300).step_by(25) {
+        let mut window = named("airplay-upnp", percent as f32 / 100.0);
+        let frame = window.settle();
+        let about = frame.out.parts[2];
+        for (name, delay) in [
+            ("UPnP", "about 0.15 s delay"),
+            ("AirPlay · Real time", "about 0.3 s delay"),
+            ("AirPlay · Buffered", "about 2 s delay · cuts out less"),
+        ] {
+            let whole = |words: &str| {
+                let t = frame.texts.iter().find(|t| t.words == words).unwrap_or_else(|| panic!("{percent}%: {words}"));
+                assert!(!t.cut && t.rows.len() == 1 && about.contains_rect(t.rect), "{percent}%: {words}");
+                t.rect
+            };
+            let (label, value) = (whole(name), whole(delay));
+            assert!(label.right() < value.left() && label.y_range().contains(value.center().y));
+        }
+    }
+}
+
+#[test]
 fn bounds_wrapping_and_truncation() {
     check_wrapping(&SCALES[..SCALES.len() - 1]);
 }
@@ -2207,7 +2229,7 @@ fn the_delay_check_lane_steps_and_sentences_fit_in_both_themes() {
         ("approach", matching),
         ("high-tick", matching),
         ("result", &["about 0.26 s delay", "Kitchen plays about 0.26 s after this PC."][..]),
-        ("no-ticks", &["Played nothing on Kitchen last time", "Switch Kitchen back to Buffered?", "Back to Buffered"][..]),
+        ("no-ticks", &["Played nothing on Kitchen last time", "Switch Kitchen back to AirPlay · Buffered?", "Back to AirPlay · Buffered"][..]),
     ] {
         for scale in [1.0, 1.25, 2.0, 3.0] {
             for mode in [Mode::Light, Mode::Dark] {

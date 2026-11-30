@@ -212,3 +212,18 @@ test('exact delay explains the floor and sends the corrected value only after co
   await p.element('exact-set').fire('click');
   assert.deepEqual(p.posts[0], { speaker: 'k', connection: 'c', delay_ms: 120 });
 });
+
+test('each phone choice shows its connection and announces the same name and delay', async () => {
+  const p = phone();
+  const choices = [
+    ['UPnP', 'about 0.15 s delay'],
+    ['AirPlay · Real time', 'about 0.3 s delay'],
+    ['AirPlay · Buffered', 'about 2 s delay · cuts out less'],
+  ];
+  const options = choices.map(([name, gives], i) => ({ name, gives, spoken: name + ' · ' + gives, chosen: i === 1 }));
+  await p.healthy('Kitchen', [], { columns: [], ways: { label: 'How this PC sends sound to Kitchen', options } });
+  const buttons = p.element('way-options').children;
+  assert.deepEqual(buttons.map(b => b.children.map(span => span.textContent)), choices);
+  assert.deepEqual(buttons.map(b => b.getAttribute('aria-label')), options.map(o => o.spoken));
+  assert.deepEqual(buttons.map(b => b.getAttribute('aria-pressed')), ['false', 'true', 'false']);
+});

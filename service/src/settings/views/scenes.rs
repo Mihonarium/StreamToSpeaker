@@ -38,6 +38,8 @@ pub fn scenes() -> Vec<Scene> {
         s("view-speaker-airplay-carried", 0.0, |ui, _| speaker_view(ui, "airplay-carried", "airplay-carried", Names::Usual, "kitchen", |_| (), |v| v)),
         s("view-speaker-airplay-failed", 0.0, |ui, _| speaker_view(ui, "airplay-failed", "airplay-failed", Names::Usual, "kitchen", |_| (), |v| v)),
         s("view-speaker-airplay-three-ways", 0.0, |ui, _| speaker_view(ui, "airplay-three-ways", "airplay-three-ways", Names::Usual, "kitchen", |_| (), |v| v)),
+        s("view-speaker-airplay-upnp", 0.0, |ui, _| speaker_view(ui, "airplay-upnp", "airplay-upnp", Names::Usual, "kitchen", |_| (), |v| v)),
+        s("view-speaker-airplay-homepod", 0.0, |ui, _| speaker_view(ui, "airplay-homepod", "airplay-homepod", Names::Usual, "kitchen", |_| (), |v| v)),
         s("view-speaker-airplay-exact-floor", 0.0, |ui, _| speaker_view(ui, "airplay-exact-floor", "airplay-floor", Names::Usual, "kitchen", |_| (), |v| v)),
         s("view-help-airplay-realtime", 0.0, |ui, _| cant_hear(ui, "airplay-unconfirmed", "airplay-recovery", |s| {
             s.playback.on_short = true;
@@ -302,9 +304,18 @@ fn speaker_view(
         f(s);
         if key.starts_with("airplay-") && key != "airplay-three-ways" {
             let page = s.pages.iter_mut().find(|p| p.row.id == id).unwrap();
-            page.row.kind = SpeakerKind::HomePod;
+            if key == "airplay-upnp" {
+                page.row.kind = SpeakerKind::Other { maker: None };
+                page.details.connection = Some(crate::model::text::t!(scene.lang, SetUpnpKind));
+            } else {
+                page.row.kind = SpeakerKind::HomePod;
+                page.details.connection = Some(crate::model::text::t!(scene.lang, KindAirPlay));
+            }
+            if key == "airplay-homepod" {
+                page.row.name = scene.speaker_name(&sid);
+                page.show_as = Some(page.row.name.clone());
+            }
             page.details.model = None;
-            page.details.connection = Some(crate::model::text::t!(crate::model::Lang::English, KindAirPlay));
         }
     });
     let page = p.speaker(id).unwrap();

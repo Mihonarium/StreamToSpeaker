@@ -305,7 +305,7 @@ impl MissingView {
         let way = self.way.unwrap_or(first.way);
         for f in ways {
             let label = match f.way {
-                Way::Upnp => w!(lang, SetWayRecommended, way = &words::kind_short(lang, &f.kind)),
+                Way::Upnp => w!(lang, SetWayRecommended, way = &f.kind.native_connection(lang)),
                 Way::AirPlay => w!(lang, SetWayPlain, way = &w!(lang, KindAirPlay)),
             };
             if Choice::new(f.way == way, &label).description(&words::about(lang, f.delay_ms)).show(ui) {

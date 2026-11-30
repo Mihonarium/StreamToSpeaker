@@ -21,6 +21,7 @@ pub fn scenes() -> Vec<Scene> {
         Scene { name: "tray-location-either", size: [180.0, 90.0], draw: |ui, _| guide(ui, super::tray_guide::Location::Both) },
         Scene { name: "tray-icons", size: [1000.0, 0.0], draw: icons },
         Scene { name: "tray-airplay", size: [320.0, 0.0], draw: |ui, _| menu_of(ui, "Kitchen", "airplay-recovery") },
+        Scene { name: "tray-airplay-upnp", size: [320.0, 0.0], draw: |ui, _| menu_of(ui, "Kitchen", "airplay-upnp") },
         Scene { name: "tray-menu", size: [900.0, 0.0], draw: menus },
     ];
     macro_rules! popups {

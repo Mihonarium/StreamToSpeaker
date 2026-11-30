@@ -46,6 +46,7 @@ struct Text {
     text: String,
     rect: Rect,
     words_per_row: Vec<usize>,
+    elided: bool,
     /// Each row where it is drawn: a link can follow a paragraph's last,
     /// shorter row.
     row_rects: Vec<Rect>,
@@ -109,6 +110,7 @@ fn collect(shape: &Shape, d: &mut Drawn) {
                 .collect();
             d.texts.push(Text {
                 text: t.galley.text().to_string(),
+                elided: t.galley.elided,
                 rect: t.galley.rect.translate(t.pos.to_vec2()),
                 words_per_row,
                 row_rects: t.galley.rows.iter().map(|r| r.rect.translate(t.pos.to_vec2())).collect(),
@@ -604,6 +606,37 @@ fn menu_items_wrap_long_words() {
             let _ = MenuItem::new(CHINESE).checked(true).show(ui);
         });
         assert_clean(&d, "menu");
+    }
+}
+
+#[test]
+fn unknown_maker_way_rows_fit_on_the_speaker_page() {
+    use stream_to_speaker::{model::{samples, view::view}, settings::{port::SpeakerKind, scripted::ScriptedSettings, views::SpeakerOptions}, shell::ViewContent};
+    use stream_to_speaker::surface::grid::{LEFT, WIDTH};
+
+    let snap = view(samples::named("airplay-upnp"), None, false, 1);
+    let port = std::sync::Arc::new(ScriptedSettings::new());
+    port.set(|s| {
+        let page = s.pages.iter_mut().find(|p| p.row.id == "kitchen").unwrap();
+        page.row.kind = SpeakerKind::Other { maker: None };
+    });
+    for percent in (100..=300).step_by(25) {
+        let mut page = SpeakerOptions::new(port.clone(), "kitchen");
+        let drawn = draw(WIDTH - 2.0 * LEFT, percent as f32 / 100.0, |ui| page.show(ui, &snap, &mut |_| ()));
+        for (name, delay) in [
+            ("UPnP", "about 0.15 s delay"),
+            ("AirPlay · Real time", "about 0.3 s delay"),
+            ("AirPlay · Buffered", "about 2 s delay · cuts out less"),
+        ] {
+            let whole = |words: &str| {
+                let t = drawn.texts.iter().find(|t| t.text == words).unwrap_or_else(|| panic!("{percent}%: {words}"));
+                assert!(!t.elided && t.words_per_row.len() == 1, "{percent}%: {words}");
+                assert!(drawn.used.contains_rect(t.rect));
+                t.rect
+            };
+            let (label, value) = (whole(name), whole(delay));
+            assert!(label.right() < value.left() && label.y_range().contains(value.center().y));
+        }
     }
 }
 
