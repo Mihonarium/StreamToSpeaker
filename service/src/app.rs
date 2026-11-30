@@ -937,11 +937,8 @@ pub struct App {
     /// device but this PC may pull `/stream.raw` (the stream gate holds
     /// this same flag).
     pub streaming_enabled: Arc<AtomicBool>,
-    /// The web UI / JSON API: whether it is on, and the secret its link
-    /// and API key carry (see `web_access`). Starts on with `--web`; the
-    /// user can flip it at runtime from the GUI. The `/stream.raw` route
-    /// is always served (the speaker needs it); only the user-facing
-    /// routes (the page under `/r/<key>/`, `/api/*`) honour this.
+    /// Phone and scripts access switches and their respective credentials.
+    /// `--web` enables phone control for this run.
     pub web_access: Arc<WebAccess>,
     /// Each speaker's delay: what was removed or added, how it applies
     /// (see `delay`).
@@ -5036,8 +5033,8 @@ impl App {
         self.web_access.is_enabled()
     }
 
-    /// Turn the web page and the JSON API on or off. On needs the secret
-    /// their link carries: the stored one, or one made now and saved.
+    /// Turn the phone page and its controls on or off. Enabling them needs
+    /// the key in the link: the stored one, or one made now and saved.
     pub fn set_web_ui_enabled(&self, enabled: bool) -> Result<(), String> {
         if enabled {
             self.load_or_make_web_secret()?;
@@ -5147,7 +5144,7 @@ impl App {
         Ok(())
     }
 
-    /// Replace the web UI's secret: the current link and API key stop
+    /// Replace the web UI's secret: the current phone link and its controls stop
     /// working with their next request. The new secret takes effect only
     /// once config.json holds it: one only this run knew would be undone
     /// by the next start, which brings back the link the user meant to
@@ -5724,6 +5721,10 @@ impl App {
                 crate::model::Surface::Api,
                 crate::model::Command::Switch { place: crate::model::Place::ThisPc, way: None },
             );
+        }
+        if let Some(output) = id.strip_prefix(crate::model::phone::OUTPUT_PREFIX) {
+            return self.command_and_wait(crate::model::Surface::Api,
+                crate::model::Command::SwitchOutput(crate::model::PcOutputId::new(output)));
         }
         self.switch_from(crate::model::Surface::Api, id)
     }
@@ -7838,6 +7839,8 @@ mod tests {
         }));
         assert_eq!(app.select_speaker_from_remote(THIS_PC_ID), Ok(()));
         assert_eq!(commands.try_recv().unwrap(), (Surface::Api, Command::Switch { place: Place::ThisPc, way: None }));
+        assert_eq!(app.select_speaker_from_remote("pc-output:Headphones"), Ok(()));
+        assert_eq!(commands.try_recv().unwrap(), (Surface::Api, Command::SwitchOutput(crate::model::PcOutputId::new("Headphones"))));
         refuse.store(true, Ordering::SeqCst);
         let refused = app.select_speaker_from_remote(THIS_PC_ID).unwrap_err();
         assert!(refused.contains("no speaker delay to change"), "{refused}");

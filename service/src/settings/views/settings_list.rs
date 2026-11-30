@@ -22,6 +22,8 @@ pub struct SettingsView {
     st: PageState,
     pub(super) advanced: super::advanced::AdvancedGroup,
     just_turned_off_apps: bool,
+    show_phone_link: bool,
+    key_replaced: Option<bool>,
     recording: Option<Recording>,
     rejected_keys: Option<RejectedKeys>,
 }
@@ -39,7 +41,16 @@ enum Recording {
 
 impl SettingsView {
     pub fn new(port: Arc<dyn SettingsPort>) -> Self {
-        SettingsView { port, st: PageState::default(), advanced: Default::default(), just_turned_off_apps: false, recording: None, rejected_keys: None }
+        SettingsView {
+            port,
+            st: PageState::default(),
+            advanced: Default::default(),
+            just_turned_off_apps: false,
+            show_phone_link: false,
+            key_replaced: None,
+            recording: None,
+            rejected_keys: None,
+        }
     }
 
     fn end_recording(&mut self) {
@@ -67,6 +78,8 @@ impl ViewContent for SettingsView {
         self.just_turned_off_apps = false;
         self.end_recording();
         self.advanced = Default::default();
+        self.show_phone_link = false;
+        self.key_replaced = None;
     }
 
     fn bar(&self, _snap: &Snapshot) -> ViewBar {
@@ -131,16 +144,27 @@ impl ViewContent for SettingsView {
         }
         gap(ui);
         if let Some(phone) = &p.phone {
-            if let Some(on) = setting(ui, &w!(lang, SetPhone), Some(w!(lang, SetPhoneHelp)), phone.on) { self.port.act(Act::Phone(on)); }
+            if let Some(on) = setting(ui, &w!(lang, SetPhone), Some(w!(lang, SetPhoneHelp)), phone.on) {
+                self.port.act(Act::Phone(on));
+                self.show_phone_link = on;
+            }
             if let Some(why) = &phone.problem { marked(ui, Mark::Error, Tone::Red, why, &[]); }
             if let (true, Some(link)) = (phone.on, &phone.link) {
                 if let Some(why) = &phone.moved { marked(ui, Mark::Warning, Tone::Amber, why, &[]); }
-                crate::settings::phone_qr::show(ui, link);
-                ui.add(egui::Hyperlink::from_label_and_url(link, link));
+                if self.show_phone_link || phone.moved.is_some() {
+                    crate::settings::phone_qr::show(ui, link);
+                    ui.add(egui::Label::new(link.as_str()).selectable(true).wrap());
+                } else if page_button(&w!(lang, SetShowPhoneCode)).show(ui).clicked() {
+                    self.show_phone_link = true;
+                }
                 crate::settings::widgets::note(ui, &w!(lang, SetPhoneLinkLine));
                 super::parts::buttons(ui, |ui| {
                     crate::settings::widgets::copy_button(ui, &mut self.st, "phone-link", &w!(lang, SetCopyLink), &w!(lang, SetCopied), link);
-                    if page_button(&w!(lang, SetNewLink)).show(ui).clicked() { self.port.act(Act::NewLink); }
+                    if page_button(&w!(lang, SetNewLink)).show(ui).clicked() {
+                        self.port.act(Act::NewLink);
+                        self.show_phone_link = true;
+                        self.st.copied = None;
+                    }
                 });
             }
             gap(ui);
@@ -203,15 +227,27 @@ impl ViewContent for SettingsView {
             gap(ui);
         }
         if let Some(api) = &p.api {
-            if let Some(on) = switch_line(ui, &w!(lang, SetApi), api.on) { self.port.act(Act::Api(on)); }
+            if let Some(on) = setting(ui, &w!(lang, SetApi), Some(w!(lang, SetApiHelp)), api.on) {
+                self.key_replaced = None;
+                self.port.act(Act::Api(on));
+            }
             if let (true, Some(key)) = (api.on, &api.key) {
                 if let Some(why) = &api.moved { marked(ui, Mark::Warning, Tone::Amber, why, &[]); }
                 // The port isn't always 5901: scripts are given the one in use.
                 plain(ui, &w!(lang, ApiAddress, address = &api.address));
                 super::parts::buttons(ui, |ui| {
                     crate::settings::widgets::copy_button(ui, &mut self.st, "api-key", &w!(lang, SetCopyKey), &w!(lang, SetCopied), key);
-                    if page_button(&w!(lang, SetNewKey)).show(ui).clicked() { self.port.act(Act::NewKey); }
+                    if page_button(&w!(lang, SetNewKey)).show(ui).clicked() {
+                        self.port.act(Act::NewKey);
+                        self.key_replaced = self.port.privacy().api.and_then(|a| a.key).map(|current| current != *key);
+                        self.st.copied = None;
+                    }
                 });
+                match self.key_replaced {
+                    Some(true) => plain(ui, &w!(lang, SetKeyNew)),
+                    Some(false) => { marked(ui, Mark::Error, Tone::Red, &w!(lang, SetKeyUnchanged), &[]); }
+                    None => crate::settings::widgets::note(ui, &w!(lang, SetApiKeyLine)),
+                }
                 if page_link(&w!(lang, SetApiHow)).icon(Icon::External).show(ui).clicked() { self.port.act(Act::OpenApiHelp); }
             }
             gap(ui);

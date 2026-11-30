@@ -228,18 +228,22 @@ ExtrasLeft=Windows still shows more than one Stream To Speaker output device, an
 SoundMoved=Setup closed Stream To Speaker and doesn't start it again, so Windows now plays to the output device it used before.
 EarlierNotEmpty=Stream To Speaker is now in %1. The folder it was in before, %2, still holds other files, so Setup left the folder in place.
 EarlierLeftAlone=Stream To Speaker is now in %1. Setup left the folder it was in before, %2, as it was: it couldn't make sure that deleting there would remove only Stream To Speaker's earlier files. Delete that folder yourself when you no longer need it.
-StageFailedKept=Stream To Speaker is installed, but Windows didn't accept its new sound driver, so this PC keeps the driver it had.%n%nWhy Windows refused it is in %2. To report the problem, don't post that file (it names your Windows account and this PC): run this in PowerShell and post what it prints.%n%n%1
-StageFailed=Stream To Speaker is installed, but Windows didn't accept its sound driver, so it can't play this PC's sound.%n%nWhy Windows refused it is in %2. To report the problem, don't post that file (it names your Windows account and this PC): run this in PowerShell and post what it prints.%n%n%1
-TrustFailed=Stream To Speaker is installed, but Windows didn't accept this test build's certificate, so its sound driver isn't installed.%n%nDetails are in %1.
-DeviceFailedKept=Stream To Speaker is installed, but Windows couldn't update its sound device; the device still has the driver it had before.%n%nDetails are in %1.
-DeviceFailed=Stream To Speaker is installed, but Windows couldn't set up its sound device.%n%nDetails are in %1.
+StageFailedKept=Stream To Speaker is installed, but Windows didn't accept its new sound driver, so this PC keeps the driver it had.
+StageFailed=Stream To Speaker is installed, but Windows didn't accept its sound driver. The app can't play this PC's sound.
+TrustFailed=Stream To Speaker is installed, but Windows didn't accept this test build's certificate, so its sound driver isn't installed.
+DeviceFailedKept=Windows couldn't update the Stream To Speaker sound device. It still has its previous driver.
+DeviceFailed=Stream To Speaker is installed, but Windows couldn't set up its sound device.
 NotStartedTestBuild=Stream To Speaker is installed, but Windows didn't start its sound driver: this is a test build, whose driver starts only in Windows' test-signing mode. Windows now trusts the build's test certificate; uninstalling Stream To Speaker removes it.%n%nInstall the release instead, from github.com/Mihonarium/StreamToSpeaker/releases.
-NotStartedSignature=Stream To Speaker is installed, but Windows didn't accept its sound driver's signature, so the driver didn't start.%n%nUpdate Windows (Settings, Windows Update), then restart the PC: Windows tries the driver again when it starts. Details are in %1.
-NotStartedPolicy=Stream To Speaker is installed, but a policy on this PC blocks its sound driver. Ask whoever manages this PC to allow it.%n%nDetails are in %1.
+NotStartedSignature=Stream To Speaker is installed, but Windows didn't accept its sound driver's signature, so the driver didn't start.%n%nUpdate Windows (Settings, Windows Update), then restart the PC: Windows tries the driver again when it starts.
+NotStartedPolicy=Stream To Speaker is installed, but a policy on this PC blocks its sound driver. Ask whoever manages this PC to allow it.
 NotStartedTurnedOff=Stream To Speaker is installed, but its sound device is turned off in Device Manager. Turn on Stream To Speaker there, under Sound, video and game controllers.
-NotStarted=Stream To Speaker is installed, but Windows didn't start its sound driver (Device Manager shows problem code %2).%n%nRestart the PC; if the problem stays, details are in %1.
-EndpointMissing=Stream To Speaker is installed and its driver runs, but Windows doesn't show its output device.%n%nRestart the PC. If it's still missing, run this in an elevated PowerShell, restart again and run Setup:%n%2
-EndpointOff=Stream To Speaker is installed, but its output device is turned off in Windows.%n%nOpen Sound settings, choose the Stream To Speaker output device and allow it, then pick a speaker in the app.
+NotStarted=Stream To Speaker is installed, but Windows didn't start its sound driver (Device Manager shows problem code %1).%n%nRestart the PC so Windows can try again.
+EndpointMissing=Windows doesn't show the Stream To Speaker output device. Restart the PC. If the output device is still missing, open Stream To Speaker and choose Repair.
+EndpointOff=The Stream To Speaker output device is turned off in Windows. To turn it back on, open Stream To Speaker and choose Repair.
+ReportSaved=Setup saved a report without names or addresses to %1. To get help, read it and share it in a new issue on GitHub.
+ReportFallback=Setup couldn't save the report. You can run this command in PowerShell and read the report before sharing it.%n%1
+RunOpenReport=Open the report
+RunOpenIssues=Open GitHub to report the problem
 ScriptFailed=Stream To Speaker's files are installed, but its driver step couldn't run to the end (a policy on this PC may block PowerShell scripts), so Setup can't tell whether the Stream To Speaker output device works.%n%nDetails are in %1.
 TestSigningOff=Stream To Speaker is installed, but its sound driver wasn't: this is a test build, whose driver runs only in Windows' test-signing mode.%n%nInstall the release instead, from github.com/Mihonarium/StreamToSpeaker/releases.
 FirewallFailed=Setup couldn't add the Windows Firewall rules for Stream To Speaker. If speakers stay silent, allow it in Windows Security, under Firewall & network protection, Allow an app through firewall.
@@ -356,6 +360,8 @@ Name: "{commondesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; AppUser
 ; itself then (CurStepChanged, ssDone).
 Filename: "{app}\{#MyAppExeName}"; Description: "Start {#MyAppName}"; \
     Flags: nowait postinstall skipifsilent; Check: StartBoxOffered
+Filename: "{sys}\notepad.exe"; Parameters: """{app}\logs\setup-problem.txt"""; Description: "{cm:RunOpenReport}"; Flags: nowait postinstall skipifsilent runasoriginaluser; Check: OfferReport
+Filename: "{#MyAppURL}/issues/new"; Description: "{cm:RunOpenIssues}"; Flags: shellexec nowait postinstall skipifsilent runasoriginaluser; Check: OfferReport
 
 [UninstallRun]
 ; Only CurUninstallStepChanged runs installed tools. Supersede each command
@@ -373,6 +379,7 @@ Filename: "{sys}\cmd.exe"; Parameters: "/D /C exit 0"; Flags: runhidden waitunti
 ; the driver again. The logs folder goes only when that leaves it empty:
 ; in a folder the person chose it can hold files of their own.
 Type: files; Name: "{app}\logs\install.log"
+Type: files; Name: "{app}\logs\setup-problem.txt"
 Type: files; Name: "{app}\logs\repair-output-*.log"
 Type: files; Name: "{app}\logs\reinstall-driver-*.log"
 Type: dirifempty; Name: "{app}\logs"
@@ -1142,6 +1149,17 @@ begin
   end;
 end;
 
+function ReportSaved(): Boolean;
+begin
+  Result := (ResultField(DriverResultLine, 'report') = '1') and
+    FileExists(ExpandConstant('{app}\logs\setup-problem.txt'));
+end;
+
+function OfferReport(): Boolean;
+begin
+  Result := CanStartAsPerson and not RunningAsSystem() and ReportSaved();
+end;
+
 function FailureText(): String;
 var
   LogPath, Diagnose: String;
@@ -1153,36 +1171,39 @@ begin
   Diagnose := 'powershell -NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{app}\scripts\Diagnose.ps1') + '"';
   if DriverOutcome = 'stage-failed' then begin
     if DriverKeptBefore then
-      Result := FmtMessage(CustomMessage('StageFailedKept'), [Diagnose, LogPath])
+      Result := CustomMessage('StageFailedKept')
     else
-      Result := FmtMessage(CustomMessage('StageFailed'), [Diagnose, LogPath]);
+      Result := CustomMessage('StageFailed');
   end else if DriverOutcome = 'trust-failed' then
-    Result := FmtMessage(CustomMessage('TrustFailed'), [LogPath])
+    Result := CustomMessage('TrustFailed')
   else if DriverOutcome = 'test-signing-off' then
     Result := CustomMessage('TestSigningOff')
   else if DriverOutcome = 'device-failed' then begin
     if DriverKeptBefore then
-      Result := FmtMessage(CustomMessage('DeviceFailedKept'), [LogPath])
+      Result := CustomMessage('DeviceFailedKept')
     else
-      Result := FmtMessage(CustomMessage('DeviceFailed'), [LogPath]);
+      Result := CustomMessage('DeviceFailed');
   end else if DriverOutcome = 'driver-not-started' then begin
     if (DriverProblem = '52') and IsTestBuild() then
       Result := CustomMessage('NotStartedTestBuild')
     else if DriverProblem = '52' then
-      Result := FmtMessage(CustomMessage('NotStartedSignature'), [LogPath])
+      Result := CustomMessage('NotStartedSignature')
     else if DriverProblem = '48' then
-      Result := FmtMessage(CustomMessage('NotStartedPolicy'), [LogPath])
+      Result := CustomMessage('NotStartedPolicy')
     else if DriverProblem = '22' then
       Result := CustomMessage('NotStartedTurnedOff')
     else
-      Result := FmtMessage(CustomMessage('NotStarted'), [LogPath, DriverProblem]);
+      Result := FmtMessage(CustomMessage('NotStarted'), [DriverProblem]);
   end else if DriverOutcome = 'endpoint-missing' then
-    Result := FmtMessage(CustomMessage('EndpointMissing'), [LogPath,
-      'powershell -NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{app}\scripts\Reset-Install.ps1') + '"'])
+    Result := CustomMessage('EndpointMissing')
   else if DriverOutcome = 'endpoint-off' then
     Result := CustomMessage('EndpointOff')
   else
     Result := FmtMessage(CustomMessage('ScriptFailed'), [LogPath]);
+  if ReportSaved() then
+    Result := Result + #13#10#13#10 + FmtMessage(CustomMessage('ReportSaved'), [ExpandConstant('{app}\logs\setup-problem.txt')])
+  else if DriverOutcome <> 'script-failed' then
+    Result := Result + #13#10#13#10 + FmtMessage(CustomMessage('ReportFallback'), [Diagnose]);
 end;
 
 function OutcomeText(): String;
@@ -1252,7 +1273,7 @@ begin
   // Setup starts a ticked entry whether or not its list is shown, so the
   // entry is unticked before the list is hidden.
   OffersStart := CanStartAsPerson and not RunningAsSystem();
-  if WizardForm.RunList.Items.Count > 0 then begin
+  if not UpdatingFromApp and (WizardForm.RunList.Items.Count > 0) then begin
     if not OffersStart then begin
       WizardForm.RunList.Checked[0] := False;
       WizardForm.RunList.Visible := False;
@@ -1474,8 +1495,8 @@ var
 begin
   WizardForm.StatusLabel.Caption := CustomMessage('StatusDriver');
   WizardForm.FilenameLabel.Caption := '';
-  Params := '';
-  if not IsTestBuild() then Params := ' -SkipTestCertificate';
+  Params := ' -SetupReportVersion {#VersionInfoVersion}';
+  if not IsTestBuild() then Params := Params + ' -SkipTestCertificate';
 #if !HasDriverCatalog
   Params := Params + ' -NoCatalog';
 #endif

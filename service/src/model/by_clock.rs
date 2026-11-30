@@ -157,7 +157,7 @@ pub fn tray(scene: &Scene) -> Tray {
     // (each says it is this PC's, so none reads as a speaker on the network).
     if scene.outputs.len() > 1 {
         menu.extend(scene.outputs.iter().map(|output| {
-            let checked = !accent && scene.situation.pc_output.as_ref() == Some(&output.id);
+            let checked = scene.situation.plays_on_output(&output.id);
             MenuEntry {
                 group_start: false,
                 enabled: true,

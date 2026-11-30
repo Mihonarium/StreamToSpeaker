@@ -782,6 +782,9 @@ impl Core {
             }
             Command::PlayTakingOver(k) => self.switch_request(k.clone(), None, SwitchBy::Switch, who, true, w, now, out),
             Command::SwitchOutput(o) => {
+                if !w.outputs.iter().any(|output| &output.id == o) {
+                    return Err(Refusal::ControlChanged);
+                }
                 self.switch_to_pc(Some(o.clone()), w, now, out);
                 Ok(Effect::Done)
             }

@@ -21,7 +21,7 @@
 * { box-sizing: border-box; }
 html { -webkit-text-size-adjust: 100%; }
 body {
-  margin: 0; background: var(--bg); color: var(--text);
+  margin: 0; background: var(--bg); color: var(--text); overflow-wrap: anywhere;
   font: 16px/1.4 "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
 }
 main, .gone, footer { max-width: 480px; margin: 0 auto; }
@@ -162,6 +162,7 @@ footer { padding: 24px 16px calc(88px + env(safe-area-inset-bottom)); color: var
 </style>
 <script src="app.js" defer></script>
 </head><body{words}>
+<div id="connecting" class="banner" role="status"><p>{connecting}</p></div>
 <div id="offline" class="banner" role="alert" hidden><p id="offline-text"></p><button type="button" id="retry"></button></div>
 <main id="app" hidden>
 <fieldset id="controls">

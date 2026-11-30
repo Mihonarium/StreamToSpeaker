@@ -87,6 +87,7 @@ fn every_surface_word_is_used() {
     for sample in samples::all() { super::phone::status(&view(sample.scene, Some(&samples::kitchen()), false, 1)); }
     super::phone::page_words(Lang::English, "Laptop");
     super::phone::act_gone(Lang::English);
+    for enabled in [false, true] { super::phone::scripts_access_error(Lang::English, enabled); }
     device_name_not_running(Lang::English);
     window_cant_draw_lines(Lang::English, true);
     crate::watcher::tests::say_everything();

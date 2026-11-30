@@ -213,6 +213,50 @@ Test 'a driver package Windows refuses changes nothing and keeps the working dri
     Assert-Equal 'Stage' (Calls) 'the only change attempted'
 }
 
+Test 'Setup saves only measurements from the current failure, even with private text in the log' {
+    $dir = Join-Path $TestDir 'Bedroom'
+    $null = [IO.Directory]::CreateDirectory($dir)
+    [IO.File]::WriteAllText((Join-Path $dir 'install.log'), 'Jane on DESKTOP at 192.168.1.23')
+    $path = Join-Path $dir 'setup-problem.txt'
+    [IO.File]::WriteAllText($path, 'previous report')
+    New-World -StageCode 5
+    $r = Install
+    $r.Action = 'Bedroom'
+    Assert-True (Save-SetupProblemReport $r $dir ([version]'0.2.0') $false $true) 'written'
+    $report = [IO.File]::ReadAllText($path)
+    Assert-True ($report.Contains('Driver step: stage-failed') -and $report.Contains('Driver tool exit code: 5')) 'driver result'
+    Assert-True (-not $report.Contains('Device Manager problem code')) 'no device status before the device was checked'
+    Assert-True ($report -notmatch 'Jane|DESKTOP|192\.168|Bedroom|previous report') 'no private or stale text'
+    foreach ($invalid in 'ok', 'script-failed', 'Jane') {
+        $r.Result = $invalid
+        Assert-Equal $false (Save-SetupProblemReport $r $dir ([version]'0.2.0') $false $true) 'no report'
+    }
+    $r.Result = 'driver-not-started'
+    $r.Action = 'Update'
+    $r.Problem = 52
+    Assert-True (Save-SetupProblemReport $r $dir ([version]'0.2.0') $false $true) 'updated'
+    $report = [IO.File]::ReadAllText($path)
+    Assert-True ($report.Contains('Device Manager problem code: 52') -and $report.Contains('Device action: Update')) 'measured device problem'
+    $r.Result = 'endpoint-off'
+    Assert-Equal $false (Save-SetupProblemReport $r (Join-Path $dir 'missing') ([version]'0.2.0') $false $true) 'cannot save'
+}
+
+Test 'Setup offers the current report to the signed-in person and points to Repair for a missing or disabled output' {
+    $iss = [IO.File]::ReadAllText((Join-Path (Split-Path -Parent $here) 'installer\StreamToSpeaker.iss'))
+    Assert-True ($iss.Contains("Params := ' -SetupReportVersion {#VersionInfoVersion}'")) 'request during silent and interactive installs'
+    Assert-True ($iss.Contains("ResultField(DriverResultLine, 'report') = '1'") -and
+        $iss.Contains("FileExists(ExpandConstant('{app}\logs\setup-problem.txt'))")) 'only the file written this time'
+    $entries = @($iss -split '\r?\n' | Where-Object { $_ -match '^Filename:.*Check: OfferReport$' })
+    Assert-Equal 2 $entries.Count 'open report and issues'
+    foreach ($entry in $entries) {
+        Assert-True ($entry -match 'postinstall' -and $entry -match 'skipifsilent' -and $entry -match 'runasoriginaluser') 'interactive and unelevated'
+    }
+    Assert-True ($iss -match '(?m)^EndpointMissing=.*Restart the PC\..*choose Repair\.' -and
+        $iss -match '(?m)^EndpointOff=.*choose Repair\.') 'in-app repair'
+    Assert-True ($iss.Contains("else if DriverOutcome <> 'script-failed' then") -and
+        $iss.Contains("CustomMessage('ReportFallback')")) 'manual report when the file cannot be saved'
+}
+
 Test 'the new package is in the driver store before the old one is deleted' {
     New-World -Devices @(Fake-Device) -BoundFolder 'OLD' -BoundHashes $OldHashes -Packages @('oem5.inf', 'oem9.inf') `
         -Endpoints @(Fake-Endpoint)
@@ -1246,7 +1290,7 @@ Test 'without the app, Windows goes back to the output it played to before' {
 function New-EarlierFolder([string]$Name) {
     $dir = Join-Path $TestDir $Name
     foreach ($f in 'stream-to-speaker.exe', 'unins000.exe', 'unins000.dat', 'README.md', 'driver\devcon.exe',
-                   'driver\StreamToSpeaker.inf', 'scripts\Diagnose.ps1', 'logs\install.log') {
+                   'driver\StreamToSpeaker.inf', 'scripts\Diagnose.ps1', 'logs\install.log', 'logs\setup-problem.txt') {
         $path = Join-Path $dir $f
         $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $path))
         [IO.File]::WriteAllText($path, $f)

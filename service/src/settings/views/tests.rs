@@ -653,6 +653,54 @@ fn a_refused_device_of_an_earlier_day_says_which_day() {
 }
 
 #[test]
+fn the_phone_link_is_revealed_for_one_visit_or_when_it_moves() {
+    let port = scripted(|_| {});
+    let mut h = H::new(port.clone(), Box::new(SettingsView::new(port.clone())), snap("pc-plain"));
+    let link = port.privacy().phone.unwrap().link.unwrap();
+    assert!(h.has("Copy link") && !h.has(&link));
+    h.click("Show the code and link");
+    assert!(h.has(&link));
+    h.click("Copy link");
+    assert!(h.has("Copied"));
+    h.click("Make a new link");
+    assert!(h.has("Copy link"));
+    h.view.hidden();
+    h.settle();
+    assert!(!h.has(&link));
+    h.flip("Control from your phone");
+    h.flip("Control from your phone");
+    assert!(h.has(&port.privacy().phone.unwrap().link.unwrap()));
+
+    let port = scripted(|s| s.privacy.phone.as_mut().unwrap().moved = Some("Moved".into()));
+    let moved = H::new(port.clone(), Box::new(SettingsView::new(port.clone())), snap("pc-plain"));
+    assert!(moved.has("Moved") && moved.has(&port.privacy().phone.unwrap().link.unwrap()));
+}
+
+#[test]
+fn replacing_the_scripts_key_explains_the_effect_before_and_afterwards() {
+    let port = scripted(|_| {});
+    let mut h = H::new(port.clone(), Box::new(SettingsView::new(port.clone())), snap("pc-plain"));
+    assert!(h.shows("Scripts on this network can use a key"));
+    h.flip("Let scripts and home automation control this app");
+    assert!(h.shows("Scripts on this network can use a key") && h.shows("stops the old one working in every script"));
+    h.click("Copy key");
+    assert!(h.has("Copied"));
+    let old = port.privacy().api.unwrap().key;
+    h.click("Make a new key");
+    assert_ne!(port.privacy().api.unwrap().key, old);
+    assert!(h.has("Copy key"));
+    assert!(h.has("Copy the new key into your scripts. The old key no longer works."));
+    h.view.hidden();
+    h.settle();
+    assert!(!h.shows("Copy the new key"));
+    port.set(|s| s.key_save_fails = true);
+    let current = port.privacy().api.unwrap().key;
+    h.click("Make a new key");
+    assert_eq!(port.privacy().api.unwrap().key, current);
+    assert!(h.has("The key couldn’t be replaced. Your scripts can still use the current key."));
+}
+
+#[test]
 fn each_settings_switch_changes_its_own_field() {
     let port = scripted(|s| { s.general.shortcuts.as_mut().unwrap().on = false; s.ma.offer = Some(false); });
     let mut h = H::new(port.clone(), Box::new(SettingsView::new(port)), snap("kitchen-playing"));
@@ -1936,6 +1984,7 @@ pub(in crate::settings) fn say_everything() -> Vec<String> {
     let lang = crate::model::text::Lang::English;
     quitting_explains_the_silence_only_for_chosen_apps();
     the_playback_check_shows_only_chosen_apps_after_the_roles_return();
+    replacing_the_scripts_key_explains_the_effect_before_and_afterwards();
     advanced_reset_restores_every_value_and_expires_on_edit_or_close();
     recording_keeps_shift_for_the_large_step();
     reset_and_remove_only_act_after_confirmation();

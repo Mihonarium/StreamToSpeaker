@@ -442,7 +442,7 @@ fn pc_row(scene: &Scene) -> PcRow {
             .outputs
             .iter()
             .map(|o| {
-                let current = marked && Some(&o.id) == output_id;
+                let current = scene.situation.plays_on_output(&o.id);
                 let name = scene.output_label(o);
                 OutputRow {
                     available: true,

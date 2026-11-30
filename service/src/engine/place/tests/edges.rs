@@ -439,6 +439,13 @@ fn chosen_apps_return_the_default_after_headphones_go() {
 }
 
 #[test]
+fn choosing_an_output_that_disappeared_keeps_the_current_speaker() {
+    let mut r = Rig::on_kitchen();
+    assert_eq!(r.cmd(Command::SwitchOutput(out("gone"))), Err(Refusal::ControlChanged));
+    assert_eq!(r.sit().place_speaker(), Some(&id(K)));
+}
+
+#[test]
 fn sending_everything_again_asks_the_screen_reader_and_explains_a_refusal() {
     let mut r = Rig::on_kitchen();
     r.w.settings.only_some_apps = true;

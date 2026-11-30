@@ -29,6 +29,7 @@ pub struct State {
     pub speakers: SpeakersView,
     pub pages: Vec<SpeakerView>,
     pub general: GeneralView,
+    pub key_save_fails: bool,
     pub rejected_shortcut: Option<Vec<String>>,
     pub ma: MaView,
     /// What a Music Assistant on another network is told.
@@ -377,6 +378,11 @@ fn apply(s: &mut State, act: &Act) {
                 p.link = on.then(|| "http://192.168.1.23:5901/r/2f7a9c41d0b85e63a1c4f09b7d2e8a56/".into());
             }
         }
+        Act::NewKey if !s.key_save_fails => {
+            if let Some(a) = &mut s.privacy.api {
+                a.key = Some(crate::web_access::WebSecret::generate().unwrap().to_hex());
+            }
+        }
         Act::Api(on) => {
             if let Some(a) = &mut s.privacy.api {
                 a.on = *on;
@@ -492,6 +498,7 @@ pub fn example() -> State {
             sendspin: Some(false),
         },
         pages: vec![kitchen, living_p, bedroom_p, office_p, garage_p, den_p, desk_p, neighbour_p],
+        key_save_fails: false,
         rejected_shortcut: None,
         general: GeneralView {
             what_plays: Some(WhatPlays::Everything),

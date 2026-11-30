@@ -17,6 +17,7 @@ use super::view::View;
 /// The id that names This PC wherever the API names a place
 /// (`POST /api/select` with `{"id": "this-pc"}`).
 pub const THIS_PC_ID: &str = "this-pc";
+pub(crate) const OUTPUT_PREFIX: &str = "pc-output:";
 
 /// Where the sound plays and what can be done about it, now: the controls
 /// of what plays first, then the list.
@@ -75,7 +76,7 @@ pub struct Volume {
 /// One row of the list.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Entry {
-    /// [`THIS_PC_ID`] or the speaker's id, for `POST /api/select`.
+    /// A speaker ID, [`THIS_PC_ID`], or `pc-output:<id>` for a specific PC output.
     pub id: String,
     pub name: String,
     /// The row's state (*Not found*, *Connecting…*) or This PC's output.
@@ -211,6 +212,11 @@ pub struct PageWords {
     /// *Can't reach DESKTOP-7Q. Last update {time}.*: the page fills in
     /// the time of its last update.
     pub cant_reach: String,
+    pub connecting: String,
+    pub cant_reach_yet: String,
+    pub no_answer: String,
+    pub action_failed: String,
+    pub waiting: String,
     /// *Try DESKTOP-7Q again*
     pub try_again: String,
     pub link_gone: String,
@@ -228,10 +234,20 @@ pub fn page_words(lang: Lang, pc: &str) -> PageWords {
         },
         title: t!(lang, AppName),
         cant_reach: t!(lang, PhoneCantReach, pc = pc, time = "{time}"),
+        connecting: t!(lang, PhoneConnecting, pc = pc),
+        cant_reach_yet: t!(lang, PhoneCantReachYet, pc = pc),
+        no_answer: t!(lang, PhoneNoAnswer, pc = pc),
+        action_failed: t!(lang, PhoneActionFailed),
+        waiting: t!(lang, PhoneWaiting, pc = pc),
         try_again: t!(lang, TrySpeakerAgain, speaker = pc),
-        link_gone: t!(lang, PhoneLinkGone),
+        link_gone: format!("{} {}", t!(lang, PhoneLinkGone), t!(lang, PhoneGetLink)),
         close: t!(lang, Close),
     }
+}
+
+/// Guidance for scripts refused by the API.
+pub(crate) fn scripts_access_error(lang: Lang, enabled: bool) -> String {
+    if enabled { t!(lang, ApiKeyNeeded) } else { t!(lang, ApiOff) }
 }
 
 /// The id of the place line 1 names.
@@ -319,7 +335,7 @@ fn hash_text(text: &str) -> String {
 
 pub(crate) fn volume_owner(scene: &super::scene::Scene) -> String {
     match &scene.situation.spot {
-        Spot::ThisPc(Some(id)) => format!("pc-output:{}", id.as_str()),
+        Spot::ThisPc(Some(id)) => format!("{OUTPUT_PREFIX}{}", id.as_str()),
         Spot::ThisPc(None) => THIS_PC_ID.to_owned(),
         Spot::Speaker(id) => id.as_str().to_owned(),
     }
@@ -435,16 +451,33 @@ impl<'a> Page<'a> {
             About::Empty | About::Search(_) => (None, None),
         };
         let pc = &panel.list.this_pc;
-        let mut places = vec![Entry {
-            id: THIS_PC_ID.to_string(),
-            name: pc.name.clone(),
-            state: Some(pc.output.clone()),
-            current: pc.marked,
-            can_switch: !pc.marked && pc.command.is_some(),
-            warn: false,
-            busy: false,
-            spoken: pc.tooltip.clone().unwrap_or_else(|| pc.name.clone()),
-        }];
+        let mut places = if view.scene.outputs.len() > 1 {
+            view.scene.outputs.iter().map(|output| {
+                let name = t!(self.lang, PcOutputEntry, output = &view.scene.output_label(output));
+                let current = view.scene.situation.plays_on_output(&output.id);
+                Entry {
+                    id: format!("{OUTPUT_PREFIX}{}", output.id.as_str()),
+                    spoken: name.clone(),
+                    name,
+                    state: None,
+                    current,
+                    can_switch: !current,
+                    warn: false,
+                    busy: false,
+                }
+            }).collect()
+        } else {
+            vec![Entry {
+                id: THIS_PC_ID.to_string(),
+                name: pc.name.clone(),
+                state: Some(pc.output.clone()),
+                current: pc.marked,
+                can_switch: !pc.marked && pc.command.is_some(),
+                warn: false,
+                busy: false,
+                spoken: pc.tooltip.clone().unwrap_or_else(|| pc.name.clone()),
+            }]
+        };
         places.extend(panel.list.rows.iter().map(entry));
         let search = match &panel.about {
             About::Search(s) => Some(s),
@@ -642,7 +675,9 @@ mod tests {
     fn this_pc_is_in_the_list_and_can_be_switched_back_to() {
         let s = status_of("kitchen-playing");
         let pc = &s.places[0];
-        assert_eq!((pc.id.as_str(), pc.name.as_str()), (THIS_PC_ID, "This PC"));
+        assert_eq!((pc.id.as_str(), pc.name.as_str()), ("pc-output:Speakers", "This PC: Speakers"));
+        assert_eq!(s.places[1].name, "This PC: Headphones");
+        assert!(s.places[1].can_switch && !s.places[1].current);
         assert!(pc.can_switch && !pc.current);
         let kitchen = s.places.iter().find(|e| e.name == "Kitchen").unwrap();
         assert!(kitchen.current && !kitchen.can_switch);
@@ -652,6 +687,45 @@ mod tests {
         assert!(s.places[0].current && !s.places[0].can_switch);
         assert!(s.places.iter().any(|e| e.name == "Kitchen" && e.can_switch));
         assert!(s.delay.is_none());
+        let headphones = status_of("pc-headphones-connected");
+        assert!(!headphones.places[0].current && headphones.places[0].can_switch);
+        assert!(headphones.places[1].current && !headphones.places[1].can_switch);
+
+        let single = status(&view(samples::scene(), None, false, 1));
+        assert_eq!(single.places[0].id, THIS_PC_ID);
+        assert!(single.places[0].can_switch);
+    }
+
+    #[test]
+    fn outputs_with_the_same_short_name_match_the_panel_and_tray() {
+        let mut scene = samples::named("kitchen-playing");
+        let usb_id = scene.outputs[1].id.clone();
+        scene.outputs[1].name = "Speakers".into();
+        scene.outputs[1].friendly = "Speakers (USB Audio)".into();
+        scene.situation.pc_output = Some(usb_id);
+
+        for on_pc in [false, true] {
+            if on_pc { samples::on_pc(&mut scene); }
+            let v = view(scene.clone(), None, false, 1);
+            let phone = status(&v);
+            for (i, label) in ["Speakers (Realtek Audio)", "Speakers (USB Audio)"].iter().enumerate() {
+                let panel = &v.panel.list.this_pc.outputs[i];
+                let tray = &v.tray.menu[2 + i];
+                let entry = &phone.places[i];
+                assert_eq!(panel.name, *label);
+                assert_eq!(panel.spoken, format!("This PC: {label}"));
+                assert_eq!(tray.label, panel.spoken);
+                assert_eq!(entry.name, tray.label);
+                assert_eq!(entry.spoken, entry.name);
+                let id = &scene.outputs[i].id;
+                assert_eq!(entry.id, format!("{OUTPUT_PREFIX}{}", id.as_str()));
+                assert_eq!(panel.command, Command::SwitchOutput(id.clone()));
+                assert_eq!(panel.marked, on_pc && i == 1);
+                assert_eq!(tray.checked, panel.marked);
+                assert_eq!(entry.current, panel.marked);
+                assert_eq!(entry.can_switch, !entry.current);
+            }
+        }
     }
 
     #[test]
@@ -690,7 +764,7 @@ mod tests {
             let s = status(&v);
             // More speakers than a short list holds, and each is there.
             assert!(v.panel.list.rows.len() >= 12, "{sample}: {}", v.panel.list.rows.len());
-            assert_eq!(s.places.len(), 1 + v.panel.list.rows.len(), "{sample}");
+            assert_eq!(s.places.len(), v.scene.outputs.len().max(1) + v.panel.list.rows.len(), "{sample}");
         }
     }
 
@@ -698,7 +772,7 @@ mod tests {
     fn the_phone_lists_the_group_and_both_pairs_as_the_panel_does() {
         let v = view_of("kitchen-pairs");
         let s = status(&v);
-        let names = s.places.iter().skip(1).map(|r| &r.name).collect::<Vec<_>>();
+        let names = s.places.iter().skip(v.scene.outputs.len().max(1)).map(|r| &r.name).collect::<Vec<_>>();
         assert_eq!(names, v.panel.list.rows.iter().map(|r| &r.name).collect::<Vec<_>>());
         let row = |id: &str| s.places.iter().find(|r| r.id == id).unwrap();
         assert_eq!(row("living").name, "Living Room + Dining Room");
@@ -880,7 +954,7 @@ mod tests {
         let w = page_words(Lang::English, "DESKTOP-7Q");
         assert_eq!(w.cant_reach, "Can’t reach DESKTOP-7Q. Last update {time}.");
         assert_eq!(w.try_again, "Try DESKTOP-7Q again");
-        assert!(w.link_gone.contains("Control from your phone"), "{}", w.link_gone);
+        assert_eq!(w.link_gone, "This link no longer works. In Settings on the PC, make sure “Control from your phone” is on. Choose “Copy link”, or scan the code. If the code is hidden, choose “Show the code and link”.");
     }
 
     #[test]

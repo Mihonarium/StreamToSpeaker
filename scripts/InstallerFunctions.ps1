@@ -1369,7 +1369,7 @@ $StsEarlierInstallFiles = @(
     'scripts\Uninstall-Driver.ps1', 'scripts\Remove-TestCertificate.ps1', 'scripts\InstallerFunctions.ps1',
     'scripts\Install-Driver.ps1', 'scripts\Set-FirewallRule.ps1', 'scripts\Remove-SignInEntries.ps1',
     'scripts\Find-RunningCopies.ps1', 'scripts\Remove-EarlierInstall.ps1',
-    'logs\install.log')
+    'logs\install.log', 'logs\setup-problem.txt')
 $StsEarlierInstallFolders = @('logs', 'scripts', 'driver')
 # The logs the app's Repair and its installing of the driver again write in
 # the logs folder beside it: one file per run, named after the run.
@@ -1859,6 +1859,7 @@ function New-DriverTools {
 function New-DriverResult([string]$Result, [int]$ExitCode) {
     [pscustomobject]@{
         Result        = $Result
+        ToolCode      = $null
         ExitCode      = $ExitCode
         Problem       = 0
         Restart       = $false
@@ -2058,6 +2059,7 @@ function Invoke-DriverInstallSteps {
                 $null = & $Tools.RecordCerts @($recorded | Where-Object { $_ -ne $currentCert })
             }
             $r = New-DriverResult 'stage-failed' 20
+            $r.ToolCode = $code
             $r.KeptBefore = $devices.Count -gt 0
             $r.Action = $plan.Action
             $r.WasDefault = $rolesBefore.Count -gt 0
@@ -2090,10 +2092,11 @@ function Invoke-DriverInstallSteps {
     #    when a change fails, what became of the old device is read back.
     $oldIds = @($devices | ForEach-Object { $_.InstanceId })
     $failed = {
-        param([int]$Problem = 0)
+        param([int]$Problem = 0, $ToolCode = $null)
         $r = New-DriverResult 'device-failed' 21
         $r.Action = $plan.Action
         $r.Problem = $Problem
+        $r.ToolCode = $ToolCode
         $r.KeptBefore = Test-DeviceAsBefore -Before $plan.Device -Now @(& $Tools.GetDevices)
         $r
     }
@@ -2125,7 +2128,7 @@ function Invoke-DriverInstallSteps {
         if ($code -eq 1) { $windowsRestart = $true }
         elseif ($code -ne 0) {
             & $undo
-            return (& $failed)
+            return (& $failed -ToolCode $code)
         }
     } elseif ($plan.Action -eq 'Create') {
         $orphans = @(Select-OrphanedEndpoints $endpoints)
@@ -2138,7 +2141,7 @@ function Invoke-DriverInstallSteps {
         if ($code -eq 1) { $windowsRestart = $true }
         elseif ($code -ne 0) {
             & $undo
-            return (& $failed)
+            return (& $failed -ToolCode $code)
         }
     } elseif ($plan.Action -eq 'Rebuild') {
         $code = & $Tools.CreateDevice $inf
@@ -2146,7 +2149,7 @@ function Invoke-DriverInstallSteps {
         elseif ($code -ne 0) {
             & $removeNew
             & $undo
-            return (& $failed)
+            return (& $failed -ToolCode $code)
         }
     }
 
@@ -2307,4 +2310,52 @@ function Format-DriverResult($Result) {
         [int]$Result.Problem, [int][bool]$Result.KeptBefore, $(if ($Result.Action) { $Result.Action } else { 'none' }),
         [int]$Result.ExtrasRemoved, [int]$Result.ExtrasLeft, [int][bool]$Result.WasDefault, [int][bool]$Result.IsDefault,
         [int][bool]$Result.SoundMoved, [int][bool]$Result.Reinstalled
+}
+
+# Only fixed outcomes, numbers and flags enter the report. The transcript
+# and Windows' descriptions can include account, computer and speaker names.
+function Save-SetupProblemReport($Result, [string]$LogDirectory, [version]$SetupVersion, [bool]$TestBuild, [bool]$HasCatalog) {
+    $outcomes = @('test-signing-off', 'trust-failed', 'stage-failed', 'device-failed',
+                  'driver-not-started', 'endpoint-missing', 'endpoint-off')
+    if ($outcomes -cnotcontains $Result.Result -or (Test-PathHasLink $LogDirectory)) { return $false }
+    $path = Join-Path $LogDirectory 'setup-problem.txt'
+    $temp = Join-Path $LogDirectory ([IO.Path]::GetRandomFileName())
+    $created = $false
+    try {
+        $lines = @(
+            'Stream To Speaker Setup'
+            "Setup version: $SetupVersion"
+            "Recorded (UTC): $([DateTime]::UtcNow.ToString('u'))"
+            "Windows build: $([Environment]::OSVersion.Version.Build)"
+            "Test build: $TestBuild"
+            "Driver catalog included: $HasCatalog"
+            "Driver step: $($Result.Result)"
+            "Restart requested by driver step: $([bool]$Result.Restart)"
+        )
+        if (@('Keep', 'Create', 'Update', 'Rebuild') -ccontains $Result.Action) { $lines += "Device action: $($Result.Action)" }
+        if ($Result.Problem -ne 0 -or $Result.Result -in 'driver-not-started', 'endpoint-missing', 'endpoint-off') {
+            $lines += "Device Manager problem code: $([int]$Result.Problem)"
+        }
+        if ($Result.Result -in 'stage-failed', 'device-failed') { $lines += "Previous driver kept: $([bool]$Result.KeptBefore)" }
+        if ($null -ne $Result.ToolCode) { $lines += "Driver tool exit code: $([int]$Result.ToolCode)" }
+        $stream = [IO.File]::Open($temp, 'CreateNew', 'Write', 'None')
+        $created = $true
+        try {
+            $bytes = [Text.Encoding]::UTF8.GetBytes(($lines -join "`r`n") + "`r`n")
+            $stream.Write($bytes, 0, $bytes.Length)
+        } finally { $stream.Dispose() }
+        if ([IO.File]::Exists($path)) {
+            if (Test-PathHasLink $path) { return $false }
+            [IO.File]::Replace($temp, $path, [System.Management.Automation.Language.NullString]::Value)
+        } else {
+            [IO.File]::Move($temp, $path)
+        }
+        return $true
+    } catch {
+        return $false
+    } finally {
+        if ($created -and [IO.File]::Exists($temp)) {
+            try { [IO.File]::Delete($temp) } catch { }
+        }
+    }
 }

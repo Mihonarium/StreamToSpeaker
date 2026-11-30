@@ -679,6 +679,10 @@ impl Situation {
         }
     }
 
+    pub(super) fn plays_on_output(&self, output: &PcOutputId) -> bool {
+        matches!(&self.spot, Spot::ThisPc(Some(id)) if id == output)
+    }
+
     /// The row of `id`, if the speaker is known.
     pub fn speaker(&self, id: &SpeakerId) -> Option<&SpeakerNow> {
         self.speakers.iter().find(|s| &s.id == id)

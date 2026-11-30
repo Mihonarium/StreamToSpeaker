@@ -1,6 +1,6 @@
 'use strict';
-// The phone page: what /api/status says, drawn as text and kept current
-// in place; taps go to the same API that scripts use.
+// The phone page: what /phone/status says, drawn as text and kept current
+// in place; taps go to the controls enabled by the phone link.
 (function () {
   const key = location.pathname.split('/')[2] || '';
   const words = document.body.dataset;
@@ -8,7 +8,7 @@
   const level = $('level');
 
   let status = null;
-  let lastUpdate = new Date();
+  let lastUpdate = null;
   let failures = 0;
   let gone = false;
   let timer = 0;
@@ -65,21 +65,27 @@
     polling = true;
     clearTimeout(timer);
     try {
-      const r = await call('GET', '/api/status', undefined, 5000);
+      const r = await call('GET', '/phone/status', undefined, 5000);
+      if (gone) return;
       if (isGone(r)) {
         showGone();
+      } else if (r.status === 503) {
+        failures = 0;
+        setOffline(false);
+        $('controls').disabled = true;
+        $('connecting').hidden = false;
       } else if (!r.ok) {
         throw new Error('status ' + r.status);
       } else {
         const s = await r.json();
         failures = 0;
+        render(s);
         lastUpdate = new Date();
         setOffline(false);
-        render(s);
       }
     } catch (e) {
       failures += 1;
-      if (failures >= 2) setOffline(true);
+      if (!gone && (!lastUpdate || failures >= 2)) setOffline(true);
     }
     polling = false;
     if (gone) return;
@@ -97,6 +103,7 @@
     let done = false;
     try {
       const r = await call('POST', path, body, timeoutMs);
+      if (gone) return false;
       if (isGone(r)) {
         showGone();
         return false;
@@ -105,17 +112,18 @@
         done = true;
         hideError();
       } else {
-        let text = '';
-        try {
-          text = (await r.json()).error || '';
-        } catch (e) {
-          text = '';
+        let text = words.actionFailed;
+        if (r.status === 409 || r.status === 500) {
+          try {
+            const message = (await r.json()).error;
+            if (typeof message === 'string' && message.trim()) text = message;
+          } catch (e) { /* The reply had no usable explanation. */ }
         }
-        if (text) showError(text);
+        showError(text);
       }
     } catch (e) {
-      // No answer: the status asked next says whether the PC can be
-      // reached, and one more failure is enough to say it can't.
+      if (gone) return false;
+      showError(words.noAnswer);
       failures = Math.max(failures, 1);
     }
     poll();
@@ -124,13 +132,15 @@
 
   function setOffline(on) {
     document.body.classList.toggle('offline', on);
+    $('connecting').hidden = true;
     $('controls').disabled = on;
     $('offline').hidden = !on;
-    if (on) setText($('offline-text'), words.cantReach.replace('{time}', clock(lastUpdate)));
+    if (on) setText($('offline-text'), lastUpdate ? words.cantReach.replace('{time}', clock(lastUpdate)) : words.cantReachYet);
   }
 
   function showGone() {
     gone = true;
+    $('connecting').hidden = true;
     clearTimeout(timer);
     closeExact();
     $('app').hidden = true;
@@ -255,8 +265,9 @@
       // This PC's output goes under its name, as in the panel.
       b.classList.toggle('stacked', e.id === 'this-pc');
       setText(b.children[0], e.name);
-      setText(b.children[1], e.state || '');
-      b.setAttribute('aria-label', e.spoken);
+      const waiting = pendingRow === e.id;
+      setText(b.children[1], waiting ? words.waiting : e.state || '');
+      b.setAttribute('aria-label', waiting ? e.spoken + '. ' + words.waiting : e.spoken);
       b.disabled = !e.can_switch && !e.current;
       if (e.current) {
         b.setAttribute('aria-current', 'true');
@@ -417,7 +428,7 @@
   async function setExact() {
     const ms = typedMs();
     if (ms === null || exactFor === null) return;
-    if (await act('/api/delay', Object.assign({ delay_ms: ms }, exactFor), 10000)) closeExact();
+    if (await act('/phone/delay', Object.assign({ delay_ms: ms }, exactFor), 10000)) closeExact();
   }
 
   function sendVolume(change) {
@@ -430,7 +441,7 @@
     volumeNext = null;
     if (!body) return;
     volumeSending = true;
-    await act('/api/volume', body, 5000);
+    await act('/phone/volume', body, 5000);
     volumeSending = false;
     if (volumeNext) sendNextVolume();
   }
@@ -469,7 +480,7 @@
   $('mute').addEventListener('pointercancel', () => { mutePress = null; });
   $('mute').addEventListener('click', (event) => {
     if (!status || !status.place.volume) return;
-    act('/api/volume', (event.detail && mutePress) || muteTarget(), 5000);
+    act('/phone/volume', (event.detail && mutePress) || muteTarget(), 5000);
     mutePress = null;
   });
 
@@ -491,12 +502,14 @@
   $('places').addEventListener('click', (ev) => {
     const b = ev.target.closest('button.row');
     if (!b || b.disabled || b.getAttribute('aria-current') === 'true') return;
-    pendingRow = b.dataset.id;
-    b.classList.add('busy');
+    const id = b.dataset.id;
+    pendingRow = id;
+    renderPlaces(status.places);
     // A switch answers once the speaker plays, or once the app has given
     // up on it, which can take more than a minute.
-    act('/api/select', { id: b.dataset.id }, 75000).finally(() => {
-      pendingRow = null;
+    act('/phone/select', { id }, 75000).finally(() => {
+      if (pendingRow === id) pendingRow = null;
+      if (status) renderPlaces(status.places);
     });
   });
 
@@ -510,14 +523,14 @@
     const body = (ev.detail && delayPress) || delayTarget();
     delayPress = null;
     body[b.dataset.change + '_ms'] = Number(b.dataset.ms);
-    act('/api/delay', body, 10000);
+    act('/phone/delay', body, 10000);
   });
 
   // Every other button is one the app offered by name.
   document.addEventListener('click', (ev) => {
     const b = ev.target.closest('button[data-act]');
     if (!b || b.disabled) return;
-    act('/api/act', { act: b.dataset.act }, 15000);
+    act('/phone/act', { act: b.dataset.act }, 15000);
   });
 
   $('exact-open').addEventListener('click', openExact);

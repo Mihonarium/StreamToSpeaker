@@ -52,6 +52,10 @@ pub fn scenes() -> Vec<Scene> {
         s("view-settings-advanced-reset", 0.0, |ui, _| advanced(ui, AdvancedScene::Reset)),
         s("view-settings-advanced-earlier", 0.0, |ui, _| advanced(ui, AdvancedScene::Earlier)),
         s("view-settings-all-on", 1590.0, settings_open),
+        s("view-settings-phone-link-moved", 0.0, |ui, _| settings_view(ui, "settings-phone-link-moved", |s| {
+            let phone = s.privacy.phone.as_mut().unwrap();
+            phone.moved = Some(crate::model::text::t!(crate::model::Lang::English, SetLinkMoved, old = 5900, new = 5901));
+        })),
         s("view-settings-listening", 0.0, |ui, _| settings_view(ui, "settings-listening", |s| {
             s.general.shortcuts.as_mut().unwrap().on = false;
             s.privacy.phone.as_mut().unwrap().on = false;

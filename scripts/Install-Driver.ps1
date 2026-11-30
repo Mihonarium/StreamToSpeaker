@@ -55,7 +55,8 @@ param(
     # This Setup ships no test certificate.
     [switch]$SkipTestCertificate,
     # The INF names a catalog that this build did not ship.
-    [switch]$NoCatalog
+    [switch]$NoCatalog,
+    [version]$SetupReportVersion
 )
 
 $ErrorActionPreference = 'Continue'
@@ -94,6 +95,9 @@ try {
         -Reinstall:$Reinstall -SkipTestCertificate:$SkipTestCertificate -NoCatalog:$NoCatalog
     $line = Format-DriverResult $result
     $exitCode = $result.ExitCode
+    if ($SetupReportVersion -and $result.Result -ne 'ok') {
+        if (Save-SetupProblemReport $result $logDir $SetupReportVersion (-not $SkipTestCertificate) (-not $NoCatalog)) { $line += ' report=1' }
+    }
 } catch {
     Write-Host "Install-Driver failed: $($_.Exception.Message)"
     Write-Host $_.ScriptStackTrace

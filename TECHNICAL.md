@@ -208,7 +208,7 @@ the name: at the first install in a folder, a file of one of those names that
 is there already is the person's, Setup leaves it as it is and records its
 name (`HKLM\SOFTWARE\StreamToSpeaker\Setup`, value `PersonsFiles`), and
 updates leave it alone too. Uninstall removes only what Setup wrote and, by
-name, what the app's own tools wrote (`logs\install.log`,
+name, what the app's own tools wrote (`logs\install.log`, `logs\setup-problem.txt`,
 `logs\repair-output-<run>.log`, `logs\reinstall-driver-<run>.log`); the
 `logs` folder goes only when that leaves it empty.
 
@@ -218,12 +218,15 @@ notifications. Setup's last page says what happened and what to do. Exit
 codes besides Inno Setup's own: 20 when Setup couldn't finish setting up the
 sound driver, 3010 for a silent install that needs a restart (a silent
 install never restarts the PC). The scripts log to `logs\install.log` in the
-install directory, not to `%LOCALAPPDATA%`. That file names the Windows
-account and the PC, so a report should carry the output of
-`scripts\Diagnose.ps1` instead: a report of the driver, the device, the output
-device and the firewall, with names and addresses replaced (it asks, first
-and last, to be read through before it is posted); Setup's last page gives
-that command when Windows refused the driver. `scripts\Reset-Install.ps1`
+install directory, not to `%LOCALAPPDATA%`. That log names the Windows
+account and the PC. When the driver step returns a failure, Setup tries to save
+`logs\setup-problem.txt` with the Setup version, time, Windows build and driver outcome. It records the
+build and restart flags, and includes the device action, problem code, previous
+driver status and driver tool exit code when available. This works in silent installs.
+When Setup can open programs as the signed-in user, the finished page offers the saved report and a new GitHub issue.
+For a separate report, `scripts\Diagnose.ps1` prints the status of the sound driver,
+the sound device, the Stream To Speaker output device and the firewall, with names
+and addresses replaced. Read it before sharing. `scripts\Reset-Install.ps1`
 clears the driver for a fresh start. Uninstall
 closes the app, moves Windows off the Stream To Speaker output device where the PC has
 another output that works, and removes the device, the driver packages, the
@@ -265,7 +268,7 @@ Speaker (not running)" (`endpoint_name.rs`).
 | *(none)* | The window and the icon in the system tray on the taskbar (the panel opens from the icon). Started by the sign-in entry (`--startup`), only the icon. Closing the window leaves the app running; Quit, in Settings or the icon's menu, ends it. |
 | `--no-tray` | No icon in the system tray: the window opens at start, and closing it quits. |
 | `--headless` | No window and no icon; the last place, `--player`, or (in a terminal) a prompt. For service installs and SSH; `--web-link` prints the phone page's link. |
-| `--web` | Turns on *Control from your phone* for this run: the phone page and the HTTP/JSON API, behind a secret link ([HTTP API](#http-api)). Combines with any mode; with `--headless` the link is printed once at start, to a console that a service may not have. |
+| `--web` | Turns on *Control from your phone* for this run and opens access through the phone link ([HTTP API](#http-api)). Combines with any mode; with `--headless` the link is printed once at start, to a console that a service may not have. |
 | `--web-link` | Prints the phone page's link and exits (making its key if there is none yet). Run it as the account the app runs under, with the app's `--port` and `--advertise-ip`. |
 
 By default, `/stream.raw` is available during a speaker session to this PC,
@@ -274,10 +277,9 @@ The panel identifies addresses reported in the coordinator’s own group
 topology when explaining a refused request. The stream still requires an
 independently confirmed member or an explicit permission.
 Turning on *Let any device on this network get this PC's sound* in Settings
-makes the stream available to any network device whenever the app runs. The
-API is available with either switch in Settings, *Control from your phone*
-or *Let scripts and home automation control this app*, or with
-`--web` ([HTTP API](#http-api)).
+makes the stream available to any network device whenever the app runs.
+The scripts API is available with *Let scripts and home automation control this app*
+in Settings ([HTTP API](#http-api)).
 
 ## Speaker selection
 
@@ -393,7 +395,7 @@ the speaker's range.
 
 ```bash
 API=...   # the API address in Settings, such as http://192.168.1.23:5901/api
-KEY=...   # Copy key in Settings, or the 32 hex digits after /r/ in the phone link
+KEY=...   # Copy key in Settings
 curl -X POST -H "Authorization: Bearer $KEY" "$API/latency/adjust?ms=100"   # remove 100 ms
 curl -X POST -H "Authorization: Bearer $KEY" "$API/latency/adjust?ms=-25"   # add 25 ms
 curl -X POST -H "Authorization: Bearer $KEY" "$API/resync"                  # reconnect
@@ -467,8 +469,9 @@ app listens on: 5901 unless another program had that port) and has
 **Make a new key** immediately retires the previous scripts key.
 
 **Control from your phone** in Settings, or `--web` at launch, enables the
-phone page and JSON API using a phone link, `http://<host>:<port>/r/<key>/`.
-Scan the QR code or choose **Copy link**. A `--headless --web` run prints
+phone page using a phone link, `http://<host>:<port>/r/<key>/`.
+Scan the QR code or choose **Copy link**. On a later visit, **Show the code and link**
+reveals the code again. A `--headless --web` run prints
 the link to standard output once at startup. For a service, run
 `stream-to-speaker.exe --web-link` under its Windows account with the same
 `--port` and `--advertise-ip` options. **Make a new link** immediately
@@ -480,19 +483,18 @@ credential can control the app on this network.
 | Endpoint | Method | Effect | Available with |
 |---|---|---|---|
 | `/stream.raw` | GET | The sound, as the stream a UPnP speaker fetches ([Formats](#formats)). | yes |
-| `/r/<key>/` | GET | The phone page (its script: `/r/<key>/app.js`): the panel on a phone, drawn from `/api/status`, which it asks about once a second, changing in place. What plays now comes first (the place, its volume, then its delay control or what the app says about it, with the app's buttons), then the list. What only the PC does, the page names: *On the PC, choose “Enter the code…”.* When the PC can't be reached it says so and its controls stop; when the link no longer works, it says where to get a new one. | phone control or `--web` |
-| `/api/status` | GET | What the panel shows, in its words: the `place` (its `id`, `name`, `state`, `volume` and `offers`), the `delay` (its `text`, the `ways` to choose from, two `columns` of `buttons`, a `line`, and `exact`: the delay in use for typing in) or a `message` (with its `offers`), the `places` (This PC first, then every speaker, each with its `id`, `name`, `state`, `current` and `can_switch`), `search`, and a `version` that changes whenever any of it does. `offers` hold the app's `buttons`, each with the `act` that `/api/act` takes, and `on_pc`, the sentence for what only the PC does. | scripts, phone control or `--web` |
-| `/api/speakers` | GET | The speakers: `{"speakers": [{"id", "name", "ip", "active", "manual"}]}`. | scripts, phone control or `--web` |
-| `/api/select` | POST | `{"id": "<id>"}` with `Content-Type: application/json` — switch to that speaker (an `id` from `/api/speakers` or `/api/status`), or with `"this-pc"` to This PC. Answers `{"ok": true}` once it plays, else an `error`. | scripts, phone control or `--web` |
-| `/api/volume` | POST | `{"level": N}` (0–100) and/or `{"muted": true}` (or `false`) — the place's volume, within its limit. With `"place"` (an `id` from `/api/status`), nothing changes once that isn't the place any more. | scripts, phone control or `--web` |
-| `/api/delay` | POST | One of `{"remove_ms": N}` and `{"add_ms": N}` (1 ≤ `N` ≤ 5000), `{"delay_ms": N}` (the delay itself, 0 ≤ `N` ≤ 60000) and `{"use_default": true}` (the speaker's default delay again) — on the place's speaker, or on `"speaker"` (an `id`), within its range. | scripts, phone control or `--web` |
-| `/api/act` | POST | `{"act": "<act>"}` — do what a button in `/api/status` does (*Cancel*, *Try Kitchen again*, a way to the speaker, *Use the default: 150 ms*), while it is offered. | scripts, phone control or `--web` |
-| `/api/resync` | POST | Reconnect the speaker that plays. | scripts, phone control or `--web` |
-| `/api/latency/adjust?ms=N` | POST | Remove `N` ms of the playing speaker's delay (`N<0` adds), −5000 ≤ `N` ≤ 5000. Answers `{"ok": true, "pending_frames": F}`: what is still to apply, in 44.1 kHz frames. | scripts, phone control or `--web` |
+| `/r/<key>/` | GET | The phone page loads `/r/<key>/app.js` and polls `/phone/status` about once a second while connected. What plays now comes first (the place, its volume, then its delay control or what the app says about it, with the app's buttons), then the list. What only the PC does, the page names: *On the PC, choose “Enter the code…”.* When the PC can't be reached it says so and its controls stop; when the link no longer works, it says where to get a new one. | phone control or `--web` |
+| `/api/status` | GET | Returns `place`, either `delay` or `message` when available, `places`, `search` and a `version` that changes with the panel. The current `place` includes its `id`, `name`, `state`, `volume` and `offers`. The `delay` includes its `text`, `ways`, two `columns` of `buttons`, a `line` and the `exact` delay control. The `places` list starts with This PC or its individual output devices, followed by the speakers. Each entry has an `id`, `name`, `state`, `current` and `can_switch`. `offers` hold the app's `buttons`, each with the `act` that `/api/act` takes, and `on_pc`, the sentence for what only the PC does. | scripts |
+| `/api/speakers` | GET | The speakers: `{"speakers": [{"id", "name", "ip", "active", "manual"}]}`. | scripts |
+| `/api/select` | POST | `{"id": "<id>"}` with `Content-Type: application/json` — switch to a speaker with its ID from `/api/speakers` or `/api/status`, to a PC output device with its full `pc-output:<id>` from `places`, or to This PC with `"this-pc"`. For a speaker, the call waits for the connection. For This PC or one of its output devices, it waits for the app to accept the switch. The response is `{"ok": true}` or an `error`. | scripts |
+| `/api/volume` | POST | `{"level": N}` (0–100) and/or `{"muted": true}` (or `false`) — the place's volume, within its limit. With `"place"` (an `id` from `/api/status`), nothing changes once that isn't the place any more. | scripts |
+| `/api/delay` | POST | One of `{"remove_ms": N}` and `{"add_ms": N}` (1 ≤ `N` ≤ 5000), `{"delay_ms": N}` (the delay itself, 0 ≤ `N` ≤ 60000) and `{"use_default": true}` (the speaker's default delay again) — on the place's speaker, or on `"speaker"` (an `id`), within its range. | scripts |
+| `/api/act` | POST | `{"act": "<act>"}` — do what a button in `/api/status` does (*Cancel*, *Try Kitchen again*, a way to the speaker, *Use the default: 150 ms*), while it is offered. | scripts |
+| `/api/resync` | POST | Reconnect the speaker that plays. | scripts |
+| `/api/latency/adjust?ms=N` | POST | Remove `N` ms of the playing speaker's delay (`N<0` adds), −5000 ≤ `N` ≤ 5000. Answers `{"ok": true, "pending_frames": F}`: what is still to apply, in 44.1 kHz frames. | scripts |
 | `/healthz` | GET | Returns `ok`. | yes |
 
-With phone and script access both off, API routes return `404` before checking
-a key. With either on, send an enabled scripts or phone key in the
+With script access off, `/api/` routes return `404`. With it on, send the scripts key in the
 `Authorization: Bearer <key>` header. An incorrect or missing key returns
 `401` with a JSON `error`. `/api/select`, `/api/volume`, `/api/delay` and
 `/api/act` answer a request the app refuses in its current state with `409`
@@ -505,7 +507,7 @@ for a body that isn't what they take.
 
 ```bash
 API=...   # the API address in Settings, such as http://192.168.1.23:5901/api
-KEY=...   # Copy key in Settings, or the 32 hex digits after /r/ in the phone link
+KEY=...   # Copy key in Settings
 curl -H "Authorization: Bearer $KEY" "$API/status"
 curl -X POST -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
      -d '{"id":"uuid:RINCON_..."}' "$API/select"
@@ -519,7 +521,8 @@ curl -X POST -H "Authorization: Bearer $KEY" -H "Content-Type: application/json"
      -d '{"delay_ms":180}' "$API/delay"
 ```
 
-With phone control off the page returns `404`. With it on,
+The phone page uses its own key for status, select, volume, delay and act under `/phone/`.
+With phone control off, the page and those routes return `404`. With it on,
 `/`, `/app.js` and a link with a wrong key answer `401` with a page saying where to find the link. Pages under `/r/` are sent
 with `Referrer-Policy: no-referrer` and `Cache-Control: no-store`, and the key
 is replaced by `<key>` wherever a request path is logged.

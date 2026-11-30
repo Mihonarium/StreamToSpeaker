@@ -454,11 +454,11 @@ pub struct HttpServerConfig {
     /// runtime latency trim / pad.
     pub latency_adjust: Option<LatencyAdjustCallback>,
     /// If set, exposes `GET /api/status`, `POST /api/volume`, `POST
-    /// /api/delay` and `POST /api/act`, which the phone page lives on, and
+    /// /api/delay` and `POST /api/act`, serves the phone’s controls, and
     /// answers `POST /api/select` in place of `speaker_select`.
     pub remote: Option<Arc<dyn Remote>>,
     /// The web page (under `/r/<key>/`) and the JSON API (`/api/*`):
-    /// whether they are on, and the key they need (see `web_access`).
+    /// whether each is on, and its own key (see `web_access`).
     /// The stream paths are always served regardless — the speaker
     /// can't function without it. `None` ⇒ no web page or API.
     pub web_access: Option<Arc<WebAccess>>,
@@ -941,7 +941,8 @@ impl Ctx {
             // `/`, `/app.js` and everything under the link's prefix,
             // whatever the key.
             ("GET", p, _) if p == "/" || p == "/app.js" || p.starts_with(LINK_PREFIX) => self.page(p),
-            ("GET", "/api/speakers" | "/api/status", _)
+            ("GET", "/api/speakers" | "/api/status" | "/phone/status", _)
+            | ("POST", "/phone/select" | "/phone/volume" | "/phone/delay" | "/phone/act", _)
             | ("POST", "/api/select" | "/api/resync" | "/api/latency/adjust" | "/api/volume" | "/api/delay" | "/api/act", _) => {
                 self.api(conn, head, path, &mut body_read)
             }
@@ -995,40 +996,41 @@ impl Ctx {
         reply.private()
     }
 
-    /// The JSON API. Every route needs an enabled phone or scripts key as a bearer token;
-    /// the state-changing ones are also refused to other sites' pages.
+    /// Only the controls the phone page presents accept a phone credential.
+    /// Both sets of routes apply the same origin and request-body checks.
     fn api(&self, conn: &mut Conn, head: &Head, path: &str, body_read: &mut bool) -> Reply {
-        let Some(access) = self.web_access.as_deref().filter(|a| a.api_enabled()) else {
-            return Reply::error(404, "API access is off. In Settings turn on Control from your phone or Let scripts and home automation control this app.");
+        use crate::model::{phone::scripts_access_error, Lang};
+        let auth = head.header("authorization");
+        let (route, phone) = if let Some(route) = path.strip_prefix("/phone/") {
+            let Some(access) = self.web_on() else { return Reply::text(404, "not found") };
+            if !access.phone_bearer_ok(auth) {
+                return Reply::unauthorized(&Lang::English.get(crate::model::text::Key::PhoneLinkGone, &[]));
+            }
+            (route, true)
+        } else {
+            let Some(access) = self.web_access.as_deref().filter(|a| a.api_enabled()) else {
+                return Reply::error(404, &scripts_access_error(Lang::English, false));
+            };
+            if !access.bearer_ok(auth) {
+                return Reply::unauthorized(&scripts_access_error(Lang::English, true));
+            }
+            (path.trim_start_matches("/api/"), false)
         };
-        if !access.bearer_ok(head.header("authorization")) {
-            debug!("http: refused {} {} from {}: no valid API key", head.method, path, conn.peer.ip());
-            // Script authors read this body raw (curl prints it as it
-            // comes), so it holds nothing JSON or `html_safe` escapes: the
-            // angle brackets of a `<key>` placeholder would reach them as
-            // six-character escapes. ASCII only, for consoles that don't
-            // show UTF-8.
-            return Reply::unauthorized(
-                "missing or wrong API key: send the header 'Authorization: Bearer' followed by a \
-                 space and an enabled key. In Settings use Copy key under Let scripts and home \
-                 automation control this app, or use the 32 hex digits after /r/ in the Control \
-                 from your phone link",
-            );
-        }
         if head.method == "GET" {
-            return if path == "/api/status" { self.status_json() } else { self.speakers_json() };
+            return if route == "status" { self.status_json() } else { self.speakers_json() };
         }
         if let Some(why) = cross_site_refusal(head) {
             info!("http: refused POST {} from {}: {}", path, conn.peer.ip(), why);
             return Reply::error(403, why);
         }
-        match path {
-            "/api/select" => self.select(conn, head, body_read),
-            "/api/resync" => self.resync(),
-            "/api/volume" => self.volume(conn, head, body_read),
-            "/api/delay" => self.delay(conn, head, body_read),
-            "/api/act" => self.act(conn, head, body_read),
-            _ => self.latency_adjust(&head.target),
+        match route {
+            "select" => self.select(conn, head, body_read, phone),
+            "resync" => self.resync(),
+            "volume" => self.volume(conn, head, body_read, phone),
+            "delay" => self.delay(conn, head, body_read, phone),
+            "act" => self.act(conn, head, body_read),
+            "latency/adjust" => self.latency_adjust(&head.target),
+            _ => Reply::text(404, "not found"),
         }
     }
 
@@ -1037,6 +1039,13 @@ impl Ctx {
         match self.remote.as_ref().and_then(|r| r.status()) {
             Some(status) => Reply::json(200, &status),
             None => Reply::error(503, "status unavailable"),
+        }
+    }
+
+    fn check_phone_control(&self, offered: impl FnOnce(&crate::model::phone::Status) -> bool) -> Result<(), Reply> {
+        let status = self.remote.as_ref().and_then(|r| r.status()).ok_or_else(|| Reply::error(503, "status unavailable"))?;
+        if offered(&status) { Ok(()) } else {
+            Err(Reply::error(409, &crate::model::phone::act_gone(crate::model::Lang::English)))
         }
     }
 
@@ -1053,7 +1062,7 @@ impl Ctx {
 
     /// `POST /api/volume`: `{"level": 0-100}` and/or `{"muted": bool}`,
     /// with the place they are for as `"place"` (optional).
-    fn volume(&self, conn: &mut Conn, head: &Head, body_read: &mut bool) -> Reply {
+    fn volume(&self, conn: &mut Conn, head: &Head, body_read: &mut bool, phone: bool) -> Reply {
         #[derive(serde::Deserialize)]
         struct Body {
             place: Option<String>,
@@ -1070,6 +1079,10 @@ impl Ctx {
         if body.level.is_none() && body.muted.is_none() {
             return Reply::error(400, "missing 'level' or 'muted' field");
         }
+        if phone {
+            if let Err(reply) = self.check_phone_control(|s| s.place.volume.as_ref()
+                .is_some_and(|v| v.enabled && body.place.as_ref() == Some(&v.owner))) { return reply; }
+        }
         let Some(remote) = &self.remote else {
             return Reply::error(503, "volume unavailable");
         };
@@ -1079,7 +1092,7 @@ impl Ctx {
     /// `POST /api/delay`: one of `{"remove_ms": N}`, `{"add_ms": N}`,
     /// `{"delay_ms": N}` (the delay itself) and `{"use_default": true}`,
     /// with the speaker as `"speaker"` (optional: the place's speaker).
-    fn delay(&self, conn: &mut Conn, head: &Head, body_read: &mut bool) -> Reply {
+    fn delay(&self, conn: &mut Conn, head: &Head, body_read: &mut bool, phone: bool) -> Reply {
         #[derive(serde::Deserialize)]
         struct Body {
             speaker: Option<String>,
@@ -1105,6 +1118,17 @@ impl Ctx {
                 )
             }
         };
+        if phone {
+            if let Err(reply) = self.check_phone_control(|s| s.delay.as_ref().is_some_and(|d| {
+                if body.speaker.as_ref() != Some(&d.speaker_id) || body.connection.as_ref() != Some(&d.connection) { return false; }
+                if body.delay_ms.is_some() { return d.exact.is_some(); }
+                d.columns.iter().filter(|c| c.enabled).flat_map(|c| &c.buttons).any(|b| match b.change {
+                    "remove" => body.remove_ms == Some(b.ms),
+                    "add" => body.add_ms == Some(b.ms),
+                    _ => false,
+                })
+            })) { return reply; }
+        }
         let Some(remote) = &self.remote else {
             return Reply::error(503, "delay unavailable");
         };
@@ -1189,7 +1213,7 @@ impl Ctx {
         Reply::text(200, "")
     }
 
-    /// The phone page. Its script asks `/api/status` for what to show; the
+    /// The phone page. Its script asks `/phone/status` for what to show; the
     /// words it needs when it can't ask are put into the page here.
     fn status_page(&self) -> Reply {
         let lang = crate::model::Lang::English;
@@ -1217,7 +1241,7 @@ impl Ctx {
         }
     }
 
-    fn select(&self, conn: &mut Conn, head: &Head, body_read: &mut bool) -> Reply {
+    fn select(&self, conn: &mut Conn, head: &Head, body_read: &mut bool, phone: bool) -> Reply {
         if !is_json_content_type(head.header("content-type")) {
             return Reply::error(415, "Content-Type must be application/json");
         }
@@ -1230,6 +1254,9 @@ impl Ctx {
         let Some(id) = extract_json_string(&body, "id") else {
             return Reply::error(400, "missing 'id' field");
         };
+        if phone {
+            if let Err(reply) = self.check_phone_control(|s| s.places.iter().any(|p| p.id == id && p.can_switch)) { return reply; }
+        }
         // The app behind the phone page tells a switch it refuses (409) from
         // one that didn't happen (500).
         if let Some(remote) = &self.remote {
@@ -1882,7 +1909,7 @@ impl Reply {
     }
 
     /// A short page under the status page's policy (no script at all).
-    fn html(status: u16, body: &'static str) -> Self {
+    fn html(status: u16, body: &str) -> Self {
         Self {
             status,
             content_type: Some("text/html; charset=utf-8"),
@@ -1898,7 +1925,8 @@ impl Reply {
     /// The page for `/`, `/app.js` and a wrong key: where to find the
     /// link.
     fn link_needed() -> Self {
-        let mut reply = Self::html(401, LINK_NEEDED_HTML);
+        let guidance = crate::model::Lang::English.get(crate::model::text::Key::PhoneGetLink, &[]);
+        let mut reply = Self::html(401, &LINK_NEEDED_HTML.replace("{guidance}", &html_escape(&guidance)));
         reply.headers.push(("WWW-Authenticate", WWW_AUTHENTICATE.into()));
         reply
     }
@@ -2101,6 +2129,10 @@ fn phone_page(lang: crate::model::Lang, pc: &str) -> String {
     let attribute = |name: &str, value: &str| format!(" data-{name}=\"{}\"", html_escape(value));
     let words = [
         attribute("cant-reach", &w.cant_reach),
+        attribute("cant-reach-yet", &w.cant_reach_yet),
+        attribute("no-answer", &w.no_answer),
+        attribute("action-failed", &w.action_failed),
+        attribute("waiting", &w.waiting),
         attribute("try-again", &w.try_again),
         attribute("link-gone", &w.link_gone),
         attribute("close", &w.close),
@@ -2111,6 +2143,7 @@ fn phone_page(lang: crate::model::Lang, pc: &str) -> String {
         .replace("{lang}", w.code)
         .replace("{title}", &html_escape(&w.title))
         .replace("{words}", &words)
+        .replace("{connecting}", &html_escape(&w.connecting))
         .replace("{footer}", &html_escape(&footer))
 }
 
@@ -2124,9 +2157,7 @@ const LINK_NEEDED_HTML: &str = r#"<!doctype html>
 </head><body>
 <h1>Stream To Speaker</h1>
 <p>This address doesn't hold the app's current key: part of the link is
-missing, or <b>Make a new link</b> has replaced it. On the PC, open Settings:
-under <b>Control from your phone</b>, scan the code with your phone, or use
-<b>Copy link</b> and send the link to the phone.</p>
+missing, or <b>Make a new link</b> has replaced it. {guidance}</p>
 <p>If the app runs without a window (<code>--headless</code>, or as a
 service), run <code>stream-to-speaker.exe --web-link</code> as the Windows
 account it runs under: that prints the link.</p>
@@ -3561,8 +3592,10 @@ mod tests {
     /// The web UI's key in the API tests.
     const KEY: &str = "0123456789abcdef0123456789abcdef";
 
+    const SCRIPT_KEY: &str = "123456789abcdef0123456789abcdef0";
+
     fn auth() -> String {
-        format!("Authorization: Bearer {KEY}\r\n")
+        format!("Authorization: Bearer {SCRIPT_KEY}\r\n")
     }
 
     struct ApiServer {
@@ -3661,6 +3694,7 @@ mod tests {
         let resyncs = Arc::new(Mutex::new(0));
         let resyncs2 = resyncs.clone();
         let access = WebAccess::with_secret(crate::web_access::WebSecret::parse(KEY).unwrap());
+        access.set_scripts_key(crate::web_access::WebSecret::parse(SCRIPT_KEY));
         let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), hub);
         cfg.speaker_list = Some(Arc::new(|| {
             vec![SpeakerInfo {
@@ -3764,11 +3798,12 @@ mod tests {
         assert!(page.contains("data-link-gone=\"This link no longer works."), "{page}");
         assert!(page.contains("data-close=\"Close\""), "{page}");
         assert!(page.contains("<footer>Stream To Speaker · DESK&lt;TOP&gt;-7Q</footer>"), "{page}");
-        for slot in ["{lang}", "{title}", "{words}", "{footer}"] {
+        assert!(page.contains(r#"role="status"><p>Connecting to DESK&lt;TOP&gt;-7Q…</p>"#));
+        for slot in ["{connecting}", "{lang}", "{title}", "{words}", "{footer}"] {
             assert!(!page.contains(slot), "{slot} left unfilled");
         }
         // The script reads every word the page gives it.
-        for word in ["cantReach", "tryAgain", "linkGone", "close"] {
+        for word in ["cantReach", "cantReachYet", "noAnswer", "actionFailed", "waiting", "tryAgain", "linkGone", "close"] {
             assert!(STATUS_PAGE_JS.contains(&format!("words.{word}")), "{word}");
         }
     }
@@ -3778,15 +3813,15 @@ mod tests {
         let js = STATUS_PAGE_JS;
         // It asks the app what to show about once a second, instead of
         // loading the page again.
-        assert!(js.contains("call('GET', '/api/status'") && js.contains("setTimeout(poll, failures >= 2 ? 3000 : 1000)"), "{js}");
+        assert!(js.contains("call('GET', '/phone/status'") && js.contains("setTimeout(poll, failures >= 2 ? 3000 : 1000)"), "{js}");
         // A link that was replaced, or phone control turned off.
         assert!(js.contains("r.status === 401 || r.status === 404") && js.contains("showGone()"), "{js}");
         // The PC out of reach: said, with the controls frozen.
         assert!(js.contains("$('controls').disabled = on"), "{js}");
         // A refused tap shows the app's words in the page.
         assert!(js.contains("(await r.json()).error") && js.contains("showError(text)"), "{js}");
-        // Taps go to the API scripts use.
-        for route in ["'/api/select'", "'/api/volume'", "'/api/delay'", "'/api/act'"] {
+        // Taps go to the phone controls.
+        for route in ["'/phone/select'", "'/phone/volume'", "'/phone/delay'", "'/phone/act'"] {
             assert!(js.contains(route), "{route}");
         }
     }
@@ -3800,10 +3835,11 @@ mod tests {
         let doc = json_of(&r);
         assert_eq!(doc["version"], 7);
         assert_eq!(doc["place"]["name"], "Kitchen");
-        assert_eq!(doc["places"][0]["id"], crate::model::phone::THIS_PC_ID);
+        assert_eq!(doc["places"][0]["id"], "pc-output:Speakers");
         assert_eq!(doc["delay"]["columns"][0]["buttons"][1]["label"], "25 ms less delay");
         // Without the app behind it: unavailable, not an empty page.
         let access = WebAccess::with_secret(crate::web_access::WebSecret::parse(KEY).unwrap());
+        access.set_scripts_key(crate::web_access::WebSecret::parse(SCRIPT_KEY));
         let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), StreamHub::new());
         cfg.web_access = Some(access);
         let (port, _server) = start(cfg);
@@ -3889,7 +3925,9 @@ mod tests {
         let picked = Arc::new(Mutex::new(Vec::new()));
         let picked2 = picked.clone();
         let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), StreamHub::new());
-        cfg.web_access = Some(WebAccess::with_secret(crate::web_access::WebSecret::parse(KEY).unwrap()));
+        let access = WebAccess::new();
+        access.set_scripts_key(crate::web_access::WebSecret::parse(SCRIPT_KEY));
+        cfg.web_access = Some(access);
         cfg.speaker_select = Some(Arc::new(move |id: &str| {
             picked2.lock().unwrap().push(id.to_string());
             if id == "office" { Err("Office didn’t answer.".into()) } else { Ok(()) }
@@ -3955,7 +3993,7 @@ mod tests {
             assert!(r.starts_with("HTTP/1.1 401"), "{path}: {r}");
             assert!(header(&r, "WWW-Authenticate").is_some(), "{r}");
             // Where the link is: the window, or --web-link without one.
-            assert!(r.contains("doesn't hold the app's current key") && r.contains("Copy link") && r.contains("--web-link"), "{r}");
+            assert!(r.contains("doesn't hold the app's current key") && r.contains("Copy link") && r.contains("Show the code and link") && r.contains("--web-link"), "{r}");
             assert!(!r.contains("data-select") && !r.contains("192.168.1.50"), "{path}: {r}");
             assert_eq!(header(&r, "Referrer-Policy"), Some("no-referrer"), "{r}");
         }
@@ -3968,6 +4006,41 @@ mod tests {
         assert!(get(srv.port, &format!("{page}api/speakers"), "").starts_with("HTTP/1.1 404"));
         // ...and a bearer token doesn't open `/`.
         assert!(get(srv.port, "/", &auth()).starts_with("HTTP/1.1 401"));
+    }
+
+    #[test]
+    fn the_phone_and_scripts_switches_authorize_only_their_own_controls() {
+        let srv = api_server();
+        let phone = format!("Authorization: Bearer {KEY}\r\n");
+        let scripts = auth();
+        let post = |route: &str, auth: &str, body: &str, origin: &str| exchange(srv.port,
+            format!("POST {route} HTTP/1.1\r\nHost: localhost\r\nOrigin: {origin}\r\nConnection: close\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes(), 65536);
+        let select = r#"{"id":"pc-output:Headphones"}"#;
+        for phone_on in [false, true] {
+            for scripts_on in [false, true] {
+                srv.access.set_enabled(phone_on);
+                srv.access.set_scripts_key(scripts_on.then(|| crate::web_access::WebSecret::parse(SCRIPT_KEY).unwrap()));
+                for (path, on, allowed, other) in [("/phone/status", phone_on, &phone, &scripts), ("/api/status", scripts_on, &scripts, &phone)] {
+                    assert!(get(srv.port, path, allowed).starts_with(if on { "HTTP/1.1 200" } else { "HTTP/1.1 404" }));
+                    assert!(get(srv.port, path, other).starts_with(if on { "HTTP/1.1 401" } else { "HTTP/1.1 404" }));
+                }
+                assert!(post("/api/resync", &phone, "", "http://localhost").starts_with(if scripts_on { "HTTP/1.1 401" } else { "HTTP/1.1 404" }));
+                assert!(post("/phone/resync", &phone, "", "http://localhost").starts_with("HTTP/1.1 404"));
+            }
+        }
+        assert!(post("/phone/select", &phone, select, "http://other.example").starts_with("HTTP/1.1 403"));
+        assert!(post("/phone/select", &scripts, select, "http://localhost").starts_with("HTTP/1.1 401"));
+        for (route, body) in [("/phone/select", r#"{"id":"unlisted"}"#), ("/phone/delay", r#"{"delay_ms":100}"#), ("/phone/volume", r#"{"level":50}"#)] {
+            assert!(post(route, &phone, body, "http://localhost").starts_with("HTTP/1.1 409"));
+        }
+        assert!(srv.picked.lock().unwrap().is_empty() && srv.remote.asked.lock().unwrap().is_empty());
+        assert!(post("/phone/select", &phone, select, "http://localhost").starts_with("HTTP/1.1 200"));
+        let status = srv.remote.status().unwrap();
+        let d = status.delay.unwrap();
+        let delay = serde_json::json!({"remove_ms":25,"speaker":d.speaker_id,"connection":d.connection}).to_string();
+        for (route, body) in [("/phone/delay", delay.as_str()), ("/phone/volume", r#"{"place":"kitchen","level":50}"#), ("/phone/act", r#"{"act":"offered"}"#)] {
+            assert!(post(route, &phone, body, "http://localhost").starts_with("HTTP/1.1 200"));
+        }
     }
 
     #[test]
@@ -4012,7 +4085,7 @@ mod tests {
         for line in routes {
             assert!(request(line, &auth()).starts_with("HTTP/1.1 200"), "{line}");
         }
-        assert!(request("POST /api/resync", &format!("authorization: bearer {KEY}\r\n")).starts_with("HTTP/1.1 200"));
+        assert!(request("POST /api/resync", &format!("authorization: bearer {SCRIPT_KEY}\r\n")).starts_with("HTTP/1.1 200"));
         assert_eq!(*srv.picked.lock().unwrap(), vec!["uuid:abc".to_string()]);
         assert_eq!(*srv.resyncs.lock().unwrap(), 2);
     }
@@ -4023,11 +4096,7 @@ mod tests {
         // so it must hold nothing JSON or `html_safe` would escape: the
         // angle brackets of a `<key>` placeholder arrive as six-character
         // escapes, quotes with a backslash.
-        let expected = concat!(
-            r#"{"error":"missing or wrong API key: send the header 'Authorization: Bearer' "#,
-            r#"followed by a space and an enabled key. In Settings use Copy key under Let scripts and home "#,
-            r#"automation control this app, or use the 32 hex digits after /r/ in the Control from your phone link"}"#,
-        );
+        let expected = r#"{"error":"Send Authorization: Bearer followed by a space and the scripts key. In Settings, use Copy key under Let scripts and home automation control this app."}"#;
         let srv = api_server();
         for req in [
             "GET /api/speakers HTTP/1.1\r\nHost: localhost:5901\r\nConnection: close\r\n\r\n".to_string(),
@@ -4052,10 +4121,10 @@ mod tests {
         let new_key = new.to_hex();
         srv.access.set_secret(new);
         assert!(get(srv.port, &format!("/r/{KEY}/"), "").starts_with("HTTP/1.1 401"));
-        assert!(get(srv.port, "/api/speakers", &auth()).starts_with("HTTP/1.1 401"));
+        assert!(get(srv.port, "/phone/status", &format!("Authorization: Bearer {KEY}\r\n")).starts_with("HTTP/1.1 401"));
         assert!(get(srv.port, &format!("/r/{new_key}/"), "").starts_with("HTTP/1.1 200"));
         let bearer = format!("Authorization: Bearer {new_key}\r\n");
-        assert!(get(srv.port, "/api/speakers", &bearer).starts_with("HTTP/1.1 200"));
+        assert!(get(srv.port, "/phone/status", &bearer).starts_with("HTTP/1.1 200"));
     }
 
     #[test]
@@ -4115,6 +4184,8 @@ mod tests {
         assert!(page.starts_with("HTTP/1.1 404") && page.contains("<b>Control from your phone</b> is off"), "{page}");
         assert!(page.contains("--web-link"), "{page}");
         assert!(!page.contains("data-select"));
+        assert!(get(srv.port, "/api/speakers", &auth()).starts_with("HTTP/1.1 200"));
+        srv.access.set_scripts_key(None);
         let api = get(srv.port, "/api/speakers", &auth());
         assert!(api.starts_with("HTTP/1.1 404") && api.contains("API access is off"), "{api}");
         // No web access configured at all: the same.

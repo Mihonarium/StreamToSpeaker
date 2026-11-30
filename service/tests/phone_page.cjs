@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const source = fs.readFileSync(path.join(__dirname, '../src/phone_page/app.js'), 'utf8');
 
-function phone() {
+function phone(postReply) {
   const ids = new Map();
   const scheduled = new Map();
   const requests = [];
@@ -15,30 +15,40 @@ function phone() {
   function element(id) {
     if (!ids.has(id)) {
       const listeners = {};
+      const attributes = new Map();
       ids.set(id, {
         dataset: {}, classList: { toggle() {}, add() {} }, children: [],
         addEventListener(type, f) { listeners[type] = f; },
         fire(type, event = {}) { return listeners[type](event); },
-        setAttribute() {}, append() {}, removeAttribute() {},
+        setAttribute(name, value) { attributes.set(name, value); },
+        getAttribute(name) { return attributes.get(name); },
+        removeAttribute(name) { attributes.delete(name); },
+        append(...children) { this.children.push(...children); },
+        get firstChild() { return this.children[0]; },
       });
     }
     return ids.get(id);
   }
   const document = element('document');
   document.body = element('body');
-  document.body.dataset.cantReach = 'Last update {time}';
+  Object.assign(document.body.dataset, {
+    cantReach: 'Last update {time}', cantReachYet: 'Can’t reach Desktop.',
+    noAnswer: 'Desktop didn’t answer.', actionFailed: 'That didn’t work. Try again.', waiting: 'Waiting for Desktop…',
+  });
   document.getElementById = element;
+  document.createElement = () => element(Symbol());
   function response(status) {
     return { ok: true, status: 200, text: () => Promise.resolve(JSON.stringify(status)) };
   }
   vm.runInNewContext(source, {
-    document, location: { pathname: '/r/test/' }, Date, AbortController,
+    document, window: element('window'), location: { pathname: '/r/test/' }, Date, AbortController,
     setTimeout(fn, ms) { scheduled.set(++counter, { fn, ms }); return counter; },
     clearTimeout(id) { scheduled.delete(id); },
-    fetch(_, opts) {
+    fetch(url, opts) {
+      assert.ok(url.startsWith('/phone/'));
       if (opts.method === 'POST') {
         posts.push(JSON.parse(opts.body));
-        return Promise.resolve(response({}));
+        return postReply ? postReply() : Promise.resolve(response({}));
       }
       return new Promise(resolve => requests.push({ resolve, signal: opts.signal }));
     },
@@ -49,10 +59,10 @@ function phone() {
     scheduled.delete(entry[0]);
     entry[1].fn();
   }
-  async function healthy(owner) {
+  async function healthy(owner, places = []) {
     requests.shift().resolve(response({
       place: { id: owner, volume: { owner, max: 100, level: 50, enabled: true }, offers: { buttons: [] } },
-      places: [], delay: null, message: null,
+      places, delay: null, message: null,
     }));
     await new Promise(setImmediate);
   }
@@ -65,7 +75,11 @@ function phone() {
     timer(5000);
     await new Promise(setImmediate);
   }
-  return { timer, healthy, stalled, element, posts };
+  async function statusCode(code) {
+    requests.shift().resolve({ status: code, ok: false, text: async () => '' });
+    await new Promise(setImmediate);
+  }
+  return { timer, healthy, stalled, statusCode, element, posts };
 }
 
 test('partial status bodies time out and the next healthy poll restores controls', async () => {
@@ -90,4 +104,67 @@ test('a poll during a held slider or mute press preserves its original owner', a
     control.fire(id === 'level' ? 'input' : 'click', { detail: 1 });
     assert.equal(p.posts[0].place, 'pc-output:headphones');
   }
+});
+
+test('before the first status, a timeout has no last update and a starting PC is reachable', async () => {
+  const p = phone();
+  await p.stalled();
+  assert.equal(p.element('offline-text').textContent, 'Can’t reach Desktop.');
+  assert.equal(p.element('controls').disabled, true);
+  p.timer(1000);
+  await p.statusCode(503);
+  assert.equal(p.element('connecting').hidden, false);
+  assert.equal(p.element('offline').hidden, true);
+  p.timer(1000);
+  await p.healthy('Kitchen');
+  assert.equal(p.element('connecting').hidden, true);
+  assert.equal(p.element('controls').disabled, false);
+  for (let i = 0; i < 2; ++i) { p.timer(1000); await p.stalled(); }
+  assert.match(p.element('offline-text').textContent, /^Last update \d\d:\d\d:\d\d$/);
+});
+
+test('every failed tap gets an explanation', async () => {
+  for (const [code, error, expected] of [
+    [0, '', 'Desktop didn’t answer.'], [409, '', 'That didn’t work. Try again.'],
+    [503, 'acts unavailable', 'That didn’t work. Try again.'], [409, 'That is no longer offered.', 'That is no longer offered.'],
+  ]) {
+    const p = phone(async () => {
+      if (!code) throw Error('connection closed');
+      return { status: code, ok: false, text: async () => JSON.stringify({ error }) };
+    });
+    await p.healthy('Kitchen');
+    p.element('mute').fire('click', { detail: 0 });
+    await new Promise(setImmediate);
+    assert.equal(p.element('error-text').textContent, expected);
+    assert.equal(p.element('error').hidden, false);
+  }
+});
+
+test('a pending output switch names the wait until the PC replies', async () => {
+  let finish;
+  const p = phone(() => new Promise(resolve => { finish = resolve; }));
+  const output = { id: 'pc-output:headphones', name: 'This PC: Headphones', spoken: 'This PC: Headphones', can_switch: true };
+  await p.healthy('Kitchen', [output]);
+  const list = p.element('places');
+  const row = list.firstChild.firstChild;
+  list.fire('click', { target: { closest: () => row } });
+  assert.equal(p.posts[0].id, output.id);
+  assert.equal(row.children[1].textContent, 'Waiting for Desktop…');
+  assert.equal(row.getAttribute('aria-label'), 'This PC: Headphones. Waiting for Desktop…');
+  finish({ status: 200, ok: true, text: async () => '{}' });
+  await new Promise(setImmediate);
+  assert.equal(row.children[1].textContent, '');
+});
+
+test('a late tap reply after a link is retired keeps the link instructions visible', async () => {
+  let finish;
+  const p = phone(() => new Promise(resolve => { finish = resolve; }));
+  await p.healthy('Kitchen');
+  p.element('mute').fire('click', { detail: 0 });
+  p.timer(1000);
+  await p.statusCode(401);
+  finish({ status: 500, ok: false, text: async () => '{"error":"try again"}' });
+  await new Promise(setImmediate);
+  assert.equal(p.element('gone').hidden, false);
+  assert.equal(p.element('error').hidden, true);
 });

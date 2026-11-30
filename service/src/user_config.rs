@@ -179,7 +179,7 @@ pub struct UserConfig {
     #[serde(default)]
     pub airplay_controller_seed_hex: Option<String>,
     /// The web UI's secret, 32 hex digits (see `web_access`): the key in
-    /// its link (`/r/<key>/`) and the JSON API's bearer token. Made the
+    /// its link (`/r/<key>/`) and the bearer token for its phone controls. Made the
     /// first time the web UI is turned on or `--web-link` runs, replaced
     /// by "Make a new link". Stored sealed in the file's `protected`
     /// section. While it is `None`, saves keep the key the file holds:

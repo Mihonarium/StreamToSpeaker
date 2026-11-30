@@ -87,8 +87,9 @@ open the panel:
 - **At the top**: where the sound plays now, whether something is playing,
   and the volume there.
 - **The list**: This PC, then your speakers. Click a speaker to move the sound
-  there, or **This PC** to bring it back. When this PC has several output
-  devices, click one under **This PC** to play there.
+  there, or **This PC** to bring it back. When this PC has several output devices,
+  such as speakers and headphones, each is listed under **This PC**. Click one
+  to move the sound there.
   A speaker's gear opens its page. A speaker the app can't find right now
   says **Not found**, and **Why?** next to it opens **Speaker missing?**.
 - **The delay.** A speaker plays the sound a moment after the PC, so a
@@ -244,12 +245,13 @@ networks must let the connection through.
 ## Phone, scripts and the command line
 
 **From a phone**: turn on **Control from your phone** in Settings and scan
-the QR code. The page is the panel on your phone. First comes what plays
+the QR code. To scan it again later, choose **Show the code and link**.
+The page is the panel on your phone. First comes what plays
 now: where the sound is, its volume, and the delay, with buttons such as **25 ms less delay**
 and **25 ms more delay**, how this PC sends sound to the speaker where there's a
 choice, and an exact delay to type in; or what the app has to say instead,
-with its buttons, such as **Cancel** while a speaker connects. Then This PC
-and your speakers, to switch between. The page keeps itself up to date and
+with its buttons, such as **Cancel** while a speaker connects. Below that, tap
+a speaker or a PC output device to move the sound there. The page keeps itself up to date and
 says when it can't reach the PC. For what only the PC does, such as
 answering the app's questions, pairing and Settings, it says what to choose
 there.
@@ -267,12 +269,15 @@ Put the API address from Settings in place of `http://192.168.1.23:5901/api`:
 it is this PC's address and the port the app listens on, which is 5901
 unless another program had that port. `GET /api/status` gives what the panel shows: where the sound
 plays and its volume, This PC and the speakers with their `id`s, and the
-delay. `POST /api/select` with an `id` switches to that speaker, or with
-`this-pc` back to This PC; `POST /api/volume` sets the volume;
+delay. When the PC has several output devices, each has an entry in `places`
+with an ID starting with `pc-output:`. Send its full ID to `POST /api/select`
+to play there.
+A speaker ID selects that speaker, and `this-pc` brings the sound back to This PC.
+`POST /api/volume` sets the volume;
 `POST /api/delay` removes, adds or sets delay; and `POST /api/act` presses a
 button the status offers. Home Assistant, for one, can send these with its
-RESTful Command integration. The key in the phone link (the 32 characters
-after `/r/`) works too. Every call, with examples:
+RESTful Command integration. The scripts API requires the key from **Copy key**.
+If a script used your phone link’s key, replace it with the scripts key. Every call, with examples:
 [TECHNICAL.md](TECHNICAL.md#http-api).
 
 ### Command line
