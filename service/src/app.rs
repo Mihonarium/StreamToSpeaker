@@ -759,7 +759,7 @@ pub(crate) enum TakenOff {
 /// Access the person closed (see [`App::unsaved_closures`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Closing {
-    /// *Let any device on this network get this PC’s sound* turned off.
+    /// *Allow any device on this network to play the stream* turned off.
     AnyDevice,
     /// *Control from your phone* turned off.
     Phone,
@@ -2537,8 +2537,8 @@ impl App {
         }
         if verdict == Err(Refusal::NotGranted) && self.stream_gate.note_refusal(peer.ip) {
             self.record_error(format!(
-                "Refused a connection to the audio stream from {}: only the picked speaker \
-                 may listen. You can allow this device in Settings.",
+                "{} tried to play the stream and wasn’t allowed. Only the speaker you pick and devices \
+                 you allow can play the stream. You can allow this device in Settings.",
                 self.describe_peer(peer.ip)
             ));
         }
@@ -10837,7 +10837,7 @@ mod tests {
         let app = test_app();
         assert_eq!(app.check_stream_client(ip("192.168.1.99")), Err(Refusal::NotGranted));
         let msg = app.current_error().expect("refusal recorded as a user-visible error");
-        assert!(msg.contains("192.168.1.99"), "{msg}");
+        assert!(msg.starts_with("192.168.1.99 tried to play the stream and wasn’t allowed."), "{msg}");
         assert!(msg.contains("allow this device in Settings"), "{msg}");
         // A repeat within the report interval is refused silently.
         app.dismiss_error();

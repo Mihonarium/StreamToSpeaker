@@ -1333,7 +1333,7 @@ const SETTING_LABELS: &[(&str, &str, bool)] = &[
     ("manual_speakers", "Speakers added by address", false),
     ("discovery_adapter", "Search for speakers on", true),
     ("speaker_settings", "Each speaker's settings", false),
-    ("allowed_devices", "Devices allowed to get a speaker's sound", false),
+    ("allowed_devices", "Devices allowed to play the stream with a specific speaker", false),
     // The tone of every speaker without one of its own, shown only as
     // that speaker's *Bass* and *Treble*.
     ("equalizer", "Equalizer", false),

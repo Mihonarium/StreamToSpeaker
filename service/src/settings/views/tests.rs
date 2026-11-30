@@ -503,7 +503,7 @@ fn a_speakers_page_lists_its_refused_and_allowed_devices_in_the_checks_words() {
     let mut h = speaker("kitchen");
     // Refused beside Kitchen: said as Can't hear it? says it, with what
     // allowing does and the button.
-    assert!(h.has(REFUSED_SUB) && h.shows("Once allowed, it gets the sound whenever Kitchen plays."));
+    assert!(h.has(REFUSED_SUB) && h.shows("Once allowed, it can play the stream whenever Kitchen plays."));
     // A refusal beside no speaker belongs on the main Settings page.
     assert!(!h.shows("192.168.1.77"));
     let place = h.find(REFUSED_SUB).unwrap().top();
@@ -528,18 +528,18 @@ fn a_speakers_page_lists_its_refused_and_allowed_devices_in_the_checks_words() {
     let listed = speaker_in("kitchen", "kitchen-playing", |s| {
         s.privacy.refused.as_mut().unwrap()[0].name = Some("Kitchen".into());
     });
-    assert!(listed.has("A device at 192.168.1.51 asked for the sound at 20:40 and didn’t get it."));
+    assert!(listed.has("A device at 192.168.1.51 tried to play the stream at 20:40 and wasn’t allowed."));
     assert!(listed.shows("Kitchen lists this device as part of its group."));
     let h = speaker_in("kitchen", "kitchen-playing", set);
-    assert!(h.has("A device at 192.168.1.53 asked for the sound yesterday at 22:10 and didn’t get it."));
-    assert!(h.has("A device at 192.168.1.54 asked for the sound on 3 October and didn’t get it."));
+    assert!(h.has("A device at 192.168.1.53 tried to play the stream yesterday at 22:10 and wasn’t allowed."));
+    assert!(h.has("A device at 192.168.1.54 tried to play the stream on 3 October and wasn’t allowed."));
     assert!(h.has("Allow 192.168.1.53") && h.has("Allow 192.168.1.54") && !h.shows("192.168.1.60"));
     let h = speaker_in("office", "kitchen-playing", set);
-    assert!(h.has("A device at 192.168.1.60 asked for the sound at 21:30 and didn’t get it."));
+    assert!(h.has("A device at 192.168.1.60 tried to play the stream at 21:30 and wasn’t allowed."));
     assert!(h.shows("whenever Office plays") && !h.shows("192.168.1.51") && !h.shows("192.168.1.53"));
     // Nothing asked: nothing said.
     let h = speaker_in("kitchen", "kitchen-playing", |s| s.privacy.refused = Some(Vec::new()));
-    assert!(!h.shows("didn’t get it") && !h.shows("is allowed"));
+    assert!(!h.shows("wasn’t allowed") && !h.shows("is allowed"));
 }
 
 #[test]
@@ -560,7 +560,7 @@ fn allowing_a_room_names_the_device_and_the_room_that_leads_its_group() {
         assert!(h.shows("Allow it only if you recognize it as part of Living Room,") && h.shows("whenever Living Room plays."));
         h.click("Allow Dining Room");
         assert_eq!(h.acts(), [Act::Allow { address: "192.168.1.53".into(), speaker: "living".into(), until_close: false }]);
-        assert!(h.has("Dining Room (192.168.1.53) is allowed: it gets this PC’s sound whenever Living Room plays."));
+        assert!(h.has("Dining Room (192.168.1.53) is allowed to play the stream whenever Living Room plays."));
     }
 }
 
@@ -672,15 +672,15 @@ fn quitting_explains_the_silence_only_for_chosen_apps() {
 
 #[test]
 fn the_current_speakers_listening_switch_controls_every_speaker() {
-    let switch = "Let any device on this network get this PC’s sound";
-    let warning = "Any device on this network can get this PC’s sound without asking.";
+    let switch = "Allow any device on this network to play the stream";
+    let warning = "Any device on this network can play the stream without asking.";
     let scope = "Allowing all devices applies to every speaker whenever the app runs, until you turn it off in Settings.";
     let speaker = speaker_in("kitchen", "kitchen-playing", |_| ());
     assert!(speaker.find(switch).unwrap().top() > speaker.find("Allow Kitchen Sub").unwrap().bottom());
     let port = scripted(|_| ());
     let settings = H::new(port.clone(), Box::new(SettingsView::new(port)), snap("kitchen-playing"));
     for (mut h, speaker_page) in [(speaker, true), (settings, false)] {
-        assert!(h.shows("Turn it on and anyone on this network") && !h.has(warning));
+        assert!(h.shows("Turn it on and any device on this network that has the stream’s address can play it, and hears whatever is playing through Stream To Speaker.") && !h.has(warning));
         assert!(h.has(scope));
         h.flip(switch);
         assert_eq!(h.acts(), [Act::OnlyPlaying(false)]);
@@ -689,7 +689,7 @@ fn the_current_speakers_listening_switch_controls_every_speaker() {
     }
     assert!(!speaker_in("office", "kitchen-playing", |_| ()).has(switch));
     let mut h = speaker_in("kitchen", "kitchen-playing", |s| s.privacy.only_playing_unsaved = true);
-    assert!(h.shows("Only the speaker that plays gets this PC’s sound now, but this change couldn’t be saved"));
+    assert!(h.shows("Only the speaker you pick can play the stream now, but this change couldn’t be saved"));
     h.click("Save again");
     assert_eq!(h.acts(), [Act::SaveAgain]);
     assert!(!h.has("Save again"));
@@ -723,7 +723,7 @@ fn a_refused_device_of_an_earlier_day_says_which_day() {
     };
     // Today's goes by its time alone.
     let today = row(Seen::Today(LocalTime::new(21, 12)));
-    let asked = |when: &str| format!("A device at 192.168.1.77 asked for the sound {when} and didn’t get it.");
+    let asked = |when: &str| format!("A device at 192.168.1.77 tried to play the stream {when} and wasn’t allowed.");
     assert!(today.shows(&asked("at 21:12")));
     assert!(row(Seen::Yesterday(LocalTime::new(22, 10))).shows(&asked("yesterday at 22:10")));
     assert!(row(Seen::On(Date { day: 3, month: 10 })).shows(&asked("on 3 October")));
@@ -791,7 +791,7 @@ fn unsaved_closings_and_an_unreadable_scripts_key_say_so_with_their_way_out() {
         H::new(port.clone(), Box::new(SettingsView::new(port)), snap("pc-plain"))
     };
     let mut h = page(|s| s.privacy.only_playing_unsaved = true);
-    assert!(h.shows("Only the speaker that plays gets this PC’s sound now, but this change couldn’t be saved"));
+    assert!(h.shows("Only the speaker you pick can play the stream now, but this change couldn’t be saved"));
     h.click("Save again");
     assert_eq!(h.acts(), vec![Act::SaveAgain]);
     assert!(!h.shows("but this change couldn’t be saved"));
@@ -829,7 +829,7 @@ fn each_settings_switch_changes_its_own_field() {
         assert!(!h.has(label));
     }
     for (label, act) in [
-        ("Let any device on this network get this PC’s sound", Act::OnlyPlaying(false)),
+        ("Allow any device on this network to play the stream", Act::OnlyPlaying(false)),
         ("Keyboard shortcuts for the delay", Act::Shortcuts(true)),
         ("Control from your phone", Act::Phone(false)),
         ("Use the speaker as the default communication device", Act::PlayCalls(true)),
@@ -1443,8 +1443,8 @@ fn at(h: u8, m: u8) -> Seen {
     Seen::Today(crate::model::text::LocalTime::new(h, m))
 }
 
-const REFUSED_SUB: &str = "Kitchen Sub (192.168.1.51) asked for the sound at 20:40 and didn’t get it.";
-const ALLOWED_SUB: &str = "Kitchen Sub (192.168.1.51) is allowed: it gets this PC’s sound whenever Kitchen plays.";
+const REFUSED_SUB: &str = "Kitchen Sub (192.168.1.51) tried to play the stream at 20:40 and wasn’t allowed.";
+const ALLOWED_SUB: &str = "Kitchen Sub (192.168.1.51) is allowed to play the stream whenever Kitchen plays.";
 
 #[test]
 fn cant_hear_allows_a_refused_device_for_the_speaker_and_says_so_in_place() {
@@ -1461,7 +1461,7 @@ fn cant_hear_allows_a_refused_device_for_the_speaker_and_says_so_in_place() {
     // that the app refused it, and why; what allowing it does. The button
     // says what it does to which device.
     assert!(h.has(REFUSED_SUB));
-    assert!(h.has("Kitchen lists this device as part of its group. Once allowed, it gets the sound whenever Kitchen plays."));
+    assert!(h.has("Kitchen lists this device as part of its group. Once allowed, it can play the stream whenever Kitchen plays."));
     // What may be why comes before the step's own way out, which it
     // points to.
     assert!(h.find(REFUSED_SUB).unwrap().top() < h.find("Try Kitchen again").unwrap().top());
@@ -1473,7 +1473,7 @@ fn cant_hear_allows_a_refused_device_for_the_speaker_and_says_so_in_place() {
     // what to do if it stays silent, and how to take it back.
     assert!(h.has(ALLOWED_SUB) && !h.has(REFUSED_SUB) && !h.has("Allow Kitchen Sub"));
     assert!((h.find(ALLOWED_SUB).unwrap().top() - line.top()).abs() < 1.0);
-    assert!(h.has("Some devices ask for the sound again by themselves within seconds. If it stays silent, try Kitchen again. \
+    assert!(h.has("Some devices try to play the stream again on their own within seconds. If it stays silent, try Kitchen again. \
         You can stop allowing it here or in Kitchen’s settings."));
     // The step's own button is the one that tries Kitchen again.
     assert_eq!(h.texts.iter().filter(|t| t.text == "Try Kitchen again").count(), 1);
@@ -1494,10 +1494,10 @@ fn cant_hear_allows_a_refused_device_for_the_speaker_and_says_so_in_place() {
         s.playback.volume = None;
     });
     let mut h = H::new(port.clone(), Box::new(CantHearView::new(port)), snap("kitchen-playing"));
-    assert!(h.has("A device at 192.168.1.77 asked for the sound at 21:12 and didn’t get it."));
+    assert!(h.has("A device at 192.168.1.77 tried to play the stream at 21:12 and wasn’t allowed."));
     h.click("Allow 192.168.1.77");
     assert_eq!(h.acts(), vec![Act::Allow { address: "192.168.1.77".into(), speaker: "kitchen".into(), until_close: false }]);
-    assert!(h.has("The device at 192.168.1.77 is allowed: it gets this PC’s sound whenever Kitchen plays.") && h.has("Stop allowing 192.168.1.77"));
+    assert!(h.has("The device at 192.168.1.77 is allowed to play the stream whenever Kitchen plays.") && h.has("Stop allowing 192.168.1.77"));
 
     // Without one, the step has nothing to say about privacy.
     let port = scripted(|s| {
@@ -1505,7 +1505,7 @@ fn cant_hear_allows_a_refused_device_for_the_speaker_and_says_so_in_place() {
         s.playback.volume = None;
     });
     let h = H::new(port.clone(), Box::new(CantHearView::new(port)), snap("kitchen-playing"));
-    assert!(!h.shows("didn’t get it") && !h.shows("allow"));
+    assert!(!h.shows("wasn’t allowed") && !h.shows("allow"));
 }
 
 #[test]
@@ -1534,7 +1534,7 @@ fn cant_hear_says_a_refused_device_while_the_speaker_takes_the_sound() {
     // devices: no device fetches its sound.
     let port = scripted(|s| s.playback.taking = Some(Ok(Taking::CantTell)));
     let h = H::new(port.clone(), Box::new(CantHearView::new(port)), snap("kitchen-playing"));
-    assert!(!h.shows("didn’t get it"));
+    assert!(!h.shows("wasn’t allowed"));
 }
 
 #[test]
@@ -1549,8 +1549,8 @@ fn cant_hear_gives_each_refused_device_its_own_line_and_button() {
         ];
     });
     let mut h = H::new(port.clone(), Box::new(CantHearView::new(port)), snap("kitchen-playing"));
-    let newest = "A device at 192.168.1.78 asked for the sound at 21:30 and didn’t get it.";
-    let second = "A device at 192.168.1.77 asked for the sound at 21:12 and didn’t get it.";
+    let newest = "A device at 192.168.1.78 tried to play the stream at 21:30 and wasn’t allowed.";
+    let second = "A device at 192.168.1.77 tried to play the stream at 21:12 and wasn’t allowed.";
     assert!(h.has(newest) && h.has(second) && h.has(REFUSED_SUB));
     for label in ["Allow 192.168.1.78", "Allow 192.168.1.77", "Allow Kitchen Sub"] {
         assert!(h.has(label), "{label}");
@@ -1561,7 +1561,7 @@ fn cant_hear_gives_each_refused_device_its_own_line_and_button() {
     let place = top(&h, second);
     h.click("Allow 192.168.1.77");
     assert_eq!(h.acts(), vec![Act::Allow { address: "192.168.1.77".into(), speaker: "kitchen".into(), until_close: false }]);
-    let allowed = "The device at 192.168.1.77 is allowed: it gets this PC’s sound whenever Kitchen plays.";
+    let allowed = "The device at 192.168.1.77 is allowed to play the stream whenever Kitchen plays.";
     assert!(h.has(newest) && h.has(allowed) && h.has(REFUSED_SUB) && !h.has(second));
     assert!((top(&h, allowed) - place).abs() < 1.0);
     assert!(top(&h, newest) < top(&h, allowed) && top(&h, allowed) < top(&h, REFUSED_SUB));
@@ -3259,7 +3259,7 @@ fn settings_puts_daily_choices_first_and_keeps_a_save_warning_on_editing_pages()
     for label in ["General", "Start when I sign in to Windows", "Show pop-ups about where the sound is playing",
         "Sound", "Send only selected apps to the speaker", "Use the speaker as the default communication device",
         "Switch back to this PC after 30 minutes with nothing playing",
-        "Keyboard shortcuts for the delay", "Other devices on this network", "Let any device on this network get this PC’s sound", "Let Music Assistant play this PC’s sound", "Control from your phone",
+        "Keyboard shortcuts for the delay", "Other devices on this network", "Allow any device on this network to play the stream", "Let Music Assistant play this PC’s sound", "Control from your phone",
         "Show the code and link", "Let scripts and home automation control this app"] {
         let r = h.find(label).unwrap();
         assert!(r.top() > y, "{label}");

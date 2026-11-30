@@ -162,8 +162,8 @@ Repair runs from the folder its own program is in. Setup:
    public, from addresses on this PC's own subnets only (`LocalSubnet`), so
    that a speaker in the same hotel room plays. Everyone else on those
    subnets can reach the app too. The
-   *Let any device on this network get this PC's sound* switch in Settings
-   controls who may fetch audio. It is off by default. Windows' own question
+   *Allow any device on this network to play the stream* switch in Settings
+   controls which devices may play the stream. It is off by default. Windows' own question
    about the app, answered at home, leaves
    Block rules for public networks, and a Block rule wins over every Allow
    rule: Setup removes those (enabled inbound Block rules for the program,
@@ -278,8 +278,8 @@ the speaker, its confirmed group members and devices allowed for that session.
 The panel identifies addresses reported in the coordinator’s own group
 topology when explaining a refused request. The stream still requires an
 independently confirmed member or an explicit permission.
-Turning on *Let any device on this network get this PC's sound* in Settings
-makes the stream available to any network device whenever the app runs.
+Turning on *Allow any device on this network to play the stream* in Settings
+lets any network device play the stream whenever the app runs.
 The scripts API is available with *Let scripts and home automation control this app*
 in Settings ([HTTP API](#http-api)).
 
@@ -563,10 +563,10 @@ refuse requests a browser marks as coming from another site (`Origin` /
 read the stream through DNS rebinding.
 
 `/stream.raw` and the speakers' event callbacks take no key: speakers can't
-send one. With *Let any device on this network get this PC's sound* off in Settings
+send one. With *Allow any device on this network to play the stream* off in Settings
 (the default), `stream_gate.rs` requires a speaker session and admits this PC,
 the speaker, confirmed group members and allowed devices. With the switch on,
-any network device can fetch the stream whenever the app runs.
+any network device can play the stream whenever the app runs.
 
 ## Continuous integration
 

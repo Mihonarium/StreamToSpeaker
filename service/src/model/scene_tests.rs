@@ -1916,7 +1916,7 @@ fn a_refused_devices_link_only_uses_a_distinct_name() {
     assert!(panel(&named("listening-unknown-v4")).notice.unwrap().text.contains("Allow it only if you recognize it as part of Kitchen"));
     let mut allowed = named("listening-allowed");
     allowed.notices.listening.as_mut().unwrap().name = None;
-    assert!(panel(&allowed).notice.unwrap().text.starts_with("The device at 192.168.1.51 gets this PC’s sound whenever Kitchen plays."));
+    assert!(panel(&allowed).notice.unwrap().text.starts_with("The device at 192.168.1.51 can play the stream whenever Kitchen plays."));
     for (name, ambiguous, label) in [
         (None, false, "Allow this device"),
         (Some("fe80::1%12"), false, "Allow this device"),
@@ -1929,7 +1929,7 @@ fn a_refused_devices_link_only_uses_a_distinct_name() {
         request.ambiguous = ambiguous;
         let notice = panel(&scene).notice.unwrap();
         assert_eq!(notice.link.unwrap().label, label);
-        assert_eq!(notice.other_links[0].label, "Let any device on this network get this PC’s sound");
+        assert_eq!(notice.other_links[0].label, "Allow any device on this network to play the stream");
     }
 }
 

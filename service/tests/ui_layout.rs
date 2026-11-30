@@ -635,3 +635,18 @@ fn listening_check_pages_fit_from_100_to_300_percent() {
         }
     }
 }
+
+#[test]
+fn stream_permission_notices_fit_from_100_to_300_percent() {
+    let scenes = stream_to_speaker::ui::scenes();
+    let fonts = std::env::var_os("PANEL_PREVIEW_FONTS")
+        .map(|dir| preview::fonts_from_dir(std::path::Path::new(&dir)))
+        .unwrap_or_else(fonts);
+    for name in ["flyout-listening-refused", "view-settings-listening", "view-speaker-refused"] {
+        let scene = scenes.iter().find(|s| s.name == name).unwrap();
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0] {
+            preview::render(scene, &fonts, preview::Settings { mode: Mode::Light, scale, time: 0.25 })
+                .unwrap_or_else(|e| panic!("{name} at {scale}: {e}"));
+        }
+    }
+}

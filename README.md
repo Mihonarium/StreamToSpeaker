@@ -205,7 +205,7 @@ These switches start off except for the pop-ups.
 
 **Other devices on this network**
 
-- **Let any device on this network get this PC's sound** is off by default. Only the speaker you pick and devices you allow get the sound. Turning this on lets anyone on the network who knows the stream address listen to everything this PC plays.
+- **Allow any device on this network to play the stream** is off by default. While this is off, only the speaker you pick and devices you allow can play the stream. Turn it on and any device on this network that has the stream's address can play it, and hears whatever is playing through Stream To Speaker.
 - **Let Music Assistant play this PC’s sound** is described below.
 - Turning on **Control from your phone** shows a QR code to scan with your phone and a link you can copy. The page shows where the sound plays. Anyone on your network with that link can switch speakers and set volume and delay. **Make a new link** stops the old link working.
 - **Let scripts and home automation control this app** is described under [Phone, scripts and the command line](#phone-scripts-and-the-command-line).
@@ -376,14 +376,15 @@ The sound:
 
 ## Privacy and your network
 
-- Sonos and other UPnP speakers fetch sound from this PC over HTTP. By
+- Sonos and other UPnP speakers fetch the stream from this PC over HTTP. By
   default the picked speaker, confirmed members of its group and this PC can
-  fetch it while the speaker plays. When the sound is on **This PC**, nobody
-  can fetch it. **Settings** lists devices that asked and lets you allow them.
-  When a device asks, you can allow just that device with the current speaker.
-  **Let any device on this network get this PC's sound** allows every device on the
-  network to get the sound without asking, whenever the app runs. It applies
-  to every speaker and stays on until you turn it off in Settings. The panel
+  play the stream while the speaker plays. When the sound is on **This PC**, nobody
+  can play the stream. When a device tries to play the stream and isn't allowed,
+  **Settings** lists it. You can allow just that device to play the stream with
+  the current speaker. With **Allow any device on this network to play the stream**
+  on, any device on the network can play the stream without asking whenever
+  the app runs. It applies to every speaker and stays on until you turn it off
+  in Settings. The panel
   offers **Undo** for either choice. When a speaker lists the device as part
   of its group, the panel says so. Allow a device only if you
   recognize it as part of that speaker. You can stop allowing an individual

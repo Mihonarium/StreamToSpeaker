@@ -43,7 +43,7 @@ pub fn scenes() -> Vec<Scene> {
             s.playback.on_short = true;
             s.playback.taking = Some(Ok(Taking::CantTell));
         })),
-        s("view-speaker-sonos-playing", 1420.0, speaker_kitchen),
+        s("view-speaker-sonos-playing", 0.0, speaker_kitchen),
         s("view-speaker-office", 1220.0, speaker_office),
         s("view-speaker-office-sonos", 1220.0, speaker_office_short),
         s("view-speaker-needs-code", 1080.0, speaker_needs_code),
@@ -61,14 +61,14 @@ pub fn scenes() -> Vec<Scene> {
         s("view-speaker-sendspin", 1100.0, speaker_desk),
         s("view-speaker-all-bands", 0.0, speaker_bands),
         s("view-speaker-details", 1500.0, speaker_details),
-        s("view-speaker-amount", 1420.0, speaker_exact_delay),
+        s("view-speaker-amount", 0.0, speaker_exact_delay),
         s("view-speaker-busy-chime", 1510.0, speaker_busy),
-        s("view-speaker-shared-name", 1500.0, |ui, _| {
+        s("view-speaker-shared-name", 0.0, |ui, _| {
             let mut v = SpeakerOptions::new(port(Names::Usual, |_| ()), "kitchen");
             frame(ui, "speaker-shared-name", &mut v, &snap("twins"));
         }),
-        s("view-speaker-long-name", 1500.0, speaker_long),
-        s("view-speaker-chinese-name", 1460.0, speaker_chinese),
+        s("view-speaker-long-name", 0.0, speaker_long),
+        s("view-speaker-chinese-name", 0.0, speaker_chinese),
         s("view-settings-all-off", 0.0, settings_start),
         s("view-settings-advanced", 0.0, |ui, _| advanced(ui, AdvancedScene::Defaults)),
         s("view-settings-advanced-changed", 0.0, |ui, _| advanced(ui, AdvancedScene::Changed)),
@@ -85,7 +85,7 @@ pub fn scenes() -> Vec<Scene> {
             s.privacy.permissions.push(ListeningPermission { speaker: String::new(), speaker_name: String::new(),
                 device: Allowed { name: Some("Desk radio".into()), address: "192.168.1.80".into() }, scope: ListeningScope::UntilClose, unsaved: false });
         })),
-        s("view-speaker-refused", 1420.0, speaker_kitchen),
+        s("view-speaker-refused", 0.0, speaker_kitchen),
         s("view-speaker-allowed", 1600.0, speaker_allowed),
         s("view-settings-update-offered", 1150.0, settings_update),
         s("view-settings-update-ready", 1080.0, |ui, _| settings_view(ui, "settings-update-ready", |s| {

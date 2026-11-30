@@ -892,14 +892,14 @@ function Remove-TestCertificateFromStores([string]$Thumbprint) {
 # hotel's, the second lets in only addresses on this PC's own subnets
 # (LocalSubnet), so that a speaker in the same room plays and nothing from
 # beyond that network reaches the app. Everyone else on those subnets can
-# reach it too: which of them gets the sound this PC plays is the app's own
-# setting, "Let any device on this network get this PC's sound".
+# reach it too. The app controls which devices may play the stream with
+# its "Allow any device on this network to play the stream" setting.
 function Get-FirewallRuleSpec([string]$Program, [switch]$Public) {
     $spec = @{
         Name        = $StsFirewallRuleName
         DisplayName = $StsProductName
         Group       = $StsProductName
-        Description = 'Lets speakers on your private or work network reach Stream To Speaker: they fetch the sound it plays and answer it. Added by its installer, removed when it is uninstalled.'
+        Description = 'Lets speakers on your private or work network reach Stream To Speaker: they fetch its stream and answer it. Added by its installer, removed when it is uninstalled.'
         Direction   = 'Inbound'
         Action      = 'Allow'
         Program     = $Program
@@ -909,7 +909,7 @@ function Get-FirewallRuleSpec([string]$Program, [switch]$Public) {
     if ($Public) {
         $spec.Name = $StsPublicFirewallRuleName
         $spec.DisplayName = "$StsProductName (public networks)"
-        $spec.Description = 'Lets speakers on a public network reach Stream To Speaker from addresses on this PC''s own part of that network only: they fetch the sound it plays and answer it. Added by its installer, removed when it is uninstalled.'
+        $spec.Description = 'Lets speakers on a public network reach Stream To Speaker from addresses on this PC''s own part of that network only: they fetch its stream and answer it. Added by its installer, removed when it is uninstalled.'
         $spec.Profile = 'Public'
         $spec.RemoteAddress = 'LocalSubnet'
     }

@@ -1501,7 +1501,7 @@ fn the_update_notice_fits_and_both_listening_choices_are_readable() {
         }
         for (sample, label) in [("listening-refused", "Allow Kitchen Sub"), ("listening-unknown", "Allow this device")] {
             let frame = named(sample, scale).settle();
-            for action in [label, "Let any device on this network get this PC’s sound"] {
+            for action in [label, "Allow any device on this network to play the stream"] {
                 let painted = frame.texts.iter().find(|t| t.words == action).unwrap();
                 assert!(!painted.cut, "{sample} at {scale}: {action}");
             }

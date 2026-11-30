@@ -1416,9 +1416,9 @@ fn a_standalone_speakers_notice_stays_with_one_device_through_allow_undo_and_clo
     let first = panel(&r.driver.scene()).notice.unwrap();
     assert!(first.text.contains("Unknown device (192.0.2.71)"));
     assert_eq!(first.link.as_ref().unwrap().label, "Allow this device");
-    assert!(first.text.contains("Once allowed, it gets the sound when Den plays, until this app closes."));
+    assert!(first.text.contains("Once allowed, it can play the stream when Den plays, until this app closes."));
     assert!(first.text.contains("every speaker whenever the app runs, until you turn it off in Settings"));
-    assert_eq!(first.other_links[0].label, "Let any device on this network get this PC’s sound");
+    assert_eq!(first.other_links[0].label, "Allow any device on this network to play the stream");
     assert!(r.app.check_stream_client(b).is_err());
     let more = panel(&r.driver.scene()).notice.unwrap();
     assert_eq!(first.link, more.link);
@@ -1433,7 +1433,7 @@ fn a_standalone_speakers_notice_stays_with_one_device_through_allow_undo_and_clo
     r.send(more.other_links[0].command.clone());
     assert!(r.app.check_stream_client(b).is_ok());
     let any = panel(&r.driver.scene()).notice.unwrap();
-    assert!(any.text.contains("Any device on this network can get this PC’s sound without asking."));
+    assert!(any.text.contains("Any device on this network can play the stream without asking."));
     r.send(any.link.unwrap().command);
     assert!(r.app.check_stream_client(b).is_err());
     r.send(any.close.unwrap().command);
