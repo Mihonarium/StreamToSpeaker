@@ -665,3 +665,63 @@ fn stream_permission_notices_fit_from_100_to_300_percent() {
         }
     }
 }
+
+#[test]
+fn pairing_boxes_follow_the_keyboard_and_accept_digits_on_the_opening_frame() {
+    use stream_to_speaker::settings::{Act, CodeDialog, Dialog, port::{CodeAsk, CodeStage, Wanted}, scripted::ScriptedSettings};
+
+    let port = ScriptedSettings::new();
+    let ask = |stage| port.set(|s| s.wanted = Some(Wanted::PairingCode(CodeAsk {
+        id: "den".into(), name: "Den TV".into(), stage, seconds_left: None,
+    })));
+    ask(CodeStage::Showing);
+    let mut dialog = Dialog::Code(CodeDialog::new("den"));
+    let ctx = preview::context(fonts(), Mode::Light);
+    let mut frame = |focused, time, events: Vec<Event>| {
+        let mut input = preview::input(Vec2::new(720.0, 400.0), 1.25, time);
+        input.focused = focused;
+        input.events = events;
+        let out = ctx.run(input, |ctx| { dialog.show(ctx, &port); });
+        let theme = Theme::of(&ctx);
+        let digit_height = ctx.fonts(|f| f.layout_no_wrap("0".into(), theme.strong(24.0), theme.c.text).mesh_bounds.height());
+        let colors = theme.c;
+        let mut rings = vec![];
+        let mut carets = vec![];
+        for s in out.shapes {
+            match s.shape {
+                Shape::Rect(r) if r.stroke.color == colors.focus_outer && (r.rect.width() - 56.0).abs() < 0.1 => rings.push(r.rect.center()),
+                Shape::LineSegment { points: [a, b], stroke } if stroke.color == egui::epaint::ColorMode::Solid(colors.text) && a.x == b.x && (b.y - a.y - digit_height).abs() < 0.1 =>
+                    carets.push(a.lerp(b, 0.5)),
+                _ => {}
+            }
+        }
+        (rings, carets)
+    };
+    // The very first frame already has typed input.
+    let (rings, carets) = frame(true, 0.0, vec![Event::Text("12".into())]);
+    assert_eq!(carets.len(), 1);
+    assert_eq!(rings, carets);
+    let third = carets[0];
+    assert_eq!(frame(false, 0.01, vec![]), (vec![], vec![]));
+    let (rings, carets) = frame(true, 0.02, vec![Event::Text("34".into())]);
+    assert!(rings.is_empty() && carets.is_empty(), "all four boxes are full");
+    assert_eq!(port.acts(), vec![Act::SubmitCode { id: "den".into(), code: "1234".into() }]);
+
+    ask(CodeStage::Wrong);
+    ctx.memory_mut(|m| m.request_focus(egui::Id::new("another control")));
+    let (rings, carets) = frame(true, 0.03, vec![]);
+    assert_eq!(carets.len(), 1);
+    assert_eq!(rings, carets);
+    let first = carets[0];
+    assert!((third.x - first.x - 128.0).abs() < 0.1, "the caret moved back two boxes");
+    ctx.memory_mut(|m| m.request_focus(egui::Id::new("another control")));
+    assert_eq!(frame(true, 0.04, vec![]), (vec![], vec![]));
+    // Clicking the last box gives the single field the keyboard again.
+    let pos = first + egui::vec2(192.0, 0.0);
+    frame(true, 0.05, vec![Event::PointerMoved(pos)]);
+    let click = |pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    frame(true, 0.06, vec![click(true)]);
+    let (rings, carets) = frame(true, 0.07, vec![click(false)]);
+    assert_eq!(rings, [first]);
+    assert_eq!(carets, [first]);
+}

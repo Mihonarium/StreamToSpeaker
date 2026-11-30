@@ -635,6 +635,58 @@ mod tests {
     }
 
     #[test]
+    fn escape_in_the_flyout_and_main_list_cancels_only_the_visible_connection() {
+        use crate::model::{fake::ScriptedEngine, Port, Surface};
+        use crate::settings::{scripted::ScriptedSettings, Dialog};
+        use crate::shell::{content::DialogWindow, main_window::MainWindow, passes::{dialog_pass, DialogEscape, Passes}};
+        use crate::ui::{preview, theme::Mode};
+
+        for flyout in [true, false] {
+            for (sample, dialog_open) in [("pc-connecting-to-kitchen", false), ("pc-connecting-to-kitchen", true), ("kitchen-playing", false)] {
+                let port = ScriptedEngine::new(sample);
+                let snap = port.snapshot();
+                let ctx = preview::context(crate::fonts::definitions(&[], &mut |_| None).0, Mode::Light);
+                let mut panel = PanelWindow::open(None);
+                let mut main = MainWindow::new(None, None);
+                let mut desktop = desktop();
+                let mut escape = DialogEscape::default();
+                for n in 0..4 {
+                    let mut frame = FrameOutput::default();
+                    let mut input = preview::input(egui::vec2(WIDTH, 800.0), 1.0, n as f64 * 0.1);
+                    if n == 3 { input.events.push(key(egui::Key::Escape)); }
+                    let _ = ctx.run(input, |ctx| {
+                        if dialog_open { escape.take_from_parent(ctx); }
+                        if flyout {
+                            panel.pass(ctx, &mut frame, PanelMode::Flyout, &mut desktop, |ctx, panel| {
+                                egui::CentralPanel::default().show(ctx, |ui| panel.everyday(ui, &snap)).inner
+                            });
+                        } else {
+                            let body = egui::CentralPanel::default().show(ctx, |ui| main.draw(ui, &snap, true, 800.0)).inner;
+                            frame.passes.end(ctx, false, body.commands, body.asks);
+                        }
+                    });
+                    frame.send_panel(&port, |_| {});
+                    let should_close = n == 3 && flyout && sample == "kitchen-playing";
+                    assert_eq!(frame.passes.ends_the_window(), should_close);
+                    assert_eq!(frame.step == Step::Close, should_close);
+                }
+                if dialog_open {
+                    let mut dialog = DialogWindow::new(Dialog::Report(Default::default()), std::sync::Arc::new(ScriptedSettings::new()));
+                    let mut passes = Passes::default();
+                    let _ = ctx.run(preview::input(egui::vec2(840.0, 560.0), 1.0, 0.4), |ctx| {
+                        escape.deliver(ctx);
+                        dialog_pass(ctx, &mut passes, &mut dialog, &snap);
+                    });
+                    assert!(passes.ends_the_window(), "Escape closed the report");
+                }
+                let cancel = sample == "pc-connecting-to-kitchen" && !dialog_open;
+                let expected: Vec<_> = cancel.then_some((Surface::Panel, Command::CancelSwitch)).into_iter().collect();
+                assert_eq!(port.received(), expected);
+            }
+        }
+    }
+
+    #[test]
     fn a_300_point_flyout_scrolls_its_notice_and_settings_into_reach() {
         use crate::model::{fake::ScriptedEngine, Port};
         use egui::{Event, Modifiers, MouseWheelUnit, PointerButton, pos2, vec2};

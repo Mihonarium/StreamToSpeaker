@@ -54,6 +54,30 @@ impl Passes {
     }
 }
 
+/// A dialog owns Escape even during the handoff from another app window.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub(crate) struct DialogEscape(Option<egui::Event>);
+
+#[cfg(any(windows, test))]
+impl DialogEscape {
+    pub(crate) fn take_from_parent(&mut self, ctx: &egui::Context) {
+        ctx.input_mut(|i| i.events.retain(|event| {
+            if matches!(event, egui::Event::Key { key: egui::Key::Escape, pressed: true, .. }) {
+                self.0 = Some(event.clone());
+                return false;
+            }
+            true
+        }));
+    }
+
+    pub(crate) fn deliver(&mut self, ctx: &egui::Context) {
+        if let Some(key) = self.0.take() {
+            ctx.input_mut(|i| i.events.push(key));
+        }
+    }
+}
+
 /// One pass over a dialog's window, which `content` draws.
 pub fn dialog_pass(ctx: &egui::Context, passes: &mut Passes, content: &mut dyn WindowContent, snap: &Snapshot) {
     passes.notice_close(ctx);

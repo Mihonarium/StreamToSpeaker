@@ -427,6 +427,31 @@ fn dialog_geometry(m: &Monitor, zoom: f32, current_scale: f32, wanted: Vec2) -> 
     (size, (origin / current_scale.max(0.5)).to_pos2())
 }
 
+/// Position at the actual viewport scale while hidden, then take the keyboard
+/// once when the dialog becomes visible. A later DPI change only repositions it.
+#[cfg(any(windows, test))]
+fn position_dialog(ctx: &egui::Context, monitor: Option<&Monitor>, wanted: Vec2, frames: &mut u8, zoom: &mut f32) {
+    let opening = *frames < 3;
+    if let Some(m) = monitor {
+        if opening || *zoom != ctx.zoom_factor() {
+            let (size, origin) = dialog_geometry(m, ctx.zoom_factor(), ctx.pixels_per_point(), wanted);
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(origin));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+            if !ctx.will_discard() {
+                *frames = frames.saturating_add(1);
+                *zoom = ctx.zoom_factor();
+            }
+            ctx.request_repaint();
+        }
+    } else {
+        *frames = 3;
+    }
+    if opening && *frames == 3 {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+}
+
 /// For the log: what a window's extended style bits (`GWL_EXSTYLE`) say
 /// about how it behaves, the ones the shell sets or relies on: out of
 /// Alt+Tab and the taskbar (tool window), never activated, on top, and
@@ -847,6 +872,43 @@ mod tests {
         }
         desktop.contrast = None;
         assert_eq!(desktop.modes(), (Mode::Light, Mode::Dark));
+    }
+
+    #[test]
+    fn a_pairing_dialog_takes_the_keyboard_from_the_active_app_window_when_revealed() {
+        use crate::settings::{Dialog, port::{CodeAsk, CodeStage, Wanted}, scripted::ScriptedSettings};
+        use egui::{ViewportCommand, ViewportId, ViewportInfo};
+
+        let port = ScriptedSettings::new();
+        port.set(|s| s.wanted = Some(Wanted::PairingCode(CodeAsk {
+            id: "tv".into(), name: "TV".into(), stage: CodeStage::Showing, seconds_left: None,
+        })));
+        let mut dialog = Dialog::wanted(&port).unwrap();
+        let ctx = crate::ui::preview::context(crate::fonts::definitions(&[], &mut |_| None).0, crate::ui::theme::Mode::Light);
+        let dialog_id = ViewportId::from_hash_of("dialog");
+        let size = Vec2::from(dialog.size());
+        let work = PxRect::new(0, 0, 1920, 1080);
+        let monitor = Monitor { work, bounds: work, scale: 1.0, primary: true };
+        let (mut frames, mut zoom, mut active) = (0, 1.0, false);
+        for n in 0..4 {
+            let mut input = crate::ui::preview::input(size, 1.0, n as f64 * 0.1);
+            input.viewport_id = dialog_id;
+            input.focused = active;
+            input.viewports.get_mut(&ViewportId::ROOT).unwrap().focused = Some(!active);
+            input.viewports.insert(dialog_id, ViewportInfo { parent: Some(ViewportId::ROOT), focused: Some(active), ..Default::default() });
+            if active { input.events.push(egui::Event::Text("1234".into())); }
+            let out = ctx.run(input, |ctx| {
+                position_dialog(ctx, Some(&monitor), size, &mut frames, &mut zoom);
+                dialog.show(ctx, &port);
+            });
+            let commands = &out.viewport_output[&dialog_id].commands;
+            assert_eq!(commands.contains(&ViewportCommand::Focus), n == 2);
+            if n == 2 {
+                assert!(commands.ends_with(&[ViewportCommand::Visible(true), ViewportCommand::Focus]));
+                active = true;
+            }
+        }
+        assert_eq!(port.acts(), [crate::settings::Act::SubmitCode { id: "tv".into(), code: "1234".into() }]);
     }
 
     #[test]

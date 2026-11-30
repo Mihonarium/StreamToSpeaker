@@ -527,6 +527,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn escape_cancels_in_the_welcome_picker_and_goes_back_on_the_chime_page() {
+        use crate::model::{samples, situation::SwitchBy};
+        use crate::ui::{preview, theme::Mode};
+
+        for (step, expected) in [
+            (FirstRunStep::One, Command::CancelSwitch),
+            (FirstRunStep::Two { speaker: SpeakerId::new("kitchen"), level: None, limit: 100 }, Command::FirstRunAction(FirstRunAction::ChooseAnother)),
+        ] {
+            let port = ScriptedEngine::new("pc-plain");
+            let mut scene = samples::named("pc-connecting-to-kitchen");
+            scene.situation.first_run = Some(step);
+            scene.situation.picking.as_mut().unwrap().by = SwitchBy::FirstRun;
+            port.publish(scene);
+            let snap = port.snapshot();
+            let mut window = MainWindow::new(None, None);
+            let ctx = preview::context(crate::fonts::definitions(&[], &mut |_| None).0, Mode::Light);
+            let mut commands = Vec::new();
+            for n in 0..3 {
+                let mut input = preview::input(vec2(WIDTH, 800.0), 1.0, n as f64 * 0.1);
+                if n == 2 {
+                    input.events.push(egui::Event::Key {
+                        key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        for ask in window.draw(ui, &snap, true, 800.0).asks {
+                            if let Ask::Command(c) = ask { commands.push(c); }
+                        }
+                    });
+                });
+            }
+            assert_eq!(commands, [expected]);
+        }
+    }
+
     fn desktop() -> FakeDesktop {
         let primary = Monitor {
             bounds: PxRect::new(0, 0, 1200, 900),

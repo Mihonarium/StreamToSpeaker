@@ -13,7 +13,7 @@ use windows_sys::Win32::Foundation::HWND;
 
 use super::content::WantedGate;
 use super::panel_window::{FrameOutput, PanelWindow, Step, Toggle, TrayClick};
-use super::passes::{dialog_pass, Passes};
+use super::passes::{dialog_pass, DialogEscape, Passes};
 use super::scroll::ScrollState;
 use super::popup::{popup_builder, popup_pass, popup_rect, PopupKind, Slots};
 use super::main_window::{MainWindow, Windows, OpenView};
@@ -611,13 +611,17 @@ impl Shell {
     }
 
     /// Draw the flyout and send its panel actions once per frame.
-    fn panel_frame(&mut self, ctx: &egui::Context, snap: &Snapshot, now: f64) -> Vec<Ask> {
+    fn panel_frame(&mut self, ctx: &egui::Context, snap: &Snapshot, now: f64, escape: &mut DialogEscape) -> Vec<Ask> {
         let Some(panel) = self.windows.flyout.as_mut() else { return Vec::new() };
         let mode = self.opts.panel;
         let desktop = &mut self.desktop;
         let builder = panel.builder(mode);
         let mut frame = FrameOutput::default();
         ctx.show_viewport_immediate(panel_id(), builder, |ctx, _class| {
+            if self.dialog.is_some() {
+                escape.take_from_parent(ctx);
+                panel.forget_focus();
+            }
             self.panel_scroll.apply(ctx);
             let t = theme::Theme::of(ctx);
             panel.pass(ctx, &mut frame, mode, desktop, |ctx, panel| {
@@ -650,7 +654,7 @@ impl Shell {
         });
     }
 
-    fn window_frame(&mut self, ctx: &egui::Context, snap: &Snapshot) -> Vec<Ask> {
+    fn window_frame(&mut self, ctx: &egui::Context, snap: &Snapshot, escape: &mut DialogEscape) -> Vec<Ask> {
         let Some(window) = self.windows.main.as_mut() else { return Vec::new() };
         let mut frame = FrameOutput::default();
         let passes = &mut frame.passes;
@@ -662,6 +666,7 @@ impl Shell {
             }
         }
         ctx.show_viewport_immediate(main_id(), window.geometry.builder(), |ctx, _| {
+            if self.dialog.is_some() { escape.take_from_parent(ctx); }
             self.window_scroll.apply(ctx);
             passes.notice_close(ctx);
             let t = theme::Theme::of(ctx);
@@ -748,23 +753,13 @@ impl Shell {
     }
 
     /// Draw the dialog; what it asks.
-    fn dialog_frame(&mut self, ctx: &egui::Context, snap: &Snapshot) -> Vec<Ask> {
+    fn dialog_frame(&mut self, ctx: &egui::Context, snap: &Snapshot, escape: &mut DialogEscape) -> Vec<Ask> {
         let Some(mut content) = self.dialog.take() else { return Vec::new() };
         let builder = self.dialog_builder(ctx.zoom_factor(), content.as_ref(), snap);
         let mut passes = Passes::default();
         ctx.show_viewport_immediate(dialog_id(), builder, |ctx, _class| {
-            // Windows reports the actual scale after a move between monitors.
-            // Position the hidden dialog using that scale before revealing it.
-            if let Some(m) = self.dialog_monitor.filter(|_| self.dialog_frames < 3 || self.dialog_zoom != ctx.zoom_factor()) {
-                let (size, origin) = dialog_geometry(&m, ctx.zoom_factor(), ctx.pixels_per_point(), content.sizes().0);
-                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(origin));
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
-                if !ctx.will_discard() {
-                    self.dialog_frames = self.dialog_frames.saturating_add(1);
-                    self.dialog_zoom = ctx.zoom_factor();
-                }
-                ctx.request_repaint();
-            }
+            super::position_dialog(ctx, self.dialog_monitor.as_ref(), content.sizes().0, &mut self.dialog_frames, &mut self.dialog_zoom);
+            escape.deliver(ctx);
             self.dialog_scroll.apply(ctx);
             dialog_pass(ctx, &mut passes, content.as_mut(), snap);
         });
@@ -895,9 +890,10 @@ impl eframe::App for Shell {
         }
 
         self.popup_frames(ctx, &snap);
-        let mut asks = self.panel_frame(ctx, &snap, now);
-        asks.extend(self.window_frame(ctx, &snap));
-        asks.extend(self.dialog_frame(ctx, &snap));
+        let mut escape = DialogEscape::default();
+        let mut asks = self.panel_frame(ctx, &snap, now, &mut escape);
+        asks.extend(self.window_frame(ctx, &snap, &mut escape));
+        asks.extend(self.dialog_frame(ctx, &snap, &mut escape));
         for a in asks {
             self.answer(ctx, a, &snap, &mut sent);
         }

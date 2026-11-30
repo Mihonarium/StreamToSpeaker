@@ -603,6 +603,9 @@ impl ChimePicker {
                 };
                 row.tooltip = Some(row.spoken.clone());
             }
+            if scene.situation.picking.as_ref().is_some_and(|p| p.can_cancel && p.speaker == s.id) {
+                row.link = Some(crate::model::panel::cancel_connecting(snap.lang, &row.name));
+            }
             row.marked = false;
             row.command = (!row.grey).then(|| Command::FirstRunAction(FirstRunAction::Chime(s.id.clone())));
             row
@@ -615,13 +618,17 @@ impl ChimePicker {
         if !hold { self.search = search; }
         if hold {
             rows = self.held.iter().map(|old| rows.iter().find(|r| r.place == old.place).cloned()
-                .unwrap_or_else(|| Row { command: None, grey: true, ..old.clone() })).collect();
+                .unwrap_or_else(|| {
+                    let mut missing = Row { command: None, grey: true, ..old.clone() };
+                    missing.link = missing.link.filter(|a| a.command != Command::CancelSwitch);
+                    missing
+                })).collect();
         }
         self.held.clone_from(&rows);
         intro(ui, !rows.is_empty());
         let top = ui.cursor().min;
         let entries: Vec<_> = rows.iter().map(Entry::Speaker).collect();
-        let mut out = Drawn { commands: Vec::new(), controls: Vec::new(), parts: [Rect::NOTHING; 5], natural_height: 0.0 };
+        let mut out = Drawn { cancel_link_visible: false, commands: Vec::new(), controls: Vec::new(), parts: [Rect::NOTHING; 5], natural_height: 0.0 };
         if let Some(failure) = scene.situation.pick_failed.as_ref().filter(|p|
             p.by == crate::model::situation::SwitchBy::FirstRun && scene.speaker(&p.speaker).is_none()) {
             out.commands.extend(question(ui, &failure.speaker));
@@ -646,6 +653,7 @@ impl ChimePicker {
         }
         self.area = Some(Rect::from_min_max(top, egui::pos2(ui.max_rect().right(), ui.cursor().top())));
         self.aim.finish(ui, &mut out, refresh, false);
+        out.cancel_on_escape(ui);
         out.commands
     }
 }

@@ -342,6 +342,7 @@ jobs:
         shell: pwsh
         run: .github/scripts/Test-InstallerLifecycle.ps1 -Phase start-audio
 
+      # Each phase checks the status captions in the Setup log as well as the device.
       - name: Fresh install
         id: install
         if: matrix.chain == 'fresh-install'
@@ -370,7 +371,7 @@ jobs:
           -Installer $env:STS_DEV_EXE -DriverRecord $env:STS_DEV_RECORD
           -ExpectVersion $env:STS_VERSION -ExpectExe $env:STS_SERVICE_EXE
 
-      - name: Install the sound driver again on purpose
+      - name: Check the installing status on Reinstall and the checking status on the following update
         id: reinstall
         if: matrix.chain == 'fresh-install'
         continue-on-error: true

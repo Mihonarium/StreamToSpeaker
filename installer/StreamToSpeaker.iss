@@ -211,6 +211,7 @@ CloseFailedOther=Setup couldn't close Stream To Speaker, which runs in another a
 CloseFailedUnknown=Setup couldn't close Stream To Speaker, so it installed nothing.%n%nQuit Stream To Speaker wherever it runs on this PC (right-click its icon in the system tray on the taskbar, then choose Quit), or restart the PC, then run Setup again.
 ClosedYoursStarts=Setup closed the copy that ran in your account, and starts it again when you close Setup.
 ClosedYoursStartIt=Setup closed the copy that ran in your account: start it again from the Start menu.
+StatusCheckDriver=Checking the Stream To Speaker sound driver...
 StatusDriver=Installing the Stream To Speaker sound driver (sound on this PC may stop for a moment)...
 StatusFirewall=Adding the Windows Firewall rules for Stream To Speaker...
 StatusEarlier=Removing the earlier copy of Stream To Speaker...
@@ -730,6 +731,13 @@ begin
     Result := Copy(Result, 1, Pos(' ', Result) - 1);
 end;
 
+procedure DriverStatus(const MessageKey: String);
+begin
+  WizardForm.StatusLabel.Caption := CustomMessage(MessageKey);
+  Log(WizardForm.StatusLabel.Caption);
+  WizardForm.StatusLabel.Refresh;
+end;
+
 procedure ScriptOutput(const S: String; const Error, FirstLine: Boolean);
 begin
   if Error then begin
@@ -737,7 +745,9 @@ begin
     Exit;
   end;
   Log(S);
-  if Pos('driver-step-result: ', S) = 1 then
+  if Pos('installing the driver: ', S) = 1 then
+    DriverStatus('StatusDriver')
+  else if Pos('driver-step-result: ', S) = 1 then
     DriverResultLine := S
   else if Pos('firewall-rule-result: ', S) = 1 then
     FirewallResultLine := S
@@ -1493,7 +1503,7 @@ var
   Code: Integer;
   Params, SavedCer: String;
 begin
-  WizardForm.StatusLabel.Caption := CustomMessage('StatusDriver');
+  DriverStatus('StatusCheckDriver');
   WizardForm.FilenameLabel.Caption := '';
   Params := ' -SetupReportVersion {#VersionInfoVersion}';
   if not IsTestBuild() then Params := Params + ' -SkipTestCertificate';

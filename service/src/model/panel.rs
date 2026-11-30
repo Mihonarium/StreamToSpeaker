@@ -900,7 +900,7 @@ fn not_looking_link(lang: Lang) -> Act {
     Act::new(t!(lang, SetLookEverywhere), Command::SearchAllNetworks)
 }
 
-fn cancel_connecting(lang: Lang, speaker: &str) -> Act {
+pub(crate) fn cancel_connecting(lang: Lang, speaker: &str) -> Act {
     Act::new(t!(lang, Cancel), Command::CancelSwitch).spoken(t!(
         lang,
         CancelConnecting,

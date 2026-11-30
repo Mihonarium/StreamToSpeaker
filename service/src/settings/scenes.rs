@@ -16,6 +16,14 @@ use super::scripted::{ScriptedSettings, State};
 pub fn scenes() -> Vec<Scene> {
     vec![
         Scene { name: "dialog-pairing-code", size: [720.0, 400.0], draw: pairing_code },
+        Scene { name: "dialog-pairing-code-two-digits", size: [720.0, 400.0], draw: |ui, stage| {
+            ui.input_mut(|i| i.events.push(egui::Event::Text("12".into())));
+            pairing_code(ui, stage);
+        }},
+        Scene { name: "dialog-pairing-code-unfocused", size: [720.0, 400.0], draw: |ui, stage| {
+            ui.input_mut(|i| i.focused = false);
+            pairing_code(ui, stage);
+        }},
         Scene { name: "dialog-pairing-code-starting", size: [720.0, 400.0], draw: |ui, _| dialog(ui, Dialog::Code(CodeDialog::new("den")), code_ask(CodeStage::Starting)) },
         Scene { name: "dialog-pairing-code-checking", size: [720.0, 400.0], draw: |ui, _| dialog(ui, Dialog::Code(CodeDialog::new("den")), code_ask(CodeStage::Checking)) },
         Scene { name: "dialog-pairing-code-no-answer", size: [720.0, 400.0], draw: |ui, _| dialog(ui, Dialog::Code(CodeDialog::new("den")), code_ask(CodeStage::NoAnswer)) },

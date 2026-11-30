@@ -286,6 +286,37 @@ Test 'an update with the driver already installed leaves device, output and audi
     Assert-True (-not $r.Restart) 'no restart'
 }
 
+Test 'the healthy driver check reads each inventory once and keeps the playing output name' {
+    New-World -Devices @(Fake-Device) -BoundFolder 'OLD' -BoundHashes $NewHashes -Packages @('oem5.inf') `
+        -Endpoints @(Fake-Endpoint -Name 'Kitchen (Stream To Speaker)' -Roles @(0, 1))
+    $reads = @{ Devices = 0; Endpoints = 0; Roles = 0; Packages = 0 }
+    $tools = $FakeTools.Clone()
+    $tools.GetDevices = { $reads.Devices++; $script:W.Devices }
+    $tools.GetEndpoints = { $reads.Endpoints++; Current-Endpoints }
+    $tools.DefaultRoles = { param($Ids) $reads.Roles++; & $FakeTools.DefaultRoles $Ids }
+    $tools.GetPackages = { $reads.Packages++; $script:W.Packages }
+    $tools.AudioRunning = { throw 'a present output needs no service query' }
+    $tools.Pause = { throw 'the healthy check should not wait' }
+    $out = @(Invoke-DriverInstall -PackageDir 'PKG' -Tools $tools 6>&1)
+    $r = $out[-1]
+    Assert-Equal 'ok' $r.Result 'result'
+    Assert-True ($r.IsDefault -and $r.WasDefault) 'default roles reported'
+    Assert-Equal '' (Calls) 'nothing written'
+    foreach ($name in $reads.Keys) { Assert-Equal 1 $reads[$name] "reads of $name" }
+    Assert-Equal 'the driver is the one already installed: left alone' `
+        @($out | ForEach-Object { "$_" } | Where-Object { $_ -match '^the driver is|^installing the driver:' }) 'status'
+}
+
+Test 'a kept driver with broken output settings announces and repairs them' {
+    New-World -Devices @(Fake-Device) -BoundFolder 'OLD' -BoundHashes $NewHashes -Packages @('oem5.inf') `
+        -Endpoints @(Fake-Endpoint -Enable 0)
+    $out = @(Install 6>&1)
+    Assert-Equal 'ok' $out[-1].Result 'result'
+    Assert-Equal 'SetEndpoint:EnableByDefault' (Calls) 'only the broken setting written'
+    Assert-Equal 'installing the driver: repairing the sound output settings' `
+        @($out | ForEach-Object { "$_" } | Where-Object { $_ -match '^the driver is|^installing the driver:' }) 'status'
+}
+
 Test 'a changed driver goes onto the existing device, which keeps its output' {
     New-World -Devices @(Fake-Device) -BoundFolder 'OLD' -BoundHashes $OldHashes -Packages @('oem5.inf') `
         -Endpoints @(Fake-Endpoint)

@@ -54,6 +54,9 @@ pub(super) fn draw_link(
         focus_ring(ui.painter(), bounds, ROUND, true, t);
     }
     out.record(ui, &resp, name(a), true, Some(&a.command));
+    if a.command == crate::model::Command::CancelSwitch && ui.is_rect_visible(words) {
+        out.cancel_link_visible = true;
+    }
 }
 
 pub(super) fn footer(ui: &mut Ui, r: Rect, acts: &[Act; 3], t: &Theme, out: &mut Drawn) {

@@ -12,10 +12,10 @@ use crate::model::text::Lang;
 use crate::ui::button::Button;
 use crate::ui::icon::{paint_spinner, Icon};
 use crate::ui::inputs::{Check, TextField};
-use crate::ui::look::look_as;
+use crate::ui::look::Look;
 use crate::ui::notice::{info_bar, BarKind, InfoBar};
 use crate::ui::text::{Mark, Para, Tone};
-use crate::ui::theme::{radius, size, Theme};
+use crate::ui::theme::{focus_ring, radius, size, Theme};
 
 use super::port::*;
 use super::widgets::{body, mono, note, note_links};
@@ -185,6 +185,9 @@ impl CodeDialog {
             if ask.stage == CodeStage::Wrong || ask.stage == CodeStage::Showing {
                 self.typed.clear();
                 self.focus = true;
+                if ask.stage == CodeStage::Wrong {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
             }
             self.last = Some(ask.stage);
         }
@@ -309,27 +312,43 @@ fn digit_boxes(ui: &mut Ui, typed: &mut String, count: usize, focus: &mut bool, 
     let gap = 12.0;
     let width = count as f32 * side + (count - 1) as f32 * gap;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, side + 6.0), Sense::hover());
-    // One field under the boxes takes the keys.
-    let edit = egui::TextEdit::singleline(typed).char_limit(count).frame(false).text_color(Color32::TRANSPARENT).desired_width(width);
-    let resp = super::super::ui::inside(ui, rect, |ui| ui.add_sized(rect.size(), edit));
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::TextEdit, true, name));
-    if *focus {
-        resp.request_focus();
-        *focus = false;
+    // Give the field the keyboard before TextEdit processes this frame's keys.
+    let id = ui.make_persistent_id("pairing-code");
+    if std::mem::take(focus) {
+        ui.memory_mut(|m| m.request_focus(id));
     }
+    let edit = egui::TextEdit::singleline(typed).id(id).char_limit(count).frame(false).desired_width(width);
+    let resp = crate::ui::inside(ui, rect, |ui| {
+        ui.set_opacity(0.0);
+        ui.add_sized(rect.size(), edit)
+    });
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::TextEdit, true, name));
     typed.retain(|c| c.is_ascii_digit());
-    let l = look_as(ui, &resp, name);
+    let now = ui.input(|i| i.time);
+    let restart_blink = resp.changed() || resp.gained_focus();
+    let last_edit = ui.data_mut(|d| {
+        let time = d.get_temp_mut_or_insert_with(id.with("caret"), || now);
+        if restart_blink { *time = now; }
+        *time
+    });
     let p = ui.painter();
     let digits: Vec<char> = typed.chars().collect();
+    let digit_font = t.strong(24.0);
     for i in 0..count {
         let b = Rect::from_min_size(egui::pos2(rect.left() + i as f32 * (side + gap), rect.top()), Vec2::new(side, side));
-        p.rect_filled(b, radius::CONTROL, t.c.control);
-        p.rect_stroke(b.shrink(0.5), radius::CONTROL, Stroke::new(1.0_f32, t.c.control_border));
-        let active = l.focused && i == digits.len().min(count - 1);
-        let edge = if active { t.c.accent } else { t.c.control_strong };
-        p.rect_filled(Rect::from_min_max(egui::pos2(b.left(), b.bottom() - if active { 2.0 } else { 1.0 }), b.max), 0.0, edge);
+        if resp.has_focus() && i == digits.len() {
+            p.add(crate::ui::delay::field_shapes(b, Look { enabled: true, focused: true, ..Default::default() }, &t));
+            focus_ring(p, b, radius::CONTROL, true, &t);
+            let digit = p.layout_no_wrap("0".into(), digit_font.clone(), t.c.text);
+            let caret = Rect::from_center_size(b.center(), Vec2::new(0.0, digit.mesh_bounds.height()));
+            egui::text_selection::visuals::paint_text_cursor(ui, p, caret, now - last_edit);
+        } else {
+            p.rect_filled(b, radius::CONTROL, t.c.control);
+            p.rect_stroke(b.shrink(0.5), radius::CONTROL, Stroke::new(1.0_f32, t.c.control_border));
+            p.rect_filled(Rect::from_min_max(egui::pos2(b.left(), b.bottom() - 1.0), b.max), 0.0, t.c.control_strong);
+        }
         if let Some(c) = digits.get(i) {
-            let g = p.layout_no_wrap(c.to_string(), t.strong(24.0), t.c.text);
+            let g = p.layout_no_wrap(c.to_string(), digit_font.clone(), t.c.text);
             p.galley(b.center() - g.size() / 2.0, g, t.c.text);
         }
     }

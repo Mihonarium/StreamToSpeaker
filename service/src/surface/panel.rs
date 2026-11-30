@@ -263,11 +263,21 @@ pub struct Drawn {
     /// in the coordinates of the window.
     pub parts: [Rect; 5],
     pub controls: Vec<Control>,
+    pub(super) cancel_link_visible: bool,
 }
 pub(super) fn name(a: &Act) -> &str {
     a.spoken.as_deref().unwrap_or(&a.label)
 }
 impl Drawn {
+    // Resolve the shortcut after pointer guards, once all visible links are known.
+    pub(super) fn cancel_on_escape(&mut self, ui: &Ui) {
+        if self.cancel_link_visible && ui.input_mut(|i| i.focused && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            && !self.commands.contains(&Command::CancelSwitch)
+        {
+            self.commands.push(Command::CancelSwitch);
+        }
+    }
+
     pub(super) fn record(
         &mut self,
         ui: &Ui,
@@ -422,7 +432,7 @@ pub(crate) fn page_delay(ui: &mut Ui, about: &crate::model::panel::About) -> Vec
     let theme = Theme::of(ui.ctx());
     let layout = about::Layout::new(ui, about, &theme);
     let (inner, _) = ui.allocate_exact_size(vec2(ui.available_width(), layout.content_height()), Sense::hover());
-    let mut out = Drawn { commands: Vec::new(), controls: Vec::new(), parts: [Rect::NOTHING; 5], natural_height: inner.height() };
+    let mut out = Drawn { cancel_link_visible: false, commands: Vec::new(), controls: Vec::new(), parts: [Rect::NOTHING; 5], natural_height: inner.height() };
     layout.draw(ui, inner.expand2(vec2(LEFT, 0.0)), &theme, &mut out);
     out.commands
 }
@@ -500,6 +510,7 @@ pub fn show(ui: &mut Ui, panel: &Panel, state: &mut PanelUi, max_height: f32) ->
     state.area = Some(outer);
     let mut out = Drawn {
         commands: vec![],
+        cancel_link_visible: false,
         natural_height: plan.natural,
         parts: [Rect::NOTHING; 5],
         controls: vec![],
@@ -579,6 +590,7 @@ pub fn show(ui: &mut Ui, panel: &Panel, state: &mut PanelUi, max_height: f32) ->
     let notice_changed = aimed_at && (!hold || state.notice.answering)
         && previous_notice != (state.notice.line.clone(), state.notice.blank);
     state.aim.finish(ui, &mut out, refresh, notice_changed);
+    out.cancel_on_escape(ui);
     for c in &out.commands {
         let to = match c {
             Command::Switch { place: p @ (Place::Speaker(_) | Place::MusicAssistant), .. } => Some(p.clone()),
