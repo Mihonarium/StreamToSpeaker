@@ -129,6 +129,12 @@ impl<'a> Choice<'a> {
 
     /// Draw it; true when the person chose it (and it wasn't chosen).
     pub fn show(self, ui: &mut Ui) -> bool {
+        let selected = self.selected;
+        self.clicked(ui) && !selected
+    }
+
+    /// A click also counts when the person explicitly chooses the displayed default.
+    pub(crate) fn clicked(self, ui: &mut Ui) -> bool {
         let (rect, l, resp) = mark_row(ui, self.title, self.description, self.enabled, WidgetType::RadioButton, self.selected);
         let t = Theme::of(ui.ctx());
         let p = ui.painter();
@@ -168,7 +174,7 @@ impl<'a> Choice<'a> {
         if l.focused {
             focus_ring(p, Rect::from_center_size(c, Vec2::splat(18.0)), 9.0, true, &t);
         }
-        self.enabled && !self.selected && resp.clicked()
+        self.enabled && resp.clicked()
     }
 }
 

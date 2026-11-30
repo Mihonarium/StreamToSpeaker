@@ -232,7 +232,7 @@ impl ViewContent for SpeakerOptions {
             gap(ui);
         }
         let owner = v.group.as_ref().map_or(name, |g| g.leader.as_str());
-        self.devices(ui, lang, owner, &v.allowed, snap);
+        self.devices(ui, lang, owner, &v.allowed, snap, ask);
         thin(ui);
         if v.saved_password {
             if super::parts::sentence_links(ui, &w!(lang, SetPasswordSaved, speaker = name), &[&w!(lang, SetForgetPassword)]).is_some() {
@@ -330,9 +330,24 @@ impl SpeakerOptions {
     /// any, in the words of *Can't hear it?*: those privacy refused, each
     /// with what allowing it does and the button, then those allowed, each
     /// with the way to take that back.
-    fn devices(&self, ui: &mut Ui, lang: Lang, name: &str, allowed: &[Allowed], snap: &Snapshot) {
+    fn devices(&self, ui: &mut Ui, lang: Lang, name: &str, allowed: &[Allowed], snap: &Snapshot, ask: &mut dyn FnMut(Ask)) {
         let privacy = self.port.privacy();
-        let refused: Vec<&Refused> = devices::refused_now(&privacy).filter(|r| r.group_of.as_ref().is_some_and(|(id, _)| id == &self.id)).collect();
+        let here = snap.scene.situation.place_speaker().is_some_and(|id| id.as_str() == self.id);
+        for notice in privacy.notices.iter().filter(|n| here && n.speaker.as_str() == self.id
+            && n.state != crate::model::facts::ListeningState::Refused) {
+            let line = panel::listening_line(&snap.scene, notice);
+            ui.push_id(("listener", notice.address), |ui| {
+                sentence(ui, &line.text);
+                buttons(ui, |ui| {
+                    for a in line.link.iter().chain(&line.other_links).chain(line.close.iter()) {
+                        if matches!(a.command, Command::Listening { .. }) && page_button(&a.label).max_width(ui.max_rect().width()).show(ui).clicked() {
+                            ask(Ask::Command(a.command.clone()));
+                        }
+                    }
+                });
+            });
+        }
+        let refused: Vec<&Refused> = privacy.refused.iter().flatten().filter(|r| r.group_of.as_ref().is_some_and(|(id, _)| id == &self.id)).collect();
         for r in &refused {
             let device = devices::device(r.name.as_deref(), &r.address, &self.id, false, &privacy, snap);
             if devices::refused(ui, lang, device, r.at, name, page_button) {
@@ -350,8 +365,7 @@ impl SpeakerOptions {
                 self.port.act(Act::StopAllowing { address: p.device.address.clone(), speaker: self.id.clone() });
             }
         }
-        let here = snap.scene.situation.place_speaker().is_some_and(|id| id.as_str() == self.id);
-        if here { devices::listening_switch(ui, self.port.as_ref(), privacy.only_playing, privacy.only_playing_unsaved, true); }
+        if here { devices::listening_choices(ui, self.port.as_ref(), &privacy); }
         if here || !refused.is_empty() || !allowed.is_empty() || privacy.permissions.iter().any(|p| p.speaker == self.id && p.unsaved) {
             gap(ui);
         }

@@ -4,6 +4,7 @@
 //! table's Settings block is said by a view or a dialog. On the real app,
 //! each act changes the setting it names and the port reads it back.
 
+use crate::user_config::ListeningMode;
 use std::sync::{atomic::Ordering, Arc, Mutex};
 
 use egui::{Color32, Event, Pos2, Rect, Shape, Vec2};
@@ -819,8 +820,8 @@ fn the_real_app_keeps_general_privacy_about_and_lab() {
         let cfg = app.user_config.lock().unwrap();
         assert!(cfg.switch_back_after_quiet && !cfg.notes_by_clock);
     }
-    port.act(Act::OnlyPlaying(true));
-    assert!(port.privacy().only_playing && app.is_privacy_mode());
+    port.act(Act::ListeningMode(ListeningMode::AlwaysBlock));
+    assert!(port.privacy().mode == ListeningMode::AlwaysBlock && (app.listening_mode() == ListeningMode::AlwaysBlock));
     let values = AdvancedSettings {
         at_once: Some(true), mfi: Some(true), realtime: Some(true), uncompressed_alac: Some(true), catch_up_frames: Some(8),
         ..port.advanced()
@@ -994,7 +995,7 @@ fn the_real_app_keeps_a_limit_and_a_local_name() {
 #[test]
 fn the_real_app_lists_refused_devices_and_allows_one() {
     let (app, port, _) = real();
-    app.set_privacy_mode(true);
+    app.set_listening_mode(ListeningMode::AlwaysBlock);
     let peer: std::net::IpAddr = "192.0.2.77".parse().unwrap();
     assert!(app.check_stream_client(peer).is_err());
     let refused = port.privacy().refused.unwrap();

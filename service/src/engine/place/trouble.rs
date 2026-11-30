@@ -586,10 +586,9 @@ impl Core {
                 }
             }
             SpeakerSignal::GroupedInto { with } => {
-                self.rec(&id).grouped = Some((with.clone(), now.local));
-                if playing_here {
-                    self.cant_play(id.clone(), Cause::GroupedInto { speaker: id, with }, w, now, out);
-                }
+                // A group report can explain why an idle room is absent.
+                // Only playback evidence can end an established stream.
+                self.rec(&id).grouped = Some((with, now.local));
             }
             SpeakerSignal::LeftGroup => {
                 let rec = self.rec(&id);

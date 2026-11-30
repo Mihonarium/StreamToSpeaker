@@ -671,23 +671,23 @@ fn quitting_explains_the_silence_only_for_chosen_apps() {
 }
 
 #[test]
-fn the_current_speakers_listening_switch_controls_every_speaker() {
-    let switch = "Allow any device on this network to play the stream";
-    let warning = "Any device on this network can play the stream without asking.";
-    let scope = "Allowing all devices applies to every speaker whenever the app runs, until you turn it off in Settings.";
+fn listening_choices_are_visible_in_order_on_both_pages() {
+    use crate::user_config::ListeningMode::*;
     let speaker = speaker_in("kitchen", "kitchen-playing", |_| ());
-    assert!(speaker.find(switch).unwrap().top() > speaker.find("Allow Kitchen Sub").unwrap().bottom());
     let port = scripted(|_| ());
     let settings = H::new(port.clone(), Box::new(SettingsView::new(port)), snap("kitchen-playing"));
-    for (mut h, speaker_page) in [(speaker, true), (settings, false)] {
-        assert!(h.shows("Turn it on and any device on this network that has the stream’s address can play it, and hears whatever is playing through Stream To Speaker.") && !h.has(warning));
-        assert!(h.has(scope));
-        h.flip(switch);
-        assert_eq!(h.acts(), [Act::OnlyPlaying(false)]);
-        assert!(h.has(warning));
-        assert_eq!(h.has(scope), speaker_page);
+    for mut h in [speaker, settings] {
+        let labels = ["When a device you didn’t pick plays the stream", "Let it play and tell me", "Always let it play", "Always block it"];
+        for pair in labels.windows(2) { assert!(h.find(pair[0]).unwrap().top() < h.find(pair[1]).unwrap().top()); }
+        assert!(h.shows("The stream is whatever is playing through Stream To Speaker."));
+        h.click("Always block it");
+        assert_eq!(h.acts(), [Act::ListeningMode(AlwaysBlock)], "choosing the displayed value explicitly");
+        for (label, mode) in labels[1..].iter().zip([TellMe, AlwaysAllow, AlwaysBlock]) {
+            h.click(label);
+            assert_eq!(h.acts(), [Act::ListeningMode(mode)]);
+        }
     }
-    assert!(!speaker_in("office", "kitchen-playing", |_| ()).has(switch));
+    assert!(!speaker_in("office", "kitchen-playing", |_| ()).has("Let it play and tell me"));
     let mut h = speaker_in("kitchen", "kitchen-playing", |s| s.privacy.only_playing_unsaved = true);
     assert!(h.shows("Only the speaker you pick can play the stream now, but this change couldn’t be saved"));
     h.click("Save again");
@@ -829,7 +829,6 @@ fn each_settings_switch_changes_its_own_field() {
         assert!(!h.has(label));
     }
     for (label, act) in [
-        ("Allow any device on this network to play the stream", Act::OnlyPlaying(false)),
         ("Keyboard shortcuts for the delay", Act::Shortcuts(true)),
         ("Control from your phone", Act::Phone(false)),
         ("Use the speaker as the default communication device", Act::PlayCalls(true)),
@@ -842,7 +841,6 @@ fn each_settings_switch_changes_its_own_field() {
     ] {
         let mut expected = h.port.state();
         match &act {
-            Act::OnlyPlaying(v) => expected.privacy.only_playing = *v,
             Act::Shortcuts(v) => expected.general.shortcuts.as_mut().unwrap().on = *v,
             Act::Phone(v) => { let p = expected.privacy.phone.as_mut().unwrap(); p.on = *v; p.link = None; }
             Act::PlayCalls(v) => expected.general.play_calls = Some(*v),
@@ -2134,7 +2132,7 @@ fn every_view_holds_at_the_panels_width_at_200_percent_with_longer_words_and_lon
                     ],
                 };
                 s.general.what_plays = Some(WhatPlays::OnlySentApps);
-                s.privacy.only_playing = false;
+                s.privacy.mode = crate::user_config::ListeningMode::AlwaysAllow;
                 if let Some(a) = &mut s.privacy.api {
                     a.on = true;
                 }
@@ -2243,6 +2241,7 @@ pub(in crate::settings) fn say_everything() -> Vec<String> {
         |_| (),
         |s| s.about.updates.state = UpdateState::Skipped { version: "0.2.1".into() },
         |s| {
+            s.privacy.blocked.push(Allowed { name: Some("Office".into()), address: "192.0.2.7".into() });
             s.privacy.refused.as_mut().unwrap()[0].temporary = true;
             for (speaker, scope, unsaved) in [("", ListeningScope::UntilClose, false), ("kitchen", ListeningScope::UntilClose, false),
                 ("office", ListeningScope::AwaitingIdentity, false), ("kitchen", ListeningScope::Remembered, true)] {
@@ -2253,7 +2252,7 @@ pub(in crate::settings) fn say_everything() -> Vec<String> {
             }
         },
         |s| {
-            s.privacy.only_playing = false;
+            s.privacy.mode = crate::user_config::ListeningMode::AlwaysAllow;
             s.general.what_plays = Some(WhatPlays::OnlySentApps);
             s.general.start_at_sign_in = Some(Err("access denied".into()));
             if let Some(a) = &mut s.privacy.api {
@@ -3259,7 +3258,7 @@ fn settings_puts_daily_choices_first_and_keeps_a_save_warning_on_editing_pages()
     for label in ["General", "Start when I sign in to Windows", "Show pop-ups about where the sound is playing",
         "Sound", "Send only selected apps to the speaker", "Use the speaker as the default communication device",
         "Switch back to this PC after 30 minutes with nothing playing",
-        "Keyboard shortcuts for the delay", "Other devices on this network", "Allow any device on this network to play the stream", "Let Music Assistant play this PC’s sound", "Control from your phone",
+        "Keyboard shortcuts for the delay", "Other devices on this network", "When a device you didn’t pick plays the stream", "Let Music Assistant play this PC’s sound", "Control from your phone",
         "Show the code and link", "Let scripts and home automation control this app"] {
         let r = h.find(label).unwrap();
         assert!(r.top() > y, "{label}");

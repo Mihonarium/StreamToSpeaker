@@ -335,9 +335,10 @@ pub struct Elsewhere {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PrivacyView {
+    pub blocked: Vec<Allowed>,
+    pub notices: Vec<crate::model::facts::ListeningNotice>,
     pub permissions: Vec<ListeningPermission>,
-    /// `true`: only the speaker you're playing on.
-    pub only_playing: bool,
+    pub mode: crate::user_config::ListeningMode,
     /// It was turned on (any device's access closed), and that couldn't be
     /// saved: after a restart any device could get the sound again.
     pub only_playing_unsaved: bool,
@@ -907,7 +908,8 @@ pub enum Act {
     AppearsAs(String),
     CloseMaCode,
     // Privacy & remote
-    OnlyPlaying(bool),
+    ListeningMode(crate::user_config::ListeningMode),
+    AllowAgain(String),
     /// Let a refused device get the sound whenever `speaker` (the id of
     /// the page that lists it) plays, or until this app closes where its
     /// line said so (`until_close`); from Settings’ list of devices refused

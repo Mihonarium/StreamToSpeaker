@@ -154,7 +154,7 @@ impl SettingsPort for ScriptedSettings {
         // speaker it asked beside is listed with that speaker's allowed
         // ones, not as refused.
         if let Some(refused) = &mut privacy.refused {
-            refused.retain(|r| !allowed_beside(&s, r) && !(r.group_of.is_none() && privacy.permissions.iter().any(|p| p.speaker.is_empty() && p.device.address == r.address)));
+            refused.retain(|r| (privacy.mode == crate::user_config::ListeningMode::AlwaysBlock || r.group_of.is_none()) && !allowed_beside(&s, r) && !(r.group_of.is_none() && privacy.permissions.iter().any(|p| p.speaker.is_empty() && p.device.address == r.address)));
         }
         for page in &s.pages {
             for device in &page.allowed {
@@ -369,9 +369,10 @@ fn apply(s: &mut State, act: &Act) {
         }
         Act::AllowPairingAgain => s.ma.paused = false,
         Act::AppearsAs(n) => s.ma.appears_as = n.clone(),
-        Act::OnlyPlaying(on) => {
-            s.privacy.only_playing = *on;
-            s.privacy.only_playing_unsaved &= *on;
+        Act::AllowAgain(address) => s.privacy.blocked.retain(|d| d.address != *address),
+        Act::ListeningMode(mode) => {
+            s.privacy.mode = *mode;
+            s.privacy.only_playing_unsaved &= *mode == crate::user_config::ListeningMode::AlwaysBlock;
         }
         Act::SaveAgain => {
             s.privacy.only_playing_unsaved = false;
@@ -583,7 +584,8 @@ pub fn example() -> State {
         ma_elsewhere: Some(Elsewhere { addresses: vec!["192.168.1.23".into()], port: 8928, wanted: 8928, refused: None }),
         privacy: PrivacyView {
             permissions: vec![],
-            only_playing: true,
+            mode: crate::user_config::ListeningMode::AlwaysBlock,
+            blocked: vec![], notices: vec![],
             only_playing_unsaved: false,
             refused: Some(vec![
                 Refused {

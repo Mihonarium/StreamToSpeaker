@@ -1732,6 +1732,7 @@ fn popup_words_and_actions() {
     assert!(by_clock::popup(&s).is_none());
     for (popup, title, sentence, button) in [
         (Popup::PlayingOn { speaker: kitchen() }, "Playing on Kitchen", None, Some(("Switch to this PC", to_pc()))),
+        (Popup::OtherDevicePlaying { speaker: kitchen(), name: Some("Office".into()), address: "192.0.2.7".parse().unwrap() }, "Office is playing the stream too", Some("You picked Kitchen. Open Stream To Speaker to stop it or allow it."), None),
         (Popup::AlsoPlayingIn { room: "Bedroom".into() }, "Now also playing in Bedroom", Some("Bedroom was grouped with Kitchen in the Sonos app."), None),
         (Popup::DidntGetReady { speaker: kitchen(), why: PickWhy::Refused }, "Kitchen refused the connection", Some("The sound is still on Kitchen."), None),
         (Popup::NoSpeakerChosen, "No speaker chosen", Some("The sound is still on Kitchen. Click the app’s icon in the system tray to choose a speaker."), None),
@@ -1910,6 +1911,39 @@ fn muted_and_zero_volume_rest_the_playing_bars() {
 }
 
 #[test]
+fn other_devices_notes_and_actions() {
+    for (sample, sentence, actions) in [
+        ("listening-playing", "Kitchen Sub is playing the stream too. You picked Kitchen.\nYou can change this in Settings.",
+            vec!["Stop Kitchen Sub", "Allow Kitchen Sub", "Always allow other devices", "Always block other devices"]),
+        ("listening-playing-unknown", "A device at 192.168.1.51 is playing the stream too. You picked Kitchen.\nYou can change this in Settings.",
+            vec!["Stop it", "Allow this device", "Always allow other devices", "Always block other devices"]),
+        ("listening-allowed", "Kitchen Sub (192.168.1.51) can play the stream whenever Kitchen plays. If it stays silent, try Kitchen again. You can stop allowing it in Kitchen’s settings.", vec!["Undo", "Try Kitchen again"]),
+        ("listening-refused", "Kitchen lists Kitchen Sub (192.168.1.51) as part of its group. It tried to play the stream and wasn’t allowed. Once allowed, it can play the stream whenever Kitchen plays. Allowing all devices applies to every speaker until you change this in Settings.", vec!["Allow Kitchen Sub", "Always allow other devices", "Show 2 more"]),
+        ("listening-blocked", "Kitchen Sub is blocked from playing the stream.", vec!["Undo"]),
+        ("listening-any", "Other devices can play the stream, and the app won’t tell you.", vec!["Undo"]),
+        ("listening-others-blocked", "Only Kitchen, the rooms grouped with it and devices you allow can play the stream.", vec!["Undo"]),
+    ] {
+        let line = panel(&named(sample)).notice.unwrap();
+        assert_eq!(line.text, sentence);
+        assert_eq!(line.link.iter().chain(&line.other_links).map(|a| a.label.as_str()).collect::<Vec<_>>(), actions);
+        assert_eq!(line.close.unwrap().label, "Close");
+    }
+    for (known, sentence) in [
+        (true, "Kitchen Sub (192.168.1.51) can play the stream whenever Kitchen plays."),
+        (false, "The device at 192.168.1.51 can play the stream when Kitchen plays, until this app closes."),
+    ] {
+        let mut scene = named("listening-playing");
+        let r = scene.notices.listening.as_mut().unwrap();
+        r.state = super::facts::ListeningState::AllowedWhilePlaying;
+        r.temporary = !known;
+        if !known { r.name = None; }
+        let line = panel(&scene).notice.unwrap();
+        assert_eq!(line.text, sentence);
+        assert_eq!(line.link.unwrap().label, "Undo");
+    }
+}
+
+#[test]
 fn a_refused_devices_link_only_uses_a_distinct_name() {
     let mut scene = named("listening-refused");
     assert!(panel(&named("listening-part-unnamed")).notice.unwrap().text.contains("Kitchen lists the speaker at 192.168.1.51 as part of its group."));
@@ -1929,7 +1963,7 @@ fn a_refused_devices_link_only_uses_a_distinct_name() {
         request.ambiguous = ambiguous;
         let notice = panel(&scene).notice.unwrap();
         assert_eq!(notice.link.unwrap().label, label);
-        assert_eq!(notice.other_links[0].label, "Allow any device on this network to play the stream");
+        assert_eq!(notice.other_links[0].label, "Always allow other devices");
     }
 }
 
@@ -1943,6 +1977,7 @@ fn a_held_reminder_names_its_original_place_after_a_switch() {
 pub(super) fn check_all_scenes() {
     a_held_reminder_names_its_original_place_after_a_switch();
     the_volume_limit_and_music_assistant_level_have_specific_words();
+    other_devices_notes_and_actions();
     a_refused_devices_link_only_uses_a_distinct_name();
     muted_and_zero_volume_rest_the_playing_bars();
     notes_follow_the_apps_sent_to_the_speaker();

@@ -50,7 +50,11 @@ impl<'a> Layout<'a> {
         let w = n.link.as_ref().map_or(0.0, |a| width(ui, &a.label, t.font(SMALL)).min(end - TEXT));
         // At fractional scales the measured rows can drift from the nominal
         // line grid over a paragraph. Align the link to the last painted row.
-        let (x, center, height) = if n.link.is_none() || text_x + last_end + SPACE + w <= end {
+        // Keep the Settings sentence on its own line, with all four
+        // choices together underneath it regardless of font rounding.
+        let playing = n.link.as_ref().is_some_and(|a| matches!(a.command,
+            Command::Listening { action: crate::model::command::ListeningAction::Stop, .. }));
+        let (x, center, height) = if n.link.is_none() || (!playing && text_x + last_end + SPACE + w <= end) {
             (text_x + last_end + SPACE, last.map_or(SMALL_LINE / 2.0, |r| r.center().y), lines * SMALL_LINE)
         } else {
             (TEXT, words.size().y + SMALL_LINE / 2.0, (lines + 1.0) * SMALL_LINE)

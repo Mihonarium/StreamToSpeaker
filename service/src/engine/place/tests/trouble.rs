@@ -653,23 +653,23 @@ fn someone_else_playing_on_the_speaker() {
             },
         },
         Row {
-            name: "a room taken into another group has no way back until it leaves the group",
+            name: "a group report never disconnects a playing room",
             given: Rig::playing_on_kitchen,
             when: |r| r.speaker(K, SpeakerSignal::GroupedInto { with: "Living Room".into() }),
             then: |r, _| {
-                assert!(matches!(cause(r), Some(Cause::GroupedInto { with, .. }) if with == "Living Room"));
-                assert_eq!((r.sit().spot, button(r)), (this_pc(), None));
+                assert_eq!(r.sit().spot, Spot::Speaker(id(K)));
+                assert!(cause(r).is_none());
             },
         },
         Row {
-            name: "… then a plain switch",
+            name: "the room leaving again keeps playing",
             given: || {
                 let mut r = Rig::playing_on_kitchen();
                 r.speaker(K, SpeakerSignal::GroupedInto { with: "Living Room".into() });
                 r
             },
             when: |r| r.speaker(K, SpeakerSignal::LeftGroup),
-            then: |r, _| assert_eq!(button(r), Some(NoteButton::SwitchTo(id(K)))),
+            then: |r, _| assert_eq!(r.sit().spot, Spot::Speaker(id(K))),
         },
     ]);
 }

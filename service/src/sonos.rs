@@ -438,29 +438,18 @@ pub(crate) fn name_members(r: &mut Renderer, g: &ZoneGroup) {
     }
 }
 
-/// What following a group's event changed (see [`follow_group`]).
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct Followed {
-    /// The group's rooms are others now.
-    pub renamed: bool,
-    /// Addresses admitted for streaming whose units left the group.
-    pub departed: Vec<std::net::IpAddr>,
-}
-
-/// The group `g` that `r` coordinates, as an event from `r` gives it now:
-/// its rooms' names and ids, and the addresses of its units for the list.
-/// Of the addresses admitted for streaming, those `r` named when it was
-/// chosen and confirmed then, a unit that left the group loses its own;
-/// one that joined isn't admitted on this event's word.
-pub(crate) fn follow_group(r: &mut Renderer, g: &ZoneGroup) -> Followed {
+/// Follow the rooms in the playing room's own report. The renderer describes
+/// the current group. The session grant separately remembers every room.
+pub(crate) fn follow_group(r: &mut Renderer, g: &ZoneGroup) -> bool {
     remember_members(r, g);
     let before = r.group_members.clone();
     name_members(r, g);
-    let still = confirmed_addresses(r, g);
-    let own: Vec<std::net::IpAddr> = std::iter::once(r.ip).chain(r.host_addrs.iter().copied()).collect();
-    let departed: Vec<_> = r.group_member_addrs.iter().copied().filter(|ip| !still.contains(ip) && !own.contains(ip)).collect();
-    r.group_member_addrs.retain(|ip| !departed.contains(ip));
-    Followed { renamed: r.group_members != before, departed }
+    r.group_member_addrs = room_addresses(g);
+    r.group_members != before
+}
+
+pub(crate) fn room_addresses(g: &ZoneGroup) -> Vec<std::net::IpAddr> {
+    g.members.iter().filter_map(|m| location_ip(&m.location)).collect()
 }
 
 /// The address in a topology `Location` when it is a literal one; no name
@@ -904,6 +893,9 @@ fn resolve_with(
         return renderer;
     };
 
+    // If the picked unit now plays through another coordinator, the unit the
+    // person actually picked still gets to fetch, whichever room fetches first.
+    let picked_addresses = std::iter::once(renderer.ip).chain(renderer.host_addrs.iter().copied()).collect::<Vec<_>>();
     let mut target = if group.coordinator_uuid == uuid {
         renderer
     } else {
@@ -937,6 +929,7 @@ fn resolve_with(
     if group.coordinator_uuid == uuid { remember_members(&mut target, group); }
     name_members(&mut target, group);
     target.group_member_addrs = confirmed_addresses(&target, group);
+    if group.coordinator_uuid != uuid { target.group_member_addrs.extend(picked_addresses); }
     target
 }
 
@@ -1131,7 +1124,7 @@ mod tests {
 </ZoneGroups></ZoneGroupState>"#;
 
     #[test]
-    fn only_a_member_confirmed_at_its_own_address_can_fetch() {
+    fn discovery_alone_grants_only_independently_confirmed_members() {
         let mut r = renderer("uuid:leader", "Kitchen");
         let member = |id: &str, n| ZoneMember {
             uuid: id.into(), zone_name: id.into(), location: format!("http://192.0.2.{n}:1400/desc.xml"),
@@ -1772,6 +1765,7 @@ mod tests {
         assert_eq!(fetched, [location]);
         assert_eq!(target.udn.as_deref(), Some("uuid:RINCON_AAA"));
         assert_eq!(target.group_members, ["Kitchen"]);
+        assert!(target.stream_peers().contains(&"192.168.1.11".parse().unwrap()), "Kitchen was the room picked");
     }
 
     #[test]

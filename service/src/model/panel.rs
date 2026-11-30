@@ -633,6 +633,61 @@ fn list(scene: &Scene) -> ListPart {
     }
 }
 
+pub(crate) fn listening_line(scene: &Scene, r: &super::facts::ListeningNotice) -> NoticeLine {
+    use super::facts::ListeningState::*;
+    let lang = scene.lang;
+    use super::command::ListeningAction::*;
+    let address = r.address.to_string();
+    let speaker = scene.speaker_name(&r.speaker);
+    let who = match &r.name {
+        _ if r.part_of && r.state == Refused && r.name.as_ref().is_none_or(|n| scene.speaker(&r.speaker).is_some_and(|s| s.name.eq_ignore_ascii_case(n))) => t!(lang, ListeningPartAddress, address = &address),
+        Some(name) => t!(lang, ListeningNamed, name = name, address = &address),
+        None if matches!(r.state, Allowed | AllowedWhilePlaying) => t!(lang, ListeningAtAddress, address = &address),
+        None => t!(lang, ListeningUnknown, address = &address),
+    };
+    let action = |label, action| Act::new(label, Command::Listening { session: r.session, address: r.address, action });
+    let mut other_links = vec![];
+    let device = r.name.clone().unwrap_or_else(|| t!(lang, ListeningUnnamed, address = &address));
+    let (text, link) = match r.state {
+        Playing => {
+          let stop = r.name.as_ref().map_or_else(|| t!(lang, ListeningStopIt), |_| t!(lang, ListeningStopNamed, device = &device));
+          let allow = r.name.as_ref().map_or_else(|| t!(lang, ListeningAllowThis), |_| t!(lang, SetAllowNamed, who = &device));
+          other_links.push(action(allow, Allow { until_close: r.temporary }));
+          other_links.push(action(t!(lang, ListeningAllowOthers), AllowAny));
+          other_links.push(action(t!(lang, ListeningBlockOthers), BlockOthers));
+          (format!("{}\n{}", t!(lang, ListeningPlaying, device = &device, speaker = &speaker), t!(lang, ListeningChangeSettings)), action(stop, Stop))
+        }
+        Blocked => (t!(lang, ListeningBlocked, device = &device), action(t!(lang, ListeningUndo), UndoStop)),
+        AllAllowed => (t!(lang, ListeningAllAllowed), action(t!(lang, ListeningUndo), UndoAny)),
+        OthersBlocked => (t!(lang, ListeningOthersBlocked, speaker = &speaker), action(t!(lang, ListeningUndo), UndoAny)),
+        Allowed | AllowedWhilePlaying => {
+          let mut allowed = if r.temporary { t!(lang, ListeningTempAllowed, device = &who, speaker = &speaker) }
+              else { t!(lang, ListeningAllowed, device = &who, speaker = &speaker) };
+          if r.state == Allowed {
+              other_links.push(Act::new(t!(lang, TrySpeakerAgain, speaker = &speaker), Command::Reconnect(r.speaker.clone())));
+              allowed = format!("{allowed} {}", t!(lang, ListeningAllowedThen, speaker = &speaker));
+          }
+          (allowed, action(t!(lang, ListeningUndo), UndoAllow))
+        }
+        Refused => {
+          let scope = if r.temporary { t!(lang, ListeningTempScope, speaker = &speaker) } else { t!(lang, ListeningScope, speaker = &speaker) };
+          let asked = if r.part_of { t!(lang, ListeningMember, speaker = &speaker, device = &who) }
+              else { format!("{} {}", t!(lang, ListeningAsked, device = &who), t!(lang, SetCheckRefusedLine, speaker = &speaker)) };
+          let name = r.name.as_deref().map(str::trim).filter(|n| !r.ambiguous && !n.is_empty()
+              && n.parse::<crate::stream_gate::Peer>().is_err() && !scene.speakers.iter().any(|s| s.name.eq_ignore_ascii_case(n)));
+          let label = name.map_or_else(|| t!(lang, ListeningAllowThis), |who| t!(lang, SetAllowNamed, who = who));
+          let all = t!(lang, ListeningAllSpeakers);
+          other_links.push(action(t!(lang, ListeningAllowOthers), AllowAny));
+          (format!("{asked} {scope} {all}"), action(label, Allow { until_close: r.temporary }))
+        }
+    };
+    if r.more > 0 {
+        other_links.push(Act::open(t!(lang, ListeningMore, count = r.more as u32), Open::SpeakerSettings(r.speaker.clone())));
+    }
+    NoticeLine { kind: NoticeKind::RefusedInGroup, mark: Some(Mark::Info), text, link: Some(link),
+        other_links, close: Some(action(t!(lang, Close), Hide)) }
+}
+
 /// The notice line: the first of these that applies. The donation line
 /// waits while any problem shows.
 fn notice(scene: &Scene, place: &PlacePart, list: &ListPart, about: &About) -> Option<NoticeLine> {
@@ -646,42 +701,7 @@ fn notice(scene: &Scene, place: &PlacePart, list: &ListPart, about: &About) -> O
         other_links: vec![],
         close,
     };
-    if let Some(r) = &facts.listening {
-        use super::command::ListeningAction::*;
-        let address = r.address.to_string();
-        let speaker = scene.speaker_name(&r.speaker);
-        let who = match &r.name {
-            _ if r.part_of && !r.allowed && r.name.as_ref().is_none_or(|n| scene.speaker(&r.speaker).is_some_and(|s| s.name.eq_ignore_ascii_case(n))) => t!(lang, ListeningPartAddress, address = &address),
-            Some(name) => t!(lang, ListeningNamed, name = name, address = &address),
-            None if r.allowed => t!(lang, ListeningAtAddress, address = &address),
-            None => t!(lang, ListeningUnknown, address = &address),
-        };
-        let action = |label, action| Act::new(label, Command::Listening { session: r.session, address: r.address, action });
-        let mut other_links = vec![];
-        let (text, link) = if r.any {
-            (format!("{} {}", t!(lang, SetAnyDeviceLine), t!(lang, ListeningAnyLater)), action(t!(lang, ListeningUndo), UndoAny))
-        } else if r.allowed {
-            other_links.push(Act::new(t!(lang, TrySpeakerAgain, speaker = &speaker), Command::Reconnect(r.speaker.clone())));
-            let allowed = if r.temporary { t!(lang, ListeningTempAllowed, device = &who, speaker = &speaker) }
-             else { t!(lang, ListeningAllowed, device = &who, speaker = &speaker) };
-            (format!("{allowed} {}", t!(lang, ListeningAllowedThen, speaker = &speaker)), action(t!(lang, ListeningUndo), UndoAllow))
-        } else {
-            let scope = if r.temporary { t!(lang, ListeningTempScope, speaker = &speaker) } else { t!(lang, ListeningScope, speaker = &speaker) };
-            let asked = if r.part_of { t!(lang, ListeningMember, speaker = &speaker, device = &who) }
-                else { format!("{} {}", t!(lang, ListeningAsked, device = &who), t!(lang, SetCheckRefusedLine, speaker = &speaker)) };
-            let name = r.name.as_deref().map(str::trim).filter(|n| !r.ambiguous && !n.is_empty()
-                && n.parse::<crate::stream_gate::Peer>().is_err() && !scene.speakers.iter().any(|s| s.name.eq_ignore_ascii_case(n)));
-            let label = name.map_or_else(|| t!(lang, ListeningAllowThis), |who| t!(lang, SetAllowNamed, who = who));
-            let all = t!(lang, ListeningAllSpeakers);
-            other_links.push(action(t!(lang, SetAnyoneListens), AllowAny));
-            (format!("{asked} {scope} {all}"), action(label, Allow { until_close: r.temporary }))
-        };
-        if r.more > 0 {
-            other_links.push(Act::open(t!(lang, ListeningMore, count = r.more as u32), Open::SpeakerSettings(r.speaker.clone())));
-        }
-        return Some(NoticeLine { kind: NoticeKind::RefusedInGroup, mark: Some(Mark::Info), text, link: Some(link),
-            other_links, close: Some(action(t!(lang, Close), Hide)) });
-    }
+    if let Some(r) = &facts.listening { return Some(listening_line(scene, r)); }
     let close = |label: String, kind| Some(Act::new(label, Command::DismissNotice(kind)));
     if let Some(text) = &facts.settings_save {
         return Some(NoticeLine { kind: NoticeKind::SettingsSave, mark: Some(Mark::Warn), text: text.text.clone(), link: text.open.clone().map(|o| Act::open(t!(lang, SetOpenSettingsFolder), o)), other_links: vec![], close: None });

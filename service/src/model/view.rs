@@ -7,6 +7,11 @@ use super::situation::Shown;
 use super::state::SpeakerId;
 use super::text::{t, Lang};
 
+/// The existing refusal shown in the app's recent errors, including on This PC.
+pub(crate) fn refused_stream(lang: Lang, device: &str) -> String {
+    t!(lang, ListeningRefusedLog, device = device)
+}
+
 /// Everything the surfaces show now, made from one scene.
 #[derive(Clone, Debug, PartialEq)]
 pub struct View {

@@ -31,19 +31,12 @@ use crate::manual_speakers::ManualSpeaker;
 use crate::stream_profile::StreamProfile;
 use crate::equalizer::EqSettings;
 
-/// Whether anyone on the network may fetch sound before a person chooses.
-pub const ANY_DEVICE_LISTENS_BY_DEFAULT: bool = false;
+/// What happens when a device outside the playing speaker's grant asks for the stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListeningMode { TellMe, AlwaysAllow, AlwaysBlock }
 
-fn listening_privacy(any_by_default: bool, saved: Option<bool>, chosen: bool) -> bool {
-    match saved {
-        Some(value) if chosen || value => value,
-        _ => !any_by_default,
-    }
-}
-
-fn default_privacy_mode() -> bool {
-    listening_privacy(ANY_DEVICE_LISTENS_BY_DEFAULT, None, false)
-}
+pub const DEFAULT_LISTENING_MODE: ListeningMode = ListeningMode::TellMe;
 
 fn save_recent_pairs<S: serde::Serializer>(
     pairs: &std::collections::BTreeMap<String, crate::airplay::discovery::RememberedPair>, serializer: S,
@@ -54,12 +47,15 @@ fn save_recent_pairs<S: serde::Serializer>(
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UserConfig {
-    /// Only the picked speaker and devices allowed beside it may fetch sound.
-    #[serde(default = "default_privacy_mode")]
-    pub privacy_mode: bool,
-    /// Whether the person has set the listening switch on this installation.
+    // Mirrors for older versions. They cannot notify, so read TellMe as private.
+    #[serde(default = "default_true")]
+    privacy_mode: bool,
     #[serde(default)]
-    pub listening_chosen: bool,
+    listening_chosen: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    listening_mode: Option<ListeningMode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_devices: Vec<AllowedDevice>,
     #[serde(default)]
     pub last_speaker_id: Option<String>,
     /// Where the sound plays, and what the app remembers about it.
@@ -326,14 +322,8 @@ pub struct UserConfig {
     /// non-default setting have an entry.
     #[serde(default)]
     pub speaker_settings: HashMap<String, SpeakerSettings>,
-    /// Devices the person allowed to fetch the stream whenever a speaker
-    /// plays while privacy mode admits only that speaker: its
-    /// sub, the other speaker of a pair, a room grouped with it. Keyed by
-    /// the speaker's id, in the order they were allowed; each asked for
-    /// the sound and was refused first. Kept apart from `speaker_settings`,
-    /// which is read and written back whole, and changed only by
-    /// `App::allow_for`, `App::stop_allowing` and `App::forget_allowed`,
-    /// together with the stream gate.
+    /// Devices allowed whenever their speaker plays, in the order the person
+    /// allowed them. A remembered permission requires a confirmed identity.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub allowed_devices: HashMap<String, Vec<AllowedDevice>>,
     /// Address-only permissions last until this process exits.
@@ -618,6 +608,22 @@ fn config_path() -> Option<PathBuf> {
 }
 
 impl UserConfig {
+    pub fn listening_mode(&self) -> ListeningMode {
+        self.listening_mode.unwrap_or(DEFAULT_LISTENING_MODE)
+    }
+
+    pub fn choose_listening_mode(&mut self, mode: ListeningMode) {
+        self.set_listening_choice(Some(mode));
+    }
+
+    pub(crate) fn listening_choice(&self) -> Option<ListeningMode> { self.listening_mode }
+
+    pub(crate) fn set_listening_choice(&mut self, choice: Option<ListeningMode>) {
+        self.listening_mode = choice;
+        self.listening_chosen = choice.is_some();
+        self.privacy_mode = choice != Some(ListeningMode::AlwaysAllow);
+    }
+
     /// Clear a device's stored password, including a sealed copy this
     /// account can't open (otherwise the next save would keep it).
     pub fn remove_airplay_password(&mut self, id: &str) {
@@ -1309,11 +1315,10 @@ const SETTING_LABELS: &[(&str, &str, bool)] = &[
     ("phone_enabled", "Control from your phone", true),
     ("scripts_enabled", "Let scripts and home automation control this app", true),
     ("scripts_key", "Scripts and home automation key", false),
-    // What a speaker without a choice of its own does (*Show song titles
-    // on Kitchen*).
+    ("listening_mode", "When a device you didn’t pick plays the stream", true),
+    ("blocked_devices", "Blocked devices", true),
     ("forward_now_playing", "Show song titles", true),
     ("airplay_uncompressed_alac", "Send AirPlay sound uncompressed", true),
-    // Its switch says the opposite: on, privacy mode is off.
     ("airplay_latency_ms", "AirPlay delay", true),
     ("airplay_homepod_buffered", "Single HomePods use the buffered stream", true),
     ("airplay_homepod_latency_ms", "HomePod delay", true),
@@ -1742,7 +1747,19 @@ fn parse_settings(bytes: &[u8], codec: &dyn SecretCodec) -> Result<Parsed, Strin
     let (mut tree, encoding) = settings_tree(bytes)?;
     let report = secret_store::unseal(&mut tree, codec);
     let (mut config, rejected) = lenient_json::from_value::<UserConfig>(&tree)?;
-    config.privacy_mode = listening_privacy(ANY_DEVICE_LISTENS_BY_DEFAULT, Some(config.privacy_mode), config.listening_chosen);
+    // 0.2 wrote the marker even when nobody chose. In 0.1 only true
+    // distinguished an explicit choice from the false written on every save.
+    let private = tree.get("privacy_mode").and_then(|v| v.as_bool());
+    let marker = tree.get("listening_chosen").and_then(|v| v.as_bool());
+    let legacy = private.map(|p| if p { ListeningMode::AlwaysBlock } else { ListeningMode::AlwaysAllow });
+    let choice = match config.listening_mode {
+        // A downgrade can change the old switch while preserving unknown keys.
+        Some(mode) if marker == Some(true) && private.is_some_and(|p| p != (mode != ListeningMode::AlwaysAllow)) => legacy,
+        Some(mode) => Some(mode),
+        None if marker.unwrap_or(private == Some(true)) => legacy,
+        None => None,
+    };
+    config.set_listening_choice(choice);
     config.equalizer = config.equalizer.sanitized();
     let reset = (!rejected.is_empty()).then_some((rejected, tree));
     Ok(Parsed { config, report, encoding, reset })
@@ -2513,8 +2530,7 @@ mod tests {
         c.unknown_keys.insert("future_setting".into(), serde_json::json!({"x": 1}));
         c.forward_now_playing = true;
         c.airplay_uncompressed_alac = true;
-        c.listening_chosen = true;
-        c.privacy_mode = ANY_DEVICE_LISTENS_BY_DEFAULT;
+        c.choose_listening_mode(ListeningMode::AlwaysAllow);
         c.airplay_latency_ms = 300;
         c.airplay_homepod_buffered = true;
         c.airplay_homepod_latency_ms = 150;
@@ -2586,6 +2602,7 @@ mod tests {
                 unknown_keys: [("future_speaker_setting".to_string(), serde_json::json!({"x": 1}))].into_iter().collect(),
             },
         );
+        c.blocked_devices.push(AllowedDevice { identity: DeviceIdentity { discovery_id: Some("uuid:office".into()), hardware: Some("020000000007".into()) }, address: "192.0.2.7".parse().unwrap(), name: Some("Office".into()) });
         c.allowed_devices.insert(
             "uuid:RINCON_ALL".into(),
             vec![
@@ -2753,6 +2770,7 @@ mod tests {
             &["manual_speakers", "*", "kind"],
             &["manual_speakers", "*", "host"],
             &["allowed_devices", "*", "*", "address"],
+            &["blocked_devices", "*", "address"],
             &["discovery_adapter", "key"],
             &["discovery_adapter", "name"],
             &["sendspin", "server_pairings", "*", "server_id"],
@@ -2814,8 +2832,9 @@ mod tests {
                 assert!(serde_json::from_value::<UserConfig>(rest).is_err(), "{p:?}: {:?} would do", &p[..depth]);
             }
             let mut expected = serde_json::from_value::<UserConfig>(without(&saved, lost)).unwrap();
-            if lost.as_slice() == ["listening_chosen"] {
-                expected.privacy_mode = !ANY_DEVICE_LISTENS_BY_DEFAULT || expected.privacy_mode;
+            if lost.as_slice() == ["listening_mode"] { expected.choose_listening_mode(ListeningMode::AlwaysAllow); }
+            if lost.as_slice() == ["listening_chosen"] || lost.as_slice() == ["privacy_mode"] {
+                expected.choose_listening_mode(ListeningMode::AlwaysAllow);
             }
             assert_eq!(serde_json::to_value(&loaded).unwrap(), serde_json::to_value(&expected).unwrap(), "{p:?}");
             assert!(notice.reset_kept_as.is_some(), "{p:?}");
@@ -3291,23 +3310,50 @@ mod tests {
     fn listening_defaults_and_saved_choices() {
         let dir = temp_config_dir("listening-default");
         let file = dir.join("config.json");
-        assert_eq!(UserConfig::load_from(&file).privacy_mode, !ANY_DEVICE_LISTENS_BY_DEFAULT);
+        use ListeningMode::*;
+        assert_eq!(UserConfig::load_from(&file).listening_mode(), DEFAULT_LISTENING_MODE);
         std::fs::create_dir_all(&dir).unwrap();
-        for (json, private) in [
-            (r#"{"privacy_mode":false}"#, !ANY_DEVICE_LISTENS_BY_DEFAULT),
-            (r#"{"privacy_mode":true}"#, true),
-            (r#"{"privacy_mode":false,"listening_chosen":true}"#, false),
+        for (json, choice) in [
+            ("{}", None), // 0.1.1–0.1.4
+            (r#"{"privacy_mode":false}"#, None), // 0.1.5–0.1.10
+            (r#"{"privacy_mode":true}"#, Some(AlwaysBlock)),
+            (r#"{"privacy_mode":true,"listening_chosen":false}"#, None), // 0.2.0
+            (r#"{"privacy_mode":false,"listening_chosen":false}"#, None),
+            (r#"{"privacy_mode":true,"listening_chosen":true}"#, Some(AlwaysBlock)),
+            (r#"{"privacy_mode":false,"listening_chosen":true}"#, Some(AlwaysAllow)),
         ] {
             std::fs::write(&file, json).unwrap();
             let cfg = UserConfig::load_from(&file);
-            assert_eq!(cfg.privacy_mode, private);
-            assert!(cfg.load_notice().reset.is_empty());
+            assert_eq!(cfg.listening_mode, choice, "{json}");
+            assert_eq!(cfg.listening_mode(), choice.unwrap_or(DEFAULT_LISTENING_MODE));
+            cfg.save_to(&file);
+            assert_eq!(UserConfig::load_from(&file).listening_mode, choice);
         }
-        for any in [true, false] {
-            assert_eq!(listening_privacy(any, None, false), !any);
-            assert_eq!(listening_privacy(any, Some(false), false), !any);
-            assert!(listening_privacy(any, Some(true), false));
-            assert!(!listening_privacy(any, Some(false), true));
+        // 0.1.5–0.1.10 read the boolean. 0.2.0 uses it if chosen
+        // or true, otherwise it uses its private default (4079a78).
+        #[derive(Deserialize)]
+        struct Legacy { privacy_mode: bool, listening_chosen: bool }
+        for choice in [None, Some(TellMe), Some(AlwaysAllow), Some(AlwaysBlock)] {
+            let mut cfg = UserConfig::default();
+            cfg.set_listening_choice(choice);
+            cfg.save_to(&file);
+            let bytes = std::fs::read(&file).unwrap();
+            let old: Legacy = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(old.listening_chosen, choice.is_some());
+            let expected_private = choice != Some(AlwaysAllow);
+            assert_eq!(old.privacy_mode, expected_private);
+            let private_0_2 = if old.listening_chosen || old.privacy_mode { old.privacy_mode } else { true };
+            assert_eq!(private_0_2, expected_private);
+            assert_eq!(UserConfig::load_from(&file).listening_choice(), choice);
+        }
+        // If an older reader preserves newer keys, the switch it changed
+        // takes precedence over its stale copy of the newer choice.
+        for (json, after) in [
+            (r#"{"listening_mode":"tell_me","privacy_mode":false,"listening_chosen":true}"#, AlwaysAllow),
+            (r#"{"listening_mode":"always_allow","privacy_mode":true,"listening_chosen":true}"#, AlwaysBlock),
+        ] {
+            std::fs::write(&file, json).unwrap();
+            assert_eq!(UserConfig::load_from(&file).listening_choice(), Some(after));
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

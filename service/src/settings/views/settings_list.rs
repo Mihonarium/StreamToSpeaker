@@ -199,8 +199,8 @@ impl ViewContent for SettingsView {
             gap(ui);
         }
         group(ui, w!(lang, SetNetworkGroup));
-        super::devices::listening_switch(ui, self.port.as_ref(), p.only_playing, p.only_playing_unsaved, false);
-        for r in super::devices::refused_now(&p) {
+        super::devices::listening_choices(ui, self.port.as_ref(), &p);
+        for r in p.refused.iter().flatten() {
             // One that asked while no speaker played is listed beside none.
             let (id, name) = r.group_of.as_ref().map_or(("", ""), |(id, name)| (id.as_str(), name.as_str()));
             let device = super::devices::device(r.name.as_deref(), &r.address, id, false, &p, snap);
@@ -216,6 +216,18 @@ impl ViewContent for SettingsView {
                 super::devices::allowed(ui, lang, d, &a.speaker_name, None, page_button, None) == super::devices::AllowedClick::StopAllowing
             };
             if stop { self.port.act(Act::StopAllowing { address: a.device.address.clone(), speaker: a.speaker.clone() }); }
+        }
+        if !p.blocked.is_empty() {
+            gap(ui);
+            crate::settings::widgets::strong(ui, &w!(lang, ListeningBlockedList), crate::ui::theme::size::BODY);
+            for d in &p.blocked {
+                let device = d.name.clone().unwrap_or_else(|| w!(lang, ListeningUnnamed, address = &d.address));
+                ui.push_id(("blocked", &d.address), |ui| {
+                    if control_line(ui, &w!(lang, ListeningBlocked, device = &device), None, |ui| page_button(&w!(lang, ListeningAllowAgain)).show(ui).clicked()) {
+                        self.port.act(Act::AllowAgain(d.address.clone()));
+                    }
+                });
+            }
         }
         gap(ui);
         if let Some(offer) = ma.offer {

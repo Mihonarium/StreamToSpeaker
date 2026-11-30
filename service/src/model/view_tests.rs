@@ -88,6 +88,7 @@ fn every_surface_word_is_used() {
     super::phone::page_words(Lang::English, "Laptop");
     super::phone::act_gone(Lang::English);
     for enabled in [false, true] { super::phone::scripts_access_error(Lang::English, enabled); }
+    assert_eq!(refused_stream(Lang::English, "Desk radio"), "Desk radio tried to play the stream and wasn’t allowed. Only the speaker you pick and devices you allow can play the stream. You can allow this device in Settings.");
     device_name_not_running(Lang::English);
     window_cant_draw_lines(Lang::English, true);
     crate::watcher::tests::say_everything();

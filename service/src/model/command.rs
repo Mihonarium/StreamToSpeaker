@@ -182,7 +182,7 @@ pub enum VolumeOwner {
 /// What a notice about a refused device asks. `Allow` carries what the
 /// notice said allowing does: for `until_close`, until this app closes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ListeningAction { Allow { until_close: bool }, AllowAny, UndoAllow, UndoAny, Hide }
+pub enum ListeningAction { Allow { until_close: bool }, AllowAny, BlockOthers, Stop, UndoStop, UndoAllow, UndoAny, Hide }
 
 /// The notice line's entries, in precedence order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

@@ -48,28 +48,17 @@ pub(super) fn device<'a>(name: Option<&'a str>, address: &'a str, speaker: &str,
     Device { name, address, scope, ambiguous, part_of }
 }
 
-/// The devices that asked and were refused, while anyone is refused: with
-/// network-wide access on, none of them is.
-pub(super) fn refused_now(p: &crate::settings::port::PrivacyView) -> impl Iterator<Item = &crate::settings::port::Refused> {
-    p.refused.iter().flatten().filter(|_| p.only_playing)
-}
-
-/// The switch for letting any device get the sound. `unsaved`: turning it
-/// off couldn't be saved, said under it with the way to save it again.
-pub(super) fn listening_switch(ui: &mut Ui, port: &dyn crate::settings::SettingsPort, private: bool, unsaved: bool, speaker_page: bool) {
+pub(super) fn listening_choices(ui: &mut Ui, port: &dyn crate::settings::SettingsPort, p: &crate::settings::port::PrivacyView) {
+    use crate::user_config::ListeningMode::*;
     let lang = port.lang();
-    if let Some(on) = super::parts::switch_line(ui, &w!(lang, SetAnyoneListens), !private) {
-        port.act(crate::settings::port::Act::OnlyPlaying(!on));
+    super::parts::sentence(ui, &w!(lang, ListeningChoice));
+    for (mode, title) in [(TellMe, w!(lang, ListeningTellMe)), (AlwaysAllow, w!(lang, ListeningAlwaysAllow)), (AlwaysBlock, w!(lang, ListeningAlwaysBlock))] {
+        if crate::ui::inputs::Choice::new(mode == p.mode, &title).clicked(ui) {
+            port.act(crate::settings::port::Act::ListeningMode(mode));
+        }
     }
-    if private && unsaved {
-        save_again(ui, port, &w!(lang, ListeningOnlyUnsaved));
-    }
-    if !private {
-        super::parts::marked(ui, crate::ui::text::Mark::Warning, crate::ui::text::Tone::Primary, &w!(lang, SetAnyDeviceLine), &[]);
-    } else {
-        crate::settings::widgets::note(ui, &w!(lang, ListeningOffLine));
-    }
-    if private || speaker_page { crate::settings::widgets::note(ui, &w!(lang, ListeningAllSpeakers)); }
+    crate::settings::widgets::note(ui, &w!(lang, ListeningExplanation));
+    if p.only_playing_unsaved { save_again(ui, port, &w!(lang, ListeningOnlyUnsaved)); }
 }
 
 /// A change that couldn't be saved: `why` and what follows from that, with

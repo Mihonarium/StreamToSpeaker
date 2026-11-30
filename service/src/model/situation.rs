@@ -500,6 +500,7 @@ pub enum Popup {
     PlayingOn { speaker: SpeakerId },
     /// A room joined the group that is playing.
     AlsoPlayingIn { room: String },
+    OtherDevicePlaying { speaker: SpeakerId, name: Option<String>, address: crate::stream_gate::Peer },
     /// A switch made outside the app's own window didn't get ready; the
     /// sound is still in line 1's place.
     DidntGetReady { speaker: SpeakerId, why: PickWhy },
@@ -520,7 +521,7 @@ impl Popup {
         match self {
             Popup::Note(note) => note.button().is_some(),
             Popup::WindowClosed | Popup::PlayingOn { .. } | Popup::CallOn { .. } => true,
-            Popup::AlsoPlayingIn { .. } | Popup::DidntGetReady { .. } | Popup::NoSpeakerChosen => false,
+            Popup::OtherDevicePlaying { .. } | Popup::AlsoPlayingIn { .. } | Popup::DidntGetReady { .. } | Popup::NoSpeakerChosen => false,
         }
     }
 
@@ -530,7 +531,7 @@ impl Popup {
     pub fn governed_by_switch(&self) -> bool {
         match self {
             Popup::Note(note) => !note.failure(),
-            Popup::PlayingOn { .. } | Popup::AlsoPlayingIn { .. } | Popup::CallOn { .. } => true,
+            Popup::PlayingOn { .. } | Popup::OtherDevicePlaying { .. } | Popup::AlsoPlayingIn { .. } | Popup::CallOn { .. } => true,
             Popup::WindowClosed | Popup::DidntGetReady { .. } | Popup::NoSpeakerChosen => false,
         }
     }

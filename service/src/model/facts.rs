@@ -210,6 +210,9 @@ pub struct SettingsNotice {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ListeningState { Playing, Refused, Allowed, AllowedWhilePlaying, Blocked, AllAllowed, OthersBlocked }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListeningNotice {
     pub part_of: bool,
     pub speaker: SpeakerId,
@@ -217,8 +220,7 @@ pub struct ListeningNotice {
     pub address: crate::stream_gate::Peer,
     pub name: Option<String>,
     pub temporary: bool,
-    pub allowed: bool,
-    pub any: bool,
+    pub state: ListeningState,
     pub more: usize,
     pub ambiguous: bool,
 }

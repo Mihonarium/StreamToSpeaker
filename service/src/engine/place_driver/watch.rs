@@ -262,6 +262,22 @@ impl PlaceDriver {
         for e in self.session_events(now) {
             self.event(e, w, now);
         }
+        if self.app.listening_mode() == crate::user_config::ListeningMode::TellMe {
+            if let Some((key, session)) = self.app.listening_connection() {
+                let speaker = self.speaker_of(&key);
+                if self.core.place_speaker() == Some(&speaker) {
+                    for row in self.app.listening_requests().into_iter().filter(|r| r.session == session && r.playing && !r.hidden && !r.stopped) {
+                        if !self.app.stream_gate.grants_peer(row.address) && self.notified_devices.insert(row.address) {
+                            let popup = crate::model::situation::Popup::OtherDevicePlaying {
+                                speaker: speaker.clone(), name: (row.name != row.address.to_string()).then_some(row.name), address: row.address,
+                            };
+                            self.core.raise_popup(popup, w, now);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         Buttons::follow(&self.app, &mut self.buttons);
         self.remember_playback(w, now);
         self.follow_calls(w);

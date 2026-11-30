@@ -1469,7 +1469,7 @@ fn a_notice_waits_while_aiming_and_shows_after_a_rest() {
 }
 
 #[test]
-fn the_update_notice_fits_and_both_listening_choices_are_readable() {
+fn the_update_notice_fits_and_its_actions_are_readable() {
     for scale in SCALES {
         for sample in ["kitchen-playing", "pc-plain"] {
             let mut scene = samples::named(sample);
@@ -1499,11 +1499,26 @@ fn the_update_notice_fits_and_both_listening_choices_are_readable() {
                 }
             }
         }
-        for (sample, label) in [("listening-refused", "Allow Kitchen Sub"), ("listening-unknown", "Allow this device")] {
-            let frame = named(sample, scale).settle();
-            for action in [label, "Allow any device on this network to play the stream"] {
-                let painted = frame.texts.iter().find(|t| t.words == action).unwrap();
-                assert!(!painted.cut, "{sample} at {scale}: {action}");
+    }
+}
+
+#[test]
+fn other_devices_notes_and_all_their_actions_fit_at_100_to_300_percent() {
+    for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0] {
+        for sample in ["listening-playing", "listening-playing-unknown", "listening-blocked", "listening-refused", "listening-unknown"] {
+            let mut window = named(sample, scale);
+            let frame = window.settle();
+            let part = frame.out.parts[3];
+            let note = window.view.notice.as_ref().unwrap();
+            if sample.starts_with("listening-playing") {
+                let body = frame.texts.iter().find(|t| t.words == note.text).unwrap();
+                let stop = &note.link.as_ref().unwrap().label;
+                let link = frame.texts.iter().find(|t| t.words == *stop).unwrap();
+                assert!(link.rect.top() >= body.row_rects.last().unwrap().bottom() - 0.5, "{sample} at {scale}: Stop should follow the Settings line");
+            }
+            for words in std::iter::once(&note.text).chain(note.link.iter().chain(&note.other_links).map(|a| &a.label)) {
+                let painted = frame.texts.iter().find(|t| t.words == *words).unwrap();
+                assert!(!painted.cut && part.expand(0.5).contains_rect(painted.rect), "{sample} at {scale}: {words}");
             }
         }
     }

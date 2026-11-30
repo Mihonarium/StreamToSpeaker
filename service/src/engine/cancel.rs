@@ -19,7 +19,7 @@ thread_local! {
 /// A connect job and the binding made on its behalf. A delay reconnect
 /// can carry the same job onto the thread that applies the change.
 pub(crate) struct Binding {
-    pub cancelled: AtomicBool,
+    pub cancelled: Arc<AtomicBool>,
     pub speaker: crate::model::SpeakerId,
     pub picks_seen: u64,
     welcome_level: Option<u8>,
@@ -44,7 +44,7 @@ impl Binding {
         Self {
             speaker,
             picks_seen,
-            cancelled: AtomicBool::new(false),
+            cancelled: Arc::new(AtomicBool::new(false)),
             number: AtomicU64::new(0),
             released: Mutex::new(Vec::new()),
             welcome_level,

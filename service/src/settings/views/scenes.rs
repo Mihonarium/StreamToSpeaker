@@ -82,9 +82,17 @@ pub fn scenes() -> Vec<Scene> {
         s("view-settings-listening", 0.0, |ui, _| settings_view(ui, "settings-listening", |s| {
             s.general.shortcuts.as_mut().unwrap().on = false;
             s.privacy.phone.as_mut().unwrap().on = false;
+            s.privacy.mode = crate::user_config::ListeningMode::TellMe;
+            s.privacy.refused = None;
+            s.privacy.blocked.push(Allowed { name: Some("Office".into()), address: "192.168.1.81".into() });
             s.privacy.permissions.push(ListeningPermission { speaker: String::new(), speaker_name: String::new(),
                 device: Allowed { name: Some("Desk radio".into()), address: "192.168.1.80".into() }, scope: ListeningScope::UntilClose, unsaved: false });
         })),
+        s("view-speaker-listening", 0.0, |ui, _| speaker_view(ui, "speaker-listening", "kitchen-playing", Names::Usual, "kitchen", |s| {
+            s.privacy.mode = crate::user_config::ListeningMode::TellMe;
+            s.privacy.refused = None;
+            s.privacy.notices = crate::model::samples::named("listening-playing").notices.listening.into_iter().collect();
+        }, |v| v)),
         s("view-speaker-refused", 0.0, speaker_kitchen),
         s("view-speaker-allowed", 1600.0, speaker_allowed),
         s("view-settings-update-offered", 1150.0, settings_update),
@@ -492,7 +500,7 @@ fn settings_open(ui: &mut Ui, _: &mut Stage) {
         s.general.switch_back_after_quiet = true;
         s.general.play_calls = Some(true);
         s.general.language = None;
-        s.privacy.only_playing = false;
+        s.privacy.mode = crate::user_config::ListeningMode::AlwaysAllow;
         if let Some(a) = &mut s.privacy.api {
             a.on = true;
         }

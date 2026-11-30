@@ -531,7 +531,7 @@ fn notices_and_bars_wrap_cleanly_in_the_panel_and_in_dialogs() {
         // The panel's notice line, each of them, also with words a third
         // longer: its words and its link stay in its part and clear of
         // each other, and of the × after them.
-        for sample in ["listening-refused", "listening-allowed", "listening-any", "listening-unknown", "listening-part-unnamed", "listening-unknown-v4", "notice-update", "notice-update-here", "notice-updated", "notice-donation", "notice-not-looking-listed"] {
+        for sample in ["listening-playing", "listening-playing-unknown", "listening-blocked", "listening-others-blocked", "listening-refused", "listening-allowed", "listening-any", "listening-unknown", "listening-part-unnamed", "listening-unknown-v4", "notice-update", "notice-update-here", "notice-updated", "notice-donation", "notice-not-looking-listed"] {
             let base = panel(&samples::named(sample));
             let words = base.notice.as_ref().unwrap().text.clone();
             for text in [words.clone(), longer(&words)] {
@@ -642,7 +642,7 @@ fn stream_permission_notices_fit_from_100_to_300_percent() {
     let fonts = std::env::var_os("PANEL_PREVIEW_FONTS")
         .map(|dir| preview::fonts_from_dir(std::path::Path::new(&dir)))
         .unwrap_or_else(fonts);
-    for name in ["flyout-listening-refused", "view-settings-listening", "view-speaker-refused"] {
+    for name in ["flyout-listening-playing", "flyout-listening-blocked", "view-speaker-listening", "flyout-listening-refused", "view-settings-listening", "view-speaker-refused"] {
         let scene = scenes.iter().find(|s| s.name == name).unwrap();
         for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0] {
             preview::render(scene, &fonts, preview::Settings { mode: Mode::Light, scale, time: 0.25 })

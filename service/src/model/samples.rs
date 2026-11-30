@@ -595,13 +595,18 @@ pub fn named(name: &str) -> Scene {
                 _ => {}
             }
         }
-        "listening-refused" | "listening-allowed" | "listening-any" | "listening-unknown" | "listening-part-unnamed" | "listening-unknown-v4" => {
+        "listening-playing" | "listening-playing-unknown" | "listening-blocked" | "listening-others-blocked" | "listening-refused" | "listening-allowed" | "listening-any" | "listening-unknown" | "listening-part-unnamed" | "listening-unknown-v4" => {
             let address = if name == "listening-unknown" { "fe80::1234:abcd:5678:90ab%12" } else if name == "listening-unknown-v4" { "192.168.1.34" } else { "192.168.1.51" };
             s.notices.listening = Some(super::facts::ListeningNotice {
                 speaker: k, session: 3, address: address.parse().unwrap(),
                 part_of: !name.starts_with("listening-unknown"),
-                name: (!name.starts_with("listening-unknown") && name != "listening-part-unnamed").then(|| "Kitchen Sub".into()),
-                temporary: name == "listening-unknown", any: name == "listening-any", allowed: name == "listening-allowed",
+                name: (!name.starts_with("listening-unknown") && name != "listening-part-unnamed" && name != "listening-playing-unknown").then(|| "Kitchen Sub".into()),
+                temporary: name == "listening-unknown", state: {
+                    use super::facts::ListeningState::*;
+                    match name { "listening-any" => AllAllowed, "listening-allowed" => Allowed,
+                        "listening-playing" | "listening-playing-unknown" => Playing, "listening-blocked" => Blocked,
+                        "listening-others-blocked" => OthersBlocked, _ => Refused }
+                },
                 more: usize::from(name == "listening-refused") * 2, ambiguous: false,
             });
         }
@@ -862,7 +867,7 @@ macro_rules! with_sample_names {
             "thirty-speakers-on-kitchen",
             "thirty-speakers-connecting-room-7",
             "thirty-speakers-on-room-7",
-            "listening-refused", "listening-allowed", "listening-any", "listening-unknown", "listening-part-unnamed", "listening-unknown-v4",
+            "listening-playing", "listening-playing-unknown", "listening-blocked", "listening-others-blocked", "listening-refused", "listening-allowed", "listening-any", "listening-unknown", "listening-part-unnamed", "listening-unknown-v4",
             "notice-quiet-popup", "notice-update",
             "notice-update-here",
             "notice-updated",

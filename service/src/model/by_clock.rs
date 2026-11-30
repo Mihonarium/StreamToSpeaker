@@ -60,6 +60,10 @@ pub(super) fn popup_words(scene: &Scene, what: &Popup) -> PopupView {
             None,
             Some(notes::switch_to_pc(lang)),
         ),
+        Popup::OtherDevicePlaying { speaker, name, address } => {
+            let device = name.clone().unwrap_or_else(|| t!(lang, ListeningUnnamed, address = &address.to_string()));
+            (t!(lang, ListeningPopupTitle, device = &device), Some(t!(lang, ListeningPopupBody, speaker = &scene.speaker_name(speaker))), None)
+        }
         Popup::AlsoPlayingIn { room } => (
             t!(lang, NowAlsoPlaying, room = room),
             Some(t!(

@@ -137,15 +137,11 @@ pub enum DelayAsk {
     Default,
 }
 
-/// Callback deciding whether a client IP may fetch the stream (the
-/// stream gate: streaming enabled, privacy mode), and if not, why: the
-/// refused device and the log are told which rule it was. Consulted per
-/// request, and once a second per open stream (see
-/// [`HttpServerConfig::stream_goes_on`]), so the user can disable
-/// streaming, flip the setting or switch speakers without re-binding the
-/// socket.
+/// Decide access for a peer and the connection in its stream address.
+/// The last argument is true for a new GET. HEAD and checks on an open
+/// reader must not announce that a device started playing.
 pub type StreamClientAllowedCallback =
-    Arc<dyn Fn(Peer, Option<u64>) -> Result<(), Refusal> + Send + Sync>;
+    Arc<dyn Fn(Peer, Option<u64>, bool) -> Result<(), Refusal> + Send + Sync>;
 
 /// Callback answering whether a client IP is the active speaker's (see
 /// [`HttpServerConfig::speaker_peer`]).
@@ -1203,7 +1199,7 @@ impl Ctx {
     fn check_stream_client(&self, peer: Peer, head: &Head, path: &str) -> Option<Reply> {
         let cb = self.stream_client_allowed.as_ref()?;
         let offer = head.target.split_once('?').and_then(|(_, q)| q.strip_prefix("connection=")).map(|n| n.parse().unwrap_or(0));
-        let refusal = cb(peer, offer).err()?;
+        let refusal = cb(peer, offer, head.method == "GET").err()?;
         let method = &head.method;
         info!("stream: refused {} {} from {}: {}", method, path, peer, refusal.reason());
         Some(Reply::text(403, &format!("forbidden: {}", refusal.reason())))
@@ -1345,7 +1341,7 @@ impl Ctx {
             .map(|catch_up| (catch_up.listener(), Arc::new(SpeakerQueue::default())));
         let (rx, id) = self.hub.register(Some(peer), speaker.as_ref().map(|(_, q)| q.clone()));
         let live_gate = self.stream_goes_on.as_ref().or(self.stream_client_allowed.as_ref());
-        if let Some(Err(denied)) = live_gate.map(|check| check(peer, None)) {
+        if let Some(Err(denied)) = live_gate.map(|check| check(peer, None, false)) {
             self.hub.end_fetch(id);
             let _ = write_reply(&mut conn.stream, head.minor, &Reply::text(403, denied.reason()), false, true);
             return;
@@ -2488,7 +2484,7 @@ impl Read for StreamReader {
             if let Some((cb, peer)) = &self.gate {
                 if self.last_gate_check.elapsed() >= GATE_RECHECK {
                     self.last_gate_check = std::time::Instant::now();
-                    if let Err(refusal) = cb(*peer, None) {
+                    if let Err(refusal) = cb(*peer, None, false) {
                         info!("stream: stopped serving {}: {}", peer, refusal.reason());
                         return Ok(0);
                     }
@@ -3104,14 +3100,14 @@ mod tests {
         let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), hub.clone());
         let (entered, wait) = bounded(1);
         let (resume, resume_rx) = bounded(1);
-        cfg.stream_client_allowed = Some(Arc::new(move |_, _| {
+        cfg.stream_client_allowed = Some(Arc::new(move |_, _, _| {
             entered.send(()).unwrap();
             resume_rx.recv().unwrap();
             Ok(())
         }));
         let permitted = Arc::new(AtomicBool::new(true));
         let live = permitted.clone();
-        cfg.stream_goes_on = Some(Arc::new(move |_, _| if live.load(Ordering::Acquire) { Ok(()) } else { Err(Refusal::NotGranted) }));
+        cfg.stream_goes_on = Some(Arc::new(move |_, _, _| if live.load(Ordering::Acquire) { Ok(()) } else { Err(Refusal::NotGranted) }));
         let (port, _server) = start(cfg);
         let mut sock = connect(port);
         sock.write_all(b"GET /stream.raw HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
@@ -3137,11 +3133,11 @@ mod tests {
         let open = Arc::new(AtomicBool::new(true));
         let (a, o) = (asked.clone(), open.clone());
         let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), hub.clone());
-        cfg.stream_client_allowed = Some(Arc::new(move |_, _| {
+        cfg.stream_client_allowed = Some(Arc::new(move |_, _, _| {
             a.fetch_add(1, Ordering::AcqRel);
             Ok(())
         }));
-        cfg.stream_goes_on = Some(Arc::new(move |_, _| if o.load(Ordering::Acquire) { Ok(()) } else { Err(Refusal::NotGranted) }));
+        cfg.stream_goes_on = Some(Arc::new(move |_, _, _| if o.load(Ordering::Acquire) { Ok(()) } else { Err(Refusal::NotGranted) }));
         let (port, _server) = start(cfg);
         let h = hub.clone();
         let stop = Arc::new(AtomicBool::new(false));
@@ -3181,7 +3177,7 @@ mod tests {
         let state = Arc::new(AtomicU8::new(0));
         let gate = state.clone();
         let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), hub.clone());
-        cfg.stream_client_allowed = Some(Arc::new(move |_, _| match gate.load(Ordering::Acquire) {
+        cfg.stream_client_allowed = Some(Arc::new(move |_, _, _| match gate.load(Ordering::Acquire) {
             0 => Ok(()),
             1 => Err(Refusal::StreamingOff),
             _ => Err(Refusal::NotGranted),
@@ -3222,7 +3218,7 @@ mod tests {
             r.split_once("\r\n\r\n").map(|(_, body)| body.to_string()).unwrap_or_default()
         };
         let streaming_off = "streaming is disabled on this PC";
-        let privacy = "privacy mode is on: only the speaker being played on (and its group) may listen";
+        let privacy = "this device is not allowed to play the stream";
         assert_eq!(refused("HEAD"), "");
         assert_eq!(refused("GET"), format!("forbidden: {streaming_off}"));
         state.store(2, Ordering::Release);
@@ -3400,7 +3396,7 @@ mod tests {
         let gate = open.clone();
         let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), hub.clone());
         cfg.stream_client_allowed =
-            Some(Arc::new(move |_, _| if gate.load(Ordering::Acquire) { Ok(()) } else { Err(Refusal::NotGranted) }));
+            Some(Arc::new(move |_, _, _| if gate.load(Ordering::Acquire) { Ok(()) } else { Err(Refusal::NotGranted) }));
         let (port, _server) = start(cfg);
         let stop = keep_publishing(&hub, vec![0; 256]);
         // Streams already open on every path, cut together when the gate closes.
@@ -3430,7 +3426,7 @@ mod tests {
             }
         }
         assert!(closed_at.elapsed() < GATE_RECHECK * 10, "{:?}", closed_at.elapsed());
-        let refused = "privacy mode is on: only the speaker being played on (and its group) may listen";
+        let refused = "this device is not allowed to play the stream";
         for p in PROFILES {
             for method in ["HEAD", "GET"] {
                 let r = exchange(port, format!("{method} {} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", p.path()).as_bytes(), 4096);

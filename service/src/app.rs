@@ -31,7 +31,7 @@ use crate::silence::DEFAULT_QUIESCENT_AFTER_PACKETS;
 use crate::ssdp::{DiscoveryState, Renderer, SearchScope};
 use crate::stream_profile::{self, Sinks, StreamProfile};
 use crate::stream_gate::{canonical_ip, is_local_address, Grant, Peer, Refusal, StreamGate};
-use crate::user_config::{SpeakerSettings, UserConfig};
+use crate::user_config::{ListeningMode, SpeakerSettings, UserConfig};
 #[cfg(test)]
 use crate::user_config::AutoConnect;
 use crate::volume_sync::{sonos_to_millibels, PendingCommands, SpeakerCommand, VolumeSync};
@@ -759,7 +759,7 @@ pub(crate) enum TakenOff {
 /// Access the person closed (see [`App::unsaved_closures`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Closing {
-    /// *Allow any device on this network to play the stream* turned off.
+    /// The person chose Always block it.
     AnyDevice,
     /// *Control from your phone* turned off.
     Phone,
@@ -1193,10 +1193,7 @@ pub struct App {
     /// Where a `--player` wait stands (see [`App::connect_when_listed`]).
     player_wish: Mutex<Option<PlayerWish>>,
 
-    /// The stream gate for `/stream.raw` (see `stream_gate.rs`): no device
-    /// but this PC while streaming is disabled, and with privacy mode on
-    /// only the speaker being played on. Sessions hold grants in it; the
-    /// HTTP threads consult it per request.
+    /// The HTTP reader policy and the live speaker grants, including setup.
     pub stream_gate: Arc<StreamGate>,
 
     /// The one in-flight HomeKit PIN pairing ceremony, if any. Single
@@ -1238,8 +1235,9 @@ pub struct App {
     test_sound: Mutex<Option<(u64, usize)>>,
     delay_check: Mutex<crate::delay::check::SessionCheck>,
     pub(crate) capture_tap: std::sync::OnceLock<crate::engine::place_driver::tap::Tap>,
-    /// Devices refused the stream, in the order they first asked.
-    refused: Mutex<Vec<RefusedDevice>>,
+    /// Reported devices, in the order they first asked.
+    listeners: Mutex<Vec<ListeningRequest>>,
+    hidden_listeners: Mutex<std::collections::HashSet<Peer>>,
     /// Devices let in by the person for this run.
     allowed: Mutex<Vec<(Peer, Grant)>>,
     push_grant: Mutex<Option<Grant>>,
@@ -1272,19 +1270,25 @@ pub struct App {
 /// ticket brings its outcome.
 pub type CommandSink = Box<dyn Fn(crate::model::Surface, crate::model::Command) -> crate::model::Ticket + Send + Sync>;
 
-/// The most refused devices remembered: any device on the network can ask.
+/// The most request notes remembered: any device on the network can ask.
 const REFUSALS_KEPT: usize = 50;
 
-/// A device that asked for the stream and was refused (privacy mode).
+/// Undo restores an explicit choice or the installation default, as it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PreviousChoice(Option<ListeningMode>);
+
+/// A fetch that the app reported, attributed to the speaker connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RefusedDevice {
+pub struct ListeningRequest {
     /// The speaker the app was connected to when the device asked.
     pub speaker: Option<String>,
     /// The number of that connection's session.
     pub session: u64,
     pub address: Peer,
     pub hidden: bool,
-    pub allowed_any: bool,
+    pub playing: bool,
+    previous_choice: Option<PreviousChoice>,
+    pub stopped: bool,
     pub identity: crate::user_config::DeviceIdentity,
     /// Its name when discovery knows it, else its address.
     pub name: String,
@@ -1726,7 +1730,8 @@ impl App {
         let streaming_enabled = Arc::new(AtomicBool::new(true));
         // Check this PC's addresses as they are when someone asks for sound.
         let stream_gate =
-            StreamGate::new(user_config.privacy_mode, streaming_enabled.clone(), is_local_address);
+            StreamGate::new(user_config.listening_mode(), streaming_enabled.clone(), is_local_address);
+        stream_gate.set_blocked(user_config.blocked_devices.iter().map(|d| d.address));
         let catch_up_step = Arc::new(AtomicU32::new(4));
         let app = Arc::new(Self {
             stream_port: std::sync::atomic::AtomicU16::new(config.bind.port()),
@@ -1801,7 +1806,8 @@ impl App {
             test_sound: Mutex::new(None),
             delay_check: Mutex::default(),
             capture_tap: Default::default(),
-            refused: Mutex::new(Vec::new()),
+            listeners: Mutex::new(Vec::new()),
+            hidden_listeners: Mutex::default(),
             allowed: Mutex::new(Vec::new()),
             push_grant: Mutex::new(None),
             neighbour,
@@ -2484,36 +2490,51 @@ impl App {
         self.eq.report()
     }
 
-    // ---- Privacy mode ---------------------------------------------------
+    // ---- Other devices --------------------------------------------------
 
-    /// Whether a speaker connection is required before anyone may fetch sound.
-    pub fn is_privacy_mode(&self) -> bool {
-        self.stream_gate.privacy()
+    pub fn listening_mode(&self) -> ListeningMode { self.stream_gate.mode() }
+
+    pub fn set_listening_mode(&self, mode: ListeningMode) {
+        self.apply_listening_choice(Some(mode));
     }
 
-    /// Persist the privacy-mode preference and apply it. Turning it ON
-    /// also cuts off any `/stream.raw` listener the gate wouldn't admit
-    /// now — otherwise an established connection would keep receiving
-    /// audio indefinitely.
-    /// Closing it (`on`) takes effect at once, saved or not; one that
-    /// couldn't be saved is listed for saving again (see
-    /// [`Self::unsaved_closures`]).
-    pub fn set_privacy_mode(&self, on: bool) {
-        {
-            let mut uc = self.user_config.lock().unwrap();
-            if uc.privacy_mode == on && uc.listening_chosen {
-                return;
-            }
-            uc.privacy_mode = on;
-            uc.listening_chosen = true;
-            self.stream_gate.set_privacy(on);
-            let saved = uc.try_save();
-            self.note_closing(Closing::AnyDevice, on, saved);
+    fn apply_listening_choice(&self, choice: Option<ListeningMode>) {
+        let mut cfg = self.user_config.lock().unwrap();
+        cfg.set_listening_choice(choice);
+        let mode = cfg.listening_mode();
+        self.stream_gate.set_mode(mode);
+        self.note_closing(Closing::AnyDevice, mode == ListeningMode::AlwaysBlock, cfg.try_save());
+        drop(cfg);
+        for r in self.listeners.lock().unwrap().iter_mut() { r.previous_choice = None; }
+        if mode == ListeningMode::AlwaysBlock { self.prune_stream_clients(); }
+    }
+
+    fn stop_listener(&self, row: &ListeningRequest) {
+        let mut cfg = self.user_config.lock().unwrap();
+        if !cfg.blocked_devices.iter().any(|d| d.address == row.address) {
+            cfg.blocked_devices.push(crate::user_config::AllowedDevice {
+                address: row.address, identity: row.identity.clone(),
+                name: (row.name != row.address.to_string()).then(|| row.name.clone()),
+            });
         }
-        info!("privacy mode {}", if on { "enabled" } else { "disabled" });
-        if on {
-            for r in self.refused.lock().unwrap().iter_mut() { r.allowed_any = false; }
-            self.prune_stream_clients();
+        self.stream_gate.set_blocked(cfg.blocked_devices.iter().map(|d| d.address));
+        self.prune_stream_clients();
+        cfg.save();
+    }
+
+    fn allow_picked_room(&self, r: &Renderer) {
+        for ip in std::iter::once(&r.ip).chain(&r.host_addrs) { self.allow_again((*ip).into()); }
+    }
+
+    pub fn allow_again(&self, address: Peer) {
+        let mut cfg = self.user_config.lock().unwrap();
+        let before = cfg.blocked_devices.len();
+        cfg.blocked_devices.retain(|d| d.address != address);
+        if cfg.blocked_devices.len() != before {
+            self.stream_gate.set_blocked(cfg.blocked_devices.iter().map(|d| d.address));
+            cfg.save();
+            // It may now ask again. Its closed stream is no longer playing.
+            self.listeners.lock().unwrap().retain(|r| r.address != address || !r.stopped);
         }
     }
 
@@ -2529,17 +2550,25 @@ impl App {
     }
 
     pub fn check_listening_peer(&self, peer: Peer, offer: Option<u64>) -> Result<(), Refusal> {
+        self.check_stream_request(peer, offer, true)
+    }
+
+    pub fn check_stream_request(&self, peer: Peer, offer: Option<u64>, plays: bool) -> Result<(), Refusal> {
         self.refresh_listener(peer, true);
-        let verdict = self.stream_gate.check_peer(peer);
+        let admission = self.stream_gate.admission(peer);
+        if plays && admission == Ok(crate::stream_gate::Admission::TellMe) {
+            // A reader can reuse an old URL. Describe the speaker playing now.
+            let by = self.stream_gate.live_offer(offer);
+            if let Some(id) = by { self.note_listener(peer, Some(id), true); }
+        }
+        let verdict = admission.map(|_| ());
         if verdict == Err(Refusal::NotGranted) || (verdict == Err(Refusal::StreamingOff)
-            && self.is_privacy_mode() && self.stream_gate.offered_by(None) == crate::stream_gate::Offer::NoSpeaker) {
-            self.note_refused(peer, offer);
+            && self.stream_gate.offered_by(None) == crate::stream_gate::Offer::NoSpeaker) {
+            self.note_listener(peer, offer, false);
         }
         if verdict == Err(Refusal::NotGranted) && self.stream_gate.note_refusal(peer.ip) {
-            self.record_error(format!(
-                "{} tried to play the stream and wasn’t allowed. Only the speaker you pick and devices \
-                 you allow can play the stream. You can allow this device in Settings.",
-                self.describe_peer(peer.ip)
+            self.record_error(crate::model::view::refused_stream(
+                crate::model::text::Lang::English, &self.describe_peer(peer.ip),
             ));
         }
         verdict
@@ -2595,7 +2624,7 @@ impl App {
             info!(
                 "stream: disconnected {} listener(s) no longer allowed ({})",
                 cut,
-                if !snapshot.streaming() { "streaming is disabled" } else { "privacy mode" }
+                if !snapshot.streaming() { "streaming is disabled" } else { "stream access changed" }
             );
         }
     }
@@ -3872,6 +3901,7 @@ impl App {
         *self.push_grant.lock().unwrap() = push.then(|| {
             let ip = session.ip();
             let peers = if ip.is_unspecified() { Vec::new() } else { vec![ip] };
+            self.allow_again(ip.into());
             self.grant_session(&session.stable_id(), peers)
         });
         let evidence = session.evidence_probe().map(|probe| {
@@ -3917,6 +3947,7 @@ impl App {
         let Some(new_r) = discovery.find_by_id(id) else {
             return Err(format!("no UPnP speaker with id {:?}", id));
         };
+        self.allow_picked_room(&new_r);
         // Sonos: the discovery list can be minutes stale, and streaming
         // to a zone that has since been grouped would silently rip it
         // out of its group. Re-check topology from the device itself and
@@ -4047,6 +4078,7 @@ impl App {
     /// the session keeps the manual id.
     fn start_upnp_manual(&self, m: &ManualSpeaker) -> Result<(ActiveSession, DeviceUse), String> {
         let r = self.describe_manual(m)?;
+        self.allow_picked_room(&r);
         let own_udn = r.udn.clone();
         // A Sonos that's grouped streams via its coordinator, as for a
         // discovered one; the coordinator is looked up in discovery. Its
@@ -6426,13 +6458,13 @@ impl App {
         }
         let playing = match self.session.lock().unwrap().as_ref() {
             Some(ActiveSession::Upnp(s)) if s.topology.as_ref().and_then(|t| t.sid()).as_deref() == Some(sid.as_str()) => {
-                s.renderer.udn.as_deref().map(|u| u.trim_start_matches("uuid:").to_string())
+                s.renderer.udn.as_deref().map(|u| (u.trim_start_matches("uuid:").to_string(), self.session_number()))
             }
             _ => None,
         };
         let changed = {
             let mut watch = self.topology_watch.lock().unwrap();
-            match watch.system_for(&sid, playing.as_deref(), &groups) {
+            match watch.system_for(&sid, playing.as_ref().map(|(uuid, _)| uuid.as_str()), &groups) {
                 Ok(system) => system.is_some_and(|i| watch.heard(i, &groups)),
                 Err(()) => {
                     debug!("topology event from {} for another Sonos system, or on no subscription of its own: ignored", from);
@@ -6440,9 +6472,8 @@ impl App {
                 }
             }
         };
-        if playing.is_some() {
-            self.follow_playing_group(&groups);
-            *self.topology.lock().unwrap() = Some(groups);
+        if let Some((_, number)) = playing {
+            self.follow_playing_group(number, &groups);
         }
         if changed {
             self.search_for_group_change();
@@ -6452,30 +6483,25 @@ impl App {
     /// The playing Sonos room's group as the Sonos app changed it, from the
     /// room's own subscription: its rooms (Windows' name for the output
     /// follows) and the route its volume takes, with the volume events
-    /// that follow that route. A room that left the group may no longer
-    /// fetch the stream, and its open stream is cut; one that joined is
-    /// admitted only as the addresses it named when it connected were:
-    /// with a connection of its own.
-    fn follow_playing_group(self: &Arc<Self>, groups: &[crate::sonos::ZoneGroup]) {
-        let number = self.session_number();
+    /// that follow that route. A room's stream grant lasts for this session.
+    fn follow_playing_group(self: &Arc<Self>, number: u64, groups: &[crate::sonos::ZoneGroup]) {
         let (followed, resubscribe, name) = {
             let mut guard = self.session.lock().unwrap();
             let Some(ActiveSession::Upnp(s)) = guard.as_mut() else { return };
             let Some(uuid) = s.renderer.udn.as_deref().map(|u| u.trim_start_matches("uuid:").to_string()) else { return };
-            let Some(group) = groups.iter().find(|g| g.coordinator_uuid == uuid) else { return };
+            if self.session_number() != number { return; }
+            *self.topology.lock().unwrap() = Some(groups.to_vec());
+            let Some(group) = groups.iter().find(|g| g.coordinator_uuid == uuid || g.members.iter().any(|m| m.uuid == uuid)) else { return };
+            if let Some(grant) = &mut s.stream_grant {
+                grant.include_rooms(&crate::sonos::room_addresses(group));
+            }
+            if group.coordinator_uuid != uuid { return; }
             let events = s.renderer.volume_event_url().to_string();
             let followed = crate::sonos::follow_group(&mut s.renderer, group);
-            if let Some(grant) = s.stream_grant.as_mut().filter(|_| !followed.departed.is_empty()) {
-                grant.withdraw(&followed.departed);
-            }
             let now = s.renderer.volume_event_url().to_string();
             (followed, (now != events).then(|| (s.gena.clone(), now)), s.renderer.display_name())
         };
-        if !followed.departed.is_empty() {
-            info!("Sonos: {} left the group that plays this PC's sound; it no longer gets the stream", followed.departed.len());
-            self.prune_stream_clients();
-        }
-        if !followed.renamed {
+        if !followed {
             return;
         }
         info!("Sonos: this PC's sound plays on {}", name);
@@ -6544,8 +6570,8 @@ impl App {
     /// its transport plays the address this PC gave the room. Nothing is
     /// sent to either room. The new session listens to `to`'s volume,
     /// transport and group events, and what may fetch the stream is
-    /// `to`'s, as a pick of `to` would grant it: its addresses, its
-    /// group's and the devices allowed for it. The old room's grant and
+    /// the rooms already admitted plus the new group and devices allowed
+    /// for its coordinator. The old room's grant and
     /// subscriptions end once the new session is bound, so the stream is
     /// never refused in between. The id of the room it moved to, if it
     /// did.
@@ -6587,11 +6613,12 @@ impl App {
         let transport = to.av_transport_event_url.as_deref().and_then(subscribe);
         let topology = to.zone_group_topology_control_url.as_deref().and_then(crate::sonos::topology_event_url).and_then(|url| subscribe(&url));
         let id = to.stable_id();
-        let grant = self.grant_session(&id, to.stream_peers());
         let old = {
             let mut guard = self.session.lock().unwrap();
             match guard.take() {
                 Some(ActiveSession::Upnp(mut old)) if self.session_number() == number => {
+                    let mut grant = self.grant_session(&id, to.stream_peers());
+                    if let Some(before) = &old.stream_grant { grant.continue_from(before); }
                     let session = RendererSession {
                         renderer: to,
                         gena,
@@ -6605,8 +6632,7 @@ impl App {
                         played_at: old.played_at,
                     };
                     self.bind_session(&mut guard, ActiveSession::Upnp(session));
-                    // The room that played, out of the group now, may no
-                    // longer fetch the stream.
+                    // Its rooms are now covered by the replacement grant.
                     drop(old.stream_grant.take());
                     old
                 }
@@ -6986,6 +7012,8 @@ impl App {
             let number = job.number.load(Ordering::Acquire);
             if number != 0 && number == self.session_number() { guard.take().map(|s| self.releasing(s, Some(job.speaker.clone()))) } else { None }
         };
+        self.stream_gate.revoke_cancelled_setups();
+        self.prune_stream_clients();
         match session {
             Some(session) => (true, self.release_taken(session, true, Box::new(|| {}))),
             None => (false, None),
@@ -7299,8 +7327,8 @@ impl App {
         Ok(())
     }
 
-    /// A coordinator can identify a possible member for the person deciding
-    /// whether to allow it. Its report alone grants no access to the sound.
+    /// A discovery report can name a possible group member in a refusal.
+    /// Only the playing room’s own subscription can extend its live grant.
     pub(crate) fn reported_member(&self, key: &str, address: Peer) -> bool {
         if address.scope != 0 { return false; }
         let listed = self.discovery.as_ref().and_then(|d| d.find_by_id(key));
@@ -7319,7 +7347,7 @@ impl App {
     /// connection is known to have given, or none while two connections
     /// were live) is offered nothing: allowing it beside every speaker on
     /// a guess would give it more than it asked for.
-    fn note_refused(&self, address: Peer, offer: Option<u64>) {
+    fn note_listener(&self, address: Peer, offer: Option<u64>, playing: bool) {
         let (speaker, session) = match self.stream_gate.offered_by(offer) {
             crate::stream_gate::Offer::By(s, n) => (Some(s), n),
             crate::stream_gate::Offer::NoSpeaker => (None, 0),
@@ -7328,13 +7356,17 @@ impl App {
                 return;
             }
         };
+        if playing && self.hidden_listeners.lock().unwrap().contains(&address) { return; }
         let name = (address.scope == 0).then(|| self.speaker_name_at(address.ip)).flatten().unwrap_or_else(|| address.to_string());
         let identity = self.device_identity(address);
-        let mut list = self.refused.lock().unwrap();
+        let mut list = self.listeners.lock().unwrap();
         let at = std::time::SystemTime::now();
         list.retain(|r| r.address != address || r.speaker != speaker || r.session == session);
         if let Some(row) = list.iter_mut().find(|r| r.address == address && r.session == session && r.speaker == speaker) {
             if row.identity.known() && identity.known() && row.identity != identity { row.hidden = false; }
+            // A retry under Always block it must preserve the note that
+            // offers to undo that choice, including where Undo returns.
+            if row.previous_choice.is_none() { row.playing = playing; }
             row.at = at;
             row.name = name;
             row.identity = identity;
@@ -7348,13 +7380,13 @@ impl App {
                 }
             }
             if list.len() < REFUSALS_KEPT {
-                list.push(RefusedDevice { speaker, session, address, name, at, identity, hidden: false, allowed_any: false });
+                list.push(ListeningRequest { speaker, session, address, name, at, identity, hidden: false, playing, previous_choice: None, stopped: false });
             }
         }
     }
 
-    pub fn recently_refused(&self) -> Vec<RefusedDevice> {
-        self.refused.lock().unwrap().clone()
+    pub fn listening_requests(&self) -> Vec<ListeningRequest> {
+        self.listeners.lock().unwrap().clone()
     }
 
     pub(crate) fn listening_connection(&self) -> Option<(String, u64)> {
@@ -7372,7 +7404,7 @@ impl App {
     #[cfg(test)]
     pub(crate) fn backdate_refusal(&self, address: IpAddr, by: Duration) {
         let address = canonical_ip(address);
-        for r in self.refused.lock().unwrap().iter_mut().filter(|r| r.address == address.into()) {
+        for r in self.listeners.lock().unwrap().iter_mut().filter(|r| r.address == address.into()) {
             r.at -= by;
         }
     }
@@ -7450,12 +7482,12 @@ impl App {
     /// so that the line would offer something else now, nothing is allowed
     /// and the line is offered again as it reads now; one where another
     /// device has the address now allows nothing. Whether it was allowed.
-    pub(crate) fn allow_refused(&self, row: &RefusedDevice, until_close: bool) -> bool {
+    pub(crate) fn allow_refused(&self, row: &ListeningRequest, until_close: bool) -> bool {
         let now = self.device_identity(row.address);
         let Some(identity) = row.identity.merged(&now) else { return false };
         let speaker = row.speaker.as_deref().unwrap_or_default();
         if !speaker.is_empty() && until_close == identity.known() {
-            let mut list = self.refused.lock().unwrap();
+            let mut list = self.listeners.lock().unwrap();
             if let Some(r) = list.iter_mut().find(|r| r.address == row.address && r.speaker == row.speaker && r.session == row.session) {
                 r.identity = identity;
                 r.hidden = false;
@@ -7592,7 +7624,8 @@ impl App {
             uc.allowed_devices.get(w).into_iter().chain(uc.temporary_devices.get(w)).flatten().any(|d| d.address == *a)
         });
         let allowed: Vec<Peer> = allowed.into_iter().filter(still).collect();
-        self.stream_gate.issue_for(Some(speaker.to_owned()), ways[1..].to_vec(), peers, allowed)
+        let cancelled = crate::engine::cancel::binding().map(|job| job.cancelled.clone());
+        self.stream_gate.issue_for(Some(speaker.to_owned()), ways[1..].to_vec(), peers, allowed, cancelled)
     }
 
     pub fn allow_device(&self, address: IpAddr) { self.allow_for("", address, self.speaker_name_at(address)); }
@@ -7602,56 +7635,74 @@ impl App {
     }
 
     pub(crate) fn listening_notice(&self, place: &crate::model::SpeakerId, key: &str, session: u64) -> Option<crate::model::facts::ListeningNotice> {
+        self.listening_notices(place, key, session).into_iter().next()
+    }
+
+    pub(crate) fn listening_notices(&self, place: &crate::model::SpeakerId, key: &str, session: u64) -> Vec<crate::model::facts::ListeningNotice> {
         use crate::user_config::ListeningScope;
-        let any = !self.is_privacy_mode();
-        let (first, waiting, ambiguous) = {
-            let rows = self.refused.lock().unwrap();
-            let mut pending = rows.iter().filter(|r| r.session == session && !r.hidden && r.speaker.as_deref() == Some(key));
-            let first = pending.next()?;
-            if any && !first.allowed_any { return None; }
-            let ambiguous = rows.iter().any(|other| other.address != first.address && other.name == first.name);
-            let waiting: Vec<_> = pending.map(|r| r.address).collect();
-            (first.clone(), waiting, ambiguous)
-        };
-        let allowed: Vec<_> = self.allowances().into_iter()
-            .filter(|(speaker, _, scope)| speaker == key && *scope != ListeningScope::AwaitingIdentity)
-            .collect();
-        let permission = allowed.iter().find(|(_,device,_)| device.address == first.address);
-        let more = waiting.iter().filter(|address| !allowed.iter().any(|(_,d,_)| d.address == **address)).count();
-        Some(crate::model::facts::ListeningNotice {
-            part_of: self.reported_member(key, first.address),
-            speaker: place.clone(), session, address: first.address,
-            name: (first.name != first.address.to_string()).then_some(first.name),
-            allowed: permission.is_some(), any,
-            temporary: permission.map_or(!first.identity.known(), |(_,_,scope)| *scope == ListeningScope::UntilClose),
-            more: if any { 0 } else { more }, ambiguous,
-        })
+        use crate::model::facts::{ListeningNotice, ListeningState::*};
+        let rows = self.listening_requests();
+        if rows.is_empty() { return Vec::new(); }
+        let mode = self.listening_mode();
+        let allowed = self.allowances();
+        let mut notices = Vec::new();
+        for row in rows.iter().filter(|r| r.session == session && !r.hidden && r.speaker.as_deref() == Some(key)) {
+            let permission = allowed.iter().find(|(s, d, scope)| s == key && d.address == row.address && *scope != ListeningScope::AwaitingIdentity);
+            let state = if row.stopped { Blocked }
+                else if row.previous_choice.is_some() && mode == ListeningMode::AlwaysAllow { AllAllowed }
+                else if row.previous_choice.is_some() && mode == ListeningMode::AlwaysBlock { OthersBlocked }
+                else if mode == ListeningMode::AlwaysAllow { continue }
+                else if permission.is_some() { if row.playing { AllowedWhilePlaying } else { Allowed } }
+                else if self.stream_gate.grants_peer(row.address) { continue }
+                else if row.playing && mode == ListeningMode::TellMe { Playing }
+                else if !row.playing && mode == ListeningMode::AlwaysBlock { Refused }
+                else { continue };
+            notices.push(ListeningNotice {
+                part_of: self.reported_member(key, row.address), speaker: place.clone(), session, address: row.address,
+                name: (row.name != row.address.to_string()).then(|| row.name.clone()), state,
+                temporary: permission.map_or(!row.identity.known(), |(_,_,scope)| *scope == ListeningScope::UntilClose),
+                more: 0, ambiguous: rows.iter().any(|other| other.address != row.address && other.name == row.name),
+            });
+        }
+        let more = notices.iter().skip(1).filter(|n| matches!(n.state, Playing | Refused)).count();
+        if let Some(first) = notices.first_mut() { first.more = more; }
+        notices
     }
 
     pub(crate) fn listening_action(&self, session: u64, address: Peer, action: crate::model::command::ListeningAction) -> bool {
         use crate::model::command::ListeningAction::*;
         let Some((speaker, current)) = self.listening_connection() else { return false };
         if current != session { return false; }
-        let row = {
-            let mut list = self.refused.lock().unwrap();
-            let Some(row) = list.iter_mut().find(|r| r.session == session && r.address == address && !r.hidden) else { return false };
-            match action {
-                Hide => { row.hidden = true; return true; }
-                AllowAny => row.allowed_any = true,
-                UndoAny if row.allowed_any => row.allowed_any = false,
-                UndoAny => return false,
-                _ => {}
-            }
-            row.clone()
-        };
+        let Some(row) = self.listening_requests().into_iter().find(|r| r.session == session && r.address == address && !r.hidden) else { return false };
+        let mode = self.listening_mode();
+        let mut previous = None;
         match action {
-            Allow { until_close } if self.is_privacy_mode() => {
+            Hide => {
+                if row.playing { self.hidden_listeners.lock().unwrap().insert(address); }
+            }
+            Stop if row.playing && mode == ListeningMode::TellMe && !self.stream_gate.grants_peer(address) => self.stop_listener(&row),
+            UndoStop if row.stopped => self.allow_again(address),
+            Allow { until_close } if mode != ListeningMode::AlwaysAllow && !row.stopped => {
                 if !self.allow_refused(&row, until_close) { return false; }
             }
             UndoAllow => self.stop_allowing(&speaker, address),
-            AllowAny => self.set_privacy_mode(false),
-            UndoAny => self.set_privacy_mode(true),
+            AllowAny | BlockOthers => {
+                previous = Some(PreviousChoice(self.user_config.lock().unwrap().listening_choice()));
+                self.set_listening_mode(if action == AllowAny { ListeningMode::AlwaysAllow } else { ListeningMode::AlwaysBlock });
+            }
+            UndoAny => {
+                let Some(previous) = row.previous_choice else { return false };
+                self.apply_listening_choice(previous.0);
+            }
             _ => return false,
+        }
+        if let Some(r) = self.listeners.lock().unwrap().iter_mut().find(|r| r.session == session && r.address == address) {
+            match action {
+                Hide => r.hidden = true,
+                Stop => r.stopped = true,
+                AllowAny | BlockOthers => r.previous_choice = previous,
+                _ => {}
+            }
         }
         true
     }
@@ -8851,7 +8902,7 @@ mod tests {
     /// [`App::for_tests`] with privacy mode on.
     fn test_app() -> Arc<App> {
         let app = App::for_tests();
-        app.set_privacy_mode(true);
+        app.set_listening_mode(ListeningMode::AlwaysBlock);
         app
     }
 
@@ -9225,7 +9276,7 @@ mod tests {
     /// plays this PC's stream, the session moves there, with the new room's
     /// events and none of the old room's, and with privacy on, the new
     /// room, its group and the device allowed for it may fetch the stream
-    /// while the room that left may not. When it plays something else,
+    /// and the room that left keeps access. When it plays something else,
     /// the session stays as it was.
     #[test]
     fn the_session_moves_to_the_room_that_leads_the_group_only_on_its_word() {
@@ -9260,7 +9311,7 @@ mod tests {
             s.stream_uri = STREAM.into();
             s.stream_grant = Some(app.grant_session("uuid:RINCON_L", s.renderer.stream_peers()));
             bind(&app, ActiveSession::Upnp(s));
-            app.stream_gate.set_privacy(true);
+            app.stream_gate.set_mode(ListeningMode::AlwaysBlock);
             let allowed = crate::user_config::AllowedDevice { identity: Default::default(), address: at(77).into(), name: None };
             app.user_config.lock().unwrap().temporary_devices.insert("uuid:RINCON_K".into(), vec![allowed]);
             let number = app.session_number();
@@ -9273,7 +9324,15 @@ mod tests {
                 av_transport_event_url: Some(kitchen.url("/AVTransport/Event")),
                 ..sonos_on(&kitchen)
             };
+            app.allow_for("uuid:RINCON_L", at(78), None);
+            let companion = app.hub.subscribe_from(at(78));
             let moved = app.move_session_to(number, to);
+            app.prune_stream_clients();
+            publish(&app);
+            assert!(companion.try_recv().is_ok(), "a coordinator handoff never cuts a companion’s stream");
+            assert!(app.stream_gate.allows(at(78)));
+            app.stop_allowing("uuid:RINCON_L", at(78));
+            assert!(!app.stream_gate.allows(at(78)), "the original permission is still revocable");
             let may_fetch = |n: u8| app.stream_gate.check(at(n)).is_ok();
             let guard = app.session.lock().unwrap();
             let Some(ActiveSession::Upnp(now)) = guard.as_ref() else { panic!("a UPnP session") };
@@ -9283,7 +9342,7 @@ mod tests {
                 assert_eq!(now.renderer.udn.as_deref(), Some("uuid:RINCON_K"));
                 assert_eq!(now.stream_uri, STREAM);
                 assert!(may_fetch(21) && may_fetch(22) && may_fetch(77), "Kitchen, its group and its allowed device may fetch");
-                assert!(!may_fetch(20), "Living Room, out of the group, may not");
+                assert!(may_fetch(20), "Living Room keeps playing");
                 assert!(now.transport.is_some() && now.topology.is_some());
                 assert_eq!(subscribed_to_kitchen, 3, "volume, transport and group events");
                 drop(guard);
@@ -9330,10 +9389,12 @@ mod tests {
             ..sonos_on(&fake)
         };
         s.topology = Some(topology);
+        s.stream_grant = Some(app.grant_session("uuid:RINCON_K", vec![s.renderer.ip]));
+        app.set_listening_mode(ListeningMode::AlwaysBlock);
         bind(&app, ActiveSession::Upnp(s));
         let joined = crate::sonos::parse_zone_group_state(
             r#"<ZoneGroups><ZoneGroup Coordinator="RINCON_K"><ZoneGroupMember UUID="RINCON_K" ZoneName="Kitchen"/>
-<ZoneGroupMember UUID="RINCON_B" ZoneName="Bedroom"/></ZoneGroup></ZoneGroups>"#,
+<ZoneGroupMember UUID="RINCON_B" ZoneName="Bedroom" Location="http://192.0.2.21:1400/desc.xml"/></ZoneGroup></ZoneGroups>"#,
         );
         let group_volume = |app: &App| {
             let guard = app.session.lock().unwrap();
@@ -9342,9 +9403,11 @@ mod tests {
         let name = |app: &App| app.session.lock().unwrap().as_ref().map(|s| s.friendly_name());
         let here: IpAddr = "127.0.0.1".parse().unwrap();
         crate::gena::delivering("uuid:another-subscription", here, || app.note_topology(joined.clone()));
+        assert!(!app.stream_gate.allows(ip("192.0.2.21")));
         assert!(!group_volume(&app));
         assert_eq!(name(&app).as_deref(), Some("Kitchen"));
         crate::gena::delivering("uuid:room-topology", here, || app.note_topology(joined.clone()));
+        assert!(app.stream_gate.allows(ip("192.0.2.21")));
         assert!(group_volume(&app));
         assert_eq!(name(&app).as_deref(), Some("Kitchen + Bedroom"));
     }
@@ -10112,37 +10175,48 @@ mod tests {
     }
 
     #[test]
-    fn privacy_off_allows_everyone() {
+    fn always_allow_admits_another_device_while_a_speaker_plays() {
         let app = test_app();
-        app.stream_gate.set_privacy(false);
+        let _speaker = app.grant_session("room", vec![]);
+        app.stream_gate.set_mode(ListeningMode::AlwaysAllow);
         assert_eq!(app.check_stream_client(ip("192.168.1.99")), Ok(()));
         assert!(app.current_error().is_none());
     }
 
     #[test]
-    fn this_pc_without_a_driver_serves_no_sound_with_default_settings() {
-        let app = App::for_tests();
-        for address in ["127.0.0.1", "::1", "192.0.2.99"] {
-            assert_eq!(app.check_stream_client(ip(address)), Err(Refusal::NotGranted));
+    fn this_pc_refuses_last_speaker_group_allowed_and_unknown_before_and_after_restart_in_every_mode() {
+        for mode in [ListeningMode::TellMe, ListeningMode::AlwaysAllow, ListeningMode::AlwaysBlock] {
+            let app = App::for_tests();
+            app.set_listening_mode(mode);
+            let addresses = ["192.0.2.20", "192.0.2.21", "192.0.2.30", "192.0.2.99"].map(ip);
+            let [speaker, room, allowed, _] = addresses;
+            let grant = app.grant_session("kitchen", vec![speaker, room]);
+            app.allow_for("kitchen", allowed, None);
+            assert!(addresses[..3].iter().all(|ip| app.check_stream_client(*ip).is_ok()));
+            drop(grant);
+            let cfg = app.user_config.lock().unwrap().clone();
+            let restart = App::with_settings(App::test_config(), cfg, None, None);
+            for pc in [app, restart] {
+                assert!(pc.check_stream_client(ip("127.0.0.1")).is_ok());
+                for address in addresses {
+                    assert_eq!(pc.check_stream_client(address), Err(Refusal::NotGranted));
+                    assert!(!pc.stream_gate.snapshot().allows(address));
+                }
+                assert_eq!(pc.listening_requests().len(), 4);
+                assert!(pc.listening_connection().is_none());
+            }
         }
-        let _speaker = app.grant_session("room", vec![]);
-        assert_eq!(app.check_stream_client(ip("192.168.1.99")), Err(Refusal::NotGranted));
-        assert_eq!(app.check_stream_client(ip("127.0.0.1")), Ok(()));
-        assert_eq!(app.check_stream_client(ip("::1")), Ok(()));
-        // The advertised IP is NOT this test host's address, so it is
-        // not admitted as "this machine" (the proxy/NAT case).
-        assert_eq!(app.check_stream_client(ip("192.168.1.10")), Err(Refusal::NotGranted));
     }
 
     #[test]
     fn the_list_of_refused_devices_has_an_end() {
-        let app = App::for_tests();
+        let app = test_app();
         let _speaker = app.grant_session("room", vec![]);
         for n in 0..(REFUSALS_KEPT as u32 + 20) {
             let asker = IpAddr::from([10, 9, (n / 250) as u8, (n % 250) as u8 + 1]);
             assert_eq!(app.check_stream_client(asker), Err(Refusal::NotGranted));
         }
-        let rows = app.recently_refused();
+        let rows = app.listening_requests();
         assert_eq!(rows.len(), REFUSALS_KEPT);
         // The ones that asked first are the ones listed.
         assert_eq!(rows[0].address, Peer::from(IpAddr::from([10, 9, 0, 1])));
@@ -10154,7 +10228,7 @@ mod tests {
         let peer = ip("192.0.2.70");
         app.streaming_enabled.store(false, Ordering::Release);
         assert!(app.check_stream_client(peer).is_err());
-        let row = app.recently_refused().pop().unwrap();
+        let row = app.listening_requests().pop().unwrap();
         assert!(row.speaker.is_none() && app.allow_refused(&row, true));
         assert!(!app.allowed_for("").is_empty());
         assert!(!app.is_speaker_peer(peer));
@@ -10178,7 +10252,7 @@ mod tests {
         for (address, token) in [("192.0.2.11", Some(kitchen.id())), ("192.0.2.10", None)] {
             assert!(app.check_listening_peer(ip(address).into(), token).is_err());
         }
-        let rows = app.recently_refused();
+        let rows = app.listening_requests();
         assert_eq!((rows[0].speaker.as_deref(), rows[0].session), (Some("kitchen"), kitchen.id()));
         // One that named no connection while two were live can't be put
         // beside either, and isn't offered the sound beside every speaker
@@ -10199,6 +10273,7 @@ mod tests {
         found.replace(vec![device("uuid:sub", "192.0.2.11")]);
         let start = |config| App::with_settings(App::test_config(), config, Some(found.clone()), None);
         let app = start(UserConfig::at_path(path.clone()));
+        app.set_listening_mode(ListeningMode::AlwaysBlock);
         app.allow_for("kitchen", peer, Some("Sub".into()));
         drop(app);
         let app = start(UserConfig::load_at_path(path.clone()));
@@ -10207,7 +10282,7 @@ mod tests {
         found.replace(vec![device("uuid:guest", "192.0.2.11"), device("uuid:sub", "192.0.2.12")]);
         assert!(app.check_open_stream(peer).is_err());
         assert!(app.check_stream_client(ip("192.0.2.12")).is_err());
-        assert_eq!(app.recently_refused()[0].address, ip("192.0.2.12").into());
+        assert_eq!(app.listening_requests()[0].address, ip("192.0.2.12").into());
         found.replace(vec![device("uuid:sub", "192.0.2.11")]);
         assert!(app.check_stream_client(peer).is_ok());
         std::fs::rename(&folder, dir.join("backup")).unwrap();
@@ -10234,6 +10309,7 @@ mod tests {
         let sub = Renderer::sonos_for_tests("uuid:sub", "Sub", "192.0.2.11");
         discovery.replace(vec![sub.clone()]);
         let app = App::with_settings(App::test_config(), UserConfig::at_path(path.clone()), Some(discovery.clone()), None);
+        app.set_listening_mode(ListeningMode::AlwaysBlock);
         app.allow_for("kitchen", sub.ip, Some("Sub".into()));
         discovery.replace(vec![]);
         app.allow_for("kitchen", sub.ip, None);
@@ -10251,6 +10327,7 @@ mod tests {
         let app = App::with_neighbour(App::test_config(), UserConfig::in_memory(), None, None, |_| {
             Some(if OTHER.load(Ordering::Acquire) { "060504030201" } else { "010203040506" }.into())
         });
+        app.set_listening_mode(ListeningMode::AlwaysBlock);
         let sub = ip("192.0.2.10");
         let _speaker = app.grant_session("room", vec![]);
         app.allow_for("room", sub, None);
@@ -10272,6 +10349,7 @@ mod tests {
         found.replace(seen());
         let start = |config| App::with_settings(App::test_config(), config, Some(found.clone()), None);
         let app = start(UserConfig::at_path(path.clone()));
+        app.set_listening_mode(ListeningMode::AlwaysBlock);
         app.allow_for("kitchen", sub, Some("Sub".into()));
         assert!(app.user_config.lock().unwrap().allowed_devices.contains_key("kitchen"));
         drop(app);
@@ -10296,9 +10374,9 @@ mod tests {
     }
 
     #[test]
-    fn a_room_that_leaves_the_playing_group_no_longer_gets_the_stream() {
+    fn a_room_that_leaves_keeps_its_open_stream_and_can_fetch_until_the_speaker_stops() {
         let app = test_app();
-        app.stream_gate.set_privacy(true);
+        app.stream_gate.set_mode(ListeningMode::AlwaysBlock);
         let at = |n: u8| IpAddr::from([192, 168, 1, n]);
         let ActiveSession::Upnp(mut s) = upnp_session("") else { unreachable!() };
         s.renderer.udn = Some("uuid:RINCON_K".into());
@@ -10318,17 +10396,18 @@ mod tests {
         let (kitchen, dining) = (member("RINCON_K", "Kitchen", 21), member("RINCON_D", "Dining Room", 22));
         let together = format!(r#"<ZoneGroups><ZoneGroup Coordinator="RINCON_K" ID="RINCON_K:1">{kitchen}{dining}</ZoneGroup></ZoneGroups>"#);
         let apart = format!(r#"<ZoneGroups><ZoneGroup Coordinator="RINCON_K" ID="RINCON_K:2">{kitchen}</ZoneGroup><ZoneGroup Coordinator="RINCON_D" ID="RINCON_D:1">{dining}</ZoneGroup></ZoneGroups>"#);
-        app.follow_playing_group(&crate::sonos::parse_zone_group_state(&together));
+        app.follow_playing_group(app.session_number(), &crate::sonos::parse_zone_group_state(&together));
         assert!(may_fetch(22), "still in the group");
         let listening = app.hub.subscribe_from(at(22));
-        app.follow_playing_group(&crate::sonos::parse_zone_group_state(&apart));
-        assert!(!may_fetch(22), "Dining Room left the group");
+        app.follow_playing_group(app.session_number(), &crate::sonos::parse_zone_group_state(&apart));
+        assert!(may_fetch(22), "Dining Room left the group but can fetch again");
         assert!(may_fetch(21));
         publish(&app);
-        assert_cut(&listening, "the room that left");
-        // Kitchen's word that it joined again admits nothing by itself.
-        app.follow_playing_group(&crate::sonos::parse_zone_group_state(&together));
-        assert!(!may_fetch(22));
+        assert!(listening.try_recv().is_ok());
+        app.session.lock().unwrap().take();
+        app.prune_stream_clients();
+        assert_cut(&listening, "the speaker stopped");
+        assert!(!may_fetch(21) && !may_fetch(22));
     }
 
     /// Allowing a device grants it what the line said: until this app
@@ -10338,12 +10417,13 @@ mod tests {
     fn allowing_lasts_as_long_as_the_line_said_and_a_changed_line_is_offered_again() {
         let found = DiscoveryState::new();
         let app = App::with_settings(App::test_config(), UserConfig::in_memory(), Some(found.clone()), None);
+        app.set_listening_mode(ListeningMode::AlwaysBlock);
         let kitchen = app.grant_session("kitchen", vec![ip("192.0.2.9")]);
         let (sub, guest) = (ip("192.0.2.11"), ip("192.0.2.12"));
         for device in [sub, guest] {
             assert!(app.check_listening_peer(device.into(), Some(kitchen.id())).is_err());
         }
-        let row = |a: IpAddr| app.recently_refused().into_iter().find(|r| r.address == a.into()).unwrap();
+        let row = |a: IpAddr| app.listening_requests().into_iter().find(|r| r.address == a.into()).unwrap();
         assert!(!row(sub).identity.known(), "offered until this app closes");
         // Discovery identifies it before the click.
         found.replace(vec![Renderer::sonos_for_tests("uuid:sub", "Sub", "192.0.2.11")]);
@@ -10375,7 +10455,7 @@ mod tests {
         let kitchen = app.grant_session("kitchen", vec![ip("192.0.2.9")]);
         assert!(app.check_listening_peer(ip("192.0.2.11").into(), Some(den_id)).is_err());
         assert!(app.check_listening_peer(ip("192.0.2.12").into(), Some(9_999)).is_err());
-        let rows = app.recently_refused();
+        let rows = app.listening_requests();
         assert_eq!(rows.len(), 1, "an address no connection gave is offered nothing");
         assert_eq!((rows[0].speaker.as_deref(), rows[0].session), (Some("den"), den_id));
         // Allowed from its line: beside Den, not beside whatever plays.
@@ -10396,6 +10476,7 @@ mod tests {
         let txt = &[("et", "0,1"), ("cn", "0,1")][..];
         airplay.ingest_for_tests(raop, &ServiceInfo::new(raop, "B8E93735AC11@Kitchen", "k.local.", "192.168.1.65", 5000, txt).unwrap());
         let app = App::with_neighbour(App::test_config(), UserConfig::in_memory(), Some(upnp), Some(Arc::new(airplay)), |_| Some("020000000077".into()));
+        app.set_listening_mode(ListeningMode::AlwaysBlock);
         let ways = crate::engine::facts::ways_of(&app, "uuid:RINCON_K");
         assert_eq!(ways.len(), 2, "Kitchen by Sonos and by AirPlay: {ways:?}");
         assert_eq!(crate::engine::facts::ways_of(&app, &ways[1]), [ways[1].clone(), ways[0].clone()]);
@@ -10452,20 +10533,19 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let path = folder.join("config.json");
         let mut cfg = UserConfig::at_path(path.clone());
-        cfg.privacy_mode = false;
-        cfg.listening_chosen = true;
+        cfg.choose_listening_mode(ListeningMode::AlwaysAllow);
         cfg.phone_enabled = true;
         cfg.try_save().unwrap();
         let app = App::with_settings(App::test_config(), UserConfig::load_at_path(path.clone()), None, None);
         app.set_web_ui_enabled(true).unwrap();
-        assert!(!app.is_privacy_mode() && app.is_web_ui_enabled());
+        assert!(app.listening_mode() != ListeningMode::AlwaysBlock && app.is_web_ui_enabled());
         // The settings can't be written now.
         std::fs::rename(&folder, dir.join("aside")).unwrap();
         std::fs::write(&folder, b"occupied").unwrap();
-        app.set_privacy_mode(true);
+        app.set_listening_mode(ListeningMode::AlwaysBlock);
         app.set_phone_enabled(false).unwrap();
         // Closed at once, saved or not.
-        assert!(app.is_privacy_mode() && !app.is_web_ui_enabled());
+        assert!((app.listening_mode() == ListeningMode::AlwaysBlock) && !app.is_web_ui_enabled());
         let pending = app.unsaved_closures();
         assert!(pending.contains(&Closing::AnyDevice) && pending.contains(&Closing::Phone), "{pending:?}");
         assert!(app.save_settings_again().is_err());
@@ -10476,7 +10556,7 @@ mod tests {
         app.save_settings_again().unwrap();
         assert!(app.unsaved_closures().is_empty());
         let disk = UserConfig::load_at_path(path);
-        assert!(disk.privacy_mode && !disk.phone_enabled, "the next start keeps them closed");
+        assert!(disk.listening_mode() == ListeningMode::AlwaysBlock && !disk.phone_enabled, "the next start keeps them closed");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -10750,11 +10830,11 @@ mod tests {
         // refused.
         drop(grant);
         assert_eq!(app.check_open_stream(peer), Err(Refusal::NotGranted));
-        assert!(app.recently_refused().is_empty());
+        assert!(app.listening_requests().is_empty());
         assert_eq!(app.current_error(), None);
         // A device that asks afresh is.
         assert_eq!(app.check_stream_client(peer), Err(Refusal::NotGranted));
-        assert_eq!(app.recently_refused().len(), 1);
+        assert_eq!(app.listening_requests().len(), 1);
     }
 
     #[test]
@@ -10768,7 +10848,7 @@ mod tests {
         let kept = crate::user_config::AllowedDevice { identity: Default::default(), address: sub.into(), name: Some("Kitchen Sub".into()) };
         assert_eq!(app.allowed_for(kitchen), vec![kept.clone()]);
         assert_eq!(app.user_config.lock().unwrap().temporary_devices[kitchen], vec![kept]);
-        assert_eq!(app.recently_refused().len(), 1);
+        assert_eq!(app.listening_requests().len(), 1);
         // Admitted only beside that speaker's session.
         assert!(!app.is_speaker_peer(sub), "no session of Kitchen is live");
         let other = app.grant_session("uuid:den", vec![ip("192.168.1.60")]);
@@ -10860,7 +10940,7 @@ mod tests {
     fn disabling_streaming_cuts_every_network_listener_in_both_modes() {
         for privacy in [false, true] {
             let app = test_app();
-            app.stream_gate.set_privacy(privacy);
+            app.stream_gate.set_mode(if privacy { ListeningMode::AlwaysBlock } else { ListeningMode::AlwaysAllow });
             // The speaker being played on, as its session's grant admits it.
             let _grant = app.stream_gate.grant([ip("192.168.1.50")]);
             let stranger = app.hub.subscribe_from(ip("192.168.1.99"));
@@ -10894,24 +10974,16 @@ mod tests {
     }
 
     #[test]
-    fn no_discovery_still_serves_the_stream_to_the_network() {
-        // `--no-discovery` serves HTTP only: no speaker is picked, and
-        // players elsewhere on the network fetch the stream themselves.
-        // That relies on streaming starting enabled and staying so until
-        // the user disables it.
+    fn no_discovery_and_no_speaker_keeps_network_readers_out() {
         let app = test_app();
         assert!(app.config.no_discovery && app.discovery.is_none());
-        app.stream_gate.set_privacy(false);
+        app.set_listening_mode(ListeningMode::AlwaysAllow);
         assert!(app.is_streaming_enabled());
-        assert_eq!(app.check_stream_client(ip("192.168.1.99")), Ok(()));
+        assert_eq!(app.check_stream_client(ip("192.168.1.99")), Err(Refusal::NotGranted));
         app.set_streaming_enabled(false).unwrap();
         assert_eq!(app.check_stream_client(ip("192.168.1.99")), Err(Refusal::StreamingOff));
         app.set_streaming_enabled(true).unwrap();
-        assert_eq!(app.check_stream_client(ip("192.168.1.99")), Ok(()));
-        // Private listening requires a picked speaker, including for a local reader.
-        app.stream_gate.set_privacy(true);
         assert_eq!(app.check_stream_client(ip("192.168.1.99")), Err(Refusal::NotGranted));
-        assert_eq!(app.check_stream_client(ip("127.0.0.1")), Err(Refusal::NotGranted));
     }
 
     /// An app run without `--advertise-ip`, its web UI on.

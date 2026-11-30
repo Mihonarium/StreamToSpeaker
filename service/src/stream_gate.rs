@@ -2,10 +2,9 @@
 //!
 //! One rule, applied per request and when pruning open streams:
 //!
-//! With private listening, a speaker must have a live session or be fetching
-//! during setup. While it does, that speaker, this PC and allowed devices
-//! may fetch. In open mode local readers may always fetch, and other readers
-//! may fetch while streaming is enabled.
+//! This PC can always fetch. Every network fetch needs streaming enabled
+//! and a live speaker grant. Explicit blocks precede grants and the choice
+//! for devices outside those grants. The same rule prunes open streams.
 //!
 //! A grant is a set of addresses handed to a speaker for as long as its
 //! session lasts: [`StreamGate::grant`] returns a [`Grant`] that the
@@ -35,7 +34,8 @@
 //! predicate — so the hub's subscriber lock (taken by the audio thread
 //! per packet) is never held while waiting on anything.
 
-use std::collections::HashMap;
+use crate::user_config::ListeningMode;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -94,10 +94,25 @@ impl std::str::FromStr for Peer {
 /// often — Sonos re-probes a refused URL every few seconds.
 pub const REFUSAL_REPORT_INTERVAL: Duration = Duration::from_secs(60);
 
+struct GateState {
+    grants: HashMap<u64, Granted>,
+    /// Ended offers still identify whose address a refused reader used.
+    ended: VecDeque<(u64, String)>,
+    mode: ListeningMode,
+    blocked: HashSet<Peer>,
+}
+
+impl GateState {
+    fn end(&mut self, id: u64) {
+        if let Some(speaker) = self.grants.remove(&id).and_then(|g| g.speaker) {
+            self.ended.push_back((id, speaker));
+            if self.ended.len() > ENDED_KEPT { self.ended.pop_front(); }
+        }
+    }
+}
+
 pub struct StreamGate {
-    /// Mirrors `user_config.privacy_mode`, so the HTTP threads never
-    /// touch the config lock.
-    privacy: AtomicBool,
+    state: Mutex<GateState>,
     /// `App::streaming_enabled` itself (the same `Arc`): a copy could
     /// drift from it and refuse the speaker being played on, or admit
     /// devices after the user stopped streaming.
@@ -105,12 +120,6 @@ pub struct StreamGate {
     /// Whether an address is one of this machine's own, asked at each
     /// check: the PC's addresses change as it moves between networks.
     is_this_pc: fn(IpAddr) -> bool,
-    /// Live grants by id. Held only for lookups and brief edits.
-    grants: Mutex<HashMap<u64, Granted>>,
-    /// The speakers of grants that ended lately, newest last: a device that
-    /// asks with the address one of them offered asked for that speaker's
-    /// sound.
-    ended: Mutex<std::collections::VecDeque<(u64, String)>>,
     next_id: AtomicU64,
     /// Last time a refusal from each peer was reported (rate limit).
     refusals: Mutex<HashMap<IpAddr, Instant>>,
@@ -118,26 +127,30 @@ pub struct StreamGate {
 
 /// What one live grant admits (canonical addresses).
 struct Granted {
+    /// A superseded setup stops granting even while its SOAP request finishes.
+    cancelled: Option<Arc<AtomicBool>>,
     /// The speaker it was issued for, when it belongs to one.
     speaker: Option<String>,
-    /// The ids of the other ways of reaching that same speaker (its UPnP
-    /// and its AirPlay entry): a device allowed under one of them is
-    /// allowed for the speaker.
-    aliases: Vec<String>,
-    /// The speaker's own addresses (its group's included).
+    /// The speaker's own addresses, including rooms admitted for this session.
     ips: Vec<IpAddr>,
-    /// Devices the person allowed for that speaker.
+    /// A Sonos coordinator handoff keeps the original speaker’s permissions
+    /// as well. Each set can still be revoked under the id that granted it.
+    permissions: Vec<SpeakerPermissions>,
+}
+
+#[derive(Clone)]
+struct SpeakerPermissions {
+    names: Vec<String>,
     allowed: Vec<Peer>,
 }
 
 impl Granted {
     fn admits(&self, peer: Peer) -> bool {
-        (peer.scope == 0 && self.ips.contains(&peer.ip)) || self.allowed.contains(&peer)
+        (peer.scope == 0 && self.ips.contains(&peer.ip)) || self.permissions.iter().any(|p| p.allowed.contains(&peer))
     }
 
-    /// Whether it is a grant of the speaker `key` names, by any of its ids.
     fn is_for(&self, key: &str) -> bool {
-        self.speaker.as_deref() == Some(key) || self.aliases.iter().any(|a| a == key)
+        self.permissions.iter().any(|p| p.names.iter().any(|id| id == key))
     }
 }
 
@@ -173,27 +186,36 @@ impl Grant {
         &self.ips
     }
 
-    /// No longer admit `gone`, addresses of the speaker that aren't its any
-    /// more (a room that left its group); the others stay admitted.
-    pub fn withdraw(&mut self, gone: &[IpAddr]) {
-        let gone: Vec<IpAddr> = gone.iter().copied().map(canonical_ip).collect();
-        self.ips.retain(|ip| !gone.contains(ip));
-        if let Some(g) = self.gate.grants.lock().unwrap().get_mut(&self.id) {
-            g.ips.retain(|ip| !gone.contains(ip));
+    /// Admit rooms named by this speaker until its session ends.
+    pub fn include_rooms(&mut self, rooms: &[IpAddr]) {
+        self.ips.extend(rooms.iter().copied().map(canonical_ip));
+        self.ips.sort();
+        self.ips.dedup();
+        if let Some(g) = self.gate.state.lock().unwrap().grants.get_mut(&self.id) {
+            g.ips.clone_from(&self.ips);
         }
     }
+
+    /// The stream itself continued on another coordinator. Keep the rooms
+    /// and permissions of the earlier connection until the person switches.
+    pub(crate) fn continue_from(&mut self, earlier: &Grant) {
+        self.include_rooms(earlier.ips());
+        let mut state = self.gate.state.lock().unwrap();
+        let Some(previous) = state.grants.get(&earlier.id).map(|g| g.permissions.clone()) else { return };
+        if let Some(g) = state.grants.get_mut(&self.id) {
+            for permission in previous {
+                if !permission.names.iter().any(|id| g.is_for(id)) {
+                    g.permissions.push(permission);
+                }
+            }
+        }
+    }
+
 }
 
 impl Drop for Grant {
     fn drop(&mut self) {
-        let removed = self.gate.grants.lock().unwrap().remove(&self.id);
-        if let Some(speaker) = removed.and_then(|g| g.speaker) {
-            let mut ended = self.gate.ended.lock().unwrap();
-            ended.push_back((self.id, speaker));
-            while ended.len() > ENDED_KEPT {
-                ended.pop_front();
-            }
-        }
+        self.gate.state.lock().unwrap().end(self.id);
     }
 }
 
@@ -208,46 +230,51 @@ impl std::fmt::Debug for Grant {
 pub enum Refusal {
     /// Streaming is disabled: only this PC may listen.
     StreamingOff,
-    /// Privacy mode, and the device isn't one the speaker being played on
-    /// (or its group) was granted.
+    /// No live speaker, or Always block it refused this reader.
     NotGranted,
+    /// An explicit Stop applies to every speaker.
+    Blocked,
 }
 
 impl Refusal {
     /// The reason in a few words, for the refused device's 403 and the
-    /// log: the two rules are told apart, so a device cut off by Disable
-    /// isn't taken for one privacy mode refused.
+    /// log, including whether the person explicitly blocked this device.
     pub fn reason(self) -> &'static str {
         match self {
             Refusal::StreamingOff => "streaming is disabled on this PC",
-            Refusal::NotGranted => {
-                "privacy mode is on: only the speaker being played on (and its group) may listen"
-            }
+            Refusal::Blocked => "this device is blocked from playing the stream",
+            Refusal::NotGranted => "this device is not allowed to play the stream",
         }
     }
 }
 
-/// The gate's rule (see the module docs), over its inputs at one moment.
-/// `granted` is asked only when privacy mode decides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Admission { Expected, TellMe }
+
 fn decide(
-    peer: Peer, privacy: bool, streaming: bool, active: bool,
-    is_this_pc: fn(IpAddr) -> bool, granted: bool,
-) -> Result<(), Refusal> {
-    if privacy && !active {
-        return Err(if streaming { Refusal::NotGranted } else { Refusal::StreamingOff });
-    }
+    peer: Peer, mode: ListeningMode, streaming: bool, active: bool,
+    is_this_pc: fn(IpAddr) -> bool, granted: bool, blocked: bool,
+) -> Result<Admission, Refusal> {
     let ip = peer.ip;
     if ip.is_loopback() || (peer.scope == 0 && !ip.is_unspecified() && !ip.is_multicast() && is_this_pc(ip)) {
-        return Ok(());
+        return Ok(Admission::Expected);
     }
+    if blocked { return Err(Refusal::Blocked); }
     if !streaming { return Err(Refusal::StreamingOff); }
-    if !privacy || granted { Ok(()) } else { Err(Refusal::NotGranted) }
+    if !active { return Err(Refusal::NotGranted); }
+    if granted { return Ok(Admission::Expected); }
+    match mode {
+        ListeningMode::AlwaysBlock => Err(Refusal::NotGranted),
+        ListeningMode::TellMe => Ok(Admission::TellMe),
+        ListeningMode::AlwaysAllow => Ok(Admission::Expected),
+    }
 }
 
 /// A point-in-time copy of the allow-set: a pure predicate for pruning.
 #[derive(Clone, Debug)]
 pub struct AllowSnapshot {
-    privacy: bool,
+    mode: ListeningMode,
+    blocked: HashSet<Peer>,
     streaming: bool,
     is_this_pc: fn(IpAddr) -> bool,
     active: bool,
@@ -255,10 +282,6 @@ pub struct AllowSnapshot {
 }
 
 impl AllowSnapshot {
-    pub fn privacy(&self) -> bool {
-        self.privacy
-    }
-
     pub fn streaming(&self) -> bool {
         self.streaming
     }
@@ -268,7 +291,7 @@ impl AllowSnapshot {
     }
 
     pub fn allows_peer(&self, peer: Peer) -> bool {
-        decide(peer, self.privacy, self.streaming, self.active, self.is_this_pc, self.granted.contains(&peer)).is_ok()
+        decide(peer, self.mode, self.streaming, self.active, self.is_this_pc, self.granted.contains(&peer), self.blocked.contains(&peer)).is_ok()
     }
 }
 
@@ -277,16 +300,14 @@ impl StreamGate {
     /// `is_this_pc`: whether an address (IPv4 as such, not mapped) belongs
     /// to this host; the app passes [`is_local_address`].
     pub fn new(
-        privacy: bool,
+        mode: ListeningMode,
         streaming: Arc<AtomicBool>,
         is_this_pc: fn(IpAddr) -> bool,
     ) -> Arc<Self> {
         Arc::new(Self {
-            privacy: AtomicBool::new(privacy),
+            state: Mutex::new(GateState { mode, blocked: HashSet::new(), grants: HashMap::new(), ended: VecDeque::new() }),
             streaming,
             is_this_pc,
-            grants: Mutex::new(HashMap::new()),
-            ended: Mutex::new(std::collections::VecDeque::new()),
             next_id: AtomicU64::new(1),
             refusals: Mutex::new(HashMap::new()),
         })
@@ -296,13 +317,12 @@ impl StreamGate {
         self.streaming.load(Ordering::Acquire)
     }
 
-    pub fn privacy(&self) -> bool {
-        self.privacy.load(Ordering::Acquire)
-    }
+    pub fn mode(&self) -> ListeningMode { self.state.lock().unwrap().mode }
 
-    /// Returns whether the value changed.
-    pub fn set_privacy(&self, on: bool) -> bool {
-        self.privacy.swap(on, Ordering::AcqRel) != on
+    pub fn set_mode(&self, mode: ListeningMode) { self.state.lock().unwrap().mode = mode; }
+
+    pub fn set_blocked(&self, peers: impl IntoIterator<Item = Peer>) {
+        self.state.lock().unwrap().blocked = peers.into_iter().collect();
     }
 
     /// Admit `ips` until the returned [`Grant`] is dropped. Addresses are
@@ -331,7 +351,7 @@ impl StreamGate {
         ips: impl IntoIterator<Item = IpAddr>,
         allowed: impl IntoIterator<Item = Peer>,
     ) -> Grant {
-        self.issue_for(speaker, Vec::new(), ips, allowed)
+        self.issue_for(speaker, Vec::new(), ips, allowed, None)
     }
 
     /// [`issue`](Self::issue) for a speaker that `aliases`, its other ids,
@@ -343,6 +363,7 @@ impl StreamGate {
         aliases: Vec<String>,
         ips: impl IntoIterator<Item = IpAddr>,
         allowed: impl IntoIterator<Item = Peer>,
+        cancelled: Option<Arc<AtomicBool>>,
     ) -> Grant {
         let canonical = |ips: &mut dyn Iterator<Item = IpAddr>| {
             let mut list: Vec<IpAddr> = ips.map(canonical_ip).collect();
@@ -355,8 +376,23 @@ impl StreamGate {
         allowed.sort();
         allowed.dedup();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.grants.lock().unwrap().insert(id, Granted { speaker, aliases, ips: list.clone(), allowed });
+        let mut state = self.state.lock().unwrap();
+        if !cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            let names = speaker.iter().cloned().chain(aliases).collect();
+            let permissions = vec![SpeakerPermissions { names, allowed }];
+            state.grants.insert(id, Granted { speaker, ips: list.clone(), permissions, cancelled });
+        }
         Grant { gate: self.clone(), id, ips: list }
+    }
+
+    /// Cancelled setup workers may still be waiting on the speaker. Remove
+    /// their grants under the same lock that checks cancellation on issue.
+    pub(crate) fn revoke_cancelled_setups(&self) {
+        let mut state = self.state.lock().unwrap();
+        let cancelled: Vec<_> = state.grants.iter().filter_map(|(&id, g)| {
+            g.cancelled.as_ref()?.load(Ordering::Acquire).then_some(id)
+        }).collect();
+        for id in cancelled { state.end(id); }
     }
 
     /// Admit `peer` beside every live grant of `speaker` (by any of its
@@ -364,7 +400,8 @@ impl StreamGate {
     /// that speaker plays.
     pub fn allow_beside(&self, speaker: &str, peer: impl Into<Peer>) {
         let peer = peer.into();
-        for g in self.grants.lock().unwrap().values_mut().filter(|g| g.is_for(speaker)) {
+        for g in self.state.lock().unwrap().grants.values_mut().flat_map(|g| &mut g.permissions)
+            .filter(|p| p.names.iter().any(|id| id == speaker)) {
             if !g.allowed.contains(&peer) {
                 g.allowed.push(peer);
             }
@@ -375,7 +412,8 @@ impl StreamGate {
     /// of its ids). One of the speaker's own addresses stays admitted.
     pub fn stop_allowing_beside(&self, speaker: &str, peer: impl Into<Peer>) {
         let peer = peer.into();
-        for g in self.grants.lock().unwrap().values_mut().filter(|g| g.is_for(speaker)) {
+        for g in self.state.lock().unwrap().grants.values_mut().flat_map(|g| &mut g.permissions)
+            .filter(|p| p.names.iter().any(|id| id == speaker)) {
             g.allowed.retain(|a| *a != peer);
         }
     }
@@ -391,11 +429,25 @@ impl StreamGate {
     }
 
     pub fn check_peer(&self, peer: Peer) -> Result<(), Refusal> {
-        let (active, granted) = {
-            let grants = self.grants.lock().unwrap();
-            (grants.values().any(|g| g.speaker.is_some()), grants.values().any(|g| g.admits(peer)))
+        self.admission(peer).map(|_| ())
+    }
+
+    pub fn admission(&self, peer: Peer) -> Result<Admission, Refusal> {
+        let (mode, blocked, active, granted) = {
+            let state = self.state.lock().unwrap();
+            let active = state.grants.values().any(|g| g.speaker.is_some());
+            let granted = state.grants.values().any(|g| g.admits(peer));
+            (state.mode, state.blocked.contains(&peer), active, granted)
         };
-        decide(peer, self.privacy(), self.streaming(), active, self.is_this_pc, granted)
+        decide(peer, mode, self.streaming(), active, self.is_this_pc, granted, blocked)
+    }
+
+    /// Which live speaker to name for a reader playing now, including setup.
+    pub fn live_offer(&self, offer: Option<u64>) -> Option<u64> {
+        let state = self.state.lock().unwrap();
+        let grants = &state.grants;
+        offer.filter(|id| grants.get(id).is_some_and(|g| g.speaker.is_some())).or_else(||
+            grants.iter().filter(|(_, g)| g.speaker.is_some()).map(|(id, _)| *id).max())
     }
 
     /// Whose stream a request asked for: the connection whose number
@@ -405,14 +457,13 @@ impl StreamGate {
     /// several are live, can't be put beside any speaker; one that names
     /// none while none is live asked while no speaker played.
     pub fn offered_by(&self, offer: Option<u64>) -> Offer {
-        let grants = self.grants.lock().unwrap();
+        let state = self.state.lock().unwrap();
+        let grants = &state.grants;
         if let Some(id) = offer {
             if let Some(g) = grants.get(&id) {
                 return g.speaker.clone().map_or(Offer::Unknown, |s| Offer::By(s, id));
             }
-            drop(grants);
-            let ended = self.ended.lock().unwrap();
-            return ended.iter().find(|(n, _)| *n == id).map_or(Offer::Unknown, |(n, s)| Offer::By(s.clone(), *n));
+            return state.ended.iter().find(|(n, _)| *n == id).map_or(Offer::Unknown, |(n, s)| Offer::By(s.clone(), *n));
         }
         let mut owners = grants.iter().filter_map(|(id, g)| Some((g.speaker.as_ref()?, *id)));
         match (owners.next(), owners.next()) {
@@ -423,11 +474,11 @@ impl StreamGate {
     }
 
     pub fn peer_allowed_for(&self, speaker: &str, peer: Peer) -> bool {
-        self.grants.lock().unwrap().values().any(|g| g.is_for(speaker) && g.admits(peer))
+        self.state.lock().unwrap().grants.values().any(|g| g.is_for(speaker) && g.admits(peer))
     }
 
     pub fn grants_peer(&self, peer: Peer) -> bool {
-        self.grants.lock().unwrap().values().any(|g| g.speaker.is_some() && g.admits(peer))
+        self.state.lock().unwrap().grants.values().any(|g| g.speaker.is_some() && g.admits(peer))
     }
 
     /// Is `peer` one of the addresses a live session granted, whatever
@@ -438,11 +489,12 @@ impl StreamGate {
     }
 
     pub fn snapshot(&self) -> AllowSnapshot {
-        let grants = self.grants.lock().unwrap();
+        let state = self.state.lock().unwrap();
+        let grants = &state.grants;
         let active = grants.values().any(|g| g.speaker.is_some());
-        let granted = grants.values().flat_map(|g| g.ips.iter().copied().map(Peer::from).chain(g.allowed.iter().copied())).collect();
+        let granted = grants.values().flat_map(|g| g.ips.iter().copied().map(Peer::from).chain(g.permissions.iter().flat_map(|p| p.allowed.iter().copied()))).collect();
         AllowSnapshot {
-            privacy: self.privacy(),
+            mode: state.mode, blocked: state.blocked.clone(),
             streaming: self.streaming(),
             is_this_pc: self.is_this_pc,
             granted,
@@ -504,7 +556,7 @@ mod tests {
     /// A gate with streaming enabled; the tests that need the flag keep
     /// their own handle on it.
     fn gate(privacy: bool, is_this_pc: fn(IpAddr) -> bool) -> Arc<StreamGate> {
-        StreamGate::new(privacy, Arc::new(AtomicBool::new(true)), is_this_pc)
+        StreamGate::new(if privacy { ListeningMode::AlwaysBlock } else { ListeningMode::AlwaysAllow }, Arc::new(AtomicBool::new(true)), is_this_pc)
     }
 
     /// A PC whose only address besides loopback is 192.168.1.10.
@@ -527,16 +579,18 @@ mod tests {
     }
 
     #[test]
-    fn privacy_off_allows_everyone() {
+    fn always_allow_needs_a_live_speaker_grant() {
         let g = gate(false, nowhere);
+        assert!(!g.allows(ip("10.0.0.9")));
+        let _speaker = g.grant([]);
         assert!(g.allows(ip("10.0.0.9")));
         assert!(g.snapshot().allows(ip("10.0.0.9")));
     }
 
     #[test]
-    fn privacy_on_admits_loopback_and_local_only_with_a_speaker() {
+    fn this_pc_can_always_fetch() {
         let g = gate(true, at_ten);
-        assert!(!g.allows(ip("127.0.0.1")));
+        assert!(g.allows(ip("127.0.0.1")));
         let _speaker = g.grant_beside("room", [], []);
         assert!(g.allows(ip("127.0.0.1")));
         assert!(g.allows(ip("::1")));
@@ -553,7 +607,7 @@ mod tests {
             JOINED.load(Ordering::SeqCst) && peer == ip("10.0.0.5")
         }
         let streaming = Arc::new(AtomicBool::new(false));
-        let g = StreamGate::new(true, streaming, after_joining);
+        let g = StreamGate::new(ListeningMode::AlwaysBlock, streaming, after_joining);
         let _speaker = g.grant_beside("room", [], []);
         assert_eq!(g.check(ip("10.0.0.5")), Err(Refusal::StreamingOff));
         // The PC joins a network as 10.0.0.5 after the gate was made.
@@ -569,7 +623,7 @@ mod tests {
         fn binds_anything(_: IpAddr) -> bool {
             true
         }
-        let g = StreamGate::new(false, Arc::new(AtomicBool::new(false)), binds_anything);
+        let g = StreamGate::new(ListeningMode::AlwaysAllow, Arc::new(AtomicBool::new(false)), binds_anything);
         for odd in ["0.0.0.0", "::", "224.0.0.251", "ff02::fb"] {
             assert_eq!(g.check(ip(odd)), Err(Refusal::StreamingOff), "{odd}");
             assert!(!g.snapshot().allows(ip(odd)), "{odd}");
@@ -644,22 +698,40 @@ mod tests {
     }
 
     #[test]
-    fn a_room_that_left_the_group_is_no_longer_admitted() {
-        let g = gate(true, nowhere);
-        let (kitchen, dining) = (ip("192.168.1.50"), ip("192.168.1.51"));
-        let mut grant = g.grant_beside("uuid:kitchen", [kitchen, dining], []);
-        assert!(g.allows(dining));
-        grant.withdraw(&[ip("::ffff:192.168.1.51")]);
-        assert!(!g.allows(dining) && !g.snapshot().allows(dining));
-        assert!(g.allows(kitchen));
-        assert_eq!(grant.ips(), &[kitchen]);
+    fn admission_and_pruning_follow_the_same_table() {
+        use ListeningMode::*;
+        let at = |n| IpAddr::from([192, 168, 1, n]);
+        for mode in [TellMe, AlwaysAllow, AlwaysBlock] {
+            for on in [true, false] {
+                let g = StreamGate::new(mode, Arc::new(AtomicBool::new(on)), at_ten);
+                let mut grant = g.grant_beside("kitchen", [at(20)], [at(30)]);
+                grant.include_rooms(&[at(21)]);
+                g.set_blocked([at(40).into()]);
+                for n in [10, 20, 21, 30, 40, 50] {
+                    let expected = match n {
+                        10 => Ok(Admission::Expected),
+                        40 => Err(Refusal::Blocked),
+                        _ if !on => Err(Refusal::StreamingOff),
+                        50 if mode == AlwaysBlock => Err(Refusal::NotGranted),
+                        50 if mode == TellMe => Ok(Admission::TellMe),
+                        _ => Ok(Admission::Expected),
+                    };
+                    assert_eq!(g.admission(at(n).into()), expected, "{mode:?}, {on}, {n}");
+                    assert_eq!(g.snapshot().allows(at(n)), expected.is_ok());
+                }
+                drop(grant);
+                for n in [20, 21, 30, 40, 50] {
+                    assert!(!g.allows(at(n)) && !g.snapshot().allows(at(n)));
+                }
+            }
+        }
     }
 
     #[test]
     fn a_device_allowed_under_another_way_to_the_speaker_is_admitted_beside_it() {
         let g = gate(true, nowhere);
         let sub = ip("192.168.1.51");
-        let _airplay = g.issue_for(Some("airplay:kitchen".into()), vec!["uuid:kitchen".into()], [ip("192.168.1.50")], []);
+        let _airplay = g.issue_for(Some("airplay:kitchen".into()), vec!["uuid:kitchen".into()], [ip("192.168.1.50")], [], None);
         g.allow_beside("uuid:kitchen", sub);
         assert!(g.allows(sub) && g.peer_allowed_for("uuid:kitchen", sub.into()));
         g.stop_allowing_beside("uuid:kitchen", sub);
@@ -695,14 +767,14 @@ mod tests {
         assert!(after.allows(ip("192.168.1.50")));
         assert!(after.allows(ip("127.0.0.1")));
         assert!(!after.allows(ip("192.168.1.99")));
-        assert!(after.privacy());
+        assert_eq!(after.mode, ListeningMode::AlwaysBlock);
     }
 
     #[test]
     fn with_streaming_off_only_this_pc_may_listen_in_both_modes() {
         for privacy in [false, true] {
             let streaming = Arc::new(AtomicBool::new(false));
-            let g = StreamGate::new(privacy, streaming.clone(), at_ten);
+            let g = StreamGate::new(if privacy { ListeningMode::AlwaysBlock } else { ListeningMode::AlwaysAllow }, streaming.clone(), at_ten);
             let _grant = g.grant([ip("192.168.1.50")]);
             let snap = g.snapshot();
             assert!(!snap.streaming());
@@ -721,6 +793,7 @@ mod tests {
     #[test]
     fn with_streaming_on_privacy_decides() {
         let off = gate(false, nowhere);
+        let _speaker = off.grant([]);
         assert_eq!(off.check(ip("192.168.1.99")), Ok(()));
         let on = gate(true, nowhere);
         let _grant = on.grant([ip("192.168.1.50")]);
@@ -733,7 +806,8 @@ mod tests {
     fn the_gate_follows_the_apps_streaming_flag_itself() {
         // The flag the app flips, not a copy taken at construction.
         let streaming = Arc::new(AtomicBool::new(true));
-        let g = StreamGate::new(false, streaming.clone(), nowhere);
+        let g = StreamGate::new(ListeningMode::AlwaysAllow, streaming.clone(), nowhere);
+        let _speaker = g.grant([]);
         assert!(g.allows(ip("192.168.1.99")));
         streaming.store(false, Ordering::Release);
         assert!(!g.allows(ip("192.168.1.99")));

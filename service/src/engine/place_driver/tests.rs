@@ -1,5 +1,6 @@
 //! A stepped driver, Windows in memory and a speaker on loopback.
 
+use crate::user_config::ListeningMode;
 use super::*;
 use crate::app::AppConfig;
 use crate::fake_renderer::{renderer_description, FakeRenderer, Reply, AV_TRANSPORT};
@@ -76,12 +77,16 @@ impl Rig {
     }
 
     fn with_host(host: TestApp, windows: Arc<FakePlatform>, platform: Platform) -> Self {
+        Self::start_host(host, windows, platform, StartKind::Normal)
+    }
+
+    fn start_host(host: TestApp, windows: Arc<FakePlatform>, platform: Platform, start: StartKind) -> Self {
         let app = host.app.clone();
         app.capture_tap.get_or_init(|| tap::Tap::with_frames(WIRE_SAMPLE_RATE as usize / 2));
         windows.set_output_on(HEADPHONES, false);
         let mut driver = PlaceDriver::new(app.clone(), platform, Arc::new(Mutex::new(None)), Instant::now());
         let rx = driver.events.clone();
-        driver.start(StartKind::Normal);
+        driver.start(start);
         Self { _host: host, app, windows, driver, rx }
     }
 
@@ -209,6 +214,41 @@ fn remembered() -> UserConfig {
 }
 
 #[test]
+fn choosing_this_pc_or_quitting_while_playing_keeps_every_kind_of_start_on_this_pc() {
+    for action in [Command::StayOnThisPc, Command::Quit] {
+        let fake = FakeRenderer::start(answer);
+        let mut r = Rig::new(&fake, UserConfig::in_memory());
+        r.playing();
+        // The fake's transport lives on loopback. Add its network address
+        // to the real session grant so the test exercises a remote fetch.
+        let peer = "192.0.2.20".parse().unwrap();
+        if let Some(crate::app::ActiveSession::Upnp(room)) = r.app.session.lock().unwrap().as_mut() {
+            room.stream_grant.as_mut().unwrap().include_rooms(&[peer]);
+        }
+        assert!(r.app.stream_gate.is_granted(peer));
+        r.send(action);
+        r.settle();
+        let saved = r.app.user_config.lock().unwrap().clone();
+        assert!(saved.sound_place.as_ref().unwrap().place.is_none());
+        assert!(r.app.check_stream_client(peer).is_err());
+        drop(r);
+        let plays = || fake.soap_actions().into_iter().filter(|a| a == "Play" || a == "SetAVTransportURI").count();
+        let before = plays();
+        for start in [StartKind::Normal, StartKind::AfterUpdate, StartKind::AfterCrash, StartKind::AfterGivingUp] {
+            let windows = FakePlatform::new();
+            let mut again = Rig::start_host(TestApp::with_speaker(&fake, saved.clone()), windows.clone(), windows.platform(), start);
+            again.windows.app_plays("Music", OURS, Some(0.5));
+            again.advance(3_500);
+            again.settle();
+            assert_eq!(again.driver.situation().place_speaker(), None, "{start:?}");
+            assert!(again.app.check_stream_client(peer).is_err());
+            assert!(again.driver.bound().is_none());
+            assert_eq!(plays(), before, "{start:?}");
+        }
+    }
+}
+
+#[test]
 fn upgrading_with_reconnect_off_keeps_the_speaker_available_and_starts_on_this_pc() {
     let fake = FakeRenderer::start(answer);
     let mut cfg = UserConfig::in_memory();
@@ -258,12 +298,13 @@ fn panel_switch_moves_windows_only_when_ready_and_keeps_both_settings() {
     assert_eq!(r.default(), output(SPEAKERS));
     assert_eq!(r.driver.situation().picking.unwrap().speaker, id());
     // A probe for this stream can arrive while the previous speaker still has a grant.
+    r.app.set_listening_mode(ListeningMode::AlwaysBlock);
     let previous = r.app.stream_gate.grant_beside("office", [], []);
     let uri = fake.requests().into_iter().find_map(|req| req.soap_arg("CurrentURI")).unwrap();
     let uri = url::Url::parse(&uri).unwrap();
     let offer = uri.query_pairs().find(|(k, _)| k == "connection").unwrap().1.parse().unwrap();
     assert!(r.app.check_listening_peer("192.0.2.75".parse().unwrap(), Some(offer)).is_err());
-    assert_eq!(r.app.recently_refused()[0].speaker.as_deref(), Some(DEN));
+    assert_eq!(r.app.listening_requests()[0].speaker.as_deref(), Some(DEN));
     drop(previous);
     go.send(()).unwrap();
     r.settle();
@@ -277,6 +318,23 @@ fn panel_switch_moves_windows_only_when_ready_and_keeps_both_settings() {
     assert!(!cfg.chose_this_pc);
     assert_eq!(cfg.pc_output.as_deref(), Some(SPEAKERS));
     assert_eq!(cfg.speaker_settings[DEN].network, Some(NetId(HOME_NET.into())));
+}
+
+#[test]
+fn cancelling_setup_on_this_pc_revokes_the_grant_before_the_speaker_answers() {
+    let (fake, reached, go) = held_renderer("Play");
+    let mut r = Rig::new(&fake, UserConfig::in_memory());
+    r.app.set_listening_mode(ListeningMode::TellMe);
+    r.pick();
+    reached.recv_timeout(WAIT).unwrap();
+    let peer = "192.0.2.88".parse().unwrap();
+    assert!(r.app.check_stream_client(peer).is_ok());
+    r.send(Command::CancelSwitch);
+    assert_eq!(r.driver.situation().place_speaker(), None);
+    assert!(r.app.check_stream_client(peer).is_err());
+    go.send(()).unwrap();
+    r.settle();
+    assert!(r.driver.bound().is_none());
 }
 
 #[test]
@@ -1250,7 +1308,7 @@ fn the_playback_check_says_when_windows_treats_the_speakers_network_as_public() 
     // A device that asked and was turned away did reach this PC: the
     // step says that, and nothing of the network.
     assert_eq!(found(&mut r, vec![conn("home", "ad-1", Some("HomeNet"), ConnKind::WiFi, Some(false))]).as_deref(), Some("HomeNet"));
-    r.app.set_privacy_mode(true);
+    r.app.set_listening_mode(ListeningMode::AlwaysBlock);
     assert!(r.app.check_stream_client("192.0.2.77".parse().unwrap()).is_err());
     let c = settings.playback_check();
     assert_eq!(c.turned_away.len(), 1);
@@ -1265,7 +1323,7 @@ fn a_device_allowed_from_the_playback_check_gets_the_sound_whenever_its_speaker_
     let fake = FakeRenderer::start(answer);
     let mut r = Rig::new(&fake, UserConfig::in_memory());
     r.playing();
-    r.app.set_privacy_mode(true);
+    r.app.set_listening_mode(ListeningMode::AlwaysBlock);
     let settings = AppSettings::new(r.app.clone());
     let port = Arc::new(PortCore::new(view(r.driver.scene(), None, false, 1)));
     r.app.engine_port.set(Arc::downgrade(&port)).unwrap();
@@ -1308,9 +1366,9 @@ fn a_device_allowed_from_the_playback_check_gets_the_sound_whenever_its_speaker_
     let another: std::net::IpAddr = "192.0.2.78".parse().unwrap();
     assert!(r.app.check_stream_client(another).is_err());
     assert_eq!(found(), said(&[("192.0.2.77", true), ("192.0.2.78", false)]));
-    r.app.set_privacy_mode(false);
+    r.app.set_listening_mode(ListeningMode::AlwaysAllow);
     assert_eq!(found(), said(&[]));
-    r.app.set_privacy_mode(true);
+    r.app.set_listening_mode(ListeningMode::AlwaysBlock);
     assert_eq!(found(), said(&[("192.0.2.77", true), ("192.0.2.78", false)]));
     // A device that last asked on an earlier day isn't said beside today's
     // silence; Den's page lists it, with its day.
@@ -1405,11 +1463,123 @@ fn a_listener_allowed_for_the_speaker_counts_in_both_playback_checks() {
 }
 
 #[test]
+fn stop_cuts_the_reader_and_remembers_it_until_undo_allow_again_or_a_pick() {
+    use crate::model::panel::panel;
+    use crate::settings::{port::{Act, SettingsPort}, real::AppSettings};
+    let fake = FakeRenderer::start(answer);
+    let path = std::env::temp_dir().join(format!("sts-blocked-{}/config.json", std::process::id()));
+    let mut r = Rig::new(&fake, UserConfig::at_path(path.clone()));
+    r.app.set_listening_mode(ListeningMode::TellMe);
+    r.playing();
+    let peer = "192.0.2.71".parse().unwrap();
+    let notice = |r: &mut Rig| panel(&r.driver.scene()).notice.unwrap();
+    // HEAD probes don't say that anyone is playing.
+    assert!(r.app.check_stream_request(peer, None, false).is_ok());
+    assert!(r.app.listening_requests().is_empty());
+    for _ in 0..3 { assert!(r.app.check_listening_peer(peer, None).is_ok()); }
+    assert_eq!(r.app.listening_requests().len(), 1);
+    let reader = r.app.hub.subscribe_from(peer.ip);
+    let stop = notice(&mut r).link.unwrap().command;
+    r.send(stop);
+    assert!(matches!(reader.try_recv(), Err(crossbeam_channel::TryRecvError::Disconnected)));
+    assert!(notice(&mut r).text.contains("is blocked from playing the stream."));
+    let undo = notice(&mut r).link.unwrap().command;
+    for mode in [ListeningMode::AlwaysAllow, ListeningMode::AlwaysBlock, ListeningMode::TellMe] {
+        r.app.set_listening_mode(mode);
+        assert_eq!(r.app.check_listening_peer(peer, None), Err(crate::stream_gate::Refusal::Blocked));
+        let restarted = App::with_settings(App::test_config(), UserConfig::load_at_path(path.clone()), None, None);
+        let _other = restarted.stream_gate.grant_beside("different speaker", [], [peer.ip]);
+        assert_eq!(restarted.check_listening_peer(peer, None), Err(crate::stream_gate::Refusal::Blocked));
+        assert!(restarted.listening_requests().is_empty());
+    }
+    r.send(undo);
+    assert!(r.app.check_listening_peer(peer, None).is_ok());
+    let stop = notice(&mut r).link.unwrap().command;
+    r.send(stop.clone());
+    let settings = AppSettings::new(r.app.clone());
+    assert_eq!(settings.privacy().blocked[0].address, peer.to_string());
+    settings.act(Act::AllowAgain(peer.to_string()));
+    assert!(r.driver.scene().notices.listening.is_none());
+    assert!(r.app.check_listening_peer(peer, None).is_ok());
+    r.send(stop);
+    r.send(Command::StayOnThisPc);
+    r.settle();
+    // The test speaker answers control requests over loopback. Its other
+    // address is the blocked network address that will fetch its stream.
+    let found = r.app.discovery.as_ref().unwrap();
+    let mut den = found.find_by_id(DEN).unwrap();
+    den.host_addrs.push(peer.ip);
+    found.replace(vec![den]);
+    r.pick();
+    r.settle();
+    assert!(r.app.check_listening_peer(peer, None).is_ok());
+    assert!(r.app.user_config.lock().unwrap().blocked_devices.is_empty());
+    assert!(UserConfig::load_at_path(path.clone()).blocked_devices.is_empty());
+    drop(r);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn playing_note_allows_closes_and_undoes_each_global_choice() {
+    use crate::model::{command::ListeningAction::*, panel::panel, situation::Popup};
+    let fake = FakeRenderer::start(answer);
+    let mut r = Rig::new(&fake, UserConfig::in_memory());
+    r.playing();
+    r.app.set_listening_mode(ListeningMode::TellMe);
+    let a = "192.0.2.71".parse().unwrap();
+    let b = "192.0.2.72".parse().unwrap();
+    let note = |r: &mut Rig| panel(&r.driver.scene()).notice.unwrap();
+    assert!(r.app.check_listening_peer(a, None).is_ok());
+    r.driver.look();
+    let popup = r.driver.situation().popups.popup.unwrap();
+    assert!(matches!(popup.what, Popup::OtherDevicePlaying { address, .. } if address == a));
+    r.send(Command::ClosePopup);
+    assert!(r.app.check_listening_peer(a, None).is_ok());
+    r.driver.look();
+    assert!(r.driver.situation().popups.popup.is_none());
+    r.send(Command::PanelShown(true));
+    assert!(r.app.check_listening_peer(b, None).is_ok());
+    r.driver.look();
+    r.send(Command::PanelShown(false));
+    r.driver.look();
+    assert!(r.driver.situation().popups.popup.is_none());
+    let first = note(&mut r);
+    assert_eq!(first.other_links.last().unwrap().label, "Show 1 more");
+    let action = |a| Command::Listening { address: a, session: r.app.listening_connection().unwrap().1, action: Hide };
+    let close_a = action(a);
+    for (label, mode) in [("Always allow other devices", ListeningMode::AlwaysAllow), ("Always block other devices", ListeningMode::AlwaysBlock)] {
+        r.send(first.other_links.iter().find(|a| a.label == label).unwrap().command.clone());
+        assert_eq!(r.app.listening_mode(), mode);
+        // A device cut by the strict choice can ask again before Undo.
+        assert_eq!(r.app.check_listening_peer(a, None).is_err(), mode == ListeningMode::AlwaysBlock);
+        let undo = note(&mut r).link.unwrap();
+        assert_eq!(undo.label, "Undo");
+        r.send(undo.command);
+        assert_eq!(r.app.listening_mode(), ListeningMode::TellMe);
+    }
+    let allow = first.other_links[0].command.clone();
+    r.send(allow);
+    let granted = note(&mut r);
+    assert!(granted.text.contains("until this app closes."));
+    r.send(granted.link.unwrap().command);
+    r.send(close_a);
+    assert!(r.app.check_listening_peer(a, None).is_ok());
+    assert!(note(&mut r).text.contains("192.0.2.72"));
+    r.send(Command::StayOnThisPc);
+    r.settle();
+    r.pick();
+    r.settle();
+    assert!(r.app.check_listening_peer(a, None).is_ok());
+    assert!(r.driver.scene().notices.listening.is_none());
+}
+
+#[test]
 fn a_standalone_speakers_notice_stays_with_one_device_through_allow_undo_and_close() {
     use crate::model::{panel::panel, command::ListeningAction};
     let fake = FakeRenderer::start(answer);
     let mut r = Rig::new(&fake, UserConfig::in_memory());
     r.playing();
+    r.app.set_listening_mode(ListeningMode::AlwaysBlock);
     let a = "192.0.2.71".parse().unwrap();
     let b = "192.0.2.72".parse().unwrap();
     assert!(r.app.check_stream_client(a).is_err());
@@ -1417,8 +1587,8 @@ fn a_standalone_speakers_notice_stays_with_one_device_through_allow_undo_and_clo
     assert!(first.text.contains("Unknown device (192.0.2.71)"));
     assert_eq!(first.link.as_ref().unwrap().label, "Allow this device");
     assert!(first.text.contains("Once allowed, it can play the stream when Den plays, until this app closes."));
-    assert!(first.text.contains("every speaker whenever the app runs, until you turn it off in Settings"));
-    assert_eq!(first.other_links[0].label, "Allow any device on this network to play the stream");
+    assert!(first.text.contains("every speaker until you change this in Settings"));
+    assert_eq!(first.other_links[0].label, "Always allow other devices");
     assert!(r.app.check_stream_client(b).is_err());
     let more = panel(&r.driver.scene()).notice.unwrap();
     assert_eq!(first.link, more.link);
@@ -1433,7 +1603,7 @@ fn a_standalone_speakers_notice_stays_with_one_device_through_allow_undo_and_clo
     r.send(more.other_links[0].command.clone());
     assert!(r.app.check_stream_client(b).is_ok());
     let any = panel(&r.driver.scene()).notice.unwrap();
-    assert!(any.text.contains("Any device on this network can play the stream without asking."));
+    assert!(any.text.contains("Other devices can play the stream, and the app won’t tell you."));
     r.send(any.link.unwrap().command);
     assert!(r.app.check_stream_client(b).is_err());
     r.send(any.close.unwrap().command);
@@ -1449,7 +1619,7 @@ fn a_refused_room_keeps_its_name_when_a_search_lists_it_in_the_group() {
     let fake = FakeRenderer::start(answer);
     let mut r = Rig::new(&fake, UserConfig::in_memory());
     r.playing();
-    r.app.set_privacy_mode(true);
+    r.app.set_listening_mode(ListeningMode::AlwaysBlock);
     let discovery = r.app.discovery.as_ref().unwrap();
     let mut den = discovery.find_by_id(DEN).unwrap();
     let bedroom = crate::ssdp::Renderer::sonos_for_tests("uuid:bedroom", "Bedroom", "192.0.2.73");

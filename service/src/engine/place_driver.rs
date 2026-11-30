@@ -106,6 +106,7 @@ pub(crate) struct PlaceDriver {
     /// The name Windows shows for each app heard so far, by the name of
     /// its program's file, which is what the rules know it by.
     app_names: HashMap<String, String>,
+    notified_devices: std::collections::HashSet<crate::stream_gate::Peer>,
     apps_on_ours: Option<Vec<String>>,
     pass: Option<pass::Worker>,
     /// A `--player` request waits while a change of Windows' output is told
@@ -224,6 +225,7 @@ impl PlaceDriver {
             ma_before_mute: None,
             ma_connected: None,
             app_names: HashMap::new(),
+            notified_devices: Default::default(),
             apps_on_ours: None,
             pass,
             held: VecDeque::new(),

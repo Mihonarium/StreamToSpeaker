@@ -6,6 +6,7 @@
 //! Work that touches the network (connecting, probing an address) runs on
 //! a thread of its own; nothing here waits for a speaker.
 
+use crate::user_config::ListeningMode;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -297,13 +298,13 @@ impl AppSettings {
     }
 
     /// The speaker for whose connection the device asked for sound.
-    fn beside(&self, r: &crate::app::RefusedDevice) -> Option<crate::model::SpeakerId> {
+    fn beside(&self, r: &crate::app::ListeningRequest) -> Option<crate::model::SpeakerId> {
         r.speaker.as_deref().map(|id| crate::engine::place_driver::speaker_for_pick(&self.app, id))
     }
 
     /// Whether the device refused in `r` was allowed since for the
     /// speaker it asked beside.
-    fn allowed_since(&self, r: &crate::app::RefusedDevice) -> bool {
+    fn allowed_since(&self, r: &crate::app::ListeningRequest) -> bool {
         self.app.allowed_for(r.speaker.as_deref().unwrap_or("")).iter().any(|d| d.address == r.address)
     }
 
@@ -318,13 +319,13 @@ impl AppSettings {
     /// lists it, with its day. None while any device may listen.
     fn turned_away_now(&self, speaker: &crate::model::SpeakerId) -> Vec<TurnedAway> {
         let app = &self.app;
-        if !app.is_privacy_mode() {
+        if app.listening_mode() != ListeningMode::AlwaysBlock {
             return Vec::new();
         }
         let Some((_, session)) = app.listening_connection() else { return Vec::new() };
-        app.recently_refused()
+        app.listening_requests()
             .into_iter()
-            .filter(|r| r.session == session && self.beside(r).as_ref() == Some(speaker))
+            .filter(|r| !r.playing && !r.stopped && r.session == session && self.beside(r).as_ref() == Some(speaker))
             .map(|r| {
                 let address = r.address.to_string();
                 TurnedAway { allowed: self.allowed_since(&r), at: self.seen_of(r.at), device: (r.name != address).then_some(r.name), address }
@@ -335,9 +336,9 @@ impl AppSettings {
 
     /// The refusal of `address` listed beside `speaker` (beside none, for
     /// an empty one).
-    fn refusal(&self, address: crate::stream_gate::Peer, speaker: &str) -> Option<crate::app::RefusedDevice> {
-        self.app.recently_refused().into_iter().find(|r| {
-            r.address == address && self.beside(r).as_ref().map_or("", |id| id.as_str()) == speaker
+    fn refusal(&self, address: crate::stream_gate::Peer, speaker: &str) -> Option<crate::app::ListeningRequest> {
+        self.app.listening_requests().into_iter().find(|r| {
+            !r.playing && !r.stopped && r.address == address && self.beside(r).as_ref().map_or("", |id| id.as_str()) == speaker
         })
     }
 
@@ -823,17 +824,25 @@ impl SettingsPort for AppSettings {
         }
         let allowed: std::collections::HashSet<_> = permissions.iter().filter(|p| !p.unsaved && p.scope != ListeningScope::AwaitingIdentity)
             .map(|p| (p.speaker.clone(), p.device.address.clone())).collect();
-        let refused = app.recently_refused();
+        let refused = app.listening_requests();
         let mut seen = std::collections::HashSet::new();
         let closures = app.unsaved_closures();
-        let only_playing = app.is_privacy_mode();
+        let mode = app.listening_mode();
+        let blocked: Vec<_> = app.user_config.lock().unwrap().blocked_devices.iter()
+            .map(|d| Allowed { name: d.name.clone(), address: d.address.to_string() }).collect();
+        let connection = app.listening_connection();
+        let notices = connection.as_ref().map(|(key, n)| {
+            let place = crate::engine::place_driver::speaker_for_pick(app, key);
+            app.listening_notices(&place, key, *n)
+        }).unwrap_or_default();
         let moved = app.link_move();
         PrivacyView {
             permissions,
-            only_playing,
-            only_playing_unsaved: only_playing && closures.contains(&crate::app::Closing::AnyDevice),
+            notices, blocked: blocked.clone(), mode,
+            only_playing_unsaved: mode == ListeningMode::AlwaysBlock && closures.contains(&crate::app::Closing::AnyDevice),
             refused: Some(
-                refused.into_iter()
+                refused.into_iter().filter(|r| !r.playing && !r.stopped && !blocked.iter().any(|d| d.address == r.address.to_string())
+                    && (mode == ListeningMode::AlwaysBlock || connection.is_none() || r.speaker.is_none()))
                     .filter_map(|r| {
                         // A device allowed since for the speaker it asked
                         // beside is listed with that speaker's allowed ones.
@@ -1374,7 +1383,8 @@ impl SettingsPort for AppSettings {
             Act::CloseMaCode => {
                 self.inner.lock().unwrap().ma_code_closed = app.sendspin_source_code().map(|(c, ..)| c);
             }
-            Act::OnlyPlaying(on) => app.set_privacy_mode(on),
+            Act::ListeningMode(mode) => app.set_listening_mode(mode),
+            Act::AllowAgain(address) => { if let Ok(peer) = address.parse() { app.allow_again(peer); } }
             Act::Phone(on) => {
                 let r = app.set_phone_enabled(on);
                 self.inner.lock().unwrap().phone_problem = r.err();

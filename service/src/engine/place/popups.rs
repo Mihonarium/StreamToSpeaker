@@ -15,7 +15,7 @@ fn lifetime(popup: &Popup, w: &World) -> u64 {
 impl Core {
     /// Shows `popup` by the clock, unless the panel is open or the Settings
     /// switch turns such pop-ups off. A newer one replaces an older one.
-    pub(super) fn raise_popup(&mut self, popup: Popup, w: &World, now: Clock) {
+    pub(crate) fn raise_popup(&mut self, popup: Popup, w: &World, now: Clock) {
         if self.panel_open || (popup.governed_by_switch() && !w.settings.notes) {
             return;
         }
@@ -98,7 +98,7 @@ impl Core {
                 Popup::AlsoPlayingIn { room } => self.joined.as_ref() == Some(room),
                 Popup::DidntGetReady { speaker, why } => self.pick_failed.as_ref()
                     .is_some_and(|(p, _)| p.speaker == *speaker && p.why == *why),
-                Popup::PlayingOn { .. } => false,
+                Popup::PlayingOn { .. } | Popup::OtherDevicePlaying { .. } => false,
                 Popup::CallOn { speaker } => self.place.as_ref() == Some(speaker),
                 Popup::WindowClosed => !self.window_open,
                 Popup::NoSpeakerChosen => self.place.is_none(),

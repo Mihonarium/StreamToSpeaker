@@ -1095,11 +1095,11 @@ fn start_http(app: &Arc<App>, port_asked: bool) -> Result<u16> {
     };
     let stream_client_allowed: StreamClientAllowedCallback = {
         let app2 = app.clone();
-        Arc::new(move |ip, offer| app2.check_listening_peer(ip, offer))
+        Arc::new(move |ip, offer, plays| app2.check_stream_request(ip, offer, plays))
     };
     let stream_goes_on: StreamClientAllowedCallback = {
         let app2 = app.clone();
-        Arc::new(move |ip, _| app2.check_open_peer(ip))
+        Arc::new(move |ip, _, _| app2.check_open_peer(ip))
     };
 
     let listening = start_stream_server_with(HttpServerConfig {
