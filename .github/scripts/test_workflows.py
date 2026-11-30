@@ -1246,6 +1246,27 @@ class DisplayRecoveryWorkflow(unittest.TestCase):
         # Stopping and starting the display adapter can't hold the run up.
         self.assertEqual(len(re.findall(r'Invoke-Limited "(?:stopping|starting) it"', script)), 2)
 
+    def test_drawing_requires_the_pc_row_to_change_and_change_back(self):
+        script = self.script()
+        probe = script.split("function Test-Drawing(", 1)[1].split("function Test-App(", 1)[0]
+        # The client starts at (8, 31) in both hosted captures. The PC row
+        # spans y=156..191 in both, though the outer heights are 446 and 546.
+        self.assertIn("ClientToScreen($hwnd, [ref]$origin)", probe)
+        offset = re.search(r"\$rowY = \$origin\.Y \+ \[int\]\(\$client\.Right \* (\d+) / (\d+)\)", probe)
+        self.assertIsNotNone(offset)
+        y = 31 + round(382 * int(offset[1]) / int(offset[2]))
+        self.assertIn(y, range(156, 192))
+        # A frozen row or a one-way change must fail the same drawing gate.
+        self.assertIn("$away = [DisplayRig]::Grab($patch)", probe)
+        self.assertIn("$changed = Wait-RowPixels $hwnd $patch $away $false", probe)
+        self.assertIn("$restored = $changed -and $moved -and (Wait-RowPixels $hwnd $patch $away $true)", probe)
+        self.assertIn("return $restored", probe)
+        poll = script.split("function Wait-RowPixels(", 1)[1].split("function Test-Drawing(", 1)[0]
+        self.assertIn("[DisplayRig]::Same($away, [DisplayRig]::Grab($patch)) -eq $same", poll)
+        timeout = re.search(r"while \(\$timer\.Elapsed\.TotalSeconds -lt (\d+)\)", poll)
+        self.assertIsNotNone(timeout)
+        self.assertGreater(int(timeout[1]), 3.1)  # observed time to the next shown frame
+
     def test_it_keeps_the_evidence_for_fourteen_days_and_writes_a_summary(self):
         uploads = [(step_with(s, "name"), step_with(s, "retention-days"))
                    for s in jobs_steps(self.NAME)["recover"]
