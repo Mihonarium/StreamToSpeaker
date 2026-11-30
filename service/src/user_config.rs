@@ -922,7 +922,7 @@ impl UserConfig {
     }
 
     /// The file these settings are saved to: `config.json`, or a test's own.
-    fn file(&self) -> Option<PathBuf> {
+    pub(crate) fn file(&self) -> Option<PathBuf> {
         match &self.saves {
             #[cfg(test)]
             Saves::AtPath(path) => Some(path.clone()),
@@ -1413,8 +1413,17 @@ impl SaveProblem {
     pub(crate) fn panel_text(&self, lang: crate::model::text::Lang) -> String {
         use crate::model::text::t;
         match self {
+            Self::Failed { kind: FailKind::DiskFull, .. } => t!(lang, NoticeSaveDiskFull),
+            Self::Failed { kind: FailKind::Refused, .. } => t!(lang, NoticeSaveRefused),
             Self::Failed { .. } => t!(lang, NoticeSaveRetry),
             _ => t!(lang, NoticeSaveRestart),
+        }
+    }
+
+    pub(crate) fn panel_notice(&self, lang: crate::model::text::Lang) -> crate::model::facts::SettingsNotice {
+        crate::model::facts::SettingsNotice {
+            text: self.panel_text(lang),
+            open: (!matches!(self, Self::Failed { kind: FailKind::DiskFull, .. })).then_some(crate::model::Open::SettingsFolder),
         }
     }
 

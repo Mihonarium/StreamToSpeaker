@@ -20,6 +20,7 @@ const SPACE: f32 = TIGHT;
 pub(super) struct Layout<'a> {
     n: &'a NoticeLine,
     words: Arc<Galley>,
+    text_x: f32,
     /// The link's left edge and the centre of its line, from the part's
     /// top-left corner, and its width.
     link: (f32, f32, f32),
@@ -29,17 +30,28 @@ pub(super) struct Layout<'a> {
 
 impl<'a> Layout<'a> {
     pub(super) fn new(ui: &Ui, n: &'a NoticeLine, t: &Theme) -> Self {
-        // The words end where a row's state ends when a × follows them.
         let end = if n.close.is_some() { END } else { RIGHT };
-        let words = wrapped(ui, job(&n.text, t.font(SMALL), t.c.text_secondary), end - TEXT, SMALL_LINE, false);
+        let measure = |width| wrapped(ui, job(&n.text, t.font(SMALL), t.c.text_secondary), width, SMALL_LINE, false);
+        let mut text_x = TEXT;
+        let mut words = measure(end - text_x);
+        if n.close.is_some() && words.rows.len() >= 3 {
+            // A long explanation can use the space between the mark and the
+            // close button when that saves a whole line. Links keep their gutter.
+            let left = ICON + RADIO / 2.0 + TIGHT;
+            let wider = measure(ACTION - HIT / 2.0 - left);
+            if wider.rows.len() < words.rows.len() {
+                text_x = left;
+                words = wider;
+            }
+        }
         let lines = words.rows.len().max(1) as f32;
         let last = words.rows.last().map(|r| r.rect);
         let last_end = last.map_or(0.0, |r| r.right().ceil());
         let w = n.link.as_ref().map_or(0.0, |a| width(ui, &a.label, t.font(SMALL)).min(end - TEXT));
         // At fractional scales the measured rows can drift from the nominal
         // line grid over a paragraph. Align the link to the last painted row.
-        let (x, center, height) = if n.link.is_none() || TEXT + last_end + SPACE + w <= end {
-            (TEXT + last_end + SPACE, last.map_or(SMALL_LINE / 2.0, |r| r.center().y), lines * SMALL_LINE)
+        let (x, center, height) = if n.link.is_none() || text_x + last_end + SPACE + w <= end {
+            (text_x + last_end + SPACE, last.map_or(SMALL_LINE / 2.0, |r| r.center().y), lines * SMALL_LINE)
         } else {
             (TEXT, words.size().y + SMALL_LINE / 2.0, (lines + 1.0) * SMALL_LINE)
         };
@@ -60,7 +72,7 @@ impl<'a> Layout<'a> {
         }
         Self {
             n, others,
-            words,
+            words, text_x,
             link: (x, NOTE_PAD + center, w),
             h: 2.0 * NOTE_PAD + height,
         }
@@ -82,7 +94,7 @@ impl<'a> Layout<'a> {
             mark(ui, m, o + vec2(ICON, cy), RADIO, t);
         }
         // The words, which a screen reader reads as they are shown.
-        let words = rect(o, TEXT, NOTE_PAD, self.words.size().x, self.words.size().y);
+        let words = rect(o, self.text_x, NOTE_PAD, self.words.size().x, self.words.size().y);
         let id = ui.id().with("notice-words");
         ui.interact(words, id, Sense::hover())
             .widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, &self.n.text));

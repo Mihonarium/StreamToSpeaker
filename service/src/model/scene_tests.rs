@@ -819,18 +819,18 @@ fn status_lines_follow_precedence_and_link_to_the_right_page() {
             }],
             None,
             Sign::Bars,
-            "Playing · selected apps",
+            "Playing · only selected apps",
             None,
         ),
         (Doing::Playing, vec![Standing::OnlySomeApps { none_playing: false, apps: vec!["Music".into()] }], None, Sign::Bars, "Playing · Music", None),
         (Doing::Playing, vec![Standing::OnlySomeApps { none_playing: false, apps: vec!["Music".into(), "Radio".into()] }], None, Sign::Bars, "Playing · Music and Radio", None),
-        (Doing::Playing, vec![Standing::OnlySomeApps { none_playing: false, apps: vec!["Music".into(), "Radio".into(), "Video".into()] }], None, Sign::Bars, "Playing · selected apps", None),
+        (Doing::Playing, vec![Standing::OnlySomeApps { none_playing: false, apps: vec!["Music".into(), "Radio".into(), "Video".into()] }], None, Sign::Bars, "Playing · only selected apps", None),
         (
             Doing::NothingPlaying,
             vec![Standing::OnlySomeApps { none_playing: true, apps: vec![] }],
             None,
             Sign::Still,
-            "Selected apps only",
+            "Selected apps are quiet",
             Some(("Select apps in Windows…", Open::VolumeMixer)),
         ),
         (
@@ -1428,13 +1428,9 @@ fn every_speaker_has_its_row_in_one_order_and_search() {
     assert_eq!(search.text, "Searching for speakers…");
     s.search.phase = SearchPhase::NoneFound;
     assert!(view(&s).list.search.is_none());
-    let About::Search(search) = view(&s).about else { panic!("missing search status") };
-    assert!(!search.spinner);
-    assert_eq!(search.text, "No speakers found on the network.");
-    assert_button(
-        search.link.as_ref(),
-        Some(("Why?", Command::Open(Open::SpeakerMissing(None)))),
-    );
+    let About::Note(note) = view(&s).about else { panic!("missing search result"); };
+    assert_eq!(note.title, "No speakers found on the network.");
+    assert_button(note.button.as_ref(), Some(("Search again", Command::SearchAgain)));
     s.speakers.push(seen(kitchen(), "Kitchen"));
     assert!(view(&s).list.search.is_none());
 }
@@ -1453,7 +1449,7 @@ fn the_notice_line_says_one_thing_in_order() {
     };
     use super::command::NoticeKind as K;
     for (kind, text, link, close) in [
-        (K::AdapterOff, "Not searching for speakers: Wi-Fi isn’t connected.", ("Choose where to search", Command::Open(Open::SpeakerMissing(None))), None),
+        (K::AdapterOff, "You chose to search only on Wi-Fi. It isn’t connected.", ("Search all networks", Command::SearchAllNetworks), None),
         (K::UpdateReady, "Version 0.2.1 is available.", ("Open the download page", Command::Open(Open::DownloadPage)), None),
         (K::Updated, "Updated to 0.2.0.", ("What’s new", Command::Open(Open::WhatsNew)), Some("Close")),
         (K::Donation, "Stream To Speaker is free. Donations pay for signing its sound driver.", ("Donate", Command::Open(Open::Donate)), Some("Don’t ask me to donate again")),
@@ -1467,13 +1463,23 @@ fn the_notice_line_says_one_thing_in_order() {
             assert_button(n.other_links.first(), Some(("Remind me next week", Command::HideUpdate("0.2.1".into()))));
         }
         match kind {
-            K::AdapterOff => s.notices.adapter_off = None,
+            K::AdapterOff => { assert_eq!(n.other_links[0].command, Command::Open(Open::SearchNetworks)); s.notices.adapter_off = None; }
             K::UpdateReady => s.notices.update = None,
             K::Updated => s.notices.updated_to = None,
             _ => s.notices.donation_due = false,
         }
     }
     assert_eq!(view(&s).notice, None);
+    for (sample, action, close) in [
+        ("notice-settings-kept-file", Some(("Show the file", Command::Open(Open::ShowSettingsCopy))), false),
+        ("notice-settings-load", None, true),
+        ("notice-settings-refused", Some(("Open the settings folder", Command::Open(Open::SettingsFolder))), false),
+        ("notice-settings-disk-full", None, false),
+    ] {
+        let n = view(&named(sample)).notice.unwrap();
+        assert_button(n.link.as_ref(), action);
+        assert_eq!(n.close.is_some(), close);
+    }
     // The panel starts the offered update and names the sound it will interrupt.
     s.notices.update = Some(offer(true));
     let notice = view(&s).notice.unwrap();
@@ -1535,7 +1541,7 @@ fn the_donation_line_waits_while_a_problem_shows_and_during_first_run() {
 fn while_the_app_isnt_looking_the_list_claims_no_search_and_it_is_said_once() {
     use super::command::NoticeKind as K;
     let mut s = named("none-found");
-    assert!(matches!(view(&s).about, About::Search(_)));
+    assert!(matches!(view(&s).about, About::Note(_)));
     s.notices.adapter_off = Some("Wi-Fi".into());
     s.notices.donation_due = true;
     // Nothing listed: the line under the list says why, and the notice
@@ -1543,8 +1549,8 @@ fn while_the_app_isnt_looking_the_list_claims_no_search_and_it_is_said_once() {
     let p = view(&s);
     assert_eq!(p.list.search, None);
     let About::Line { text, link } = &p.about else { panic!("{:?}", p.about) };
-    assert_eq!(text, "Not searching for speakers: Wi-Fi isn’t connected.");
-    assert_button(link.as_ref(), Some(("Choose where to search", Command::Open(Open::SpeakerMissing(None)))));
+    assert_eq!(text, "You chose to search only on Wi-Fi. It isn’t connected.");
+    assert_button(link.as_ref(), Some(("Search all networks", Command::SearchAllNetworks)));
     assert_eq!(p.notice, None);
     // With speakers listed (added by address, say), the notice line says it.
     let mut s = named("pc-plain");
@@ -1637,6 +1643,7 @@ fn outputs_and_volume_belong_to_the_place() {
     s.situation.spot = Spot::Speaker(ma.clone());
     let p = view(&s);
     assert_eq!(p.place.name, "Music Assistant");
+    assert_eq!(p.place.volume.as_ref().unwrap().spoken, "Level this PC sends to Music Assistant");
     assert_eq!(
         p.place.volume.unwrap().owner,
         Some(VolumeOwner::MusicAssistant)
@@ -1797,13 +1804,13 @@ fn tray_and_window_words() {
     assert_eq!(tray.menu[14].command, Some(Command::Open(Open::Settings)));
     assert_eq!(tray.menu[15].command, Some(Command::Quit));
     let w = by_clock::window_words(&s);
-    assert_eq!(w.strip.as_deref().unwrap(), "Closing this window doesn’t stop the sound. This icon, in the system tray, opens the same controls.");
+    assert_eq!(w.strip.as_deref().unwrap(), "Closing this window keeps the sound playing. Click the app’s icon to open the controls.");
     s.situation.window_close_explained = true;
     assert!(by_clock::window_words(&s).strip.is_none());
     assert_eq!(w.title, "The app is still running");
     assert_eq!(
         w.sentence,
-        "Its icon is in the system tray on the taskbar, or under its ^ arrow (Show hidden icons)."
+        "Look for the app’s icon in the system tray on the taskbar or under its ^ arrow (Show hidden icons)."
     );
     assert_button(
         Some(&w.quit),
@@ -1848,9 +1855,9 @@ fn notes_follow_the_apps_sent_to_the_speaker() {
     s.situation.popups.popup = Some(shown(Popup::Note(n.clone())));
     assert_eq!(by_clock::popup(&s).unwrap().what.sentence.as_deref(), Some("Your selected apps now play on this PC."));
     s.situation.popups.popup = Some(shown(Popup::DidntGetReady { speaker: kitchen(), why: PickWhy::Refused }));
-    assert_eq!(by_clock::popup(&s).unwrap().what.sentence.as_deref(), Some("Your selected apps play on this PC."));
+    assert_eq!(by_clock::popup(&s).unwrap().what.sentence.as_deref(), Some("Selected apps play on this PC."));
     n.available_again = true;
-    assert_eq!(super::notes::note(&s, &n).sentence, "Your selected apps play on this PC.");
+    assert_eq!(super::notes::note(&s, &n).sentence, "Selected apps play on this PC.");
 }
 
 #[test]

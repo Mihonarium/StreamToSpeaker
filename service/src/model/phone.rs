@@ -935,6 +935,8 @@ mod tests {
         let k = samples::kitchen();
         for command in [
             Command::Open(Open::Settings),
+            Command::Open(Open::SettingsFolder),
+            Command::Open(Open::ShowSettingsCopy),
             Command::Open(Open::Pair(k.clone())),
             Command::Confirm { yes: true },
             Command::CloseNote,

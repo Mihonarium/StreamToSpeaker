@@ -78,7 +78,7 @@ pub(super) fn draw(
                         if live {
                             t.c.live
                         } else {
-                            t.c.text_secondary.gamma_multiply(0.45)
+                            t.faded(t.c.text_secondary, 0.45)
                         },
                     );
                 }
@@ -128,10 +128,7 @@ fn volume(
     let enabled = !v.dimmed && v.owner.is_some();
     let cy = VOLUME_TOP + HIT / 2.0;
     let mute = square(origin + vec2(ICON, cy), HIT);
-    let resp = inside(ui, mute, |u| {
-        if !enabled {
-            u.disable();
-        }
+    let resp = inside(ui, mute, |ui| crate::ui::enabled_ui(ui, enabled, |u| {
         IconButton::new(
             if v.muted { Icon::Mute } else { Icon::Volume },
             &v.mute_spoken,
@@ -139,7 +136,7 @@ fn volume(
         .size(HIT, SMALL_LINE)
         .enabled(enabled)
         .show(u)
-    });
+    }));
     let cmd = v.owner.clone().map(|owner| Command::SetMuted {
         owner,
         muted: !v.muted,
@@ -166,12 +163,9 @@ fn volume(
     if let Some(limit) = v.limit {
         slider = slider.tick(limit.into()).max_allowed(limit.into());
     }
-    let set = inside(ui, track, |u| {
-        if !enabled {
-            u.disable();
-        }
+    let set = inside(ui, track, |ui| crate::ui::enabled_ui(ui, enabled, |u| {
         u.push_id(&v.owner, |ui| slider.show(ui)).inner
-    });
+    }));
     if let (Some(owner), Some(level)) = (&v.owner, set.filter(|_| enabled)) {
         let level = level as u8;
         state.pending = Some((owner.clone(), level));

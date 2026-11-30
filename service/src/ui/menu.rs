@@ -67,8 +67,8 @@ impl<'a> MenuItem<'a> {
         resp.widget_info(|| WidgetInfo::selected(WidgetType::Button, self.enabled, self.checked || self.selected, self.label));
         let l = look_as(ui, &resp, self.label);
         let p = ui.painter();
-        if self.enabled && (l.hovered || l.pressed || self.selected) {
-            p.rect_filled(rect, radius::CONTROL, if l.pressed { t.c.pressed } else { t.c.hover });
+        if self.enabled && (l.hovered || l.pressed || self.selected && t.mode.contrast().is_none()) {
+            t.hover_plate(p, rect, radius::CONTROL, l.pressed);
         }
         if self.selected {
             let bar = Rect::from_center_size(egui::pos2(rect.left() + 1.5, rect.center().y), Vec2::new(3.0, 16.0));

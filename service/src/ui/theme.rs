@@ -1,5 +1,5 @@
 //! The look every window shares: colours, type, spacing and shapes, in a
-//! light and a dark form, and how they are applied to egui's style.
+//! light, dark and Windows contrast themes, including egui's own widgets.
 //!
 //! Sizes here are the sizes Windows uses: text sizes are the em size in
 //! pixels at 100 % scale, as in Windows' own apps (14 px Segoe UI for body
@@ -7,18 +7,48 @@
 
 use egui::{Color32, FontFamily, FontId, Rounding, Shadow, Stroke, Vec2};
 
-/// Light or dark, as Windows' app theme says.
+/// The colour pairs from the active Windows contrast theme.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Contrast {
+    pub window: Color32,
+    pub text: Color32,
+    pub disabled: Color32,
+    pub link: Color32,
+    pub highlight: Color32,
+    pub highlight_text: Color32,
+    pub button: Color32,
+    pub button_text: Color32,
+}
+
+/// The system appearance for apps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Mode {
     Light,
     Dark,
+    Contrast(Contrast),
 }
 
 impl Mode {
+    pub fn contrast(self) -> Option<Contrast> {
+        match self {
+            Self::Contrast(colors) => Some(colors),
+            _ => None,
+        }
+    }
+
+    pub fn is_dark(self) -> bool {
+        match self {
+            Self::Dark => true,
+            Self::Light => false,
+            Self::Contrast(c) => egui::Rgba::from(c.window).intensity() < egui::Rgba::from(c.text).intensity(),
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Mode::Light => "light",
             Mode::Dark => "dark",
+            Mode::Contrast(_) => "contrast",
         }
     }
 }
@@ -121,6 +151,22 @@ fn tint(hex: u32, alpha: f32) -> Color32 {
 }
 
 impl Colors {
+    fn contrast(c: Contrast) -> Self {
+        Self {
+            text: c.text, text_secondary: c.text, text_disabled: c.disabled,
+            accent: c.highlight, accent_hover: c.highlight, accent_pressed: c.highlight,
+            accent_strong: c.link, on_accent: c.highlight_text, on_accent_pressed: c.highlight_text,
+            accent_soft: c.window, surface: c.window, chrome: c.window, card: c.window,
+            card_border: c.text, divider: c.text, hover: Color32::TRANSPARENT,
+            pressed: Color32::TRANSPARENT, selected: Color32::TRANSPARENT,
+            control: c.window, control_hover: c.window, control_pressed: c.window,
+            control_border: c.text, control_strong: c.text, track: c.text,
+            amber: c.text, amber_mark: c.text, amber_bg: c.window, red: c.text, red_bg: c.window,
+            green: c.text, green_bg: c.window, live: c.highlight, focus_outer: c.highlight,
+            focus_inner: c.highlight_text, mark_ink: c.text, mark_arcs: c.highlight,
+        }
+    }
+
     pub fn light() -> Self {
         Colors {
             text: rgb(0x1b1b1b),
@@ -269,6 +315,7 @@ impl Theme {
         let c = match mode {
             Mode::Light => Colors::light(),
             Mode::Dark => Colors::dark(),
+            Mode::Contrast(c) => Colors::contrast(c),
         };
         Theme { mode, c }
     }
@@ -288,11 +335,30 @@ impl Theme {
         FontId::new(em_px, FontFamily::Name(SEMIBOLD.into()))
     }
 
+    pub fn link(&self) -> Color32 {
+        self.mode.contrast().map_or(self.c.accent, |c| c.link)
+    }
+
+    /// Preserve the chosen contrast colour even for secondary marks and thin borders.
+    pub fn faded(&self, color: Color32, alpha: f32) -> Color32 {
+        if self.mode.contrast().is_some() { color } else { color.gamma_multiply(alpha) }
+    }
+
+    /// Show the pointer target while keeping its text on the window background in contrast themes.
+    pub(crate) fn hover_plate(&self, painter: &egui::Painter, rect: egui::Rect, radius: f32, pressed: bool) {
+        if let Some(c) = self.mode.contrast() {
+            painter.rect_stroke(rect.shrink(1.0), radius, Stroke::new(1.0_f32, c.highlight));
+        } else {
+            painter.rect_filled(rect, radius, if pressed { self.c.pressed } else { self.c.hover });
+        }
+    }
+
     /// The shadow of a flyout, menu or dialog.
     pub fn shadow(&self) -> Shadow {
         let alpha = match self.mode {
             Mode::Light => 0.22,
             Mode::Dark => 0.55,
+            Mode::Contrast(_) => return Shadow::NONE,
         };
         Shadow { offset: Vec2::new(0.0, 8.0), blur: 28.0, spread: 0.0, color: black(alpha) }
     }
@@ -349,10 +415,7 @@ pub fn style_for(style: &mut egui::Style, t: &Theme) {
         fg_stroke: Stroke::new(1.0_f32, text),
         expansion: 0.0,
     };
-    let mut v = match t.mode {
-        Mode::Light => Visuals::light(),
-        Mode::Dark => Visuals::dark(),
-    };
+    let mut v = if t.mode.is_dark() { Visuals::dark() } else { Visuals::light() };
     v.widgets = Widgets {
         noninteractive: WidgetVisuals {
             bg_fill: c.card,
@@ -377,7 +440,14 @@ pub fn style_for(style: &mut egui::Style, t: &Theme) {
         stroke: Stroke::new(1.0_f32, c.accent),
     };
     v.text_cursor = TextCursorStyle { stroke: Stroke::new(1.0_f32, c.text), ..Default::default() };
-    v.hyperlink_color = c.accent;
+    if let Some(system) = t.mode.contrast() {
+        v.widgets.inactive = control(system.button, system.button_text);
+        v.widgets.hovered = control(system.highlight, system.highlight_text);
+        v.widgets.active = v.widgets.hovered;
+        v.widgets.open = v.widgets.hovered;
+        v.selection = Selection { bg_fill: system.highlight, stroke: Stroke::new(1.0_f32, system.highlight_text) };
+    }
+    v.hyperlink_color = t.link();
     v.faint_bg_color = c.hover;
     v.extreme_bg_color = c.control;
     v.code_bg_color = c.hover;
@@ -405,6 +475,11 @@ pub fn style_for(style: &mut egui::Style, t: &Theme) {
     // Windows 11's scroll bar: a thin line while the pointer is elsewhere,
     // so a list that scrolls says so, wider under the pointer.
     s.scroll = egui::style::ScrollStyle { dormant_handle_opacity: 0.45, floating_width: 2.0, bar_width: 6.0, ..egui::style::ScrollStyle::floating() };
+    if t.mode.contrast().is_some() {
+        s.scroll.dormant_handle_opacity = 1.0;
+        s.scroll.active_handle_opacity = 1.0;
+        s.scroll.interact_handle_opacity = 1.0;
+    }
     // Windows' own controls change state in about 80 ms.
     style.animation_time = ANIMATION_TIME;
 }
@@ -431,6 +506,38 @@ mod tests {
             follow_motion(&ctx, enabled);
             assert_eq!(ctx.style().animation_time > 0.0, enabled);
             assert_eq!(ctx.style().scroll_animation.duration.max > 0.0, enabled);
+        }
+    }
+
+    #[test]
+    fn custom_contrast_pairs_follow_the_theme_as_it_changes() {
+        let ctx = egui::Context::default();
+        let dark = crate::ui::preview::CONTRAST;
+        let light = Contrast { window: dark.text, text: dark.window, link: dark.button, ..dark };
+        for system in [dark, light] {
+            apply(&ctx, Mode::Contrast(system));
+            let t = Theme::of(&ctx);
+            let c = t.c;
+            assert_eq!([c.surface, c.chrome, c.card, c.amber_bg, c.red_bg, c.green_bg], [system.window; 6]);
+            assert_eq!([c.text, c.text_secondary, c.amber, c.red, c.green, c.divider, c.control_border], [system.text; 7]);
+            assert_eq!(c.text_disabled, system.disabled);
+            assert_eq!((c.selected, c.live), (Color32::TRANSPARENT, system.highlight));
+            assert_eq!((c.focus_outer, c.focus_inner), (system.highlight, system.highlight_text));
+            let style = ctx.style();
+            let v = &style.visuals;
+            assert_eq!(v.hyperlink_color, system.link);
+            assert_eq!(v.selection.bg_fill, system.highlight);
+            assert_eq!(v.selection.stroke.color, system.highlight_text);
+            assert_eq!(v.widgets.inactive.bg_fill, system.button);
+            assert_eq!(v.widgets.inactive.fg_stroke.color, system.button_text);
+            assert_eq!(v.window_shadow, Shadow::NONE);
+            assert_eq!(v.popup_shadow, Shadow::NONE);
+        }
+        for mode in [Mode::Light, Mode::Dark] {
+            apply(&ctx, mode);
+            assert_eq!(Theme::of(&ctx), Theme::new(mode));
+            assert_eq!(ctx.style().visuals.hyperlink_color, Theme::new(mode).c.accent);
+            assert_ne!(ctx.style().visuals.window_shadow, Shadow::NONE);
         }
     }
 

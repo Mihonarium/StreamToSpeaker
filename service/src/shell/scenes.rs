@@ -5,7 +5,7 @@
 
 use egui::{Color32, ColorImage, Id, Rect, RichText, Sense, TextureHandle, TextureOptions, Ui, Vec2};
 
-use super::icons::{tray_icon, SIDE};
+use super::icons::{themed_tray_icon, SIDE};
 use crate::model::port::Port;
 use crate::model::{samples, fake::ScriptedEngine};
 use crate::model::state::{Arcs, Badge};
@@ -16,6 +16,9 @@ use crate::ui::theme::{size, Theme};
 /// Every picture of the tray.
 pub fn scenes() -> Vec<Scene> {
     let mut scenes = vec![
+        Scene { name: "tray-location-on-taskbar", size: [180.0, 90.0], draw: |ui, _| guide(ui, super::tray_guide::Location::Taskbar) },
+        Scene { name: "tray-location-under-arrow", size: [180.0, 90.0], draw: |ui, _| guide(ui, super::tray_guide::Location::Overflow) },
+        Scene { name: "tray-location-either", size: [180.0, 90.0], draw: |ui, _| guide(ui, super::tray_guide::Location::Both) },
         Scene { name: "tray-icons", size: [1000.0, 0.0], draw: icons },
         Scene { name: "tray-menu", size: [900.0, 0.0], draw: menus },
     ];
@@ -32,9 +35,9 @@ pub fn scenes() -> Vec<Scene> {
         ($($sample:literal),*) => { $(scenes.push(Scene { name: concat!("window-", $sample),
             size: [super::main_window::WIDTH + 42.0, 0.0], draw: |ui, _| ordinary(ui, $sample, None) });)* };
     }
-    windows!("pc-welcome-repair", "pc-welcome-output-turned-off", "kitchen-playing", "pc-plain", "pc-kitchen-didnt-respond", "many-speakers",
+    windows!("pc-welcome-no-speaker-chosen", "pc-welcome-no-speaker-before-switch", "pc-welcome-repair", "pc-welcome-output-turned-off", "kitchen-playing", "pc-plain", "pc-kitchen-didnt-respond", "many-speakers",
         "many-speakers-far", "many-speakers-notice", "first-speakers", "notice-update", "notice-with-problem", "kitchen-muted", "long-names",
-        "pc-welcome-pick", "pc-welcome-looking", "pc-welcome-none-found", "pc-welcome-busy", "pc-welcome-chime", "kitchen-welcome-done");
+        "pc-welcome-pick", "pc-welcome-password", "pc-welcome-code", "pc-welcome-retry-busy", "pc-welcome-retry-failed", "pc-welcome-search-off", "pc-welcome-wifi-disconnected", "pc-welcome-looking", "pc-welcome-none-found", "pc-welcome-busy", "pc-welcome-chime", "kitchen-welcome-done");
     macro_rules! first_run {
         ($($name:literal),*) => { [$(Scene {
             name: $name, size: [super::main_window::WIDTH + 42.0, 0.0],
@@ -75,6 +78,11 @@ pub fn scenes() -> Vec<Scene> {
         "6-pc-smallest-notice" => ("six-speakers", Some(SMALLEST)),
     }
     scenes
+}
+
+fn guide(ui: &mut Ui, location: super::tray_guide::Location) {
+    location.set(ui.ctx());
+    egui::Frame::none().inner_margin(12.0).show(ui, |ui| super::tray_guide::show(ui));
 }
 
 fn popup(ui: &mut Ui, sample: &str) {
@@ -163,11 +171,14 @@ fn ordinary_in(ui: &mut Ui, sample: &str, page: Option<crate::model::Open>, body
 }
 
 fn texture(ui: &Ui, arcs: Arcs, badge: Badge, dark: bool) -> TextureHandle {
-    let id = Id::new(("tray-icon-texture", format!("{arcs:?}{badge:?}"), dark));
+    use crate::ui::theme::Mode;
+    let mode = Theme::of(ui.ctx()).mode.contrast().map(Mode::Contrast)
+        .unwrap_or(if dark { Mode::Dark } else { Mode::Light });
+    let id = Id::new(("tray-icon-texture", format!("{arcs:?}{badge:?}"), mode));
     if let Some(t) = ui.ctx().data(|d| d.get_temp::<TextureHandle>(id)) {
         return t;
     }
-    let image = ColorImage::from_rgba_unmultiplied([SIDE as usize, SIDE as usize], tray_icon(arcs, badge, dark));
+    let image = ColorImage::from_rgba_unmultiplied([SIDE as usize, SIDE as usize], &themed_tray_icon(arcs, badge, mode));
     let t = ui.ctx().load_texture(format!("tray-{arcs:?}-{badge:?}-{dark}"), image, TextureOptions::LINEAR);
     ui.ctx().data_mut(|d| d.insert_temp(id, t.clone()));
     t
@@ -177,7 +188,7 @@ fn texture(ui: &Ui, arcs: Arcs, badge: Badge, dark: bool) -> TextureHandle {
 fn on_taskbar(ui: &mut Ui, arcs: Arcs, badge: Badge, dark: bool) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(64.0, 40.0), Sense::hover());
     let bg = if dark { Color32::from_rgb(0x20, 0x20, 0x20) } else { Color32::from_rgb(0xee, 0xee, 0xee) };
-    ui.painter().rect_filled(rect, 6.0, bg);
+    ui.painter().rect_filled(rect, 6.0, Theme::of(ui.ctx()).mode.contrast().map_or(bg, |c| c.window));
     let tex = texture(ui, arcs, badge, dark);
     let icon = Rect::from_center_size(rect.center(), Vec2::splat(16.0));
     ui.painter().image(tex.id(), icon, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);

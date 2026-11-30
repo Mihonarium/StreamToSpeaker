@@ -293,15 +293,7 @@ impl Item<'_> {
             ui.painter().rect_filled(r, ROUND, t.c.selected);
         }
         if (active || self.marked) && l.hovered {
-            ui.painter().rect_filled(
-                r,
-                ROUND,
-                if active && l.pressed {
-                    t.c.pressed
-                } else {
-                    t.c.hover
-                },
-            );
+            t.hover_plate(ui.painter(), r, ROUND, active && l.pressed);
         }
         if self.marked {
             ui.painter().rect_filled(
@@ -434,7 +426,7 @@ impl PlaceRow<'_> {
         };
         let name_box = line(origin, TEXT, name_end, if stacked { cy - 10.0 } else { cy }, BODY_LINE);
         let font = if self.item.marked { t.strong(BODY) } else { t.font(BODY) };
-        let color = if self.grey { t.c.text_secondary } else { t.c.text };
+        let color = if self.grey && t.mode.contrast().is_some() { t.c.text_disabled } else if self.grey { t.c.text_secondary } else { t.c.text };
         let name = speaker_name(ui, self.item.label, font, color, name_box.width());
         if let Some(tip) = self.item.tooltip {
             row.on_hover_text(tip);
@@ -517,11 +509,7 @@ fn rows(
                 let l = look_as(ui, &resp, &row.spoken);
                 let r = ui.painter().round_rect_to_pixels(r);
                 if l.hovered {
-                    ui.painter().rect_filled(
-                        r,
-                        ROUND,
-                        if l.pressed { t.c.pressed } else { t.c.hover },
-                    );
+                    t.hover_plate(ui.painter(), r, ROUND, l.pressed);
                 }
                 if l.focused {
                     focus_ring(ui.painter(), r, ROUND, false, t);
@@ -804,6 +792,7 @@ pub(super) fn draw(
     // are below.
     let offset = area.state.offset.y;
     state.keyboard.offset = offset;
+    if t.mode.contrast().is_some() { return; }
     for i in 0..TIGHT as u8 {
         let alpha = 0.08 * (1.0 - f32::from(i) / TIGHT);
         let line = |y: f32| {
@@ -835,7 +824,7 @@ fn scroll_bar(ui: &mut Ui, viewport: Rect, content: f32, offset: f32, t: &Theme)
     let active = response.dragged() || ui.input(|i| i.pointer.hover_pos().is_some_and(|p| track.contains(p)));
     let w = if active { TIGHT } else { BAR };
     let thumb = rect(track.min, (GAP - w) / 2.0, offset * ratio, w, thumb_h);
-    ui.painter().rect_filled(ui.painter().round_rect_to_pixels(thumb), w / 2.0, t.c.control_strong.gamma_multiply(0.45));
+    ui.painter().rect_filled(ui.painter().round_rect_to_pixels(thumb), w / 2.0, t.faded(t.c.control_strong, 0.45));
     let delta = if response.dragged() {
         response.drag_delta().y
     } else if let Some(p) = response

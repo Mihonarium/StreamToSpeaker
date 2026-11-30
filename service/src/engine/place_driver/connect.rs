@@ -56,6 +56,11 @@ impl PlaceDriver {
 
     pub(super) fn connect(&mut self, job: Job) {
         let gen = job.gen;
+        if job.purpose == Purpose::Chime {
+            *self.app.hub.chime.lock().unwrap() = Some(crate::http_server::ChimeAttempt {
+                gen, speaker: job.speaker.clone(), evidence: crate::http_server::ChimeEvidence::Unknown, fetched: false,
+            });
+        }
         let id = self.app_id(&job.speaker, job.way);
         let app = self.app.clone();
         let tx = self.tx.clone();
@@ -192,7 +197,7 @@ impl Worker {
             }
         }
         if job.purpose == Purpose::Chime {
-            app.chime_beside(target, !job.look_first, job.welcome_level, job.in_window)?;
+            app.chime_beside(target, !job.look_first, job.welcome_level, job.in_window, job.gen)?;
             return Ok(Ended::Ready);
         }
         // Before anything is taken off the speaker that plays now: without

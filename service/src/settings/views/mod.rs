@@ -34,7 +34,7 @@ use crate::shell::{Ask, ViewContent, Views};
 pub(crate) use about::update_words;
 pub use about::AboutView;
 pub use cant_hear::CantHearView;
-pub use missing::{CheckView, MissingView};
+pub use missing::MissingView;
 pub use music_assistant::MusicAssistantView;
 pub use settings_list::SettingsView;
 pub use speaker::SpeakerOptions;
@@ -57,8 +57,10 @@ impl Views for SettingsViews {
         let port = self.port.clone();
         Some(match open {
             Open::SpeakerSettings(id) => Box::new(SpeakerOptions::new(port, id.as_str())),
+            Open::DelayShortcutSettings => Box::new(SettingsView::new(port).at_shortcuts()),
             Open::Settings => Box::new(SettingsView::new(port)),
             Open::SpeakerMissing(target) => Box::new(MissingView::new(port).for_target(target.clone())),
+            Open::SearchNetworks => Box::new(MissingView::new(port).to_networks()),
             Open::AddByAddress => Box::new(MissingView::new(port).to_add()),
             Open::CantHear(target) => Box::new(CantHearView::for_speaker(port, target.clone())),
             Open::MusicAssistantSettings | Open::MusicAssistantHowTo => Box::new(MusicAssistantView::new(port)),

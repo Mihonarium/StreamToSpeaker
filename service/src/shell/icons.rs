@@ -29,6 +29,27 @@ pub fn tray_icon(arcs: Arcs, badge: Badge, dark_taskbar: bool) -> &'static [u8] 
     }
 }
 
+/// Map the laptop, arcs and badge in the tray artwork to the system colours.
+/// The original alpha channel keeps the silhouette on either taskbar.
+pub fn themed_tray_icon(arcs: Arcs, badge: Badge, mode: crate::ui::theme::Mode) -> Vec<u8> {
+    let Some(c) = mode.contrast() else { return tray_icon(arcs, badge, mode.is_dark()).to_vec(); };
+    let palette = [
+        ([0x54, 0x5c, 0xc4], c.text),
+        ([0x15, 0xa3, 0x49], c.highlight),
+        ([0xf2, 0xa9, 0x00], c.highlight),
+        ([0xf0, 0xf0, 0xf0], c.window),
+        ([0x1b, 0x1b, 0x1b], c.highlight_text),
+    ];
+    let mut pixels = tray_icon(arcs, badge, false).to_vec();
+    for pixel in pixels.chunks_exact_mut(4).filter(|p| p[3] != 0) {
+        let (_, color) = palette.iter().min_by_key(|(rgb, _)| {
+            (0..3).map(|i| (i32::from(pixel[i]) - rgb[i]).pow(2)).sum::<i32>()
+        }).unwrap();
+        pixel[..3].copy_from_slice(&color.to_array()[..3]);
+    }
+    pixels
+}
+
 pub fn appearance(tray: &crate::model::by_clock::Tray) -> (Arcs, Badge) {
     (if tray.accent { Arcs::Green } else { Arcs::Ink },
      if tray.amber { Badge::Attention } else { Badge::None })
@@ -59,6 +80,32 @@ pub fn tooltip(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_keeps_the_state_and_badge_in_custom_colours() {
+        use crate::ui::{preview::CONTRAST, theme::Mode};
+        let palette = [CONTRAST.text, CONTRAST.highlight, CONTRAST.highlight_text, CONTRAST.window];
+        for arcs in [Arcs::Ink, Arcs::Green] {
+            for badge in [Badge::None, Badge::Attention] {
+                let bytes = themed_tray_icon(arcs, badge, Mode::Contrast(CONTRAST));
+                let mut seen = std::collections::HashSet::new();
+                for (pixel, original) in bytes.chunks_exact(4).zip(tray_icon(arcs, badge, false).chunks_exact(4)) {
+                    assert_eq!(pixel[3], original[3]);
+                    if pixel[3] != 0 {
+                        let color = egui::Color32::from_rgb(pixel[0], pixel[1], pixel[2]);
+                        assert!(palette.contains(&color));
+                        seen.insert(color);
+                    }
+                }
+                assert!(seen.contains(&CONTRAST.text));
+                assert_eq!(seen.contains(&CONTRAST.highlight), arcs == Arcs::Green || badge == Badge::Attention);
+                assert_eq!(seen.contains(&CONTRAST.highlight_text), badge == Badge::Attention);
+                for mode in [Mode::Light, Mode::Dark] {
+                    assert_eq!(themed_tray_icon(arcs, badge, mode), tray_icon(arcs, badge, mode.is_dark()));
+                }
+            }
+        }
+    }
 
     #[test]
     fn every_state_has_a_whole_icon_and_they_differ() {

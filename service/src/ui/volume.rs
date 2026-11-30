@@ -166,7 +166,9 @@ impl<'a> Slider<'a> {
             p.rect_filled(tick, 1.0, t.c.text_secondary);
         }
         let thumb = egui::pos2(thumb_x, cy);
-        p.circle_filled(thumb + Vec2::new(0.0, 0.5), 10.5, t.c.card_border);
+        if t.mode.contrast().is_none() {
+            p.circle_filled(thumb + Vec2::new(0.0, 0.5), 10.5, t.c.card_border);
+        }
         p.circle(thumb, 10.0, if self.flyout { t.c.card } else { t.c.control }, Stroke::new(1.0_f32, t.c.control_border));
         let dot = if l.pressed {
             6.5

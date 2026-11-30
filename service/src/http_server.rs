@@ -167,6 +167,39 @@ pub struct StreamHub {
     /// the app can tell whether a speaker it gave the stream to fetched it.
     fetches: Mutex<std::collections::VecDeque<StreamFetch>>,
     fetched: Condvar,
+    pub(crate) chime: Mutex<Option<ChimeAttempt>>,
+}
+
+/// The URI belongs to one attempt. A renderer may GET it before Play
+/// returns, and a grouped room may send its coordinator to fetch it.
+pub(crate) struct ChimeAttempt {
+    pub gen: u64,
+    pub speaker: crate::model::SpeakerId,
+    pub evidence: ChimeEvidence,
+    pub fetched: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ChimeEvidence {
+    Unknown,
+    Play { accepted: Instant, ip: IpAddr },
+    AirPlay { reached: Option<crate::airplay::Reached>, ip: IpAddr },
+}
+
+impl StreamHub {
+    pub(crate) fn chime_evidence(&self, gen: u64, evidence: ChimeEvidence) {
+        if let Some(a) = self.chime.lock().unwrap().as_mut().filter(|a| a.gen == gen) {
+            a.evidence = evidence;
+        }
+    }
+
+    fn chime_request(&self, method: &str, query: &str) {
+        if method != "GET" { return; }
+        let gen = query.strip_prefix("play=").and_then(|id| id.parse::<u64>().ok());
+        if let Some(a) = self.chime.lock().unwrap().as_mut().filter(|a| Some(a.gen) == gen) {
+            a.fetched = true;
+        }
+    }
 }
 
 /// Stream fetches remembered (see [`StreamHub::wait_for_fetch`]).
@@ -228,6 +261,7 @@ impl StreamHub {
             dropped: std::sync::atomic::AtomicU64::new(0),
             fetches: Mutex::new(std::collections::VecDeque::new()),
             fetched: Condvar::new(),
+            chime: Mutex::default(),
         })
     }
 
@@ -886,7 +920,7 @@ impl Ctx {
     /// Serve one request. Returns whether the connection may carry
     /// another one.
     fn handle(&self, conn: &mut Conn, head: &Head) -> bool {
-        let (path, _query) = split_target(&head.target);
+        let (path, query) = split_target(&head.target);
         let head_only = head.method == "HEAD";
 
         // DNS-rebinding guard: a browser tricked into treating this
@@ -933,12 +967,15 @@ impl Ctx {
             ("GET", "/healthz", _) => Reply::text(200, "ok"),
             // The test chime, for a speaker that plays it beside the place:
             // no sound of this PC's, so no stream gate.
-            ("GET" | "HEAD", crate::app::CHIME_PATH, _) => Reply {
-                status: 200,
-                content_type: Some("audio/wav"),
-                headers: Vec::new(),
-                body: chime_wav(),
-            },
+            ("GET" | "HEAD", crate::app::CHIME_PATH, _) => {
+                self.hub.chime_request(&head.method, query);
+                Reply {
+                    status: 200,
+                    content_type: Some("audio/wav"),
+                    headers: vec![("Cache-Control", "no-store".into())],
+                    body: chime_wav(),
+                }
+            }
             // `/`, `/app.js` and everything under the link's prefix,
             // whatever the key.
             ("GET", p, _) if p == "/" || p == "/app.js" || p.starts_with(LINK_PREFIX) => self.page(p),
@@ -2584,6 +2621,20 @@ mod tests {
     }
 
     #[test]
+    fn only_a_get_for_this_chime_counts_even_when_it_precedes_the_play_reply() {
+        let (port, hub, _server) = minimal();
+        *hub.chime.lock().unwrap() = Some(ChimeAttempt { gen: 17, speaker: crate::model::SpeakerId::new("kitchen"),
+            evidence: ChimeEvidence::Unknown, fetched: false });
+        for (method, play, expected) in [("HEAD", 17, false), ("GET", 16, false), ("GET", 17, true)] {
+            let req = format!("{method} /chime.wav?play={play} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            assert!(exchange(port, req.as_bytes(), 256).starts_with("HTTP/1.1 200"));
+            assert_eq!(hub.chime.lock().unwrap().as_ref().unwrap().fetched, expected);
+        }
+        hub.chime_evidence(17, ChimeEvidence::Play { accepted: Instant::now(), ip: IpAddr::from([192,0,2,10]) });
+        assert!(hub.chime.lock().unwrap().as_ref().unwrap().fetched);
+    }
+
+    #[test]
     fn disconnect_clients_cuts_matching_http_peers_only() {
         let hub = StreamHub::new();
         let internal = hub.subscribe(); // e.g. an AirPlay sender
@@ -4000,7 +4051,7 @@ mod tests {
             assert!(r.starts_with("HTTP/1.1 401"), "{path}: {r}");
             assert!(header(&r, "WWW-Authenticate").is_some(), "{r}");
             // Where the link is: the window, or --web-link without one.
-            assert!(r.contains("doesn't hold the app's current key") && r.contains("Copy link") && r.contains("Show the code and link") && r.contains("--web-link"), "{r}");
+            assert!(r.contains("doesn't hold the app's current key") && r.contains("Copy link") && r.contains("scan the code") && r.contains("Show the code and link") && r.contains("--web-link"), "{r}");
             assert!(!r.contains("data-select") && !r.contains("192.168.1.50"), "{path}: {r}");
             assert_eq!(header(&r, "Referrer-Policy"), Some("no-referrer"), "{r}");
         }

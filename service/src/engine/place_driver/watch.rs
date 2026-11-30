@@ -175,6 +175,18 @@ impl PlaceDriver {
         let obs = self.observe(now, true);
         let w = &obs.world;
         if let Some(before) = &self.seen {
+            if before.world.connections != w.connections && self.app.current_discovery_scope() == crate::discovery_net::Resolved::All {
+                self.app.discovery_network_changed();
+            } else if before.networks != obs.networks {
+                if let Some(choice) = self.app.user_config.lock().unwrap().discovery_adapter.as_ref() {
+                    let on_adapter = |n: &&crate::model::facts::NetworkSeen| n.adapter.as_deref().is_some_and(|id|
+                        id.trim_matches(['{', '}']).eq_ignore_ascii_case(choice.key.trim_matches(['{', '}'])));
+                    if before.networks.iter().filter(on_adapter).map(|n| &n.name)
+                        .ne(obs.networks.iter().filter(on_adapter).map(|n| &n.name)) {
+                        self.app.discovery_network_changed();
+                    }
+                }
+            }
             for e in changes(before, &obs, now.mono_ms) {
                 self.event(e, w, now);
             }

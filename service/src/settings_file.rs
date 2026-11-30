@@ -168,6 +168,15 @@ pub enum WriteError {
     Replace(io::Error),
 }
 
+/// Replace one file only after every byte has reached disk.
+pub(crate) fn replace_file(fs: &dyn FileOps, path: &Path, bytes: &[u8]) -> Result<(), WriteError> {
+    let tmp = write_temp(fs, path, bytes).map_err(WriteError::Write)?;
+    rename_patiently(fs, &tmp, path).map_err(|e| {
+        let _ = fs.remove(&tmp);
+        WriteError::Replace(e)
+    })
+}
+
 /// Replace `path` with `bytes`, then the backup with the same, by the
 /// steps in the module docs. The save has succeeded once `path` is
 /// replaced: a backup that can't be written is logged (once each time
@@ -177,11 +186,7 @@ pub fn replace(fs: &dyn FileOps, path: &Path, bytes: &[u8]) -> Result<(), WriteE
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         fs.create_dir_all(dir).map_err(WriteError::Folder)?;
     }
-    let tmp = write_temp(fs, path, bytes).map_err(WriteError::Write)?;
-    rename_patiently(fs, &tmp, path).map_err(|e| {
-        let _ = fs.remove(&tmp);
-        WriteError::Replace(e)
-    })?;
+    replace_file(fs, path, bytes)?;
     let backup = backup_path(path);
     let mirrored = write_temp(fs, &backup, bytes).and_then(|bak_tmp| {
         rename_patiently(fs, &bak_tmp, &backup).inspect_err(|_| {

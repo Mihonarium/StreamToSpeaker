@@ -352,6 +352,7 @@ impl App {
         let source_saved = {
             let mut uc = self.user_config.lock().unwrap();
             if uc.sendspin.enabled != on {
+                self.search_restarted();
                 uc.sendspin.enabled = on;
                 uc.save();
             }
@@ -413,6 +414,16 @@ impl App {
             .unwrap_or_else(machine_name)
     }
 
+    pub fn rename_ma_source(&self, name: String) {
+        let _turning = self.sendspin.source_turning.lock().unwrap();
+        {
+            let mut cfg = self.user_config.lock().unwrap();
+            cfg.sendspin.source_name = Some(name.clone());
+            cfg.save();
+        }
+        if let Some(source) = self.sendspin.source.lock().unwrap().as_mut() { source.rename(&name); }
+    }
+
     fn start_sendspin_source(self: &Arc<Self>) -> Result<(), String> {
         if !self.is_sendspin_available() {
             return Err("Sendspin is disabled for this run".into());
@@ -459,6 +470,10 @@ impl App {
             self.end_ma_output();
             Ok(())
         }
+    }
+
+    pub fn connected_ma_names(&self) -> Option<(String, String, std::net::IpAddr)> {
+        self.sendspin.source.lock().unwrap().as_ref().and_then(|s| s.connected_names())
     }
 
     pub fn sendspin_source_state(&self) -> Option<SourceState> {
@@ -536,16 +551,28 @@ impl App {
         crate::sendspin::source::pairing_token(&*self.sendspin_store())
     }
 
-    /// Music Assistant servers this PC is paired with (names).
-    pub fn sendspin_paired_servers(&self) -> Vec<String> {
+    /// Music Assistant servers this PC is paired with, by identity and display name.
+    pub fn sendspin_paired_servers(&self) -> Vec<(String, String)> {
         self.user_config
             .lock()
             .unwrap()
             .sendspin
             .server_pairings
             .iter()
-            .map(|r| r.server_name.clone().unwrap_or_else(|| "Music Assistant".into()))
+            .map(|r| (r.server_id.clone(), r.server_name.clone().unwrap_or_else(|| "Music Assistant".into())))
             .collect()
+    }
+
+    pub fn unpair_ma_server(self: &Arc<Self>, id: &str) {
+        let _turning = self.sendspin.source_turning.lock().unwrap();
+        let live = match self.sendspin.source.lock().unwrap().as_ref() {
+            Some(source) => source.unpair(id),
+            None => {
+                self.sendspin_store().update(&mut |c| c.forget_server(id));
+                false
+            }
+        };
+        if live { self.end_ma_output(); }
     }
 
     pub fn stop_sendspin(&self) {

@@ -65,6 +65,7 @@ impl ViewContent for SpeakerOptions {
     fn show(&mut self, ui: &mut Ui, snap: &Snapshot, ask: &mut dyn FnMut(Ask)) {
         let lang = snap.lang;
         ui.spacing_mut().item_spacing.y = 8.0;
+        super::parts::save_warning(ui, snap, ask);
         let Some(v) = self.port.speaker(&self.id) else {
             sentence(ui, &w!(lang, SetSpeakerGone));
             if !self.gone { self.gone = true; ask(Ask::Back); }
@@ -168,7 +169,7 @@ impl ViewContent for SpeakerOptions {
                 if self.exact_delay.as_ref().is_some_and(|(opened, _)| *opened != way.way) {
                     self.exact_delay = None;
                 }
-                ui.add_enabled_ui(!d.dimmed, |ui| {
+                crate::ui::enabled_ui(ui, !d.dimmed, |ui| {
                     if let Some((_, editor)) = &mut self.exact_delay {
                         let (close, step) = editor.show(ui, lang, way.delay.own_ms);
                         if let Some(step) = step { ask(Ask::Command(Command::ChangeDelay { speaker: id.clone(), step })); }
@@ -185,7 +186,7 @@ impl ViewContent for SpeakerOptions {
                 self.exact_delay = None;
             }
             if d.rows.iter().any(|row| row.enabled) && self.port.general().shortcuts.is_some() {
-                if super::parts::wrapped_link(ui, &w!(lang, SetDelayKeysLink)).clicked() { ask(Ask::Open(Open::Settings)); }
+                if super::parts::wrapped_link(ui, &w!(lang, SetDelayKeysLink)).clicked() { ask(Ask::Open(Open::DelayShortcutSettings)); }
             }
             if !self.playing(snap) { widgets::note(ui, &w!(lang, SetInactiveDelay, speaker = name)); }
         } else {
@@ -218,6 +219,28 @@ impl ViewContent for SpeakerOptions {
         let owner = v.group.as_ref().map_or(name, |g| g.leader.as_str());
         self.devices(ui, lang, owner, &v.allowed, snap);
         thin(ui);
+        if v.saved_password {
+            if super::parts::sentence_links(ui, &w!(lang, SetPasswordSaved, speaker = name), &[&w!(lang, SetForgetPassword)]).is_some() {
+                self.port.act(Act::ForgetPassword(self.id.clone()));
+                self.st.open.insert("password-forgotten".into());
+            }
+        } else if self.st.is_open("password-forgotten") {
+            sentence(ui, &w!(lang, SetPasswordForgotten, speaker = name));
+        }
+        if v.saved_pairing {
+            if self.st.is_open("forget-pairing") {
+                sentence(ui, &w!(lang, SetForgetPairingQuestion, speaker = name));
+                buttons(ui, |ui| {
+                    if page_button(&w!(lang, SetConfirmForget)).show(ui).clicked() {
+                        self.port.act(Act::ForgetPairing(self.id.clone()));
+                        self.st.open.remove("forget-pairing");
+                    }
+                    if page_button(&w!(lang, SetCancel)).show(ui).clicked() { self.st.open.remove("forget-pairing"); }
+                });
+            } else if super::parts::sentence_links(ui, &w!(lang, SetPairedWith, speaker = name), &[&w!(lang, SetForgetPairing)]).is_some() {
+                self.st.open.insert("forget-pairing".into());
+            }
+        }
         let remove = missing || v.row.added_by_address;
         let hidden = self.port.speakers().hidden.iter().any(|r| r.id == self.id);
         buttons(ui, |ui| {
@@ -266,7 +289,7 @@ impl WindowContent for ConfirmSettings {
     fn sizes(&self) -> (egui::Vec2, egui::Vec2) { (egui::vec2(420.0, 260.0), egui::vec2(320.0, 220.0)) }
     fn show(&mut self, ctx: &egui::Context, snap: &Snapshot, ask: &mut dyn FnMut(Ask)) -> bool {
         let lang = snap.lang;
-        egui::CentralPanel::default().frame(egui::Frame::none().fill(Theme::of(ctx).c.surface)).show(ctx, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::none().fill(Theme::of(ctx).c.surface)).show(ctx, |ui| crate::shell::fit_content(ui, self.sizes().1, |ui| {
             let mut footer = crate::settings::dialogs::frame(ui, |ui| {
                 let text = if self.remove { w!(lang, SetRemoveQuestion, speaker = &self.name) } else { w!(lang, SetResetQuestion, speaker = &self.name) };
                 plain(ui, &text);
@@ -279,7 +302,7 @@ impl WindowContent for ConfirmSettings {
                 return true;
             }
             page_button(&w!(lang, SetCancel)).show(&mut footer).clicked() || ctx.input(|i| i.key_pressed(egui::Key::Escape))
-        }).inner
+        })).inner
     }
 }
 
@@ -310,7 +333,7 @@ impl SpeakerOptions {
         }
         let here = snap.scene.situation.place_speaker().is_some_and(|id| id.as_str() == self.id);
         if here { devices::listening_switch(ui, self.port.as_ref(), privacy.only_playing, privacy.only_playing_unsaved, true); }
-        if here || !refused.is_empty() || !allowed.is_empty() {
+        if here || !refused.is_empty() || !allowed.is_empty() || privacy.permissions.iter().any(|p| p.speaker == self.id && p.unsaved) {
             gap(ui);
         }
     }

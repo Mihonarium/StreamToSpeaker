@@ -102,6 +102,11 @@ impl Contents for SettingsContents {
             Open::Pair(id) if wants_password(snap, id) => {
                 self.dialog(Dialog::Password(password_to_connect(snap, id)))
             }
+            Open::WelcomePassword(id) if from_window => {
+                let mut dialog = password_to_connect(snap, id);
+                dialog.after = crate::settings::port::AfterPassword::Chime(id.clone());
+                self.dialog(Dialog::Password(dialog))
+            }
             Open::Pair(id) if from_window => {
                 self.port.act(Act::PairAgain(id.as_str().to_string()));
                 None
@@ -126,6 +131,10 @@ impl Contents for SettingsContents {
             Open::InstallUpdate => { self.port.act(Act::Install); None }
             Open::CancelUpdate => { self.port.act(Act::CancelInstall); None }
             Open::CheckForUpdates => { self.port.act(Act::CheckNow); None }
+            Open::SettingsFolder | Open::ShowSettingsCopy => {
+                self.port.act(if *open == Open::SettingsFolder { Act::OpenSettingsFolder } else { Act::ShowSettingsCopy });
+                None
+            }
             Open::ReportProblem => self.dialog(Dialog::Report(Default::default())),
             Open::SoundSettings => {
                 (self.open_windows_page)(WindowsPage::Sound);
@@ -363,7 +372,7 @@ mod tests {
         assert_eq!(s.take_acts(), vec![Act::Donate]);
         // The notice line's links: the version's notes, and what About's
         // buttons do for a newer version.
-        for (open, act) in [(Open::WhatsNew, Act::ReleaseNotes), (Open::DownloadPage, Act::WhatsNew), (Open::Update("0.2.1".into()), Act::UpdateNow(Some("0.2.1".into())))] {
+        for (open, act) in [(Open::SettingsFolder, Act::OpenSettingsFolder), (Open::ShowSettingsCopy, Act::ShowSettingsCopy), (Open::WhatsNew, Act::ReleaseNotes), (Open::DownloadPage, Act::WhatsNew), (Open::Update("0.2.1".into()), Act::UpdateNow(Some("0.2.1".into())))] {
             assert!(c.open(&open, &snap("notice-update"), true).is_none());
             assert_eq!(s.take_acts(), vec![act]);
         }

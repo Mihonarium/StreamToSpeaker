@@ -11,7 +11,8 @@ use stream_to_speaker::{
     ui::{preview, theme::Mode},
 };
 
-const SCALES: [f32; 5] = [1.0, 1.25, 1.5, 1.75, 2.0];
+const MAX_TEXT_SCALE: f32 = 2.25;
+const SCALES: [f32; 6] = [1.0, 1.25, 1.5, 1.75, 2.0, MAX_TEXT_SCALE];
 
 struct Text {
     words: String,
@@ -35,6 +36,7 @@ struct Window {
     view: Panel,
     state: PanelUi,
     scale: f32,
+    native_scale: f32,
     frame: u32,
     cap: f32,
 }
@@ -63,10 +65,19 @@ impl Window {
                 None => stream_to_speaker::fonts::definitions(&[], &mut |_| None).0,
             })
             .clone();
+        let ctx = preview::context(fonts, Mode::Light);
+        // At the largest Windows text size, enlarge the UI on a 100% display.
+        let native_scale = if scale == MAX_TEXT_SCALE {
+            ctx.set_zoom_factor(scale);
+            1.0
+        } else {
+            scale
+        };
         Self {
-            ctx: preview::context(fonts, Mode::Light),
+            ctx,
             view: panel(&s.scene),
             scale,
+            native_scale,
             state: PanelUi::default(),
             frame: 0,
             // The long lists as on a display that leaves them 640 points.
@@ -75,10 +86,11 @@ impl Window {
     }
     fn frame(&mut self, events: Vec<Event>) -> Frame {
         self.frame += 1;
-        let mut input = preview::input(vec2(WIDTH, 1800.0), self.scale, self.frame as f64 * 0.05);
+        let mut input = preview::input(vec2(WIDTH, 1800.0), self.native_scale, self.frame as f64 * 0.05);
         input.events = events;
         let mut drawn = None;
         let output = self.ctx.run(input, |ctx| {
+            assert_eq!(ctx.pixels_per_point(), self.scale);
             egui::CentralPanel::default()
                 .frame(egui::Frame::none())
                 .show(ctx, |ui| {
@@ -135,9 +147,13 @@ fn press(at: Pos2, pressed: bool) -> Event {
         modifiers: Modifiers::NONE,
     }
 }
-fn each(mut test: impl FnMut(&str, &mut Window)) {
+fn each(test: impl FnMut(&str, &mut Window)) {
+    each_at(&SCALES, test);
+}
+
+fn each_at(scales: &[f32], mut test: impl FnMut(&str, &mut Window)) {
     for s in samples::all() {
-        for scale in SCALES {
+        for &scale in scales {
             test(s.name, &mut Window::new(&s, scale));
         }
     }
@@ -522,6 +538,9 @@ fn text_runs_share_the_grid() {
             }
             assert!(
                 starts.iter().any(|x| small_diff(*x, r.left()))
+                    || (f.out.parts[3].contains(r.center())
+                        && h.view.notice.as_ref().is_some_and(|n| n.close.is_some() && n.text == text)
+                        && small_diff(38.0, r.left()))
                     || [236.0, 334.0, 366.0]
                         .iter()
                         .any(|x| small_diff(*x, r.right())),
@@ -607,8 +626,39 @@ fn the_line_under_the_place_is_whole_in_every_sample() {
 }
 #[test]
 fn bounds_wrapping_and_truncation() {
+    check_wrapping(&SCALES[..SCALES.len() - 1]);
+}
+
+#[test]
+fn bounds_wrapping_and_truncation_at_windows_largest_text_size() {
+    check_wrapping(&[1.0, MAX_TEXT_SCALE]);
+}
+
+#[test]
+fn a_long_notice_can_save_a_line_without_covering_its_mark_or_close_button() {
+    use stream_to_speaker::surface::grid;
+    let mut h = named("listening-unknown", MAX_TEXT_SCALE);
+    h.settle();
+    let font = stream_to_speaker::ui::theme::Theme::of(&h.ctx).font(grid::SMALL);
+    let word = (1..100).map(|n| "i".repeat(n)).find(|word| {
+        let pair = format!("{word} {word}");
+        let width = h.ctx.fonts(|f| f.layout_no_wrap(pair, font.clone(), egui::Color32::WHITE).size().x);
+        (290.0..=300.0).contains(&width)
+    }).unwrap();
+    let text = [word.as_str(); 4].join(" ");
+    let notice = h.view.notice.as_mut().unwrap();
+    notice.text.clone_from(&text);
+    let close = spoken(notice.close.as_ref().unwrap()).to_owned();
+    let f = h.settle();
+    let words = f.texts.iter().find(|t| t.words == text).unwrap();
+    assert_eq!(words.rows.len(), 2);
+    assert!(small_diff(words.rect.left(), grid::ICON + grid::RADIO / 2.0 + grid::TIGHT));
+    assert!(words.rect.right() <= get(&f, &close).rect.left());
+}
+
+fn check_wrapping(scales: &[f32]) {
     let mut normal = Vec::new();
-    each(|name, h| {
+    each_at(scales, |name, h| {
         let f = h.settle();
         clean(&f, &h.view, name, true);
         // A name can retain one more grapheme at a different pixel scale.
@@ -1827,6 +1877,16 @@ fn a_speaker_found_while_aiming_gets_its_row_after_a_rest() {
 }
 
 #[test]
+fn a_short_panel_keeps_the_settings_save_warning_and_its_action() {
+    let mut h = named("thirty-speakers-on-room-15-notice", 2.0);
+    h.view.notice = panel(&samples::named("notice-settings-save")).notice;
+    h.cap = 350.0;
+    let f = h.settle();
+    assert!(f.out.parts[3].is_positive());
+    assert!(get(&f, "Open the settings folder").rect.is_positive());
+}
+
+#[test]
 fn the_notice_line_waits_where_it_would_leave_the_list_fewer_than_three_rows() {
     for scale in SCALES {
         for (name, shows) in [("thirty-speakers-notice", true), ("thirty-speakers-on-room-15-notice", false)] {
@@ -1954,7 +2014,14 @@ fn the_pc_hint_and_empty_search_are_centred_under_the_list() {
     for (sample, words) in [("pc-plain", "Click a speaker to play this PC’s sound on it."), ("none-found", "No speakers found on the network.")] {
         let frame = named(sample, 1.25).settle();
         let line = frame.texts.iter().find(|t| t.words == words).unwrap().rect;
-        let block = if sample == "none-found" { line.union(get(&frame, "Why?").rect) } else { line };
+        let block = if sample == "none-found" {
+            let button = get(&frame, "Search again").rect;
+            frame.shapes.iter().find_map(|shape| match shape {
+                Shape::Rect(r) if r.rect.contains_rect(line) && r.rect.contains_rect(button)
+                    && frame.out.parts[2].contains_rect(r.rect) && r.rect.width() < frame.out.parts[2].width() => Some(r.rect),
+                _ => None,
+            }).expect("the search result card contains its title and retry button")
+        } else { line };
         assert!((block.center().y - frame.out.parts[2].center().y).abs() < 2.0);
     }
 }
@@ -2058,4 +2125,30 @@ fn reduced_motion_keeps_the_playing_bars_still_and_in_the_playing_colour() {
     let moving = bars(h.frame(vec![]));
     assert_ne!(a, moving);
     assert!(moving.iter().all(|(_, colour)| *colour == a[0].1));
+}
+
+#[test]
+fn the_contrast_theme_colours_the_playing_state_question_links_and_actions() {
+    use stream_to_speaker::ui::{preview::CONTRAST, theme};
+    let mut h = named("kitchen-playing", 2.25);
+    theme::apply(&h.ctx, Mode::Contrast(CONTRAST));
+    let frame = h.settle();
+    let has_fill = |f: &Frame, color| f.shapes.iter().any(|s| matches!(s, Shape::Rect(r) if r.fill == color));
+    let has_text = |f: &Frame, words: &str, color| f.shapes.iter().any(|s| matches!(s,
+        Shape::Text(t) if t.galley.text() == words && t.override_text_color
+            .or_else(|| t.galley.job.sections.first().map(|s| s.format.color)
+                .filter(|c| *c != egui::Color32::PLACEHOLDER)).unwrap_or(t.fallback_color) == color));
+    assert!(has_fill(&frame, CONTRAST.highlight));
+    assert!(has_text(&frame, "Kitchen", CONTRAST.text));
+    assert!(has_text(&frame, "Playing", CONTRAST.text));
+    assert!(has_text(&frame, "Settings", CONTRAST.link));
+    let row = get(&frame, &h.view.list.rows.iter().find(|r| r.name == "Office").unwrap().spoken).rect;
+    let hovered = h.frame(vec![Event::PointerMoved(row.center())]);
+    assert!(hovered.shapes.iter().any(|s| matches!(s, Shape::Rect(r)
+        if r.stroke.color == CONTRAST.highlight && r.fill == egui::Color32::TRANSPARENT && row.contains(r.rect.center()))));
+    h.frame(vec![Event::PointerGone]);
+    h.view = panel(&samples::named("question"));
+    let frame = h.settle();
+    assert!(has_fill(&frame, CONTRAST.button));
+    assert!(has_text(&frame, "Cancel", CONTRAST.button_text));
 }

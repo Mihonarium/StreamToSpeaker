@@ -17,6 +17,8 @@ pub(crate) mod common;
 pub mod views;
 
 mod dialogs;
+#[cfg(windows)]
+mod save_dialog;
 mod scenes;
 pub(crate) mod widgets;
 

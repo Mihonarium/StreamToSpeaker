@@ -334,6 +334,7 @@ impl Core {
     /// The core as it was kept, at `now`. The note stands across a restart;
     /// what was on its way ends with the app.
     pub fn new(kept: Kept, now: Clock) -> Core {
+        let first_run_done = kept.first_run_done || kept.named.is_some();
         let mut recs: BTreeMap<SpeakerId, Rec> = BTreeMap::new();
         for (id, at) in &kept.disconnected {
             recs.entry(id.clone()).or_default().may_be_in_use = Some(*at);
@@ -392,8 +393,8 @@ impl Core {
             vpn: None,
             other_net: None,
             start_look: None,
-            first_run: if kept.first_run_done { FirstRun::Off } else { FirstRun::One },
-            first_run_done: kept.first_run_done,
+            first_run: if first_run_done { FirstRun::Off } else { FirstRun::One },
+            first_run_done,
             window_close_explained: kept.window_close_explained,
             chime: None,
             gen: 0,

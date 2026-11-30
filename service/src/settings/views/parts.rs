@@ -168,3 +168,13 @@ pub fn wrapped_link(ui: &mut Ui, text: &str) -> egui::Response {
     let theme = Theme::of(ui.ctx());
     ui.add(egui::Link::new(crate::ui::text::page_widget_text(ui, egui::RichText::new(text).font(theme.font(size::BODY)))))
 }
+
+pub fn save_warning(ui: &mut Ui, snap: &crate::model::Snapshot, ask: &mut dyn FnMut(crate::shell::Ask)) {
+    if let Some(warning) = &snap.scene.notices.settings_save {
+        let label = crate::settings::words::w!(snap.lang, SetOpenSettingsFolder);
+        let links = warning.open.as_ref().map(|_| label.as_str());
+        if marked(ui, Mark::Warning, Tone::Amber, &warning.text, links.as_slice()).is_some() {
+            if let Some(open) = &warning.open { ask(crate::shell::Ask::Open(open.clone())); }
+        }
+    }
+}

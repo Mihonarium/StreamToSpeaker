@@ -1056,9 +1056,9 @@ const FIELD_NAME: &str = "Milliseconds to remove or add";
 /// A text field's box: the control fill and border, and a bottom edge that
 /// turns into a 2-point accent line while it has the focus.
 pub(crate) fn field_shapes(rect: Rect, l: Look, t: &Theme) -> egui::Shape {
-    let (h, color) = if l.focused { (2.0, t.c.accent) } else { (1.0, t.c.control_strong.gamma_multiply(0.6)) };
+    let (h, color) = if l.focused { (2.0, t.c.accent) } else { (1.0, t.faded(t.c.control_strong, 0.6)) };
     let fill = if !l.enabled {
-        t.c.control.gamma_multiply(0.4)
+        t.faded(t.c.control, 0.4)
     } else if l.focused {
         t.c.card
     } else if l.hovered {

@@ -6,7 +6,7 @@ use crate::engine::facts::delay_range;
 use crate::model::facts::{
     DelaySteps, Level, NoticeFacts, Progress, SearchFacts, SearchPhase, SpeakerDelay, SpeakerKind, VolumeFacts,
 };
-pub(super) const CANT_FIND_AFTER_MS: u64 = 10_000;
+const SEARCH_WINDOW: Duration = Duration::from_secs(10);
 use crate::model::scene::{Scene, SpeakerSeen, WaySeen};
 use crate::model::situation::SpeakerNow;
 use crate::model::text::t;
@@ -109,12 +109,13 @@ impl PlaceDriver {
         let mut search = SearchFacts::default();
         if self.app.discovery.is_none() && self.app.airplay_discovery.is_none() {
             search.phase = SearchPhase::Off;
-        } else if !w.speakers.iter().any(|s| s.found) {
-            search.phase = if now.mono_ms < CANT_FIND_AFTER_MS {
-                SearchPhase::Looking
-            } else {
-                SearchPhase::NoneFound
-            };
+        } else {
+            let status = self.app.search_status.lock().unwrap();
+            search.searching = status.error.is_none() && (status.started.elapsed() < SEARCH_WINDOW
+                || self.app.rescan_in_flight.load(std::sync::atomic::Ordering::Acquire));
+            if !w.speakers.iter().any(|s| s.found && self.list.iter().any(|row| row.id == s.id && !row.hidden)) {
+                search.phase = if search.searching { SearchPhase::Looking } else { SearchPhase::NoneFound };
+            }
         }
         // Before the scene: its fields below hold the settings' lock until
         // the scene is made, and these facts take that lock too.

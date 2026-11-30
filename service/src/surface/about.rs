@@ -218,7 +218,7 @@ impl<'a> Layout<'a> {
                     .painter()
                     .round_rect_to_pixels(rect(o, INSET, top, EDGE - INSET, *h));
                 let (fill, edge) = if *m == Mark::Warn {
-                    (t.c.amber_bg, t.c.amber.gamma_multiply(0.16))
+                    (t.c.amber_bg, t.faded(t.c.amber, 0.16))
                 } else {
                     (t.c.card, t.c.card_border)
                 };

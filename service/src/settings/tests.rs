@@ -4,7 +4,7 @@
 //! table's Settings block is said by a view or a dialog. On the real app,
 //! each act changes the setting it names and the port reads it back.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{atomic::Ordering, Arc, Mutex};
 
 use egui::{Color32, Event, Pos2, Rect, Shape, Vec2};
 
@@ -96,6 +96,13 @@ impl Harness {
         }
     }
 
+    fn report_mark(&self) -> Option<crate::ui::text::Mark> {
+        match self.dialog.as_ref() {
+            Some(Dialog::Report(r)) => r.done.as_ref().map(|(mark, _)| *mark),
+            _ => None,
+        }
+    }
+
     fn settle(&mut self) {
         for _ in 0..3 {
             self.run(vec![]);
@@ -164,6 +171,7 @@ fn the_code_goes_in_by_itself_after_the_fourth_digit() {
     let port = ScriptedSettings::new();
     port.set(|s| s.wanted = Some(Wanted::PairingCode(CodeAsk { id: "den".into(), name: "Den TV".into(), stage: CodeStage::Showing, seconds_left: Some(102) })));
     let mut h = Harness::dialog(Dialog::Code(CodeDialog::new("den")), port);
+    assert!(h.has("ON DEN TV"));
     assert!(h.shows("1:42 left · it’s sent when you type the fourth digit"));
     assert!(!h.texts.iter().any(|t| t.text.chars().all(|c| c.is_ascii_digit()) && t.text.len() == 4), "no example code is drawn");
     h.type_text("12");
@@ -222,15 +230,28 @@ fn a_wrong_code_clears_the_boxes_and_says_so() {
 #[test]
 fn a_password_is_kept_or_used_to_connect() {
     let mut h = Harness::dialog(Dialog::Password(PasswordDialog::change("office", "Office")), ScriptedSettings::new());
+    assert!(h.has("Enter the AirPlay password from Office’s settings."));
     h.type_text("hunter2");
     h.click("Save");
-    assert_eq!(h.acts(), vec![Act::SubmitPassword { id: "office".into(), password: "hunter2".into(), connect: false }]);
+    assert_eq!(h.acts(), vec![Act::SubmitPassword { id: "office".into(), password: "hunter2".into(), after: AfterPassword::Save }]);
     assert!(!h.open());
     let mut h = Harness::dialog(Dialog::Password(PasswordDialog::to_connect("office", "Office")), ScriptedSettings::new());
     assert!(!h.texts.iter().any(|t| t.text.contains("hunter")), "the field starts empty");
     h.type_text("pw");
     h.click("Connect");
-    assert_eq!(h.acts(), vec![Act::SubmitPassword { id: "office".into(), password: "pw".into(), connect: true }]);
+    assert_eq!(h.acts(), vec![Act::SubmitPassword { id: "office".into(), password: "pw".into(), after: AfterPassword::Connect }]);
+}
+
+#[test]
+fn a_welcome_password_plays_only_the_chime() {
+    let mut dialog = PasswordDialog::change("airplay:office", "Office");
+    dialog.after = AfterPassword::Chime(crate::model::SpeakerId::new("office"));
+    let mut h = Harness::dialog(Dialog::Password(dialog), ScriptedSettings::new());
+    h.type_text("secret");
+    h.click("Save and play the chime");
+    assert_eq!(h.acts(), [Act::SubmitPassword { id: "airplay:office".into(), password: "secret".into(),
+        after: AfterPassword::Chime(crate::model::SpeakerId::new("office")) }]);
+    assert!(!h.open());
 }
 
 #[test]
@@ -269,7 +290,7 @@ fn the_report_is_made_again_only_when_what_it_includes_changes_or_it_is_old() {
         h.run(vec![]);
     }
     assert_eq!(made(&h), 1, "one report for 13 frames");
-    h.click("The log file");
+    h.click("The end of the log");
     assert_eq!(made(&h), 2, "made again for what it includes now");
     // Each frame here is 0.05 s apart: three seconds on, made again once.
     for _ in 0..60 {
@@ -282,16 +303,24 @@ fn the_report_is_made_again_only_when_what_it_includes_changes_or_it_is_old() {
 fn the_report_previews_exactly_what_is_copied() {
     let mut h = Harness::dialog(Dialog::Report(ReportDialog::default()), ScriptedSettings::new());
     let preview = |h: &Harness| h.texts.iter().find(|t| t.text.contains("Speakers: Kitchen")).unwrap().text.clone();
+    assert!(h.shows("You need a free GitHub account"));
+    let option = "Speaker names, kinds, addresses and device IDs";
+    assert!(h.shows("Up to 400 recent lines from the app’s log."));
+    h.click(option);
+    assert!(h.shows("to include the log."));
+    h.click(option);
     let with_diagnostics = preview(&h);
     assert!(with_diagnostics.contains("Last message: Kitchen"));
     h.click("Copy report");
+    assert!(h.shows("Paste the report into a GitHub issue"));
     assert_eq!(h.clipboard, with_diagnostics);
     h.click("Playback diagnostics");
     let without_diagnostics = preview(&h);
     assert!(!without_diagnostics.contains("Last message: Kitchen"));
-    h.click("Open a GitHub issue");
+    h.click("Open a public GitHub issue");
     assert_eq!(h.clipboard, without_diagnostics);
-    assert_eq!(h.acts(), vec![Act::OpenIssue(without_diagnostics)]);
+    assert!(h.shows("Anyone can read it once you submit it."));
+    assert_eq!(h.report_mark(), Some(crate::ui::text::Mark::Done));
 }
 
 // -------------------------------------------------------------------------
@@ -341,10 +370,27 @@ fn every_dialog() -> Vec<(Dialog, fn(&mut State))> {
             }))
         }),
         (Dialog::MaCode(Default::default()), |s| {
-            s.wanted = Some(Wanted::MaCode(MaCodeShow { code: "482917".into(), this_pc: CHINESE_NAME.into(), seconds_left: Some(161) }))
+            s.wanted = Some(Wanted::MaCode(MaCodeShow { code: "482917".into(), server: CHINESE_NAME.into(), seconds_left: Some(161) }))
         }),
         (Dialog::Report(ReportDialog::default()), |_| ()),
     ]
+}
+
+#[test]
+fn the_pairing_code_fits_its_window_at_every_stage() {
+    for scale in [1.0, 2.0] {
+        for name in ["Den TV", super::scripted::LONG_NAME, CHINESE_NAME] {
+            for stage in [CodeStage::Starting, CodeStage::Showing, CodeStage::Checking, CodeStage::Wrong, CodeStage::TimedOut, CodeStage::NoAnswer] {
+                let port = ScriptedSettings::new();
+                port.set(|s| s.wanted = Some(Wanted::PairingCode(CodeAsk { id: "den".into(), name: name.into(), stage, seconds_left: Some(102) })));
+                let d = Dialog::Code(CodeDialog::new("den"));
+                let [w, h] = d.size();
+                let h = Harness::with(d, port, Vec2::new(w, h), scale);
+                let overflow = h.ctx.data(|d| d.get_temp::<f32>(egui::Id::new("dialog-body-overflow"))).unwrap();
+                assert!(overflow <= 1.0, "{stage:?}, {name} at {scale}: {overflow}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -356,7 +402,10 @@ fn every_dialog_holds_at_its_size_at_200_percent_with_longer_words_and_chinese_n
             port.set(set);
             let size = d.size();
             let what = format!("{d:?}");
-            let h = Harness::with(d, port, Vec2::new(size[0], size[1] + 400.0), scale);
+            let mut h = Harness::with(d, port, Vec2::new(size[0], size[1]), scale);
+            assert_clean(&h.texts, size[0], &what);
+            h.size.y += 400.0;
+            h.settle();
             assert!(h.open(), "{what}: still open");
             assert_clean(&h.texts, size[0], &what);
         }
@@ -375,8 +424,6 @@ const REAL_ONLY: &[Key] = &[
     Key::SetProbeNoThread,
     Key::SetPairingEnded,
     Key::SetReportVersionLine,
-    Key::SetReportFolderClosed,
-    Key::SetReportSaveFailed,
     // A start on another port than the link's (see
     // `the_phone_section_says_why_its_link_and_key_are_new`).
     Key::SetLinkMovedInUse,
@@ -391,6 +438,10 @@ const REAL_ONLY: &[Key] = &[
 #[test]
 fn every_sentence_of_the_settings_block_is_said_and_none_is_left_unfilled() {
     USED.with(|u| u.borrow_mut().clear());
+    the_report_previews_exactly_what_is_copied();
+    a_welcome_password_plays_only_the_chime();
+    saving_a_report_reports_the_file_and_folder_results();
+    a_report_includes_only_the_recent_log_lines_or_the_read_error();
     let mut drawn: Vec<String> = super::views::tests::say_everything();
     let mut look = |h: &Harness| drawn.extend(h.texts.iter().map(|t| t.text.clone()));
     // Every dialog, in each of its states.
@@ -424,7 +475,7 @@ fn every_sentence_of_the_settings_block_is_said_and_none_is_left_unfilled() {
         }))
     }));
     dialogs.push((Dialog::MaCode(Default::default()), |s| {
-        s.wanted = Some(Wanted::MaCode(MaCodeShow { code: "482917".into(), this_pc: "PC".into(), seconds_left: None }))
+        s.wanted = Some(Wanted::MaCode(MaCodeShow { code: "482917".into(), server: "Home server".into(), seconds_left: None }))
     }));
     let pw_wrong = |s: &mut State| s.wanted = Some(Wanted::Password(PasswordAsk { id: "office".into(), name: "Office".into(), wrong: true, once: true }));
     let mut pw = PasswordDialog::to_connect("office", "Office");
@@ -442,7 +493,7 @@ fn every_sentence_of_the_settings_block_is_said_and_none_is_left_unfilled() {
             }
         }
         // The report's buttons say what happened.
-        for b in ["Copy report", "Save as a file", "Open a GitHub issue"] {
+        for b in ["Copy report", "Save as a file…", "Open a public GitHub issue"] {
             if h.has(b) {
                 h.click(b);
                 look(&h);
@@ -470,20 +521,34 @@ fn every_sentence_of_the_settings_block_is_said_and_none_is_left_unfilled() {
 #[derive(Default)]
 struct FakeDesktop {
     opened: Mutex<Vec<String>>,
+    destination: Mutex<Option<std::path::PathBuf>>,
+    selected: Mutex<Vec<std::path::PathBuf>>,
     refuse_folder: std::sync::atomic::AtomicBool,
 }
 
 impl Desktop for FakeDesktop {
-    fn open_url(&self, url: &str) {
+    fn open_url(&self, url: &str) -> std::io::Result<()> {
         // The PC's own desktop opens nothing that this check refuses.
         assert!(crate::is_openable_url(url), "the app would refuse to open {url}");
         self.opened.lock().unwrap().push(url.into());
+        if self.refuse_folder.load(Ordering::Relaxed) { return Err(std::io::ErrorKind::PermissionDenied.into()); }
+        Ok(())
+    }
+    fn report_destination(&self, _: isize, title: &str, suggested: &str) -> std::io::Result<Option<std::path::PathBuf>> {
+        assert_eq!(title, "Save the report");
+        assert!(suggested.starts_with("Stream To Speaker report ") && suggested.ends_with(".txt"));
+        Ok(self.destination.lock().unwrap().clone())
     }
     fn open_folder(&self, dir: &std::path::Path) -> std::io::Result<()> {
         self.opened.lock().unwrap().push(dir.display().to_string());
-        if self.refuse_folder.load(std::sync::atomic::Ordering::Relaxed) {
+        if self.refuse_folder.load(Ordering::Relaxed) {
             return Err(std::io::Error::other("folder refused"));
         }
+        Ok(())
+    }
+    fn show_file(&self, file: &std::path::Path) -> std::io::Result<()> {
+        self.selected.lock().unwrap().push(file.to_owned());
+        if self.refuse_folder.load(Ordering::Relaxed) { return Err(std::io::ErrorKind::PermissionDenied.into()); }
         Ok(())
     }
     fn utc_offset_secs(&self) -> i64 {
@@ -508,7 +573,7 @@ struct InstalledDesktop {
 }
 
 impl Desktop for InstalledDesktop {
-    fn open_url(&self, _: &str) {}
+    fn open_url(&self, _: &str) -> std::io::Result<()> { Ok(()) }
     fn open_folder(&self, _: &std::path::Path) -> std::io::Result<()> {
         Ok(())
     }
@@ -646,6 +711,18 @@ fn with_speaker(app: &crate::app::App) -> String {
 }
 
 #[test]
+fn a_search_error_is_reported_until_the_next_search_starts() {
+    let (app, settings, _) = real();
+    let started = app.search_restarted();
+    app.search_failed(started, "adapter unavailable".into());
+    assert!(settings.discovery_check().lines.contains(&FindLine::Failed {
+        adapter: "all networks".into(), why: "adapter unavailable".into(),
+    }));
+    app.search_restarted();
+    assert!(!settings.discovery_check().lines.iter().any(|l| matches!(l, FindLine::Failed { .. })));
+}
+
+#[test]
 fn the_real_app_lists_its_speakers_and_keeps_each_change() {
     let (app, port, _) = real();
     let id = with_speaker(&app);
@@ -762,12 +839,16 @@ fn the_check_finds_a_muted_speaker_before_it_reads_the_level() {
 #[test]
 fn every_link_the_app_opens_is_one_it_can_open() {
     let (_, port, desk) = real();
-    for act in [Act::OpenApiHelp, Act::WhatsNew, Act::UpdateNow(None), Act::ReleaseNotes, Act::Donate, Act::LicenceAndSource, Act::OpenIssue(String::new())] {
+    for act in [Act::OpenApiHelp, Act::WhatsNew, Act::UpdateNow(None), Act::ReleaseNotes, Act::Donate, Act::LicenceAndSource] {
         let before = desk.opened.lock().unwrap().len();
         port.act(act.clone());
         // The test desktop fails on an address the real one would refuse to open.
         assert_eq!(desk.opened.lock().unwrap().len(), before + 1, "{act:?} opened nothing");
     }
+    let before = desk.opened.lock().unwrap().len();
+    assert_eq!(port.open_report_issue(), Ok(()));
+    assert_eq!(desk.opened.lock().unwrap().len(), before + 1);
+    assert!(desk.opened.lock().unwrap().last().unwrap().ends_with("/issues/new"));
     // The API's link leads to a heading that the document has.
     let opened = desk.opened.lock().unwrap();
     let (page, place) = opened[0].split_once('#').unwrap();
@@ -1090,6 +1171,43 @@ fn on_a_public_network_only_a_speaker_beyond_this_pcs_own_subnets_is_kept_out() 
 }
 
 #[test]
+fn a_manual_airplay_port_must_be_valid_before_the_address_is_saved() {
+    let (app, settings, _) = real();
+    let add = |port: &str| settings.act(Act::AddByHand { airplay: true, host: "garage.local".into(), port: port.into(),
+        description: String::new(), name: String::new() });
+    add("70000");
+    assert!(matches!(settings.probe(), Probe::Invalid(message) if message.contains("65535")));
+    assert!(app.user_config.lock().unwrap().manual_speakers.is_empty());
+    add("");
+    assert_eq!(app.user_config.lock().unwrap().manual_speakers[0].port, crate::manual_speakers::DEFAULT_AIRPLAY_PORT);
+}
+
+#[test]
+fn the_chime_check_tracks_only_the_chosen_attempt_and_accepts_a_late_fetch() {
+    use crate::http_server::{ChimeAttempt, ChimeEvidence};
+    use crate::airplay::Reached;
+    use std::time::{Instant, Duration};
+    let (app, settings, _) = real();
+    let speaker = crate::model::SpeakerId::new("office");
+    let ip = "127.0.0.1".parse().unwrap();
+    let play = |age| ChimeEvidence::Play { accepted: Instant::now() - Duration::from_secs(age), ip };
+    *app.hub.chime.lock().unwrap() = Some(ChimeAttempt { gen: 8, speaker: speaker.clone(), fetched: false, evidence: play(1) });
+    assert_eq!(settings.chime_check(&crate::model::SpeakerId::new("kitchen")), ChimeCheck::Unknown);
+    assert_eq!(settings.chime_check(&speaker), ChimeCheck::Waiting);
+    app.hub.chime_evidence(7, play(10));
+    assert_eq!(settings.chime_check(&speaker), ChimeCheck::Waiting);
+    app.hub.chime_evidence(8, play(5));
+    assert!(matches!(settings.chime_check(&speaker), ChimeCheck::NotFetched(_)));
+    app.hub.chime.lock().unwrap().as_mut().unwrap().fetched = true;
+    assert_eq!(settings.chime_check(&speaker), ChimeCheck::Requested);
+    for (reached, expected) in [(None, ChimeCheck::Unknown), (Some(Reached::No { silent: false }), ChimeCheck::Unknown),
+        (Some(Reached::No { silent: true }), ChimeCheck::NotReached(None)), (Some(Reached::Yes), ChimeCheck::Reached)] {
+        app.hub.chime_evidence(8, ChimeEvidence::AirPlay { reached, ip });
+        assert_eq!(settings.chime_check(&speaker), expected);
+    }
+}
+
+#[test]
 fn the_playback_check_names_the_place_before_its_session_starts() {
     use crate::model::{samples, view::view, PortCore};
     let (app, settings, _) = real();
@@ -1268,41 +1386,48 @@ fn a_report_without_speaker_details_omits_identifying_text_from_every_part() {
     }
 
     let mut h = Harness::dialog(Dialog::Report(ReportDialog::with_text("Bedroom is silent")), ScriptedSettings::new());
-    h.click("The log file");
-    h.click("Speaker names, kinds and addresses");
-    h.click("Open a GitHub issue");
+    h.click("The end of the log");
+    h.click("Speaker names, kinds, addresses and device IDs");
+    h.click("Open a public GitHub issue");
     // The person's own words go as written; the app adds no speaker details.
-    assert!(matches!(h.acts().as_slice(), [Act::OpenIssue(text)] if text.contains("Bedroom is silent")
-        && ["Kitchen", "Sonos", "192.168", "[log file attached]"].iter().all(|detail| !text.contains(detail))));
+    assert!(h.clipboard.contains("Bedroom is silent")
+        && ["Kitchen", "Sonos", "192.168", "[log file attached]"].iter().all(|detail| !h.clipboard.contains(detail)));
 }
 
 #[test]
 fn saving_a_report_reports_the_file_and_folder_results() {
-    use std::sync::atomic::Ordering;
     let (_, settings, desk) = real();
     let dir = std::env::temp_dir().join(format!("sts-report-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    assert_eq!(settings.save_report_in(None, "report"), ReportSave::Failed);
-    assert_eq!(settings.save_report_in(Some(&dir.join("missing")), "report"), ReportSave::Failed);
+    assert_eq!(settings.save_report("report").recv().unwrap(), ReportSave::Cancelled);
+    *desk.destination.lock().unwrap() = Some(dir.clone());
+    assert_eq!(settings.save_report("report").recv().unwrap(), ReportSave::Failed);
+    let file = dir.join("my report.txt");
+    *desk.destination.lock().unwrap() = Some(file.clone());
+    assert_eq!(settings.save_report("report").recv().unwrap(), ReportSave::Saved(file.display().to_string()));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "report");
     assert!(desk.opened.lock().unwrap().is_empty());
-    desk.refuse_folder.store(true, Ordering::Relaxed);
-    assert_eq!(settings.save_report_in(Some(&dir), "report"), ReportSave::SavedOnly);
-    let file = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
-    assert_eq!(std::fs::read_to_string(file).unwrap(), "report");
-    desk.refuse_folder.store(false, Ordering::Relaxed);
-    assert_eq!(settings.save_report_in(Some(&dir), "report"), ReportSave::Opened);
     std::fs::remove_dir_all(&dir).unwrap();
+    desk.refuse_folder.store(true, Ordering::Relaxed);
+    let url = settings.open_report_issue().unwrap_err();
+    let port = ScriptedSettings::new();
+    port.set(|s| s.issue_result = Err(url.clone()));
+    let mut h = Harness::dialog(Dialog::Report(ReportDialog::default()), port);
+    h.click("Open a public GitHub issue");
+    assert!(h.shows(&url) && h.shows("browser couldn’t open"));
+    assert_eq!(h.report_mark(), Some(crate::ui::text::Mark::Warning));
 
     for (result, words) in [
-        (ReportSave::Failed, "Couldn’t save the report in your log folder."),
-        (ReportSave::SavedOnly, "Saved in your log folder. The folder couldn’t be opened."),
-        (ReportSave::Opened, "Saved in your log folder, which is open now."),
+        (ReportSave::Failed, "Couldn’t save the report there. Try another folder or copy the report."),
+        (ReportSave::Saved("my report.txt".into()), "Saved as “my report.txt”."),
     ] {
         let port = ScriptedSettings::new();
+        let mark = if result == ReportSave::Failed { crate::ui::text::Mark::Warning } else { crate::ui::text::Mark::Done };
         port.set(|s| s.report_save = result);
         let mut h = Harness::dialog(Dialog::Report(ReportDialog::default()), port);
-        h.click("Save as a file");
+        h.click("Save as a file…");
         assert!(h.shows(words));
+        assert_eq!(h.report_mark(), Some(mark));
     }
 }
 
@@ -1346,4 +1471,130 @@ fn skip_takes_effect_on_the_last_check_and_survives_restart() {
     assert_eq!(app.offered_update().as_deref(), Some("99.9.9"));
     assert!(matches!(port.about_as(false).updates.state, UpdateState::Available { .. }));
     assert!(app.skipped_version("v99.9.9"), "the panel still respects the skip");
+}
+
+#[test]
+fn a_report_includes_only_the_recent_log_lines_or_the_read_error() {
+    use crate::model::text::Lang;
+    use super::real::report_log;
+    let lang = Lang::English;
+    assert_eq!(report_log(lang, None), "The log couldn’t be read.");
+    let file = std::env::temp_dir().join(format!("sts-report-lines-{}.log", std::process::id()));
+    let original: Vec<_> = (1..=450).map(|i| format!("entry {i}")).collect();
+    std::fs::write(&file, original.join("\r\n")).unwrap();
+    assert_eq!(report_log(lang, Some(&file)), original[50..].join("\n"));
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(report_log(lang, Some(&file)), "The log couldn’t be read.");
+}
+
+#[test]
+fn showing_the_kept_settings_selects_the_original_and_dismisses_only_on_success() {
+    use crate::{app::App, user_config::UserConfig};
+    let dir = std::env::temp_dir().join(format!("sts-kept-settings-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.json");
+    std::fs::write(&path, r#"{"prefer_realtime_airplay":"true"}"#).unwrap();
+    let cfg = UserConfig::load_at_path(path);
+    let kept = cfg.load_notice().reset_kept_as.clone().unwrap();
+    let app = App::with_settings(App::test_config(), cfg, None, None);
+    let desktop = Arc::new(FakeDesktop::default());
+    let port = AppSettings::with_desktop(app.clone(), desktop.clone());
+    port.act(Act::OpenSettingsFolder);
+    assert_eq!(desktop.opened.lock().unwrap().as_slice(), [dir.display().to_string()]);
+    desktop.refuse_folder.store(true, Ordering::Relaxed);
+    port.act(Act::ShowSettingsCopy);
+    assert!(app.settings_attention().1.is_some());
+    desktop.refuse_folder.store(false, Ordering::Relaxed);
+    port.act(Act::ShowSettingsCopy);
+    assert_eq!(*desktop.selected.lock().unwrap(), [kept.clone(), kept]);
+    assert!(app.settings_attention().1.is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn closing_the_music_assistant_code_leaves_the_attempt_on_its_page() {
+    let port = ScriptedSettings::new();
+    port.set(|s| {
+        s.wanted = Some(Wanted::MaCode(MaCodeShow { server: "Studio".into(), code: "482917".into(), seconds_left: Some(60) }));
+        s.ma.code = Some(("482917".into(), Some(60)));
+    });
+    let mut h = Harness::dialog(Dialog::MaCode(Default::default()), port);
+    assert!(h.shows("Studio asked to pair with this PC. Type the code where it asks for it."));
+    assert!(!h.shows("Start setup") && !h.has("Cancel"));
+    h.click("Close");
+    assert!(!h.open() && h.port.music_assistant().code.is_some());
+    assert_eq!(h.acts(), [Act::CloseMaCode]);
+}
+
+#[test]
+fn a_small_pairing_window_opens_with_the_code_in_reach() {
+    let port = ScriptedSettings::new();
+    port.set(|s| s.wanted = Some(Wanted::PairingCode(CodeAsk {
+        id: "den".into(), name: "Den TV".into(), stage: CodeStage::Showing, seconds_left: Some(60),
+    })));
+    let mut h = Harness::with(Dialog::Code(CodeDialog::new("den")), port, Vec2::new(360.0, 300.0), 2.0);
+    let focus = h.ctx.memory(|m| m.focused()).and_then(|id| h.ctx.read_response(id)).unwrap();
+    assert!(focus.rect.top() >= 0.0 && focus.rect.bottom() < 228.0);
+    h.run(vec![Event::Text("1234".into())]);
+    assert!(matches!(h.acts().as_slice(), [Act::SubmitCode { code, .. }] if code == "1234"));
+
+    let port = ScriptedSettings::new();
+    port.set(|s| s.wanted = Some(Wanted::MaCode(MaCodeShow { server: "Home server".into(), code: "928341".into(), seconds_left: None })));
+    let h = Harness::with(Dialog::MaCode(Default::default()), port, Vec2::new(360.0, 300.0), 2.0);
+    let button = h.find("Copy code").unwrap();
+    assert!(button.height() > 10.0 && button.bottom() < 228.0);
+}
+
+#[test]
+fn a_report_on_a_small_screen_keeps_all_four_actions_in_view() {
+    for width in [360.0, 520.0, 840.0] {
+        let h = Harness::with(Dialog::Report(Default::default()), ScriptedSettings::new(), Vec2::new(width, 300.0), 2.0);
+        for label in ["Copy report", "Save as a file…", "Open a public GitHub issue", "Cancel"] {
+            let t = h.texts.iter().find(|t| t.text == label).unwrap_or_else(|| panic!("{label} is outside the {width}-point report"));
+            assert!(t.rect.is_positive() && t.rect.size().min_elem() > 5.0 &&
+                t.pos.x >= 0.0 && t.pos.x + t.galley.size().x <= width && t.pos.y + t.galley.size().y <= 300.0, "{width} {label} {:?}", t.rect);
+        }
+    }
+}
+
+#[test]
+fn forgetting_a_saved_credential_keeps_the_tuning_and_the_other_credential() {
+    let (app, port, _) = real();
+    let id = with_speaker(&app);
+    app.set_airplay_password(&id, "pw");
+    let sealed = crate::secret_store::LockedNode {
+        pointer: Some(crate::secret_store::pointer(&["airplay_pairings".into(), id.clone()])), sealed: serde_json::Value::Null,
+    };
+    app.user_config.lock().unwrap().locked_secrets.push(sealed);
+    port.act(Act::Tone(id.clone(), ToneAct::Bass(-2.0)));
+    port.act(Act::VolumeLimit(id.clone(), 62));
+    let before = app.speaker_settings(&id);
+    let page = port.speaker(&id).unwrap();
+    assert!(page.saved_password && page.saved_pairing);
+    port.act(Act::ForgetPassword(id.clone()));
+    let page = port.speaker(&id).unwrap();
+    assert!(!page.saved_password && page.saved_pairing);
+    app.set_airplay_password(&id, "another");
+    port.act(Act::ForgetPairing(id.clone()));
+    let page = port.speaker(&id).unwrap();
+    assert!(page.saved_password && !page.saved_pairing);
+    assert_eq!(app.speaker_settings(&id), before);
+}
+
+#[test]
+fn the_native_save_dialog_owns_the_report_until_it_finishes() {
+    let port = ScriptedSettings::new();
+    let (send, pending) = crossbeam_channel::bounded(1);
+    port.set(|s| s.pending_save = Some(pending));
+    let mut h = Harness::dialog(Dialog::Report(Default::default()), port);
+    h.click("Save as a file…");
+    h.click("Copy report");
+    h.click("Open a public GitHub issue");
+    h.click("Cancel");
+    assert!(h.open() && h.clipboard.is_empty());
+    send.send(ReportSave::Cancelled).unwrap();
+    h.settle();
+    assert!(!h.shows("Saved as") && !h.shows("Couldn’t save"));
+    h.click("Copy report");
+    assert!(!h.clipboard.is_empty());
 }

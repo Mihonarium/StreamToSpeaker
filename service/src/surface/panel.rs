@@ -322,8 +322,7 @@ impl Drawn {
         resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &a.label));
         let l = look_as_exact(ui, &resp, &a.label);
         if l.hovered || l.pressed {
-            ui.painter()
-                .rect_filled(r, ROUND, if l.pressed { t.c.pressed } else { t.c.hover });
+            t.hover_plate(ui.painter(), r, ROUND, l.pressed);
         }
         let glyph_rect = square(r.center(), side);
         if glyph == Icon::Gear {

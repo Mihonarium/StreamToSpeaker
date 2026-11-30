@@ -1,7 +1,6 @@
 use super::*;
 use crate::airplay::fake_raop::{Answer, FakeRaop};
 use crate::model::facts::{Applies, Level, Progress, SearchPhase};
-use crate::engine::place_driver::scene::CANT_FIND_AFTER_MS;
 use crate::model::situation::{ConnKind, RowState};
 use crate::user_config::SpeakerSettings;
 
@@ -531,7 +530,16 @@ fn discovery_search_times_out_then_clears_on_a_find() {
         None,
     ));
     assert_eq!(r.driver.scene().search.phase, SearchPhase::Looking);
-    r.driver.skip(CANT_FIND_AFTER_MS);
+    let app = r.driver.app.clone();
+    app.search_status.lock().unwrap().started -= Duration::from_secs(11);
+    assert_eq!(r.driver.scene().search.phase, SearchPhase::NoneFound);
+    let old = app.search_status.lock().unwrap().started;
+    r.windows.connect_to(vec![crate::platform::NetConnection { id: "other-home".into(), name: Some("Other Wi-Fi".into()),
+        kind: ConnKind::WiFi, adapter: None, private: None }]);
+    r.driver.look();
+    app.search_failed(old, "old search".into());
+    assert_eq!(r.driver.scene().search.phase, SearchPhase::Looking);
+    app.search_status.lock().unwrap().started -= Duration::from_secs(11);
     assert_eq!(r.driver.scene().search.phase, SearchPhase::NoneFound);
     let fake = FakeRenderer::start(answer);
     found.replace(vec![crate::ssdp::fetch_and_parse_device(
@@ -542,6 +550,19 @@ fn discovery_search_times_out_then_clears_on_a_find() {
     .unwrap()]);
     r.advance(1000);
     assert_eq!(r.driver.scene().search, Default::default());
+}
+
+#[test]
+fn search_again_restarts_the_wait_and_search_all_networks_releases_the_saved_adapter() {
+    let mut r = Rig::on(App::with_settings(App::test_config(), UserConfig::in_memory(), Some(DiscoveryState::new()), None));
+    let app = r.driver.app.clone();
+    app.search_status.lock().unwrap().started -= Duration::from_secs(11);
+    assert_eq!(r.driver.scene().search.phase, SearchPhase::NoneFound);
+    r.send(Command::SearchAgain);
+    assert_eq!(r.driver.scene().search.phase, SearchPhase::Looking);
+    app.user_config.lock().unwrap().discovery_adapter = Some(crate::discovery_net::SavedAdapter { key: "wifi".into(), name: "Wi-Fi".into() });
+    r.send(Command::SearchAllNetworks);
+    assert!(app.user_config.lock().unwrap().discovery_adapter.is_none());
 }
 
 #[test]

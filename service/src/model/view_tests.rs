@@ -137,10 +137,13 @@ fn settings_file_notices_describe_what_the_app_can_recover() {
     let read = |n: LoadNotice| n.panel_text(lang, &|_| None).unwrap();
     assert!(read(LoadNotice { all_reset: true, ..Default::default() }).contains("default settings"));
     assert!(read(LoadNotice { restored_from_backup: true, ..Default::default() }).contains("backup copy"));
+    for (kind, cause) in [(crate::user_config::FailKind::Refused, "read-only"), (crate::user_config::FailKind::DiskFull, "disk is full")] {
+        assert!(SaveProblem::Failed { why: String::new(), kind }.panel_text(lang).contains(cause));
+    }
     let notice = LoadNotice { reset: ["show_as", "delay_change_ms", "tone", "volume_limit", "song_titles"].iter()
         .map(|field| vec!["speaker_settings".into(), "id".into(), (*field).into()]).collect(), reset_kept_as: Some("copy".into()), ..Default::default() };
     let line = read(notice);
     assert!(line.contains("A speaker’s name, A speaker’s delay, A speaker’s tone, and 2 more."));
     assert!(line.contains("copy of the original settings"));
-    assert!(SaveProblem::CopyNotKept { why: String::new() }.panel_text(lang).contains("next time"));
+    assert!(SaveProblem::CopyNotKept { why: String::new() }.panel_text(lang).contains("start it again to retry"));
 }

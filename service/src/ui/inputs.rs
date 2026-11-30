@@ -37,12 +37,17 @@ impl<'a> Switch<'a> {
 
     /// Draw it; the new value when the person flipped it.
     pub fn show(self, ui: &mut Ui) -> Option<bool> {
+        self.show_focused(ui, false)
+    }
+
+    pub(crate) fn show_focused(self, ui: &mut Ui, focus: bool) -> Option<bool> {
         let t = Theme::of(ui.ctx());
         let words = if self.on { "On" } else { "Off" };
         let galley = self.state_words.then(|| ui.painter().layout_no_wrap(words.into(), t.font(size::CONTROL), t.c.text));
         let words_w = galley.as_ref().map_or(0.0, |g| g.size().x + 12.0);
         let sense = if self.enabled { Sense::click() } else { Sense::hover() };
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(words_w + 40.0, 24.0), sense);
+        if focus { resp.request_focus(); resp.scroll_to_me(Some(egui::Align::Center)); }
         resp.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, self.enabled, self.on, self.name));
         let l = look_as(ui, &resp, self.name);
         let p = ui.painter();
@@ -192,9 +197,10 @@ impl<'a> Check<'a> {
     }
 
     /// Draw it; the new value when the person ticked or unticked it.
-    pub fn show(self, ui: &mut Ui) -> Option<bool> {
-        let (rect, l, resp) = mark_row(ui, self.title, self.description, self.enabled, WidgetType::Checkbox, self.checked);
+    pub fn show(mut self, ui: &mut Ui) -> Option<bool> {
         let t = Theme::of(ui.ctx());
+        if t.mode.contrast().is_some() { self.enabled &= ui.is_enabled(); }
+        let (rect, l, resp) = mark_row(ui, self.title, self.description, self.enabled, WidgetType::Checkbox, self.checked);
         let p = ui.painter();
         let b = Rect::from_min_size(egui::pos2(rect.left(), rect.top() + 1.0), Vec2::splat(18.0));
         if self.checked {
@@ -305,7 +311,9 @@ impl<'a> DropDown<'a> {
         let popup = self.id.with("list");
         let open = ui.memory(|m| m.is_popup_open(popup));
         let p = ui.painter();
-        let fill = if !self.enabled {
+        let fill = if let Some(system) = t.mode.contrast() {
+            system.button
+        } else if !self.enabled {
             t.c.control.gamma_multiply(0.4)
         } else if l.pressed || open {
             t.c.control_pressed
@@ -316,7 +324,7 @@ impl<'a> DropDown<'a> {
         };
         p.rect_filled(rect, radius::CONTROL, fill);
         p.rect_stroke(rect.shrink(0.5), radius::CONTROL, Stroke::new(1.0_f32, t.c.control_border));
-        let color = if self.enabled { t.c.text } else { t.c.text_disabled };
+        let color = if self.enabled { t.mode.contrast().map_or(t.c.text, |c| c.button_text) } else { t.c.text_disabled };
         let mut g = p.layout_no_wrap(current.replace(['\r', '\n'], " "), font, color);
         let room = (width - DROP_DOWN_CHROME).max(0.0);
         if value_width(&g) > room {
@@ -326,7 +334,7 @@ impl<'a> DropDown<'a> {
             g = ui.fonts(|f| f.layout_job(job));
         }
         p.galley(egui::pos2(rect.left() + 10.0, rect.center().y - g.size().y / 2.0), g, color);
-        Icon::ChevronDown.paint(p, Rect::from_center_size(egui::pos2(rect.right() - 18.0, rect.center().y), Vec2::splat(16.0)), t.c.text_secondary);
+        Icon::ChevronDown.paint(p, Rect::from_center_size(egui::pos2(rect.right() - 18.0, rect.center().y), Vec2::splat(16.0)), t.mode.contrast().map_or(t.c.text_secondary, |_| color));
         if l.focused {
             focus_ring(p, rect, radius::CONTROL, true, &t);
         }
@@ -408,11 +416,90 @@ impl<'a> TextField<'a> {
             edit = edit.hint_text(egui::RichText::new(h).color(t.c.text_disabled));
         }
         let edit_rect = rect.shrink2(Vec2::new(10.0, 2.0));
-        let resp = super::inside(ui, edit_rect, |ui: &mut Ui| ui.add_sized(edit_rect.size(), edit));
+        let resp = super::inside(ui, edit_rect, |ui: &mut Ui| ui.add_sized(edit_rect.size(), text_edit(edit, self.enabled)));
         resp.widget_info(|| WidgetInfo::labeled(WidgetType::TextEdit, true, self.name));
         let mut l = look_as(ui, &resp, self.name);
         l.enabled = self.enabled;
         ui.painter().set(bg, field_shapes(rect, l, &t));
         resp
+    }
+}
+
+/// Use the window text colour in the field and the highlight text colour
+/// over the portion the person selected.
+pub(crate) fn text_edit(edit: egui::TextEdit<'_>, enabled: bool) -> impl egui::Widget + '_ {
+    move |ui: &mut Ui| {
+        let Some(system) = Theme::of(ui.ctx()).mode.contrast() else {
+            return edit.show(ui).response;
+        };
+        let ink = if enabled && ui.is_enabled() { system.text } else { system.disabled };
+        let out = edit.text_color(ink).show(ui);
+        if let Some(range) = out.cursor_range.filter(|r| out.response.has_focus() && !r.is_empty()) {
+            let [first, last] = range.sorted_cursors().map(|c| c.rcursor);
+            let clip = out.text_clip_rect.intersect(ui.clip_rect());
+            for index in first.row..=last.row {
+                let row = &out.galley.rows[index];
+                let mut rect = row.rect;
+                if index == first.row { rect.min.x = row.x_offset(first.column); }
+                if index == last.row { rect.max.x = row.x_offset(last.column); }
+                let selected = rect.translate(out.galley_pos.to_vec2()).intersect(clip);
+                if selected.is_positive() {
+                    ui.painter().with_clip_rect(selected).galley_with_override_text_color(
+                        out.galley_pos, out.galley.clone(), system.highlight_text,
+                    );
+                }
+            }
+        }
+        out.response
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::{preview, theme::Mode};
+
+    #[test]
+    fn a_checkbox_in_a_disabled_form_uses_the_system_disabled_text() {
+        let c = preview::CONTRAST;
+        let ctx = preview::context(crate::fonts::definitions(&[], &mut |_| None).0, Mode::Contrast(c));
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                crate::ui::enabled_ui(ui, false, |ui| Check::new(true, "Diagnostics").show(ui));
+            });
+        });
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+            if t.galley.text() == "Diagnostics" && t.galley.job.sections[0].format.color == c.disabled)));
+    }
+
+    #[test]
+    fn editable_and_selected_words_use_the_two_system_text_colours() {
+        let c = preview::CONTRAST;
+        let ctx = preview::context(crate::fonts::definitions(&[], &mut |_| None).0, Mode::Contrast(c));
+        let id = egui::Id::new("note");
+        let mut note = String::from("A longer note");
+        let mut frame = || ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.add(text_edit(egui::TextEdit::multiline(&mut note).id(id), true));
+            });
+        });
+        frame();
+        ctx.memory_mut(|m| m.request_focus(id));
+        let mut state = egui::TextEdit::load_state(&ctx, id).unwrap();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(2), egui::text::CCursor::new(8),
+        )));
+        state.store(&ctx, id);
+        let output = frame();
+        let mut text = output.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "A longer note" => Some((t, s.clip_rect)),
+            _ => None,
+        });
+        let (whole, _) = text.next().unwrap();
+        assert_eq!(whole.galley.job.sections[0].format.color, c.text);
+        let (selected, clip) = text.next().unwrap();
+        assert_eq!(selected.override_text_color, Some(c.highlight_text));
+        let row = &whole.galley.rows[0];
+        assert_eq!(clip.x_range(), whole.pos.x + row.x_offset(2)..=whole.pos.x + row.x_offset(8));
     }
 }

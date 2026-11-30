@@ -1,7 +1,7 @@
 //! Draws scenes of the app's UI to PNG files, without a window.
 //!
 //!     cargo run --example ui_preview -- --out DIR [--fonts DIR]
-//!         [--theme light,dark] [--scale 100,150] [--time SECONDS] [--list]
+//!         [--theme light,dark,contrast] [--scale 100,150] [--time SECONDS] [--list]
 //!         [SCENE | PREFIX* ...]
 //!
 //! Each picture is written as `DIR/<scene>.<theme>.<scale>.png`. `--fonts`
@@ -50,7 +50,8 @@ fn parse_args() -> Result<Args, String> {
                     .map(|m| match m {
                         "light" => Ok(Mode::Light),
                         "dark" => Ok(Mode::Dark),
-                        _ => Err(format!("--theme takes light, dark or both, not {m:?}")),
+                        "contrast" => Ok(Mode::Contrast(preview::CONTRAST)),
+                        _ => Err(format!("--theme takes light, dark or contrast, not {m:?}")),
                     })
                     .collect::<Result<_, _>>()?
             }
@@ -94,7 +95,7 @@ fn main() -> ExitCode {
             if !e.is_empty() {
                 eprintln!("ui_preview: {e}");
             }
-            eprintln!("usage: ui_preview --out DIR [--fonts DIR] [--theme light,dark] [--scale 100,150] [--time S] [--list] [SCENE|PREFIX* ...]");
+            eprintln!("usage: ui_preview --out DIR [--fonts DIR] [--theme light,dark,contrast] [--scale 100,150] [--time S] [--list] [SCENE|PREFIX* ...]");
             return ExitCode::from(2);
         }
     };

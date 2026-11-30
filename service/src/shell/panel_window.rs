@@ -207,6 +207,7 @@ const FALLBACK_HEIGHT: f32 = 480.0;
 pub struct PanelWindow {
     pub state: PanelUi,
     pub cap: Option<f32>,
+    zoom: f32,
     /// The tray icon it opened from, if it did.
     icon: Option<PxRect>,
     phase: Phase,
@@ -242,6 +243,7 @@ impl PanelWindow {
         PanelWindow {
             state,
             cap: None,
+            zoom: 1.0,
             icon,
             phase: Phase::Measuring { last: 0.0, stable: 0, frames: 0 },
             focused: None,
@@ -251,6 +253,10 @@ impl PanelWindow {
     }
 
     pub fn everyday(&mut self, ui: &mut egui::Ui, snap: &crate::model::Snapshot) -> Drawn {
+        super::fit_content(ui, egui::vec2(crate::surface::panel::WIDTH, 0.0), |ui| self.draw_column(ui, snap))
+    }
+
+    fn draw_column(&mut self, ui: &mut egui::Ui, snap: &crate::model::Snapshot) -> Drawn {
         let cap = self.cap.unwrap_or(f32::INFINITY) - 2.0;
         let (_, minimum) = crate::surface::panel::heights(ui, &snap.panel, &self.state);
         let mut out = if minimum > cap + 0.5 {
@@ -319,10 +325,29 @@ impl PanelWindow {
         // Its × (the small-window form), or anything else that asks the
         // window to close: the shell closes it.
         frame.passes.notice_close(ctx);
-        let (focused, inner_height) = ctx.input(|i| {
+        let (focused, mut inner_height) = ctx.input(|i| {
             let v = i.viewport();
             (v.focused, v.inner_rect.map(|r| r.height()))
         });
+        let zoom = ctx.zoom_factor();
+        if self.zoom != zoom {
+            match self.phase {
+                Phase::Shown { place, had_focus } => {
+                    let height = place.rect.height() as f32 / place.scale;
+                    if let Some(next) = placement::place(&desktop.monitors(), self.icon, (WIDTH, height), zoom)
+                        .filter(|next| desktop.place_panel(next.rect, mode)) {
+                        inner_height = None;
+                        self.cap = Some(next.max_height);
+                        self.phase = Phase::Shown { place: next, had_focus };
+                        self.zoom = zoom;
+                    }
+                }
+                _ => {
+                    self.phase = Phase::Measuring { last: 0.0, stable: 0, frames: 0 };
+                    self.zoom = zoom;
+                }
+            }
+        }
         let drawn = draw(ctx, self);
         if !frame.passes.end(ctx, drawn.esc, drawn.commands, drawn.asks) {
             return;
@@ -380,7 +405,7 @@ impl PanelWindow {
                 return Step::Wait;
             }
             let wanted = if last > 1.0 { last } else { FALLBACK_HEIGHT };
-            let place = placement::place(&desktop.monitors(), self.icon, (WIDTH, wanted)).unwrap_or(Placement {
+            let place = placement::place(&desktop.monitors(), self.icon, (WIDTH, wanted), self.zoom).unwrap_or(Placement {
                 rect: PxRect::new(0, 0, WIDTH as i32, FALLBACK_HEIGHT as i32),
                 scale: 1.0,
                 max_height: FALLBACK_HEIGHT,

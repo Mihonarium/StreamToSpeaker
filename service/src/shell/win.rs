@@ -50,6 +50,12 @@ unsafe extern "system" fn add_monitor(m: HMONITOR, _dc: HDC, _clip: *mut RECT, d
     1
 }
 
+impl WindowsDesktop {
+    pub(super) fn text_size(&self) -> u32 {
+        read_dword(r"Software\Microsoft\Accessibility", "TextScaleFactor").unwrap_or(100)
+    }
+}
+
 impl Desktop for WindowsDesktop {
     fn monitors(&self) -> Vec<Monitor> {
         let mut list: Vec<Monitor> = Vec::new();
@@ -87,6 +93,28 @@ impl Desktop for WindowsDesktop {
 
     fn apps_are_dark(&self) -> bool {
         read_dword(PERSONALIZE, "AppsUseLightTheme") == Some(0)
+    }
+
+    fn contrast(&self) -> Option<crate::ui::theme::Contrast> {
+        use windows_sys::Win32::Graphics::Gdi::*;
+        use windows_sys::Win32::UI::Accessibility::{HIGHCONTRASTW, HCF_HIGHCONTRASTON};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETHIGHCONTRAST};
+
+        let size = std::mem::size_of::<HIGHCONTRASTW>() as u32;
+        let mut info = HIGHCONTRASTW { cbSize: size, dwFlags: 0, lpszDefaultScheme: std::ptr::null_mut() };
+        // Windows writes into the caller's sized HIGHCONTRASTW for this call.
+        let ok = unsafe { SystemParametersInfoW(SPI_GETHIGHCONTRAST, size, (&mut info as *mut HIGHCONTRASTW).cast(), 0) };
+        if ok == 0 || info.dwFlags & HCF_HIGHCONTRASTON == 0 { return None; }
+        let color = |index| {
+            // GetSysColor returns a COLORREF with red in the low byte.
+            let [r, g, b, _] = unsafe { GetSysColor(index) }.to_le_bytes();
+            egui::Color32::from_rgb(r, g, b)
+        };
+        Some(crate::ui::theme::Contrast {
+            window: color(COLOR_WINDOW), text: color(COLOR_WINDOWTEXT), disabled: color(COLOR_GRAYTEXT),
+            link: color(COLOR_HOTLIGHT), highlight: color(COLOR_HIGHLIGHT), highlight_text: color(COLOR_HIGHLIGHTTEXT),
+            button: color(COLOR_BTNFACE), button_text: color(COLOR_BTNTEXT),
+        })
     }
 
     fn place_popup(&mut self, title: &str, rect: PxRect) -> bool {
@@ -185,7 +213,7 @@ impl WindowsDesktop {
 
     /// Style and place a hidden popup window (see [`Desktop::place_popup`]).
     fn place_popup_window(title: &str, rect: PxRect) -> bool {
-        let Some(hwnd) = hidden_own_window(title) else { return false };
+        let Some(hwnd) = hidden_own_window(title).or_else(|| own_window(title, false)) else { return false };
         round_corners(hwnd);
         if let Some(keep) = ShellWindow::Popup.kept_style() {
             keep_ex_style(hwnd, keep);
@@ -303,7 +331,7 @@ pub fn open_windows_page(page: super::content::WindowsPage) {
 }
 
 /// Where a window is, frame included, in physical pixels.
-fn window_rect(hwnd: HWND) -> Option<PxRect> {
+pub(super) fn window_rect(hwnd: HWND) -> Option<PxRect> {
     use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
     // SAFETY: plain data, filled by the call.
     let mut r: RECT = unsafe { std::mem::zeroed() };

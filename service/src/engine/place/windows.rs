@@ -507,6 +507,7 @@ impl Core {
             None => {
                 if w.uses_app_output() {
                     if let Some(t) = self.pc_target(w) {
+                        if self.first_run != FirstRun::Off { self.no_speaker_chosen = true; }
                         self.win(WinTarget::Output(t), w, out);
                     }
                 }

@@ -190,7 +190,7 @@ pub struct SettingsWorld {
     pub switch_back_after_quiet: bool,
     /// *Show pop-ups by the clock about where the sound is playing* (on).
     pub notes: bool,
-    /// *Only send some apps to the speaker* (off): Windows' output is never
+    /// *Send only selected apps to the speaker* (off): Windows' output is never
     /// changed.
     pub only_some_apps: bool,
 }

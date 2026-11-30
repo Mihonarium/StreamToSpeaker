@@ -150,9 +150,11 @@ Repair runs from the folder its own program is in. Setup:
    the app reconnects. Setup offers the same on an update as the task
    "Reinstall the sound driver", never ticked by itself (`/MERGETASKS=reinstalldriver`
    in a silent run; a later silent run that doesn't name it doesn't do it
-   again), and so does the app, at the end of *Can't hear it?* (it runs this
-   script through `stream-to-speaker.exe --reinstall-driver <run id>`, with
-   administrator approval);
+   again). In the app, *Can't hear it?* offers a reinstall if Windows didn't
+   switch the output device, if the app can't get this PC's sound, or if all
+   playback checks passed and the speaker is still silent. It runs this script
+   through `stream-to-speaker.exe --reinstall-driver <run id>` with administrator
+   approval.
 4. adds two inbound Windows Firewall rules for the app
    (`scripts\Set-FirewallRule.ps1`): one for private and work networks,
    from any address (a speaker or Music Assistant can be on another subnet
@@ -280,6 +282,11 @@ Turning on *Let any device on this network get this PC's sound* in Settings
 makes the stream available to any network device whenever the app runs.
 The scripts API is available with *Let scripts and home automation control this app*
 in Settings ([HTTP API](#http-api)).
+
+The desktop windows combine the saved keyboard zoom with Windows’ text size and
+display scaling. Window placement uses that combined scale to fit the monitor’s
+work area. When a Windows contrast theme is active, the app reads its colours
+with `GetSysColor`, including the colours for links, buttons and the system tray icon.
 
 ## Speaker selection
 

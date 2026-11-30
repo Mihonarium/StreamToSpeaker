@@ -27,10 +27,13 @@ pub mod main_window;
 pub mod panel_window;
 pub mod passes;
 pub mod placement;
+pub(crate) mod tray_guide;
 pub mod popup;
 pub mod scenes;
 #[cfg(any(windows, test))]
 mod scroll;
+#[cfg(any(windows, test))]
+mod zoom;
 pub mod views;
 #[cfg(windows)]
 mod app;
@@ -42,11 +45,14 @@ mod win;
 #[cfg(windows)]
 pub use app::{run, run_app, run_scripted};
 
-use egui::{Pos2, Vec2, ViewportBuilder, WindowLevel};
+#[cfg(any(windows, test))]
+use egui::Pos2;
+use egui::{Vec2, ViewportBuilder, WindowLevel};
 
 use crate::model::command::{Command, Open};
 
 use crate::model::Snapshot;
+use crate::ui::theme::{Contrast, Mode};
 use placement::{Monitor, PxRect};
 
 /// What holds the app's windows while none of them shows.
@@ -395,14 +401,28 @@ pub struct Wiring {
     pub tick: Box<dyn Fn()>,
 }
 
-/// Where a window of `size` points opens: in the middle of the primary
-/// monitor's work area, in egui's points for a new window (which egui
-/// turns into pixels at the primary monitor's scale).
-pub fn centred(monitors: &[Monitor], size: Vec2) -> Option<Pos2> {
-    let m = monitors.iter().find(|m| m.primary).or_else(|| monitors.first())?;
-    let s = m.scale.max(0.5);
-    let (cx, cy) = ((m.work.left + m.work.right) as f32 / 2.0, (m.work.top + m.work.bottom) as f32 / 2.0);
-    Some(Pos2::new((cx / s - size.x / 2.0).max(m.work.left as f32 / s), (cy / s - size.y / 2.0).max(m.work.top as f32 / s)))
+/// Keep fixed controls reachable when a display leaves too little room for them.
+pub(crate) fn fit_content<R>(ui: &mut egui::Ui, minimum: Vec2, draw: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let available = ui.available_size();
+    let scroll = [available.x + 0.5 < minimum.x, available.y + 0.5 < minimum.y];
+    if !scroll.contains(&true) { return draw(ui); }
+    egui::ScrollArea::new(scroll).id_salt("window-content").auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.set_width(minimum.x.max(available.x));
+            if minimum.y > 0.0 { ui.set_height(minimum.y.max(available.y)); }
+            draw(ui)
+        }).inner
+}
+
+/// Size in UI points and outer origin at the dialog’s current scale.
+#[cfg(any(windows, test))]
+fn dialog_geometry(m: &Monitor, zoom: f32, current_scale: f32, wanted: Vec2) -> (Vec2, Pos2) {
+    let scale = (m.scale * zoom).max(0.5);
+    let work = Vec2::new(m.work.width() as f32, m.work.height() as f32) / scale;
+    let size = wanted.min((work - Vec2::splat(48.0)).max(Vec2::splat(1.0)));
+    let offset = (work - size - Vec2::new(2.0, 32.0)).max(Vec2::ZERO) * (scale / 2.0);
+    let origin = Vec2::new(m.work.left as f32, m.work.top as f32) + offset;
+    (size, (origin / current_scale.max(0.5)).to_pos2())
 }
 
 /// For the log: what a window's extended style bits (`GWL_EXSTYLE`) say
@@ -497,6 +517,16 @@ pub trait Desktop {
     /// Apps are set to dark.
     fn apps_are_dark(&self) -> bool;
     fn animations_enabled(&self) -> bool { true }
+    fn contrast(&self) -> Option<Contrast> { None }
+
+    fn modes(&self) -> (Mode, Mode) {
+        if let Some(c) = self.contrast() {
+            return (Mode::Contrast(c), Mode::Contrast(c));
+        }
+        let mode = |dark| if dark { Mode::Dark } else { Mode::Light };
+        (mode(self.apps_are_dark()), mode(self.taskbar_is_dark()))
+    }
+
     /// Put the panel's window at `rect` with `mode`'s look; true once it is
     /// there (moving a window to a monitor of another scale may take
     /// Windows a frame or two).
@@ -573,6 +603,7 @@ pub struct FakeDesktop {
     pub pointer: Option<PxRect>,
     pub dark_taskbar: bool,
     pub dark_apps: bool,
+    pub contrast: Option<Contrast>,
     /// How many calls to `place_panel` fail before one succeeds.
     pub slow: u32,
     pub placed: Vec<PxRect>,
@@ -597,6 +628,10 @@ impl Desktop for FakeDesktop {
 
     fn apps_are_dark(&self) -> bool {
         self.dark_apps
+    }
+
+    fn contrast(&self) -> Option<Contrast> {
+        self.contrast
     }
 
     fn place_panel(&mut self, rect: PxRect, _mode: PanelMode) -> bool {
@@ -772,14 +807,57 @@ mod tests {
     }
 
     #[test]
-    fn dialogs_open_in_the_middle_of_the_primary_monitor() {
-        let primary = Monitor { bounds: PxRect::new(0, 0, 2880, 1620), work: PxRect::new(0, 0, 2880, 1548), scale: 1.5, primary: true };
-        let other = Monitor { bounds: PxRect::new(-1920, 0, 0, 1080), work: PxRect::new(-1920, 0, 0, 1032), scale: 1.0, primary: false };
-        let p = centred(&[other, primary], Vec2::new(480.0, 260.0)).unwrap();
-        assert_eq!(p, Pos2::new(960.0 - 240.0, 516.0 - 130.0));
-        // Bigger than the work area: its corner stays on screen.
-        let p = centred(&[primary], Vec2::new(4000.0, 4000.0)).unwrap();
-        assert_eq!(p, Pos2::new(0.0, 0.0));
+    fn a_display_smaller_than_a_dialog_can_scroll_to_its_last_action() {
+        use egui::{vec2, Rect};
+        let ctx = egui::Context::default();
+        ctx.set_zoom_factor(2.25);
+        let frame = |n| {
+            let mut bounds = (Rect::NOTHING, Rect::NOTHING);
+            let input = crate::ui::preview::input(vec2(250.0, 150.0), 1.0, n as f64 * 0.1);
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
+                    fit_content(ui, vec2(360.0, 240.0), |ui| {
+                        let end = ui.max_rect().max;
+                        let action = Rect::from_min_max(end - vec2(60.0, 32.0), end);
+                        bounds = (action, ui.clip_rect());
+                        if n == 1 { ui.scroll_to_rect_animation(action, None, egui::style::ScrollAnimation::none()); }
+                    });
+                });
+            });
+            bounds
+        };
+        let _ = frame(0);
+        let (action, clip) = frame(1);
+        assert!(!clip.contains(action.center()));
+        frame(2);
+        let (action, clip) = frame(3);
+        assert!(clip.contains_rect(action), "button {action:?} in viewport {clip:?}");
+    }
+
+    #[test]
+    fn app_and_taskbar_follow_custom_contrast_and_restore_their_own_modes() {
+        let mut desktop = FakeDesktop { dark_taskbar: true, ..Default::default() };
+        assert_eq!(desktop.modes(), (Mode::Light, Mode::Dark));
+        let system = crate::ui::preview::CONTRAST;
+        for theme in [system, Contrast { link: system.highlight, ..system }] {
+            desktop.contrast = Some(theme);
+            assert_eq!(desktop.modes(), (Mode::Contrast(theme), Mode::Contrast(theme)));
+        }
+        desktop.contrast = None;
+        assert_eq!(desktop.modes(), (Mode::Light, Mode::Dark));
+    }
+
+    #[test]
+    fn dialogs_fit_the_asking_monitor_at_its_own_scale() {
+        let other = Monitor { bounds: PxRect::new(-1920, 0, 0, 1080), work: PxRect::new(-1920, 0, 0, 1032), scale: 2.0, primary: false };
+        let (size, p) = dialog_geometry(&other, 1.0, 1.0, Vec2::new(840.0, 560.0));
+        assert_eq!(size, Vec2::new(840.0, 468.0));
+        assert!(p.x >= -1920.0 && p.x + size.x * 2.0 <= 0.0);
+        assert!(p.y >= 0.0 && p.y + (size.y + 32.0) * 2.0 <= 1032.0);
+        let (_, after_move) = dialog_geometry(&other, 1.0, 2.0, size);
+        assert_eq!(after_move * 2.0, p);
+        let (zoomed, _) = dialog_geometry(&other, 1.25, 2.5, size);
+        assert!((zoomed.y + 48.0) * 2.5 <= 1032.0);
     }
 
     #[test]

@@ -918,6 +918,22 @@ impl crate::update_install::Host for UpdateHost {
     }
 }
 
+pub(crate) struct SearchStatus {
+    pub started: Instant,
+    pub error: Option<String>,
+    /// Windows joined a different network on a discovery adapter. Its IP
+    /// address can stay the same, so the adapter monitor also checks this.
+    network_changed: bool,
+}
+
+impl SearchStatus {
+    fn restart(&mut self) -> Instant {
+        self.started = Instant::now();
+        self.error = None;
+        self.started
+    }
+}
+
 pub struct App {
     /// Resolved-at-startup configuration. Immutable after `new`.
     pub config: AppConfig,
@@ -1015,6 +1031,8 @@ pub struct App {
     /// by the rescan thread on exit. Read by the GUI to show a
     /// spinner / "Scanning…" caption.
     pub rescan_in_flight: Arc<AtomicBool>,
+    /// Start of the current search and any failure of its requested rescan.
+    pub(crate) search_status: Mutex<SearchStatus>,
     /// Unix-seconds timestamp of the last completed rescan; 0 if
     /// none has run yet. GUI uses this to flash a "Found N speakers"
     /// caption for a few seconds after completion.
@@ -1635,6 +1653,7 @@ impl App {
             update: Mutex::new(UpdateState::default()),
             update_install: crate::update_install::Pipeline::new(crate::update_install::Parts::this_pc()),
             rescan_in_flight: Arc::new(AtomicBool::new(false)),
+            search_status: Mutex::new(SearchStatus { started: Instant::now(), error: None, network_changed: false }),
             last_rescan_finished_unix: Arc::new(AtomicI64::new(0)),
             last_rescan_count: Arc::new(AtomicUsize::new(0)),
             stream_gate,
@@ -1726,10 +1745,15 @@ impl App {
         (problem, notice.and_then(|n| n.describe(&|id| self.speaker_name(id))))
     }
 
-    pub(crate) fn panel_settings_attention(&self, lang: crate::model::text::Lang) -> (Option<String>, Option<String>) {
-        let save = self.settings_health.problem().map(|problem| problem.panel_text(lang));
-        let load = self.settings_notice.lock().unwrap().clone()
-            .and_then(|n| n.panel_text(lang, &|id| self.speaker_name(id)));
+    pub(crate) fn panel_settings_attention(&self, lang: crate::model::text::Lang) -> (Option<crate::model::facts::SettingsNotice>, Option<crate::model::facts::SettingsNotice>) {
+        use crate::model::{facts::SettingsNotice, Open};
+        let save = self.settings_health.problem().map(|p| p.panel_notice(lang));
+        let load = self.settings_notice.lock().unwrap().clone().and_then(|n| {
+            Some(SettingsNotice {
+                text: n.panel_text(lang, &|id| self.speaker_name(id))?,
+                open: (n.reset_kept_as.is_some() || n.unusable_kept_as.is_some()).then_some(Open::ShowSettingsCopy),
+            })
+        });
         (save, load)
     }
 
@@ -4680,6 +4704,7 @@ impl App {
     /// adapter choice, plus the monitor that pauses / resumes them as that
     /// adapter goes down and comes back.
     pub fn start_discovery(self: &Arc<Self>, ssdp_interval: Duration) {
+        self.search_restarted();
         let adapters = discovery_net::list_adapters();
         let resolved = self.resolve_scope(&adapters);
         info!("discovery: {:?}", resolved);
@@ -4808,13 +4833,22 @@ impl App {
         let _serial = self.scope_apply.lock().unwrap();
         let adapters = discovery_net::list_adapters();
         let new = self.resolve_scope(&adapters);
-        *self.adapters_cache.lock().unwrap() = adapters;
+        let active = |list: &[NetAdapter]| list.iter().filter_map(|a| Some((a.key.clone(), a.usable_ipv4()?))).collect::<Vec<_>>();
+        let mut cache = self.adapters_cache.lock().unwrap();
+        let networks_changed = new == Resolved::All && active(&cache) != active(&adapters);
+        *cache = adapters;
+        drop(cache);
         let old = std::mem::replace(&mut *self.discovery_scope.lock().unwrap(), new.clone());
-        if old == new {
+        let changed_network = std::mem::take(&mut self.search_status.lock().unwrap().network_changed);
+        if old == new && !networks_changed {
+            if changed_network && self.discovery.is_some() && !matches!(new, Resolved::Paused { .. }) {
+                self.trigger_rescan();
+            }
             self.retry_failed_airplay_discovery(&new);
             self.retry_failed_sendspin_discovery();
             return;
         }
+        self.search_restarted();
         match &new {
             Resolved::All => info!("discovery: searching on every adapter"),
             Resolved::Active { name, ip } => info!("discovery: searching on {} ({})", name, ip),
@@ -4872,6 +4906,7 @@ impl App {
             if uc.discovery_adapter == choice {
                 return;
             }
+            self.search_restarted();
             uc.discovery_adapter = choice;
             uc.save();
         }
@@ -4880,6 +4915,23 @@ impl App {
             .name("stream-to-speaker-netapply".into())
             .spawn(move || app.refresh_discovery_scope())
             .ok();
+    }
+
+    pub(crate) fn search_restarted(&self) -> Instant {
+        self.search_status.lock().unwrap().restart()
+    }
+
+    pub(crate) fn discovery_network_changed(&self) {
+        let mut status = self.search_status.lock().unwrap();
+        status.restart();
+        status.network_changed = true;
+    }
+
+    pub(crate) fn search_failed(&self, started: Instant, reason: String) {
+        let mut status = self.search_status.lock().unwrap();
+        if status.started == started {
+            status.error = Some(reason);
+        }
     }
 
     /// Fire a one-shot SSDP M-SEARCH on the same interface the periodic
@@ -4910,13 +4962,14 @@ impl App {
             }
             return;
         };
+        let started = self.search_restarted();
         let app = self.clone();
         let spawned = std::thread::Builder::new()
             .name("stream-to-speaker-rescan".to_string())
             .spawn(move || {
                 match crate::ssdp::discover_once(Duration::from_secs(3), iface, discovery.memory()) {
                     // Searched the old network; the scope moved meanwhile.
-                    Ok(_) if app.ssdp_scope() != scope => {}
+                    Ok(_) if app.ssdp_scope() != scope || app.search_status.lock().unwrap().started != started => {}
                     Ok(found) => {
                         let n = found.len();
                         info!("manual rescan: {} renderer(s) found", n);
@@ -4933,17 +4986,20 @@ impl App {
                         // A failed scan is not "no speakers found" —
                         // surface it as an error banner instead of the
                         // scan-complete label.
-                        app.record_error(format!("Couldn't scan for speakers: {}", e));
+                        app.search_failed(started, e.to_string());
                     }
                 }
                 app.rescan_in_flight.store(false, Ordering::Release);
+                if app.search_status.lock().unwrap().started != started && !app.is_shutting_down() && app.ssdp_scope().iface().is_some() {
+                    app.trigger_rescan();
+                }
             });
         if let Err(e) = spawned {
             // If the thread never started, nothing will clear the
             // in-flight flag — reset it here or every later rescan
             // would no-op at the swap guard above.
             self.rescan_in_flight.store(false, Ordering::Release);
-            self.record_error(format!("Couldn't start speaker scan: {}", e));
+            self.search_failed(started, e.to_string());
         }
     }
 
@@ -6702,7 +6758,7 @@ impl App {
     /// and then lets go. A speaker that plays something else is left
     /// alone (it gets the chime only once a person confirmed that it may
     /// stop what plays there). Runs on the caller's thread: network I/O.
-    pub(crate) fn chime_beside(self: &Arc<Self>, id: &str, confirmed: bool, level: Option<u8>, in_window: bool) -> Result<(), String> {
+    pub(crate) fn chime_beside(self: &Arc<Self>, id: &str, confirmed: bool, level: Option<u8>, in_window: bool, gen: u64) -> Result<(), String> {
         check_job()?;
         let _asking = crate::engine::cancel::asking_speaker();
         let name = self.speaker_name(id).unwrap_or_else(|| id.to_string());
@@ -6717,7 +6773,7 @@ impl App {
         if let Some((speaker, r)) = upnp {
             let _device = self.wait_for_release(&speaker, Some(&r))?;
             let local = self.local_ip_toward(r.ip)?;
-            let uri = format!("http://{}{}", SocketAddr::new(local, self.stream_port()), CHIME_PATH);
+            let uri = format!("http://{}{}?play={gen}", SocketAddr::new(local, self.stream_port()), CHIME_PATH);
             let didl = chime_didl(&uri);
             let avt = &r.av_transport_control_url;
             self.set_chime_level(&speaker, level, &VolumeControl::upnp(&r), || match r.group_volume_control_url() {
@@ -6728,6 +6784,7 @@ impl App {
             upnp::set_av_transport_uri(avt, &uri, &didl, &upnp::TRANSPORT).map_err(|e| format!("{e:#}"))?;
             check_job()?;
             upnp::play(avt).map_err(|e| format!("{e:#}"))?;
+            self.hub.chime_evidence(gen, crate::http_server::ChimeEvidence::Play { accepted: Instant::now(), ip: r.ip });
             info!("test chime on {name} beside the place");
             return Ok(());
         }
@@ -6775,6 +6832,7 @@ impl App {
             session.silence();
             return Err(e);
         }
+        self.hub.chime_evidence(gen, crate::http_server::ChimeEvidence::AirPlay { reached: session.reached(), ip: session.ip() });
         session.stop();
         check_job()?;
         info!("test chime on {name} beside the place");
@@ -8243,6 +8301,23 @@ mod tests {
         assert_eq!(pick_ssdp_iface(None, "10.0.0.5"), Some("10.0.0.5".parse().unwrap()));
     }
 
+    #[test]
+    fn a_different_network_on_the_same_address_starts_one_new_search() {
+        let config = AppConfig { ssdp_iface: Some(Ipv4Addr::LOCALHOST), ..App::test_config() };
+        let app = App::with_settings(config, UserConfig::in_memory(), Some(DiscoveryState::new()), None);
+        *app.adapters_cache.lock().unwrap() = discovery_net::list_adapters();
+        app.discovery_network_changed();
+        let requested = {
+            let mut status = app.search_status.lock().unwrap();
+            status.started -= Duration::from_secs(1);
+            status.started
+        };
+        app.refresh_discovery_scope();
+        let searching = app.search_status.lock().unwrap().started;
+        assert!(searching > requested);
+        app.refresh_discovery_scope();
+        assert_eq!(app.search_status.lock().unwrap().started, searching);
+    }
 
     /// [`App::for_tests`] with privacy mode on.
     fn test_app() -> Arc<App> {
@@ -11808,7 +11883,9 @@ mod tests {
         let notice = notice.unwrap();
         assert!(notice.starts_with("Some settings couldn't be read and were reset or left out: \
              Never use AirPlay 2’s buffered stream."), "{notice}");
-        assert!(app.panel_settings_attention(crate::model::text::Lang::English).1.unwrap().contains("Never use AirPlay 2’s buffered stream"));
+        let load = app.panel_settings_attention(crate::model::text::Lang::English).1.unwrap();
+        assert!(load.text.contains("Never use AirPlay 2’s buffered stream"));
+        assert_eq!(load.open, Some(crate::model::Open::ShowSettingsCopy));
         app.dismiss_settings_notice();
         assert_eq!(app.panel_settings_attention(crate::model::text::Lang::English), (None, None));
         assert_eq!(app.settings_attention(), (None, None));
@@ -11826,7 +11903,9 @@ mod tests {
         let app = App::with_settings(App::test_config(), UserConfig::at_path(folder.join("config.json")), None, None);
         app.set_airplay_password("airplay:aa", "hunter2");
         assert!(app.settings_attention().0.is_some(), "the failure shows");
-        assert!(app.panel_settings_attention(crate::model::text::Lang::English).0.unwrap().contains("keeps trying"));
+        let save = app.panel_settings_attention(crate::model::text::Lang::English).0.unwrap();
+        assert!(save.text.contains("keeps trying"));
+        assert_eq!(save.open, Some(crate::model::Open::SettingsFolder));
         let t0 = Instant::now();
         // Tried at once, on a thread of its own (the window doesn't wait).
         let retry = app.retry_settings_save_if_due(t0).expect("tried at once");

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use egui::Ui;
 
-use crate::model::command::{Command, Open, VolumeOwner};
+use crate::model::command::{Command, FirstRunAction, Open, VolumeOwner};
 use crate::model::panel::Sign;
 use crate::model::Snapshot;
 use crate::model::state::SpeakerId;
@@ -98,6 +98,47 @@ fn check_other_speaker(ui: &mut Ui, snap: &Snapshot, target: &SpeakerId, port: &
     }
 }
 
+fn pc_check(ui: &mut Ui, snap: &Snapshot, ask: &mut dyn FnMut(Ask)) {
+    use crate::model::situation::Doing;
+    let lang = snap.lang;
+    let scene = &snap.scene;
+    check_line(ui, Found::Info, &w!(lang, SetCheckOnPc), None, |_| ());
+    let output = scene.outputs.iter().find(|o| Some(&o.id) == scene.situation.pc_output.as_ref());
+    let Some(output) = output.filter(|_| scene.situation.doing != Doing::NothingToPlayOn) else {
+        check_line(ui, Found::Bad, &w!(lang, NothingToPlayOn), Some(&w!(lang, SetCheckNothingToPlayOnLine)), |_| ());
+        return;
+    };
+    let name = scene.output_label(output);
+    if scene.situation.doing == Doing::OutputWontPlay {
+        check_line(ui, Found::Bad, &w!(lang, SetCheckOutputWontPlay, output = &name), Some(&w!(lang, SetCheckOutputWontPlayLine)), |ui| {
+            if standard(&w!(lang, OpenWindowsSound)).show(ui).clicked() { ask(Ask::Open(crate::model::Open::SoundSettings)); }
+        });
+        return;
+    }
+    if scene.situation.doing != Doing::Playing {
+        check_line(ui, Found::Info, &w!(lang, ReadyLine), Some(&w!(lang, SetCheckStartSomethingNoChime)), |_| ());
+        return;
+    }
+    check_line(ui, Found::Good, &w!(lang, SetCheckPlaying), None, |_| ());
+    check_line(ui, Found::Good, &w!(lang, SetCheckPcPlaying, output = &name), None, |_| ());
+    if let Some(level) = &scene.volume.pc {
+        let owner = VolumeOwner::PcOutput(output.id.clone());
+        if level.muted || level.value == 0 {
+            let (title, button, command) = if level.muted {
+                (w!(lang, SetCheckPcMuted), w!(lang, Unmute), Command::SetMuted { owner, muted: false })
+            } else {
+                (w!(lang, SetCheckPcZero), w!(lang, SetSetTo, level = 20u8), Command::SetVolume { owner, level: 20 })
+            };
+            check_line(ui, Found::Bad, &title, None, |ui| {
+                if standard(&button).show(ui).clicked() { ask(Ask::Command(command)); }
+            });
+        } else {
+            check_line(ui, Found::Good, &w!(lang, SetCheckVolume, speaker = &name), Some(&w!(lang, SetCheckVolumeLevel, level = level.value)), |_| ());
+            sentence(ui, &w!(lang, SetCheckPcRoom, output = &name));
+        }
+    }
+}
+
 impl Drop for CantHearView {
     fn drop(&mut self) {
         self.hidden();
@@ -122,15 +163,73 @@ impl ViewContent for CantHearView {
         ui.spacing_mut().item_spacing.y = 8.0;
         if let Some(crate::model::situation::FirstRunStep::Two { speaker, level: Some(level), limit }) = &snap.scene.situation.first_run {
             if self.target.as_ref() == Some(speaker) {
-                // The test session reached this speaker. The live playback chain
-                // belongs to the current place and cannot diagnose this chime.
                 let name = snap.scene.speaker_name(speaker);
-                check_line(ui, Found::Good, &w!(lang, FirstChimeSent, speaker = &name), None, |_| ());
-                super::first_run::chime_volume(ui, snap, &name, *level, *limit, ask);
-                sentence(ui, &w!(lang, SetCheckCantHearRoom, speaker = &name));
-                if Button::standard(&w!(lang, PlayTestChime)).show(ui).clicked() {
-                    ask(Ask::Command(Command::FirstRunAction(crate::model::command::FirstRunAction::ChimeAgain)));
+                if let Some(command) = super::first_run::question(ui, snap, speaker) { ask(Ask::Command(command)); }
+                let check = self.port.chime_check(speaker);
+                match &check {
+                    ChimeCheck::Waiting => {
+                        ui.horizontal_top(|ui| {
+                            ui.spinner();
+                            sentence(ui, &w!(lang, FirstChimeWaiting, speaker = &name));
+                        });
+                    }
+                    ChimeCheck::Requested => check_line(ui, Found::Good, &w!(lang, FirstChimeRequested, speaker = &name), None, |_| ()),
+                    ChimeCheck::Reached => check_line(ui, Found::Good, &w!(lang, FirstChimeReached, speaker = &name), None, |_| ()),
+                    ChimeCheck::Unknown => check_line(ui, Found::Info, &w!(lang, FirstChimeUnknown, speaker = &name), None, |_| ()),
+                    ChimeCheck::NotFetched(public) | ChimeCheck::NotReached(public) => {
+                        let airplay = matches!(check, ChimeCheck::NotReached(_));
+                        if airplay {
+                            check_line(ui, Found::Bad, &w!(lang, SetCheckNotReached, speaker = &name), Some(&w!(lang, SetCheckNotReachedLine)), |_| ());
+                        } else {
+                            check_line(ui, Found::Warning, &w!(lang, FirstChimeNotFetched, speaker = &name), None, |_| ());
+                        }
+                        if let Some((network, near)) = public {
+                            let why = match (airplay, near) {
+                                (true, true) => w!(lang, SetCheckPublicAirPlayNearLine, speaker = &name),
+                                (true, false) => w!(lang, SetCheckPublicAirPlayLine, speaker = &name),
+                                (false, true) => w!(lang, SetCheckPublicNearLine, speaker = &name),
+                                (false, false) => w!(lang, SetCheckPublicLine, speaker = &name),
+                            };
+                            check_line(ui, Found::Warning, &w!(lang, SetFindPublic, network = network), Some(&why), |ui| {
+                                if standard(&w!(lang, SetOpenNetworkSettings)).show(ui).clicked() {
+                                    ask(Ask::Open(crate::model::Open::NetworkSettings));
+                                }
+                            });
+                        } else {
+                            check_line(ui, Found::Info, &w!(lang, SetCheckFirewall, speaker = &name), Some(&w!(lang, SetCheckFirewallLine, speaker = &name)), |ui| {
+                                if standard(&w!(lang, SetOpenWindowsSecurity)).show(ui).clicked() {
+                                    ask(Ask::Open(crate::model::Open::WindowsSecurity));
+                                }
+                            });
+                        }
+                    }
                 }
+                if matches!(check, ChimeCheck::Waiting | ChimeCheck::NotFetched(_)) {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+                }
+                let check_room = !matches!(check, ChimeCheck::NotFetched(_) | ChimeCheck::NotReached(_));
+                if check_room {
+                    super::first_run::chime_volume(ui, snap, &name, *level, *limit, ask);
+                    sentence(ui, &w!(lang, FirstDidntHearLouder, speaker = &name));
+                    sentence(ui, &w!(lang, FirstHeardElsewhere, speaker = &name));
+                }
+                if standard(&w!(lang, PlayAgain)).show(ui).clicked() {
+                    ask(Ask::Command(Command::FirstRunAction(FirstRunAction::ChimeAgain)));
+                }
+                if standard(&w!(lang, SetWriteReport)).show(ui).clicked() {
+                    super::open_dialog(&self.port, Dialog::Report(ReportDialog::default()), ask);
+                }
+                sentence(ui, &w!(lang, FirstUseAnywayLine, speaker = &name));
+                buttons(ui, |ui| {
+                    if standard(&w!(lang, UseAnyway, speaker = &name)).max_width(ui.max_rect().width()).show(ui).clicked() {
+                        ask(Ask::Command(Command::FirstRunAction(FirstRunAction::UseWithoutChecking)));
+                        ask(Ask::Back);
+                    }
+                    if standard(&w!(lang, ChooseAnotherSpeaker)).show(ui).clicked() {
+                        ask(Ask::Command(Command::FirstRunAction(FirstRunAction::ChooseAnother)));
+                        ask(Ask::Back);
+                    }
+                });
                 return;
             }
         }
@@ -145,17 +244,6 @@ impl ViewContent for CantHearView {
         // A test chime is offered where the place can play one.
         let chimes = id.as_ref().filter(|_| scene.situation.away.is_none()).filter(|id| snap.scene.situation.speaker(id).is_some_and(|s| s.can_chime));
         let Some(speaker) = c.speaker.clone() else {
-            use crate::model::situation::Doing;
-            if matches!(scene.situation.doing, Doing::OutputWontPlay | Doing::NothingToPlayOn) {
-                if let Some(output) = snap.panel.place.output.as_ref().filter(|_| scene.situation.doing == Doing::OutputWontPlay) {
-                    check_line(ui, Found::Bad, &w!(lang, SetCheckOutputWontPlay, output = output), Some(&w!(lang, SetCheckOutputWontPlayLine)), |ui| {
-                        if Button::standard(&w!(lang, OpenWindowsSound)).show(ui).clicked() { ask(Ask::Open(Open::SoundSettings)); }
-                    });
-                } else {
-                    check_line(ui, Found::Bad, &w!(lang, NothingToPlayOn), Some(&w!(lang, SetCheckNothingToPlayOnLine)), |_| ());
-                }
-                return;
-            }
             // Windows kept its own output when a speaker was picked: the
             // panel's note, with the ways out.
             let wanted = snap.scene.situation.standing.iter().find_map(|s| match s {
@@ -163,8 +251,9 @@ impl ViewContent for CantHearView {
                 _ => None,
             });
             let Some(wanted) = wanted else {
-                check_line(ui, Found::Info, &w!(lang, SetCheckOnPc), Some(&w!(lang, SetCheckOnPcLineView)), |_| ());
-                driver_again(ui, self.port.as_ref(), true);
+                pc_check(ui, snap, ask);
+                sentence(ui, &w!(lang, SetCheckOnPcLineView));
+                driver_again(ui, self.port.as_ref(), None);
                 return;
             };
             let name = snap.scene.speaker_name(&wanted);
@@ -179,7 +268,7 @@ impl ViewContent for CantHearView {
                     }
                 });
             });
-            driver_again(ui, self.port.as_ref(), false);
+            driver_again(ui, self.port.as_ref(), Some(w!(lang, SetDriverAgainLineRefused)));
             return;
         };
         let speaker = id.as_ref().and_then(|id| scene.speaker(id))
@@ -219,9 +308,22 @@ impl ViewContent for CantHearView {
                 Err(_) => {
                     all_good = false;
                     let quiet = if snap.scene.situation.only_some_apps { w!(lang, NothingPlaying) } else { w!(lang, ReadyLine) };
-                    let detail = snap.scene.situation.standing.iter().any(|s| matches!(s, Standing::OnlySomeApps { .. }))
-                        .then(|| super::settings_list::open_apps_line(snap)).flatten();
-                    check_line(ui, Found::Bad, &quiet, detail.as_deref(), |ui| {
+                    let detail = match (snap.scene.situation.only_some_apps, chimes.is_some()) {
+                        (true, true) => w!(lang, SetCheckStartSomethingApps, speaker = &speaker),
+                        (true, false) => w!(lang, SetCheckStartAppNoChime),
+                        (false, true) => w!(lang, SetCheckStartSomething, speaker = &speaker),
+                        (false, false) => w!(lang, SetCheckStartSomethingNoChime),
+                    };
+                    check_line(ui, Found::Info, &quiet, Some(&detail), |ui| {
+                        if snap.scene.situation.only_some_apps {
+                            if snap.scene.situation.standing.iter().any(|s| matches!(s, Standing::OnlySomeApps { .. })) {
+                                if let Some(line) = super::settings_list::open_apps_line(snap) { sentence(ui, &line); }
+                            }
+                            sentence(ui, &w!(lang, SetSomeAppsHelp));
+                            if standard(&w!(lang, ChooseApps)).show(ui).clicked() {
+                                ask(Ask::Open(crate::model::Open::VolumeMixer));
+                            }
+                        }
                         if let Some(id) = chimes {
                             if Button::standard(&w!(lang, PlayTestChime)).show(ui).clicked() {
                                 send(ask, Command::PlayTestSound(id.clone()));
@@ -507,37 +609,45 @@ impl ViewContent for CantHearView {
         }
         if all_good && c.volume.is_some() {
             gap(ui);
-            let mut text = w!(lang, SetCheckCantHearRoom, speaker = &speaker);
-            if c.untested {
-                text = format!("{text} {}", w!(lang, SetCheckUntested));
-            }
+            let mut text = if c.untested { w!(lang, SetCheckUntested, speaker = &speaker) }
+                else { w!(lang, SetCheckCantHearRoom, speaker = &speaker) };
             if c.apple_tv {
                 text = format!("{text} {}", w!(lang, SetCheckAppleTv));
             }
             let _ = Para::new(&text).lead(&w!(lang, SetCheckAllGood)).size(size::SECONDARY).tone(Tone::Primary).show(ui);
             buttons(ui, |ui| {
+                let report = |ui: &mut Ui, ask: &mut dyn FnMut(Ask)| {
+                    if Button::standard(&w!(lang, SetWriteReport)).show(ui).clicked() {
+                        super::open_dialog(&self.port, Dialog::Report(ReportDialog::default()), ask);
+                    }
+                };
+                if c.untested { report(ui, ask); }
                 if let Some(id) = chimes {
                     if Button::standard(&w!(lang, PlayTestChime)).show(ui).clicked() {
                         send(ask, Command::PlayTestSound(id.clone()));
                     }
                 }
-                if Button::standard(&w!(lang, SetWriteReport)).show(ui).clicked() {
-                    super::open_dialog(&self.port, Dialog::Report(ReportDialog::default()), ask);
-                }
+                if !c.untested { report(ui, ask); }
             });
         }
         gap(ui);
         // That the list stops at a broken step is said only when it did:
         // not at a step the app is still working on, nor after a remark.
         let connecting = matches!(snap.panel.place.state.sign, Sign::Spinner | Sign::SpinnerWarn);
-        let broken = matches!(c.playing, Some(Err(_)))
-            || matches!(c.windows, Some(Err(WindowsSends::AppElsewhere { .. } | WindowsSends::InputLost)))
+        let broken = matches!(c.windows, Some(Err(WindowsSends::AppElsewhere { .. } | WindowsSends::InputLost)))
             || (matches!(c.connected, Some(Err(()))) && !connecting)
             || matches!(c.taking, Some(Err(Taking::NotAsking { .. } | Taking::Paused)))
             || matches!(c.volume, Some(Err(_)));
-        let live = w!(lang, SetCheckLive);
-        sentence(ui, &if broken { format!("{live} {}", w!(lang, SetCheckStops)) } else { live });
-        driver_again(ui, self.port.as_ref(), false);
+        let update = if matches!(c.playing, Some(Err(_))) {
+            w!(lang, SetCheckWaitsForSound)
+        } else if broken {
+            format!("{} {}", w!(lang, SetCheckLive), w!(lang, SetCheckStops))
+        } else {
+            w!(lang, SetCheckLive)
+        };
+        sentence(ui, &update);
+        let may_help = matches!(c.windows, Some(Err(WindowsSends::InputLost))) || (all_good && c.volume.is_some());
+        driver_again(ui, self.port.as_ref(), may_help.then(|| w!(lang, SetDriverAgainLine)));
     }
 }
 
@@ -545,9 +655,8 @@ impl ViewContent for CantHearView {
 /// last thing to try when the sound still doesn't reach the speaker, also
 /// where Windows says the driver is there and works. Before the click the
 /// line explains approval and where the sound may play during the install.
-/// `on_pc`: the sound plays on this PC and no speaker was picked, so the
-/// line speaks of a speaker the person may pick.
-fn driver_again(ui: &mut Ui, port: &dyn SettingsPort, on_pc: bool) {
+/// A run that has started stays visible even if the diagnosis changes.
+fn driver_again(ui: &mut Ui, port: &dyn SettingsPort, reason: Option<String>) {
     use crate::platform::{Reinstall, ReinstallFailure};
     let lang = port.lang();
     let state = port.driver_again();
@@ -559,8 +668,9 @@ fn driver_again(ui: &mut Ui, port: &dyn SettingsPort, on_pc: bool) {
     match state {
         DriverAgain::Off => {}
         DriverAgain::Ready => {
+            let Some(reason) = reason else { return };
             gap(ui);
-            sentence(ui, &if on_pc { w!(lang, SetDriverAgainLineOnPc) } else { w!(lang, SetDriverAgainLine) });
+            sentence(ui, &reason);
             offer(ui);
         }
         DriverAgain::Asking | DriverAgain::Running => {
@@ -604,7 +714,7 @@ fn driver_again(ui: &mut Ui, port: &dyn SettingsPort, on_pc: bool) {
                     if needs_setup && Button::standard(&w!(lang, SetOpenDownloadPage)).show(ui).clicked() {
                         port.act(Act::WhatsNew);
                     }
-                    offer(ui);
+                    if reason.is_some() { offer(ui); }
                 });
             });
         }

@@ -96,7 +96,7 @@ impl Core {
         Ok(Effect::Done)
     }
 
-    /// The switch started while chosen apps could play without moving the screen reader.
+    /// The switch started while selected apps could play without moving the screen reader.
     pub(super) fn ask_for_connecting_switch(&mut self, w: &World, out: &mut Vec<Do>) -> bool {
         let Some(s) = &self.switch else { return false };
         let Some(question) = self.screen_reader_confirm(&s.speaker, s.way, w) else { return false };
@@ -402,6 +402,7 @@ impl Core {
         match act {
             FirstRunAction::Chime(k) => {
                 if self.first_run == FirstRun::One {
+                    self.no_speaker_chosen = false;
                     self.pick_failed = None;
                     if self.speaker_world(&k, w).is_some_and(|s| !s.can_chime) {
                         self.leave_first_run_step(out);
@@ -442,8 +443,10 @@ impl Core {
             FirstRunAction::Close | FirstRunAction::Done => {
                 self.leave_first_run_step(out);
                 self.first_run = FirstRun::Off;
-                self.first_run_done = true;
-                out.push(Do::Save);
+                if act == FirstRunAction::Done {
+                    self.first_run_done = true;
+                    out.push(Do::Save);
+                }
             }
             FirstRunAction::StartAtSignIn(on) => out.push(Do::StartAtSignIn(on)),
             FirstRunAction::ShowAgain => {

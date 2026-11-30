@@ -1,5 +1,5 @@
 //! Headless layout tests for the shared parts of the windows: each part is
-//! laid out at the narrowest width it is used at, at 100 % and 200 %, with
+//! laid out at the narrowest width it is used at, at 100 %, 200 % and 225 %, with
 //! words a third longer than the English and with a long Chinese name, and
 //! the emitted shapes are inspected: no two pieces of text overlap, no text
 //! runs past the part's width or out of its button, and no text is squeezed
@@ -28,7 +28,7 @@ const PANEL_ROW: f32 = 342.0;
 const SPEAKER_PAGE_DELAY: f32 = 470.0;
 /// Settings at its smallest (640 points, the navigation as icons).
 const SETTINGS_CONTENT: f32 = 550.0;
-const SCALES: [f32; 2] = [1.0, 2.0];
+const SCALES: [f32; 3] = [1.0, 2.0, 2.25];
 
 const CHINESE: &str = "客厅里的索诺斯音箱和餐厅的音箱";
 const LONG_NAME: &str = "Living Room + Dining Room + Kitchen";
@@ -65,12 +65,20 @@ fn fonts() -> egui::FontDefinitions {
 /// passes (fonts settle on the first), with `events` in the last pass.
 fn draw_with(width: f32, scale: f32, passes: &mut dyn FnMut(usize) -> Vec<Event>, add: &mut dyn FnMut(&mut egui::Ui)) -> Drawn {
     let ctx = preview::context(fonts(), Mode::Light);
+    // The 225% case uses Windows text size on a 100% display.
+    let native = if scale == 2.25 {
+        ctx.set_zoom_factor(scale);
+        1.0
+    } else {
+        scale
+    };
     let mut out = None;
     let mut used = Rect::NOTHING;
     for pass in 0..4 {
-        let mut input = preview::input(Vec2::new(width + 40.0, 1400.0), scale, pass as f64 * 0.1);
+        let mut input = preview::input(Vec2::new(width + 40.0, 1400.0), native, pass as f64 * 0.1);
         input.events = passes(pass);
         out = Some(ctx.run(input, |ctx| {
+            assert_eq!(ctx.pixels_per_point(), scale);
             egui::CentralPanel::default().frame(egui::Frame::none().inner_margin(20.0)).show(ctx, |ui| {
                 ui.set_width(width);
                 used = ui.scope(|ui| add(ui)).response.rect;
@@ -530,8 +538,13 @@ fn notices_and_bars_wrap_cleanly_in_the_panel_and_in_dialogs() {
                 let mut p = base.clone();
                 p.notice.as_mut().unwrap().text = text;
                 let mut part = Rect::NOTHING;
+                let mut close_left = None;
                 let mut d = draw(grid::WIDTH, scale, |ui| {
-                    part = show(ui, &p, &mut PanelUi::default(), f32::INFINITY).parts[3];
+                    let panel = show(ui, &p, &mut PanelUi::default(), f32::INFINITY);
+                    part = panel.parts[3];
+                    if let Some(close) = &p.notice.as_ref().unwrap().close {
+                        close_left = Some(panel.controls.iter().find(|c| c.command.as_ref() == Some(&close.command)).unwrap().rect.left());
+                    }
                 });
                 d.texts.retain(|t| part.intersects(t.rect));
                 assert_eq!(d.texts.len(), 2 + p.notice.as_ref().unwrap().other_links.len(), "{sample}: the words and all links");
@@ -539,6 +552,9 @@ fn notices_and_bars_wrap_cleanly_in_the_panel_and_in_dialogs() {
                 assert_clean(&d, sample);
                 let end = part.left() + if p.notice.as_ref().unwrap().close.is_some() { grid::END } else { grid::RIGHT };
                 for t in &d.texts {
+                    let compact = t.text == p.notice.as_ref().unwrap().text
+                        && t.rect.left() < part.left() + grid::TEXT - 1.0;
+                    let end = if compact { close_left.unwrap() } else { end };
                     assert!(part.contains_rect(t.rect), "{sample}: {:?} runs out of its line", t.text);
                     assert!(t.rect.right() <= end + 0.5, "{sample}: {:?} runs under the ×", t.text);
                 }

@@ -346,7 +346,7 @@ pub enum SwitchBy {
     TryAgain,
     /// Another way of the place's own speaker (*Connecting by AirPlay…*).
     Way,
-    /// First run's *I heard it* or *Use … without checking*.
+    /// First run's *I heard it* or *Use … anyway*.
     FirstRun,
 }
 
@@ -421,7 +421,7 @@ pub enum Standing {
     /// An app plays on another output of this PC while a speaker is the
     /// place.
     AppElsewhere { app: String, output: PcOutputId },
-    /// *Only send some apps to the speaker* is on and a speaker is the
+    /// *Send only selected apps to the speaker* is on and a speaker is the
     /// place; `none_playing` while no app is playing there.
     OnlySomeApps { none_playing: bool, apps: Vec<String> },
     /// The app's sound output is missing from Windows: the sound stays on

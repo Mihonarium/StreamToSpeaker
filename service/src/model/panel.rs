@@ -679,22 +679,24 @@ fn notice(scene: &Scene, place: &PlacePart, list: &ListPart, about: &About) -> O
     }
     let close = |label: String, kind| Some(Act::new(label, Command::DismissNotice(kind)));
     if let Some(text) = &facts.settings_save {
-        return Some(NoticeLine { kind: NoticeKind::SettingsSave, mark: Some(Mark::Warn), text: text.clone(), link: None, other_links: vec![], close: None });
+        return Some(NoticeLine { kind: NoticeKind::SettingsSave, mark: Some(Mark::Warn), text: text.text.clone(), link: text.open.clone().map(|o| Act::open(t!(lang, SetOpenSettingsFolder), o)), other_links: vec![], close: None });
     }
     if let Some(text) = &facts.settings_load {
         let kind = NoticeKind::SettingsLoad;
-        return Some(NoticeLine { kind, mark: Some(Mark::Info), text: text.clone(), link: None, other_links: vec![], close: close(t!(lang, Close), kind) });
+        return Some(NoticeLine { kind, mark: Some(Mark::Info), text: text.text.clone(), link: text.open.clone().map(|o| Act::open(t!(lang, NoticeShowKeptFile), o)), other_links: vec![], close: if text.open.is_none() { close(t!(lang, Close), kind) } else { None } });
     }
     // Said under an empty list already (see `about`), it isn't said twice.
     let said_under_the_list = matches!(about, About::Line { link: Some(a), .. } if *a == not_looking_link(lang));
     if let Some(adapter) = facts.adapter_off.as_ref().filter(|_| !said_under_the_list) {
-        return Some(line(
+        let mut notice = line(
             NoticeKind::AdapterOff,
             Some(Mark::Warn),
             t!(lang, NoticeNotLooking, adapter = adapter),
             not_looking_link(lang),
             None,
-        ));
+        );
+        notice.other_links.push(Act::open(t!(lang, ChooseWhereToLook), Open::SearchNetworks));
+        return Some(notice);
     }
     if let Some(missed) = &scene.situation.popups.missed {
         let mut then = scene.clone();
@@ -757,6 +759,7 @@ fn notice(scene: &Scene, place: &PlacePart, list: &ListPart, about: &About) -> O
 /// note, a row, or no speaker found.
 fn problem_shows(scene: &Scene, place: &PlacePart, list: &ListPart, about: &About) -> bool {
     scene.situation.amber
+        || (scene.speakers.is_empty() && scene.search.phase == SearchPhase::NoneFound)
         || scene.situation.standing.contains(&Standing::OutputMissing)
         || scene.notices.adapter_off.is_some()
         || matches!(place.state.sign, Sign::Warn | Sign::SpinnerWarn)
@@ -774,27 +777,33 @@ pub(crate) fn search_line(scene: &Scene) -> Option<SearchLine> {
     match scene.search.phase {
         SearchPhase::Found | SearchPhase::Off => None,
         SearchPhase::Looking => Some(SearchLine { text: t!(lang, Searching), spinner: true, link: None }),
-        SearchPhase::NoneFound => Some(none_found(lang)),
+        SearchPhase::NoneFound => None,
     }
 }
 
-fn none_found(lang: Lang) -> SearchLine {
-    SearchLine {
-        text: t!(lang, NoSpeakersOnNetwork),
-        spinner: false,
-        link: Some(Act::open(t!(lang, Why), Open::SpeakerMissing(None))),
+pub(crate) fn none_found(lang: Lang) -> NoteView {
+    NoteView {
+        mark: Mark::Info,
+        title: t!(lang, NoSpeakersOnNetwork),
+        sentence: t!(lang, NoneFoundLine),
+        button: Some(Act::new(t!(lang, SetSearchAgain), Command::SearchAgain)),
+        close: None,
     }
 }
 
 pub(crate) fn first_run_search(scene: &Scene) -> Option<SearchLine> {
-    if scene.search.phase == SearchPhase::Off {
-        return scene.speakers.is_empty().then(|| none_found(scene.lang));
-    }
-    search_line(scene).or_else(|| Some(SearchLine {
-        text: if scene.speakers.is_empty() { t!(scene.lang, Searching) } else { t!(scene.lang, LookingForMore) },
-        spinner: true,
-        link: None,
-    }))
+    if scene.notices.adapter_off.is_some() { return None; }
+    let lang = scene.lang;
+    let text = match scene.search.phase {
+        SearchPhase::Off if !scene.speakers.is_empty() => return None,
+        SearchPhase::NoneFound if scene.speakers.is_empty() => return None,
+        SearchPhase::NoneFound | SearchPhase::Off => t!(lang, NoSpeakersOnNetwork),
+        SearchPhase::Looking => t!(lang, Searching),
+        SearchPhase::Found if scene.search.searching => t!(lang, LookingForMore),
+        SearchPhase::Found => t!(lang, FirstLaterSpeakers),
+    };
+    Some(SearchLine { text, spinner: scene.search.phase == SearchPhase::Looking
+        || (scene.search.phase == SearchPhase::Found && scene.search.searching), link: None })
 }
 
 fn about(scene: &Scene, list: &ListPart) -> About {
@@ -855,13 +864,15 @@ fn about(scene: &Scene, list: &ListPart) -> About {
         // Nothing is listed because the app isn't looking: the line under
         // the list says why, in place of the notice line.
         About::Line { text: t!(lang, NoticeNotLooking, adapter = adapter), link: Some(not_looking_link(lang)) }
+    } else if list.rows.is_empty() && scene.search.phase == SearchPhase::NoneFound {
+        About::Note(none_found(lang))
     } else {
         About::Empty
     }
 }
 
 fn not_looking_link(lang: Lang) -> Act {
-    Act::open(t!(lang, ChooseWhereToLook), Open::SpeakerMissing(None))
+    Act::new(t!(lang, SetLookEverywhere), Command::SearchAllNetworks)
 }
 
 fn cancel_connecting(lang: Lang, speaker: &str) -> Act {

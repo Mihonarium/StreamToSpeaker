@@ -5,7 +5,7 @@ use super::facts::*;
 use super::scene::*;
 use super::situation::*;
 use super::state::{PcOutputId, Place, SpeakerId};
-use super::text::{t, Lang, LocalTime};
+use super::text::{Lang, LocalTime};
 
 pub fn id(name: &str) -> SpeakerId {
     SpeakerId::new(name)
@@ -244,16 +244,50 @@ pub fn named(name: &str) -> Scene {
     match name {
         "pc-plain" => {}
         "pc-welcome-pick" => s.situation.first_run = Some(FirstRunStep::One),
-        "pc-welcome-looking" | "pc-welcome-none-found" => {
+        "pc-welcome-no-speaker-chosen" | "pc-welcome-no-speaker-before-switch" => {
+            s.situation.first_run = Some(if name.ends_with("switch") {
+                FirstRunStep::Two { speaker: k, level: None, limit: 100 }
+            } else { FirstRunStep::One });
+            s.situation.standing.push(Standing::NoSpeakerChosen);
+        }
+        "updated-from-earlier" => {
+            on_pc(&mut s);
+            s.notices.updated_to = Some("0.2.0".into());
+        }
+        "pc-welcome-code" => {
+            s = named("pc-den-needs-code");
+            s.situation.first_run = Some(FirstRunStep::One);
+            s.situation.pick_failed = Some(PickFailed { speaker: id("den"), why: PickWhy::NeedsSecret(super::state::Secret::Code),
+                by: SwitchBy::FirstRun, from: SwitchFrom::Window });
+        }
+        "pc-welcome-password" => {
+            s = named("pc-office-needs-password");
+            s.situation.first_run = Some(FirstRunStep::One);
+            s.situation.pick_failed.as_mut().unwrap().by = SwitchBy::FirstRun;
+        }
+        "pc-welcome-looking" | "pc-welcome-none-found" | "pc-welcome-search-off" | "pc-welcome-wifi-disconnected" => {
             s.situation.first_run = Some(FirstRunStep::One);
             s.situation.speakers.clear();
             s.speakers.clear();
-            s.search.phase = if name.ends_with("looking") { SearchPhase::Looking } else { SearchPhase::NoneFound };
+            s.search.phase = match name {
+                "pc-welcome-looking" => SearchPhase::Looking,
+                "pc-welcome-none-found" => SearchPhase::NoneFound,
+                _ => SearchPhase::Off,
+            };
+            if name.ends_with("disconnected") { s.notices.adapter_off = Some("Wi-Fi".into()); }
         }
         "pc-welcome-busy" => {
             s.situation.first_run = Some(FirstRunStep::One);
             row_state(&mut s, &k, RowState::PlayingElse);
             s.situation.confirm_in_panel = Some(Confirm::ChimeBusy { speaker: k, who: None });
+        }
+        "pc-welcome-retry-busy" | "pc-welcome-retry-failed" => {
+            s = named("pc-welcome-chime");
+            if name.ends_with("busy") {
+                s.situation.confirm_in_panel = Some(Confirm::ChimeBusy { speaker: k, who: None });
+            } else {
+                s.situation.pick_failed = Some(PickFailed { speaker: k, why: PickWhy::NotResponding, by: SwitchBy::FirstRun, from: SwitchFrom::Window });
+            }
         }
         "pc-welcome-chime" => s.situation.first_run = Some(FirstRunStep::Two { speaker: k, level: Some(25), limit: 100 }),
         "kitchen-welcome-done" => s.situation.first_run = Some(FirstRunStep::Three { speaker: k }),
@@ -535,14 +569,24 @@ pub fn named(name: &str) -> Scene {
             row_state(&mut s, &id("garage"), RowState::Plain);
             s.notices.donation_due = true;
         }
-        "notice-settings-save" => s.notices.settings_save = Some(t!(s.lang, NoticeSaveRetry)),
-        "notice-settings-load" => {
+        "notice-settings-save" | "notice-settings-refused" | "notice-settings-disk-full" => {
+            use crate::user_config::{FailKind, SaveProblem};
+            let kind = match name {
+                "notice-settings-refused" => FailKind::Refused,
+                "notice-settings-disk-full" => FailKind::DiskFull,
+                _ => FailKind::Other,
+            };
+            s.notices.settings_save = Some(SaveProblem::Failed { why: String::new(), kind }.panel_notice(s.lang));
+        }
+        "notice-settings-load" | "notice-settings-kept-file" => {
+            let kept = name == "notice-settings-kept-file";
             let n = crate::user_config::LoadNotice {
+                reset_kept_as: kept.then(|| "config.json.original".into()),
                 reset: vec![vec!["speaker_settings".into(), "kitchen".into(), "delay_change_ms".into()],
                             vec!["speaker_settings".into(), "office".into(), "show_as".into()]],
                 ..Default::default()
             };
-            s.notices.settings_load = n.panel_text(s.lang, &|id| Some(s.speaker_name(&SpeakerId::new(id))));
+            s.notices.settings_load = n.panel_text(s.lang, &|id| Some(s.speaker_name(&SpeakerId::new(id)))).map(|text| super::facts::SettingsNotice { text, open: kept.then_some(super::Open::ShowSettingsCopy) });
         }
         "notice-not-looking" => {
             on_pc(&mut s);
@@ -698,6 +742,9 @@ macro_rules! with_sample_names {
             "pc-kitchen-available-again",
             "pc-plain",
             "pc-welcome-pick",
+            "pc-welcome-no-speaker-chosen",
+            "pc-welcome-no-speaker-before-switch",
+            "updated-from-earlier",
             "pc-welcome-busy",
             "pc-welcome-looking",
             "pc-welcome-none-found",
@@ -765,7 +812,7 @@ macro_rules! with_sample_names {
             "notice-updated",
             "notice-donation",
             "notice-settings-save",
-            "notice-settings-load",
+            "notice-settings-load", "notice-settings-kept-file", "notice-settings-refused", "notice-settings-disk-full",
             "notice-not-looking",
             "notice-not-looking-listed",
             "notice-with-problem",

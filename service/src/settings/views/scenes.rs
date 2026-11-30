@@ -29,6 +29,11 @@ pub fn scenes() -> Vec<Scene> {
         s("view-speaker-office", 1220.0, speaker_office),
         s("view-speaker-office-sonos", 1220.0, speaker_office_short),
         s("view-speaker-needs-code", 1080.0, speaker_needs_code),
+        s("view-speaker-credentials", 0.0, |ui, _| speaker_view(ui, "saved-credentials", "kitchen-playing", Names::Usual, "kitchen", |s| {
+            let p = s.pages.iter_mut().find(|p| p.row.id == "kitchen").unwrap();
+            p.saved_password = true;
+            p.saved_pairing = true;
+        }, |view| view)),
         s("view-speaker-needs-password", 1220.0, speaker_needs_password),
         s("view-speaker-not-found", 1120.0, speaker_garage),
         s("view-speaker-homepod-pair", 1220.0, speaker_bedroom),
@@ -51,7 +56,7 @@ pub fn scenes() -> Vec<Scene> {
         s("view-settings-advanced-changed", 0.0, |ui, _| advanced(ui, AdvancedScene::Changed)),
         s("view-settings-advanced-reset", 0.0, |ui, _| advanced(ui, AdvancedScene::Reset)),
         s("view-settings-advanced-earlier", 0.0, |ui, _| advanced(ui, AdvancedScene::Earlier)),
-        s("view-settings-all-on", 1590.0, settings_open),
+        s("view-settings-all-on", 0.0, settings_open),
         s("view-settings-phone-link-moved", 0.0, |ui, _| settings_view(ui, "settings-phone-link-moved", |s| {
             let phone = s.privacy.phone.as_mut().unwrap();
             phone.moved = Some(crate::model::text::t!(crate::model::Lang::English, SetLinkMoved, old = 5900, new = 5901));
@@ -77,17 +82,54 @@ pub fn scenes() -> Vec<Scene> {
         s("apps-settings-shift", 0.0, apps_shift),
         s("apps-speaker-delay-key", 0.0, apps_speaker_delay_key),
         s("apps-settings-screen-reader", 0.0, apps_screen_reader),
-        s("view-missing", 860.0, missing_start),
+        s("view-missing", 0.0, missing_start),
         s("view-missing-disconnected", 0.0, missing_disconnected),
-        s("view-missing-searching", 760.0, missing_searching),
-        s("view-missing-found", 800.0, missing_found),
-        s("view-missing-two-ways", 900.0, missing_two_ways),
-        s("view-missing-nothing", 800.0, missing_nothing),
-        s("view-missing-by-hand", 900.0, missing_by_hand),
-        s("view-missing-hidden", 980.0, missing_hidden),
-        s("view-missing-pair-waiting", 720.0, missing_pair_waiting),
-        s("view-check-step-by-step", 860.0, check),
-        s("view-check-step-by-step-public", 860.0, check_public),
+        s("view-missing-searching", 0.0, missing_searching),
+        s("view-missing-found", 0.0, missing_found),
+        s("view-missing-two-ways", 0.0, missing_two_ways),
+        s("view-missing-nothing", 0.0, missing_nothing),
+        s("view-missing-by-hand", 0.0, missing_by_hand),
+        s("view-missing-hidden", 0.0, missing_hidden),
+        s("view-missing-pair-waiting", 0.0, missing_pair_waiting),
+        s("view-missing-search-failed", 0.0, check),
+        s("view-missing-public", 0.0, check_public),
+        s("view-welcome-didnt-hear", 0.0, |ui, _| welcome_check(ui, ChimeCheck::Unknown)),
+        s("view-cant-hear-welcome-retry-busy", 0.0, |ui, _| welcome_retry(ui, "pc-welcome-retry-busy")),
+        s("view-cant-hear-welcome-retry-failed", 0.0, |ui, _| welcome_retry(ui, "pc-welcome-retry-failed")),
+        s("view-cant-hear-welcome-waiting", 0.0, |ui, _| welcome_check(ui, ChimeCheck::Waiting)),
+        s("view-cant-hear-welcome-requested", 0.0, |ui, _| welcome_check(ui, ChimeCheck::Requested)),
+        s("view-cant-hear-welcome-reached", 0.0, |ui, _| welcome_check(ui, ChimeCheck::Reached)),
+        s("view-cant-hear-welcome-not-fetched-public", 0.0, |ui, _| welcome_check(ui, ChimeCheck::NotFetched(Some(("HomeNet".into(), false))))),
+        s("view-cant-hear-welcome-not-fetched-near", 0.0, |ui, _| welcome_check(ui, ChimeCheck::NotFetched(Some(("HomeNet".into(), true))))),
+        s("view-cant-hear-welcome-not-fetched-firewall", 0.0, |ui, _| welcome_check(ui, ChimeCheck::NotFetched(None))),
+        s("view-cant-hear-welcome-not-reached-public", 0.0, |ui, _| welcome_check(ui, ChimeCheck::NotReached(Some(("HomeNet".into(), false))))),
+        s("view-cant-hear-welcome-not-reached-near", 0.0, |ui, _| welcome_check(ui, ChimeCheck::NotReached(Some(("HomeNet".into(), true))))),
+        s("view-cant-hear-welcome-not-reached-firewall", 0.0, |ui, _| welcome_check(ui, ChimeCheck::NotReached(None))),
+        s("view-cant-hear-pc-idle", 0.0, |ui, _| pc_check(ui, "idle")),
+        s("view-cant-hear-pc-muted", 0.0, |ui, _| pc_check(ui, "muted")),
+        s("view-cant-hear-pc-zero", 0.0, |ui, _| pc_check(ui, "zero")),
+        s("view-cant-hear-pc-blocked", 0.0, |ui, _| pc_check(ui, "blocked")),
+        s("view-cant-hear-pc-no-output", 0.0, |ui, _| pc_check(ui, "no-output")),
+        s("view-cant-hear-selected-apps", 0.0, |ui, _| cant_hear(ui, "selected-apps", "apps-panel-playing", |s| { s.playback.playing = Some(Err(None)); s.playback.windows = None; s.playback.connected = None; s.playback.taking = None; s.playback.volume = None; })),
+        s("view-missing-target-manual", 0.0, |ui, _| target_missing(ui, "garage", "kitchen-playing")),
+        s("view-missing-target-not-found", 0.0, |ui, _| target_missing(ui, "garage", "pc-plain")),
+        s("view-missing-target-not-responding", 0.0, |ui, _| target_missing(ui, "kitchen", "pc-kitchen-didnt-respond")),
+        s("view-missing-target-pair", 0.0, |ui, _| target_missing(ui, "bedroom", "kitchen-pairs")),
+        s("view-missing-target-found", 0.0, |ui, _| target_missing(ui, "office", "pc-plain")),
+        s("view-missing-by-hand-invalid", 0.0, |ui, _| missing_view(ui, "manual-invalid", |s| {
+            let error = crate::manual_speakers::validate(crate::manual_speakers::ManualKind::AirPlay, "", "garage.local", "70000", &[]).unwrap_err();
+            s.probe = Probe::Invalid(error);
+        }, |v| {
+            let mut v = v.by_hand().with_address("garage.local");
+            v.port_typed = "70000".into();
+            v
+        })),
+        s("view-missing-by-hand-added", 0.0, |ui, _| missing_view(ui, "manual-added", |s| s.probe = Probe::Added, |v| {
+            let mut v = v.by_hand().with_address("garage.local");
+            v.added = Some("garage.local".into());
+            v
+        })),
+        s("view-missing-by-hand-upnp", 0.0, |ui, _| missing_view(ui, "by-hand-upnp", no_hidden, |v| v.by_hand_upnp())),
         s("view-cant-hear-all-good", 860.0, cant_hear_good),
         s("view-cant-hear-cant-tell", 900.0, cant_hear_cant_tell),
         s("view-cant-hear-muted", 760.0, cant_hear_muted),
@@ -129,9 +171,43 @@ pub fn scenes() -> Vec<Scene> {
             let mut v = MissingView::new(port(Names::Usual, |_| ())).for_target(Some(crate::model::SpeakerId::new("garage")));
             frame(ui, "missing-garage", &mut v, &snap("kitchen-playing"));
         }),
-        s("view-cant-hear-on-this-pc", 360.0, cant_hear_pc),
+        s("view-cant-hear-on-this-pc", 0.0, cant_hear_pc),
         s("view-music-assistant-off", 520.0, ma_off),
         s("view-music-assistant-setting-up", 1120.0, ma_setting_up),
+        s("view-music-assistant-pick", 0.0, |ui, _| ma(ui, "ma-pick", |s| {
+            s.ma.code = None;
+            s.ma.paired_with = vec![("home-id".into(), "Music Assistant (Home)".into())];
+            s.ma.paired_connection = true;
+        })),
+        s("view-music-assistant-picked-waiting", 0.0, |ui, _| ma(ui, "ma-picked", |s| {
+            s.ma.picked = true;
+            s.ma.code = None;
+            s.ma.paired_with = vec![("home".into(), "Music Assistant (Home)".into())];
+            s.ma.paired_connection = true;
+        })),
+        s("view-music-assistant-renamed", 0.0, |ui, _| ma(ui, "ma-renamed", |s| {
+            s.ma.previous_name = Some(s.ma.appears_as.clone());
+            s.ma.appears_as = "Living Room PC".into();
+        })),
+        s("view-music-assistant-paused", 0.0, |ui, _| ma(ui, "ma-paused", |s| {
+            s.ma.code = None;
+            s.ma.paused = true;
+        })),
+        s("view-music-assistant-token", 0.0, |ui, _| {
+            let mut v = MusicAssistantView::new(port(Names::Usual, |_| ()));
+            v.st.token_shown = true;
+            frame(ui, "ma-token", &mut v, &snap("kitchen-playing"));
+        }),
+        s("view-music-assistant-unpair", 0.0, |ui, _| {
+            let mut v = MusicAssistantView::new(port(Names::Usual, |s| {
+                s.ma.code = None;
+                s.ma.paired_with = vec![("home".into(), "Music Assistant".into()), ("studio".into(), "Music Assistant".into())];
+                s.ma.paired_connection = true;
+                s.ma.connected_at = Some(("home".into(), "192.168.1.30".parse().unwrap()));
+            }));
+            v.unpairing = Some("studio".into());
+            frame(ui, "ma-unpair", &mut v, &snap("kitchen-playing"));
+        }),
         s("view-music-assistant-done", 1100.0, ma_done),
         s("view-music-assistant-not-connected", 1100.0, ma_not_connected),
         s("view-music-assistant-public-network", 1100.0, ma_public_network),
@@ -388,8 +464,8 @@ fn apps_rejected_keys(ui: &mut Ui, _: &mut Stage) {
         s.general.what_plays = Some(WhatPlays::OnlySentApps);
         s.general.shortcuts.as_mut().unwrap().on = true;
     }));
-    view.start_recording();
-    for _ in 0..2 { view.record_press(egui::Key::Minus, egui::Modifiers::CTRL); }
+    view.start_recording(0);
+    view.record_press(egui::Key::Minus, egui::Modifiers::NONE);
     frame(ui, "apps-settings-rejected-keys", &mut view, &snap("apps-panel-playing"));
 }
 
@@ -399,7 +475,7 @@ fn apps_shift(ui: &mut Ui, _: &mut Stage) {
         s.general.what_plays = Some(WhatPlays::OnlySentApps);
         s.general.shortcuts.as_mut().unwrap().on = true;
     }));
-    view.start_recording();
+    view.start_recording(0);
     view.record_press(egui::Key::F9, egui::Modifiers::CTRL | egui::Modifiers::SHIFT);
     frame(ui, "apps-settings-shift", &mut view, &snap("apps-panel-playing"));
 }
@@ -532,7 +608,7 @@ fn missing_hidden(ui: &mut Ui, _: &mut Stage) {
 }
 
 fn check(ui: &mut Ui, _: &mut Stage) {
-    let mut v = CheckView::new(port(Names::Usual, |s| {
+    let mut v = MissingView::new(port(Names::Usual, |s| {
         s.discovery.lines.push(FindLine::AirPlaySearchFailed);
     }));
     frame(ui, "check", &mut v, &snap("kitchen-playing"));
@@ -541,7 +617,7 @@ fn check(ui: &mut Ui, _: &mut Stage) {
 /// The search check on a network Windows treats as public, as it does a
 /// newly joined one.
 fn check_public(ui: &mut Ui, _: &mut Stage) {
-    let mut v = CheckView::new(port(Names::Usual, |s| {
+    let mut v = MissingView::new(port(Names::Usual, |s| {
         s.discovery.lines.retain(|line| !matches!(line, FindLine::Vpn { .. }));
         for line in &mut s.discovery.lines {
             if let FindLine::Profile { private, .. } = line {
@@ -803,6 +879,46 @@ fn cant_hear_didnt_switch(ui: &mut Ui, _: &mut Stage) {
     frame(ui, "cant-hear-didnt-switch", &mut v, &crate::model::view::view(scene, None, false, 1));
 }
 
+fn welcome_retry(ui: &mut Ui, sample: &str) {
+    let mut view = CantHearView::for_speaker(port(Names::Usual, |_| ()), Some(crate::model::samples::kitchen()));
+    frame(ui, sample, &mut view, &snap(sample));
+}
+
+fn welcome_check(ui: &mut Ui, check: ChimeCheck) {
+    let id = if matches!(check, ChimeCheck::Reached | ChimeCheck::NotReached(_)) { "office" } else { "kitchen" };
+    let id = crate::model::SpeakerId::new(id);
+    let mut scene = crate::model::samples::named("pc-welcome-chime");
+    if let Some(crate::model::situation::FirstRunStep::Two { speaker, .. }) = &mut scene.situation.first_run { *speaker = id.clone(); }
+    let p = port(Names::Usual, |s| s.chime = check);
+    let mut v = CantHearView::for_speaker(p, Some(id));
+    frame(ui, "welcome-check", &mut v, &crate::model::view::view(scene, None, false, 1));
+}
+
+fn target_missing(ui: &mut Ui, id: &str, sample: &str) {
+    let p = port(Names::Usual, |s| {
+        if let Some(garage) = s.pages.iter_mut().find(|p| p.row.id == "garage") {
+            garage.row.added_by_address = sample != "pc-plain";
+            garage.details.address = Some("garage.local".into());
+        }
+    });
+    let mut v = MissingView::new(p).for_target(Some(crate::model::SpeakerId::new(id)));
+    frame(ui, "missing-target", &mut v, &snap(sample));
+}
+
+fn pc_check(ui: &mut Ui, state: &str) {
+    use crate::model::situation::Doing;
+    let mut scene = crate::model::samples::named("pc-plain");
+    match state {
+        "idle" => scene.situation.doing = Doing::NothingPlaying,
+        "muted" => scene.volume.pc.as_mut().unwrap().muted = true,
+        "zero" => scene.volume.pc.as_mut().unwrap().value = 0,
+        "blocked" => scene.situation.doing = Doing::OutputWontPlay,
+        _ => scene.situation.doing = Doing::NothingToPlayOn,
+    }
+    let mut v = CantHearView::new(port(Names::Usual, |s| s.playback.speaker = None));
+    frame(ui, "pc-check", &mut v, &crate::model::view::view(scene, None, false, 1));
+}
+
 fn cant_hear_pc(ui: &mut Ui, _: &mut Stage) {
     cant_hear(ui, "cant-hear-pc", "pc-plain", |s| s.playback.speaker = None);
 }
@@ -823,7 +939,8 @@ fn ma_setting_up(ui: &mut Ui, _: &mut Stage) {
 fn ma_done(ui: &mut Ui, _: &mut Stage) {
     ma(ui, "ma-done", |s| {
         s.ma.code = None;
-        s.ma.paired_with = vec!["Music Assistant (Home)".into()];
+        s.ma.paired_with = vec![("home-id".into(), "Music Assistant (Home)".into())];
+        s.ma.paired_connection = s.ma.found_by.is_some();
         s.ma.played = Some(None);
     });
 }
@@ -842,7 +959,8 @@ fn ma_not_connected(ui: &mut Ui, _: &mut Stage) {
     ma(ui, "ma-not-connected", |s| {
         s.ma.found_by = None;
         s.ma.code = None;
-        s.ma.paired_with = vec!["Music Assistant (Home)".into()];
+        s.ma.paired_with = vec![("home-id".into(), "Music Assistant (Home)".into())];
+        s.ma.paired_connection = s.ma.found_by.is_some();
     });
 }
 
@@ -863,7 +981,8 @@ fn ma_elsewhere_port_in_use(ui: &mut Ui, _: &mut Stage) {
     let mut v = MusicAssistantView::new(port(Names::Usual, |s| {
         s.ma.found_by = None;
         s.ma.code = None;
-        s.ma.paired_with = vec!["Music Assistant (Home)".into()];
+        s.ma.paired_with = vec![("home-id".into(), "Music Assistant (Home)".into())];
+        s.ma.paired_connection = s.ma.found_by.is_some();
         s.ma_elsewhere = Some(Elsewhere {
             addresses: vec!["192.168.1.23".into(), "10.0.0.5".into()],
             port: 50123,

@@ -14,6 +14,17 @@ pub use crate::model::facts::SpeakerKind;
 pub use crate::user_config::ListeningScope;
 use crate::model::text::{Lang, LocalTime};
 
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum ChimeCheck {
+    #[default]
+    Unknown,
+    Waiting,
+    Requested,
+    Reached,
+    NotFetched(Option<(String, bool)>),
+    NotReached(Option<(String, bool)>),
+}
+
 /// Everything the Settings window and its dialogs read and do.
 pub trait SettingsPort: Send + Sync {
     /// The language the window speaks.
@@ -40,6 +51,7 @@ pub trait SettingsPort: Send + Sync {
     fn advanced(&self) -> AdvancedSettings;
     fn carried_over(&self) -> Option<CarriedOver>;
     fn live_counters(&self) -> Option<Vec<(String, String)>>;
+    fn chime_check(&self, speaker: &crate::model::SpeakerId) -> ChimeCheck;
     fn playback_check(&self) -> PlaybackCheck;
     /// Installing the sound driver again, offered at the end of *Can't hear
     /// it?*; [`DriverAgain::Off`] where this copy can't.
@@ -64,7 +76,8 @@ pub trait SettingsPort: Send + Sync {
     fn tone(&self, id: &str) -> Option<ToneView>;
     /// The report's text with these parts, exactly as it would be copied.
     fn report(&self, parts: ReportParts) -> String;
-    fn save_report(&self, text: &str) -> ReportSave;
+    fn save_report(&self, text: &str) -> crossbeam_channel::Receiver<ReportSave>;
+    fn open_report_issue(&self) -> Result<(), String>;
     /// Do something. Returns at once; what changed shows in the next read.
     fn act(&self, act: Act);
 }
@@ -178,6 +191,8 @@ pub enum CantPlay {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SpeakerView {
+    pub saved_password: bool,
+    pub saved_pairing: bool,
     pub row: SpeakerRow,
     /// The volume limit (0–100; 100 = none); `None` where the app can't
     /// limit this speaker.
@@ -273,12 +288,18 @@ pub struct MaView {
     pub failed: Option<String>,
     /// The name this PC appears as in Music Assistant.
     pub appears_as: String,
-    /// Step 1: found by this Music Assistant (and its address).
-    pub found_by: Option<(String, Option<String>)>,
+    /// Name already given to the connected server, if a rename is pending.
+    pub previous_name: Option<String>,
+    /// Step 1: the server that found this PC.
+    pub found_by: Option<String>,
+    pub paired_connection: bool,
+    /// Connected server identity and address, to distinguish servers with the same name.
+    pub connected_at: Option<(String, std::net::IpAddr)>,
+    pub picked: bool,
     /// Step 2: the code to type there, and the seconds it has left.
     pub code: Option<(String, Option<u32>)>,
     /// Step 2 done: paired with these servers.
-    pub paired_with: Vec<String>,
+    pub paired_with: Vec<(String, String)>,
     /// Step 3 done: it has played this PC's sound (on that day, if known).
     pub played: Option<Option<Date>>,
     /// Too many wrong codes: pairing with a code is paused.
@@ -750,7 +771,7 @@ pub struct SendspinAsk {
 #[derive(Clone, Debug, PartialEq)]
 pub struct MaCodeShow {
     pub code: String,
-    pub this_pc: String,
+    pub server: String,
     pub seconds_left: Option<u32>,
 }
 
@@ -799,10 +820,10 @@ pub struct ToneView {
     pub headroom_db: Option<f32>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReportSave {
-    Opened,
-    SavedOnly,
+    Saved(String),
+    Cancelled,
     Failed,
 }
 
@@ -824,6 +845,14 @@ impl Default for ReportParts {
 // What the window does
 // -------------------------------------------------------------------------
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum AfterPassword {
+    #[default]
+    Save,
+    Connect,
+    Chime(crate::model::SpeakerId),
+}
+
 /// Every change and act the window and its dialogs ask for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Act {
@@ -839,6 +868,8 @@ pub enum Act {
     SongTitles(String, bool),
     PairAgain(String),
     ClearSpeakerCredentials(String),
+    ForgetPassword(String),
+    ForgetPairing(String),
     ShowAs(String, String),
     // General
     WhatPlays(WhatPlays),
@@ -855,8 +886,7 @@ pub enum Act {
     Unpair(String),
     AllowPairingAgain,
     AppearsAs(String),
-    OpenMusicAssistant,
-    CancelMaPairing,
+    CloseMaCode,
     // Privacy & remote
     OnlyPlaying(bool),
     /// Let a refused device get the sound whenever `speaker` (the id of
@@ -882,6 +912,8 @@ pub enum Act {
     NewKey,
     // Help
     OpenLogFolder,
+    OpenSettingsFolder,
+    ShowSettingsCopy,
     /// Install the sound driver again, with administrator approval.
     ReinstallDriver,
     Reconnect,
@@ -913,12 +945,11 @@ pub enum Act {
     },
     NewCode(String),
     CancelPairing(String),
-    /// A password typed in the dialog; `connect`: connect with it now
-    /// (otherwise it is only kept for next time).
+    /// What to do with a password entered for this AirPlay identity.
     SubmitPassword {
         id: String,
         password: String,
-        connect: bool,
+        after: AfterPassword,
     },
     CancelPassword(String),
     SubmitSendspin {
@@ -937,12 +968,11 @@ pub enum Act {
     AddByHand {
         airplay: bool,
         host: String,
-        port: Option<u16>,
+        port: String,
         description: String,
         name: String,
     },
     ResetProbe,
-    OpenIssue(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

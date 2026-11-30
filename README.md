@@ -64,25 +64,34 @@ except on an AirPlay 2 speaker's buffered stream, which is AAC.
 ## Getting started
 
 The first time the app opens, it asks where this PC's sound should play and
-lists the speakers it finds on your network. Click one: the app plays a short
-chime on it and asks whether you heard it. Choose **I heard it**, and this
-PC's sound plays there. If the speaker can't play the sound, it moves to this
-PC and the app tells you why. The last step offers **Start when I sign in
-to Windows**. If no speaker shows up, **Speaker missing?**
-under the list helps.
+lists the speakers it finds on your network. Choose a speaker here. Stream To
+Speaker changes the output device in Windows for you. If the speaker supports
+a test chime, the app asks whether you heard it. Choose **I heard it** to
+play this PC’s sound there. For a speaker without a chime, choose **Switch to**
+followed by its name. If the speaker can't play the sound, it moves to this PC
+and the app tells you why. The last step offers **Start
+when I sign in to Windows**. If no speaker shows up, **Speaker missing?**
+under the list helps. **Use this PC for now** opens the ordinary panel. If you
+leave the welcome before choosing a speaker, it returns next time you start
+the app with no speaker remembered.
 
 <p align="center">
-  <img src="docs/first-run-did-you-hear-the-chime.png" width="424" alt="The first start: Did you hear the chime on Kitchen? If you did, this PC's sound will play on Kitchen. Buttons: I heard it, I didn't hear it. A slider for the volume on Kitchen, and the buttons Play it again and Use Kitchen without checking.">
+  <img src="docs/first-run-did-you-hear-the-chime.png" width="424" alt="The first start: Did you hear the chime on Kitchen? If you did, this PC's sound will play on Kitchen. Buttons: I heard it, I didn't hear it. A slider for the volume on Kitchen, and the button Play it again.">
 </p>
 
 **I didn't hear it** opens **Can't hear it?** for that speaker (see
-[When it doesn't work](#when-it-doesnt-work)). **Settings → About → Show the
-welcome steps again** runs these steps again.
+[When it doesn’t work](#when-it-doesnt-work)). It checks
+whether this PC received a request for the chime or the speaker connected back
+during an AirPlay chime. You can try again, report a problem, choose another
+speaker or use this one anyway. **Settings → About → Show the welcome steps again**
+runs these steps again.
 
 ## Everyday use
 
-The app's icon sits in the system tray on the taskbar, or under its **^** arrow (Show hidden icons). Click it to
-open the panel:
+The app’s icon is in the system tray on the taskbar, sometimes under its **^**
+arrow (Show hidden icons). The welcome, the window and the pop-up you see
+when you first close the window show where to look. Click the icon to open
+the panel.
 
 - **At the top**: where the sound plays now, whether something is playing,
   and the volume there.
@@ -106,6 +115,10 @@ Closing the window doesn't stop the sound. A right click on the icon opens a
 menu to switch speakers, open Settings or quit. Quitting returns the usual
 sound output to this PC. Apps set to the Stream To Speaker output device go
 silent.
+
+The panel, Settings, dialogs and pop-ups follow Windows’ text size and contrast
+theme. Ctrl+Plus and Ctrl+Minus adjust the app’s zoom. Ctrl+0 returns it to the
+size you chose in Windows.
 
 The sound stays on a speaker until you switch it. If the speaker can't play
 it (it stopped responding, someone else started playing on it, or this PC
@@ -131,11 +144,11 @@ Two pages, linked at the bottom of the panel, look for the problem:
 - **Can't hear it?** follows the sound step by step: something playing on
   this PC, Windows sending it to the Stream To Speaker output device, the connection, the
   speaker getting the sound, its volume. It stops at the first step that
-  fails, says why and offers the fix, and updates by itself as things change.
-- **Speaker missing?** shows which networks the app searches. You can search
-  again or add a speaker of any kind by its address (its IP address, or
-  its `.local` name), which the speaker's own app or your router's list of
-  devices shows. Speakers you hid are listed there too.
+  fails, says why and offers the fix, and updates by itself as things change. With sound on this PC, it checks the Windows output device and its volume.
+- **Speaker missing?** shows where the app is searching and which speakers
+  are in the list. It includes network checks, speakers you hid, and setup
+  for speakers that Music Assistant controls. You can search again or add a speaker by its IP address or
+  its `.local` name, found in its own app or your router’s list of devices.
 
 <p align="center">
   <img src="docs/cant-hear-it-public-network.png" width="422" alt="Can't hear it?, checking step by step: something is playing on this PC, Windows sends it to the Stream To Speaker output device, connected to Kitchen. Then a failed step: Kitchen is connected but isn't getting the sound, with Try Kitchen again. Under it: Windows treats HomeNet as a public network, which may stop Kitchen, with Open network settings.">
@@ -158,44 +171,37 @@ The usual causes:
 
 If that doesn't help, **Settings → Report a problem** puts together a report
 you can read first. Choose what goes in it, then copy it, save it as a file,
-or open a GitHub issue with it: nothing is sent until you do. The app's log
-is `%LOCALAPPDATA%\StreamToSpeaker\stream-to-speaker.log`.
+or paste it into a GitHub issue. Submitting an issue requires a free GitHub
+account. Anyone can read it after you submit it. The app's log is `%LOCALAPPDATA%\StreamToSpeaker\stream-to-speaker.log`.
 
 ## Settings
 
-Each of these is off until you turn it on, except the pop-ups:
+These switches start off except for the pop-ups.
 
-- **Keyboard shortcuts for the delay**: Ctrl+Win+Comma gives 25 ms less delay and
-  Ctrl+Win+Period 25 ms more, in any app; with Shift held too, the step is 100 ms. **Change…** sets other keys.
-- **Control from your phone**: scan the QR code with your phone, or copy the
-  link. The page it opens shows where the sound plays, switches between
-  speakers, and sets the volume and the delay. Anyone on your network who has
-  the link can control the app; **Make a new link** stops the old one
-  working.
-- **Use the speaker as the default communication device** moves the output
-  device Windows uses for calls. Even with this off, a browser or call app
-  using the usual output device plays on the speaker when you select it.
-- **Send only selected apps to the speaker** keeps the rest on this PC.
-  Play sound in an app, then use **Select apps in Windows…** to choose the
-  output device with "Stream To Speaker" in its name. Settings lists the apps
-  Windows sees using that device now. To undo an app's choice, set its output
-  device to Default in Windows. Turning off this switch keeps those choices.
-  Selected apps are silent whenever Stream To Speaker isn't running. Turn on
-  **Start when I sign in to Windows** to have it open for them at sign-in.
-- **Start when I sign in to Windows**: the app starts in the system tray without
-  opening its window.
-- **Switch back to this PC after 30 minutes with nothing playing.**
-- **Show pop-ups about where the sound is playing** (on).
-  Pop-ups about a failure or in response to an action still appear. A pop-up
+**General**
+
+- **Start when I sign in to Windows** starts the app in the system tray without opening its window.
+- **Show pop-ups about where the sound is playing** is on by default. Pop-ups about a failure or in response to an action still appear. A pop-up
   stays while the pointer rests on it. A speaker failure stays visible until
   you dismiss it, open the panel, or the situation changes. When Windows
   asks for quiet, including during a full-screen game or a
   presentation, the panel keeps the latest pop-up. When Windows accepts
   pop-ups again, one that still applies can appear. A “Playing on” reminder
   stays on the panel if the moment has passed.
-- **Let Music Assistant play this PC's sound**: see below.
-- **Let scripts and home automation control this app**: see
-  [Phone, scripts and the command line](#phone-scripts-and-the-command-line).
+
+**Sound**
+
+- **Send only selected apps to the speaker** keeps everything else on this PC. The speaker stays quiet until a selected app plays. Start the app and play something so Windows lists it. Choose **Select apps in Windows…** and set its output device in Windows to the one with “Stream To Speaker” in its name. Settings lists the apps Windows sees using that device now. Windows remembers the choice even if you turn off this switch. To undo it, choose Default for the app’s output device in Windows. Some apps need to restart. Selected apps are silent while Stream To Speaker isn’t running. Turn on **Start when I sign in to Windows** to have it open for them at sign-in.
+- **Use the speaker as the default communication device** moves the output device Windows uses for calls. Even with this off, a browser or call app using the usual output device plays on the speaker when you select it.
+- **Switch back to this PC after 30 minutes with nothing playing**.
+- **Keyboard shortcuts for the delay** work in any app. Ctrl+Win+Comma gives 25 ms less delay and Ctrl+Win+Period gives 25 ms more delay. Hold Shift too for a 100 ms step. **Change…** sets other keys.
+
+**Other devices on this network**
+
+- **Let any device on this network get this PC's sound** is off by default. Only the speaker you pick and devices you allow get the sound. Turning this on lets anyone on the network who knows the stream address listen to everything this PC plays.
+- **Let Music Assistant play this PC’s sound** is described below.
+- Turning on **Control from your phone** shows a QR code to scan with your phone and a link you can copy. The page shows where the sound plays. Anyone on your network with that link can switch speakers and set volume and delay. **Make a new link** stops the old link working.
+- **Let scripts and home automation control this app** is described under [Phone, scripts and the command line](#phone-scripts-and-the-command-line).
 
 **Advanced settings**, at the bottom of Settings, has delay and AirPlay
 options for speakers that don’t play right with the usual settings. Expand
@@ -223,15 +229,17 @@ any speaker it controls. Turn on **Let Music Assistant play this PC's sound**
 in Settings and follow the three steps on the page that opens:
 
 1. Music Assistant finds this PC by itself when both are on the same network,
-   and lists it among its players. This needs its Sendspin Source plugin.
+   and lists it among its players. Its built-in Sendspin Source plugin makes
+   the paired PC available as a line-in.
 2. In Music Assistant, open Settings → Players → this PC and press **Start
-   setup**, then type in the 6-digit code that Stream To Speaker shows.
-3. Choose where it plays: a speaker under **Automatically play line-in on**
-   in this PC's player settings, or select a speaker, open Browse and play
-   this PC's input.
+   setup** and choose **Pair device**. Type the 6-digit code shown on this PC.
+3. In this PC's player settings in Music Assistant, choose a speaker under
+   **Automatically play line-in on**. Then pick **Music Assistant** in this
+   app's speaker list and play something on this PC. To start it manually,
+   select a speaker in Music Assistant, open Browse and play this PC's line-in.
 
-Music Assistant then appears in your speaker list. Pick it there to send this
-PC's sound; it gets nothing otherwise. Music Assistant sets each of its
+Music Assistant gets this PC's sound only while it is picked here.
+Music Assistant sets each of its
 speakers' volume and delay. While Music Assistant isn't connected to this PC,
 it can't be picked, and if its connection ends while it plays, the sound
 goes on from this PC and a note says so.

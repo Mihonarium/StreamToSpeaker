@@ -129,6 +129,7 @@ pub enum Presence {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SearchFacts {
     pub phase: SearchPhase,
+    pub searching: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -159,8 +160,14 @@ pub struct NoticeFacts {
     /// The line about donations is due: two weeks after the app first
     /// played on a speaker, then at most once a month.
     pub donation_due: bool,
-    pub settings_save: Option<String>,
-    pub settings_load: Option<String>,
+    pub settings_save: Option<SettingsNotice>,
+    pub settings_load: Option<SettingsNotice>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsNotice {
+    pub text: String,
+    pub open: Option<super::command::Open>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

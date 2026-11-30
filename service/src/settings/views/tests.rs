@@ -155,13 +155,17 @@ impl H {
     /// Click the link `link` after the words of a sentence (the last thing
     /// in it, or followed by another link after a dot).
     fn click_link(&mut self, link: &str) {
+        self.click_link_in("", link);
+    }
+
+    fn click_link_in(&mut self, prefix: &str, link: &str) {
         let glued = link.replace(' ', "\u{a0}");
         let at_end = |t: &Text| {
             let i = t.text.rfind(&glued)?;
             let rest = &t.text[i + glued.len()..];
             (i > 0 && (rest.is_empty() || rest.starts_with(" ·"))).then(|| t.text[..i].chars().count())
         };
-        let (t, at) = self.texts.iter().find_map(|t| at_end(t).map(|at| (t.clone(), at))).unwrap_or_else(|| panic!("no link {link:?}"));
+        let (t, at) = self.texts.iter().filter(|t| t.text.starts_with(prefix)).find_map(|t| at_end(t).map(|at| (t.clone(), at))).unwrap_or_else(|| panic!("no link {link:?}"));
         let middle = at + link.chars().count() / 2;
         let r = t.galley.pos_from_cursor(&t.galley.from_ccursor(egui::text::CCursor::new(middle)));
         self.click_at(t.pos + r.center().to_vec2());
@@ -490,72 +494,62 @@ fn allowing_a_room_names_the_device_and_the_room_that_leads_its_group() {
 }
 
 #[test]
-fn recording_the_delay_keys_uses_two_separate_presses() {
+fn recording_each_shortcut_keeps_the_other_and_explains_rejected_keys() {
     use crate::platform::DelayKeys;
     let port = scripted(|_| ());
-    let mut h = H::new(port.clone(), Box::new(SettingsView::new(port)), snap("kitchen-playing"));
+    let mut h = H::new(port.clone(), Box::new(SettingsView::new(port.clone())), snap("kitchen-playing"));
+    let press = |key, modifiers| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
     assert!(h.has("Hold Shift with a shortcut to change the delay by 100 ms."));
-    h.click("Change…");
+    h.click_link_in("25 ms more delay", "Change…");
     assert_eq!(h.acts(), [Act::RecordShortcuts(true)]);
-    let key = |key, repeat| Event::Key {
-        key, physical_key: None, pressed: true, repeat, modifiers: egui::Modifiers::CTRL,
-    };
-    h.run(vec![key(egui::Key::F9, false)]);
-    assert!(h.acts().is_empty());
+    h.run(vec![press(egui::Key::F9, egui::Modifiers::NONE)]);
+    assert!(h.has("F9 needs Ctrl or Alt. Press other keys for 25 ms more delay… (Esc to cancel)"));
     h.key(egui::Key::Escape);
     assert_eq!(h.acts(), [Act::RecordShortcuts(false)]);
     assert!(h.asks().is_empty());
-    assert_eq!(h.port.general().shortcuts.unwrap().remove, DelayKeys::default().0[0]);
-    h.click("Change…");
-    assert_eq!(h.acts(), [Act::RecordShortcuts(true)]);
-    h.run(vec![key(egui::Key::ArrowDown, false)]);
-    h.run(vec![key(egui::Key::ArrowDown, true)]);
-    assert!(h.acts().is_empty());
-    h.run(vec![Event::Key { key: egui::Key::ArrowDown, physical_key: None, pressed: false,
-        repeat: false, modifiers: egui::Modifiers::CTRL }]);
-    h.run(vec![key(egui::Key::ArrowDown, false)]);
+    assert_eq!(port.general().shortcuts.unwrap().add, DelayKeys::default().0[1]);
+
+    h.click_link_in("25 ms less delay", "Change…");
+    h.run(vec![press(egui::Key::ArrowDown, egui::Modifiers::CTRL)]);
+    let mut expected = DelayKeys::default();
+    expected.0[0] = vec!["Ctrl".into(), "Down".into()];
+    assert_eq!(h.acts(), [Act::RecordShortcuts(true), Act::ShortcutKeys(expected.clone()), Act::RecordShortcuts(false)]);
+    h.run(vec![Event::Key { key: egui::Key::ArrowDown, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::CTRL }]);
     h.settle();
+    h.click_link_in("25 ms more delay", "Change…");
+    h.run(vec![press(egui::Key::ArrowDown, egui::Modifiers::CTRL)]);
     assert!(h.has("Ctrl+Down is already the shortcut for 25 ms less delay. Press other keys for 25 ms more delay… (Esc to cancel)"));
-    assert!(h.acts().is_empty());
-    h.run(vec![key(egui::Key::ArrowUp, false)]);
-    assert_eq!(h.acts(), [
-        Act::ShortcutKeys(DelayKeys(["Down", "Up"].map(|k| vec!["Ctrl".into(), k.into()]))),
-        Act::RecordShortcuts(false),
-    ]);
+    h.run(vec![press(egui::Key::ArrowUp, egui::Modifiers::CTRL)]);
+    expected.0[1] = vec!["Ctrl".into(), "Up".into()];
+    assert_eq!(h.acts(), [Act::RecordShortcuts(true), Act::ShortcutKeys(expected), Act::RecordShortcuts(false)]);
 }
 
 #[test]
-fn the_remove_shortcut_has_no_mark_until_the_pair_is_saved() {
+fn a_saved_shortcut_has_its_registration_mark_at_once() {
     let port = scripted(|_| ());
     let mut h = H::new(port.clone(), Box::new(SettingsView::new(port)), snap("kitchen-playing"));
-    h.click("Change…");
-    let press = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::CTRL };
-    h.run(vec![press(egui::Key::ArrowDown)]);
-    let line = "25 ms less delay: Ctrl+Down";
-    let plain_left = h.find("Press the new keys for 25 ms more delay… (Esc to cancel)").unwrap().left();
-    assert_eq!(h.find(line).unwrap().left(), plain_left, "the pending keys have no leading mark");
-    h.run(vec![press(egui::Key::ArrowUp)]);
+    h.click_link_in("25 ms less delay", "Change…");
+    let left = h.find("Press the new keys for 25 ms less delay… (Esc to cancel)").unwrap().left();
+    h.run(vec![Event::Key { key: egui::Key::ArrowDown, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::CTRL }]);
     h.settle();
-    assert!(h.find(line).unwrap().left() > plain_left, "the saved keys have a leading mark");
+    let line = h.texts.iter().find(|t| t.text.starts_with("25 ms less delay: Ctrl+Down")).unwrap();
+    assert!(line.rect.left() > left);
 }
 
 #[test]
 fn a_held_alt_left_stays_in_the_shortcut_recorder() {
     let port = scripted(|_| ());
     let mut h = H::new(port.clone(), Box::new(SettingsView::new(port)), snap("kitchen-playing"));
-    h.click("Change…");
-    let key = |key, repeat| Event::Key {
-        key, physical_key: None, pressed: true, repeat, modifiers: egui::Modifiers::ALT,
+    h.click_link_in("25 ms less delay", "Change…");
+    let key = |repeat| Event::Key {
+        key: egui::Key::ArrowLeft, physical_key: None, pressed: true, repeat, modifiers: egui::Modifiers::ALT,
     };
-    h.run(vec![key(egui::Key::ArrowLeft, false), key(egui::Key::ArrowLeft, true)]);
-    h.run(vec![key(egui::Key::ArrowLeft, true)]);
+    h.run(vec![key(false), key(true)]);
+    h.run(vec![key(true)]);
     assert!(h.asks().is_empty());
-    assert_eq!(h.acts(), [Act::RecordShortcuts(true)]);
-    h.run(vec![key(egui::Key::ArrowRight, false)]);
-    assert_eq!(h.acts(), [
-        Act::ShortcutKeys(crate::platform::DelayKeys(["Left", "Right"].map(|k| vec!["Alt".into(), k.into()]))),
-        Act::RecordShortcuts(false),
-    ]);
+    let mut expected = crate::platform::DelayKeys::default();
+    expected.0[0] = vec!["Alt".into(), "Left".into()];
+    assert_eq!(h.acts(), [Act::RecordShortcuts(true), Act::ShortcutKeys(expected), Act::RecordShortcuts(false)]);
 }
 
 #[test]
@@ -566,9 +560,11 @@ fn choosing_apps_hides_the_call_switch_and_keeps_its_value() {
     let apps = "Send only selected apps to the speaker";
     assert!(h.has(calls));
     assert!(h.shows("Even with this off, a browser or call app using the usual output device plays on the speaker when you select it."));
+    assert!(h.has(calls) && h.shows("With this on, only selected apps play on the speaker."));
+    assert!(!h.shows("so Windows lists it"));
     h.flip(apps);
     assert!(!h.has(calls));
-    assert!(h.has("The rest keep playing on this PC. Play sound in an app so Windows lists it. Set its output device in Windows to the one with “Stream To Speaker” in its name. Some apps need a restart. To undo this, choose Default."));
+    assert!(h.has("With this on, only selected apps play on the speaker. Everything else plays on this PC. The speaker stays quiet until a selected app plays.") && h.has("Start the app you want to select and play something so Windows lists it. Set its output device in Windows to the one with “Stream To Speaker” in its name. Windows remembers your choice. Some apps need to restart before the change takes effect. To undo this, choose Default."));
     h.click("Select apps in Windows…");
     assert_eq!(h.asks(), [Asked::Open(Open::VolumeMixer)]);
     assert!(h.has("Windows shows no apps using the Stream To Speaker output device right now."));
@@ -607,15 +603,25 @@ fn quitting_explains_the_silence_only_for_chosen_apps() {
 fn the_current_speakers_listening_switch_controls_every_speaker() {
     let switch = "Let any device on this network get this PC’s sound";
     let warning = "Any device on this network can get this PC’s sound without asking.";
-    let mut h = speaker_in("kitchen", "kitchen-playing", |_| ());
-    assert!(h.find(switch).unwrap().top() > h.find("Allow Kitchen Sub").unwrap().bottom());
-    assert!(h.has("Allowing all devices applies to every speaker whenever the app runs, until you turn it off in Settings."));
-    assert!(h.shows("Turning this on lets anyone on this network who knows the stream address listen to everything this PC plays."));
-    assert!(!h.has(warning));
-    h.flip(switch);
-    assert_eq!(h.acts(), [Act::OnlyPlaying(false)]);
-    assert!(h.has(warning));
+    let scope = "Allowing all devices applies to every speaker whenever the app runs, until you turn it off in Settings.";
+    let speaker = speaker_in("kitchen", "kitchen-playing", |_| ());
+    assert!(speaker.find(switch).unwrap().top() > speaker.find("Allow Kitchen Sub").unwrap().bottom());
+    let port = scripted(|_| ());
+    let settings = H::new(port.clone(), Box::new(SettingsView::new(port)), snap("kitchen-playing"));
+    for (mut h, speaker_page) in [(speaker, true), (settings, false)] {
+        assert!(h.shows("Turn it on and anyone on this network") && !h.has(warning));
+        assert!(h.has(scope));
+        h.flip(switch);
+        assert_eq!(h.acts(), [Act::OnlyPlaying(false)]);
+        assert!(h.has(warning));
+        assert_eq!(h.has(scope), speaker_page);
+    }
     assert!(!speaker_in("office", "kitchen-playing", |_| ()).has(switch));
+    let mut h = speaker_in("kitchen", "kitchen-playing", |s| s.privacy.only_playing_unsaved = true);
+    assert!(h.shows("Only the speaker that plays gets this PC’s sound now, but this change couldn’t be saved"));
+    h.click("Save again");
+    assert_eq!(h.acts(), [Act::SaveAgain]);
+    assert!(!h.has("Save again"));
 }
 
 #[test]
@@ -657,17 +663,22 @@ fn the_phone_link_is_revealed_for_one_visit_or_when_it_moves() {
     let port = scripted(|_| {});
     let mut h = H::new(port.clone(), Box::new(SettingsView::new(port.clone())), snap("pc-plain"));
     let link = port.privacy().phone.unwrap().link.unwrap();
-    assert!(h.has("Copy link") && !h.has(&link));
+    assert!(h.has("Copy link") && h.has("Make a new link") && !h.has(&link));
     h.click("Show the code and link");
     assert!(h.has(&link));
     h.click("Copy link");
     assert!(h.has("Copied"));
-    h.click("Make a new link");
-    assert!(h.has("Copy link"));
     h.view.hidden();
     h.settle();
     assert!(!h.has(&link));
+    h.click("Make a new link");
+    assert_eq!(h.acts(), [Act::NewLink]);
+    assert!(h.has("Copy link") && h.has(&port.privacy().phone.unwrap().link.unwrap()));
+    h.view.hidden();
+    h.settle();
+    assert!(!h.has(&port.privacy().phone.unwrap().link.unwrap()));
     h.flip("Control from your phone");
+    assert!(!h.has("Copy link"));
     h.flip("Control from your phone");
     assert!(h.has(&port.privacy().phone.unwrap().link.unwrap()));
 
@@ -792,7 +803,7 @@ fn speaker_missing_adds_by_address_in_place() {
     let port = scripted(|_| ());
     let mut h = H::new(port.clone(), Box::new(MissingView::new(port.clone())), snap("kitchen-playing"));
     assert_eq!(h.acts(), vec![Act::ResetProbe], "a new search when it opens");
-    let field = h.find("192.168.1.20 or kitchen.local").unwrap();
+    let field = h.find("Speaker’s address").unwrap();
     h.click_at(field.center());
     h.type_text("192.168.20.40");
     h.click("Add");
@@ -844,9 +855,11 @@ fn speaker_missing_says_what_a_pair_waiting_for_a_homepod_is_and_what_to_do() {
     assert!(h.has("Only 1 of Bedroom’s 2 HomePods is found."));
     assert!(h.shows("Bedroom is a HomePod stereo pair: two HomePods that play as one.") && h.shows("the other HomePod is plugged in"));
     assert!(h.shows("ungroup the pair in the Home app"));
-    // Where no pair waits, nothing is said of one.
+    // Supported speakers include HomePods. The instructions for a missing
+    // member appear only while a pair is waiting.
     let h = H::new(port.clone(), Box::new(MissingView::new(port)), snap("kitchen-playing"));
-    assert!(!h.shows("HomePod"));
+    assert!(h.shows("AirPlay speakers such as HomePods and Apple TVs."));
+    assert!(!h.shows("HomePods is found.") && !h.shows("the other HomePod is plugged in") && !h.shows("ungroup the pair"));
     // The pair's own page leads there instead of offering a switch that
     // can't work yet.
     let mut h = speaker_in("bedroom", "kitchen-pairs", |_| ());
@@ -860,9 +873,9 @@ fn the_discovery_check_explains_why_search_is_off() {
     let port = scripted(|_| ());
     let mut scene = snap("kitchen-playing").scene.clone();
     scene.search.phase = crate::model::facts::SearchPhase::Off;
-    let h = H::new(port.clone(), Box::new(CheckView::new(port)), Arc::new(crate::model::view::view(scene, None, false, 1)));
+    let h = H::new(port.clone(), Box::new(MissingView::new(port)), Arc::new(crate::model::view::view(scene, None, false, 1)));
     assert!(h.has("Not searching for speakers: speaker search was turned off when the app was started."));
-    assert!(!h.shows("Searching on") && !h.shows("network") && !h.shows("found") && !h.has("Search again"));
+    assert!(!h.shows("Searching on") && !h.has("Search again") && h.has("Add a speaker by its address"));
 }
 
 #[test]
@@ -870,20 +883,69 @@ fn the_discovery_check_cautions_about_a_public_network() {
     // A private network is said as found, and nothing is said of Windows
     // Firewall, which the app doesn't read.
     let port = scripted(|_| ());
-    let h = H::new(port.clone(), Box::new(CheckView::new(port)), snap("kitchen-playing"));
+    let h = H::new(port.clone(), Box::new(MissingView::new(port)), snap("kitchen-playing"));
     assert!(h.has("Windows treats “HomeNet” as a private network.") && !h.shows("Firewall"));
     // A public one is a caution, with the way to Windows' page for it.
     let port = scripted(|s| s.discovery.lines = vec![FindLine::Profile { network: "HomeNet".into(), private: false }]);
-    let mut h = H::new(port.clone(), Box::new(CheckView::new(port)), snap("kitchen-playing"));
+    let mut h = H::new(port.clone(), Box::new(MissingView::new(port)), snap("kitchen-playing"));
     assert!(h.has("Windows treats “HomeNet” as a public network."));
     assert!(h.shows("Windows Firewall lets in only devices on this PC’s subnet: speakers on another subnet can’t reach this PC.") && h.shows("choose Private network."));
     h.click("Open network settings");
     assert_eq!(h.asks(), vec![Asked::Open(Open::NetworkSettings)]);
-    assert!(h.acts().is_empty());
+    assert_eq!(h.acts(), [Act::ResetProbe]);
 }
 
 #[test]
-fn speaker_missing_searches_shows_hidden_speakers_and_opens_the_check() {
+fn a_search_reports_its_progress_and_lists_the_visible_rooms() {
+    let port = scripted(|_| ());
+    let mut scene = snap("pc-welcome-pick").scene.clone();
+    scene.search.searching = true;
+    let mut h = H::new(port.clone(), Box::new(MissingView::new(port)), Arc::new(crate::model::view::view(scene.clone(), None, false, 1)));
+    h.acts();
+    assert!(h.has("Searching for speakers…"));
+    assert!(h.has("In the list now: Bedroom, Kitchen, Living Room + Dining Room, Office."));
+    h.click("Search again");
+    assert!(h.acts().is_empty());
+    scene.search.searching = false;
+    scene.speakers.clear();
+    h.snap = Arc::new(crate::model::view::view(scene, None, false, 2));
+    h.settle();
+    assert!(h.has("No speakers in the list yet.") && !h.has("Searching for speakers…"));
+    h.click("Search again");
+    assert_eq!(h.acts(), [Act::SearchAgain]);
+    h.port.set(|s| s.speakers.networks.as_mut().unwrap().looking = Looking::On(Vec::new()));
+    h.settle();
+    assert!(h.has("Not searching: this PC isn’t connected to a network."));
+    assert!(!h.has("Search again") && !h.has("Search all networks"));
+}
+
+#[test]
+fn a_search_lists_rooms_when_only_airplay_discovery_is_on() {
+    let port = scripted(|s| s.speakers.networks = None);
+    let mut scene = snap("pc-welcome-pick").scene.clone();
+    scene.speakers.retain(|s| s.id == sid("bedroom"));
+    scene.search.searching = true;
+    let h = H::new(port.clone(), Box::new(MissingView::new(port)), Arc::new(crate::model::view::view(scene, None, false, 1)));
+    assert!(h.has("Searching for speakers…") && h.has("In the list now: Bedroom."));
+    assert!(!h.has("Search again"));
+}
+
+#[test]
+fn speaker_missing_opens_at_the_network_choice_in_a_short_window() {
+    let port = scripted(|_| ());
+    let snapshot = snap("kitchen-pairs");
+    let mut h = H::new(port.clone(), Box::new(MissingView::new(port.clone())), snapshot.clone());
+    h.vs.cap = Some(190.0);
+    h.settle();
+    let visible = |h: &H| h.find("All networks").is_some_and(|r| r.height() > 10.0 && r.bottom() <= 190.0);
+    assert!(!visible(&h));
+    h.view = SettingsViews::new(port).view(&Open::SearchNetworks, &snapshot).unwrap();
+    for _ in 0..12 { h.run(vec![]); }
+    assert!(visible(&h));
+}
+
+#[test]
+fn speaker_missing_checks_the_network_and_hidden_rooms_before_other_ways() {
     let port = scripted(|s| {
         let mut tv = s.speakers.hidden[0].clone();
         tv.id = "guest".into();
@@ -894,6 +956,7 @@ fn speaker_missing_searches_shows_hidden_speakers_and_opens_the_check() {
     let mut h = H::new(port.clone(), Box::new(MissingView::new(port)), snap("kitchen-playing"));
     h.acts();
     assert!(h.has("Searching on Wi-Fi “HomeNet” and Ethernet 2"), "no count of speakers");
+    assert!(h.find("Hidden from the list").unwrap().bottom() < h.find("Have a different kind of speaker?").unwrap().top());
     h.click("Search again");
     h.click("Show");
     h.flip("Search for Sendspin speakers");
@@ -902,13 +965,38 @@ fn speaker_missing_searches_shows_hidden_speakers_and_opens_the_check() {
     h.click("All networks");
     h.click("Ethernet 2");
     assert_eq!(h.acts(), vec![Act::LookOn(Some("eth2".into()))]);
-    h.click("Check the speaker search");
-    assert_eq!(h.asks(), vec![Asked::View("Check the speaker search".into())]);
+    assert!(h.find("Set up Music Assistant").unwrap().bottom() < h.find("Add a speaker by its address").unwrap().top());
+    h.click("Set up Music Assistant");
+    assert_eq!(h.asks(), [Asked::Open(Open::MusicAssistantSettings)]);
+    h.port.set(|s| s.speakers.sendspin = None);
+    h.settle();
+    assert!(!h.has("Set up Music Assistant"));
+    assert!(!h.has("Check the speaker search"));
 }
 
 #[test]
-fn the_playback_check_shows_only_chosen_apps_after_the_roles_return() {
+fn silence_explains_how_to_start_each_available_source() {
+    for (sample, line) in [
+        ("apps-panel-playing", "Play something in one of your selected apps, or play a test chime on Kitchen."),
+        ("kitchen-playing", "Play something on this PC, or play a test chime on Kitchen."),
+        ("music-assistant-not-connected", "Play something on this PC."),
+    ] {
+        let port = scripted(|s| s.playback.playing = Some(Err(None)));
+        let mut h = H::new(port.clone(), Box::new(CantHearView::new(port)), snap(sample));
+        if sample == "apps-panel-playing" {
+            assert!(h.shows("Some apps need to restart before the change takes effect."));
+            h.click("Select apps in Windows…");
+            assert_eq!(h.asks(), [Asked::Open(Open::VolumeMixer)]);
+        }
+        assert!(h.has(line), "{sample}");
+        assert!(h.has("This check continues when something plays.") && !h.shows("first broken step"));
+    }
+    let mut scene = snap("music-assistant-not-connected").scene.clone();
+    scene.situation.only_some_apps = true;
     let port = scripted(|s| s.playback.playing = Some(Err(None)));
+    let h = H::new(port.clone(), Box::new(CantHearView::new(port)), Arc::new(crate::model::view::view(scene, None, false, 1)));
+    assert!(h.has("Play something in one of your selected apps."));
+    let port = h.port.clone();
     let mut h = H::new(port.clone(), Box::new(CantHearView::new(port)), snap("apps-panel-playing"));
     assert!(h.has("Windows shows Music using the Stream To Speaker output device now."));
     let mut scene = h.snap.scene.clone();
@@ -975,13 +1063,10 @@ pub(in crate::settings) fn driver_again_states() -> Vec<DriverAgain> {
 }
 
 #[test]
-fn the_sound_driver_can_be_installed_again_while_the_sound_plays_on_this_pc() {
+fn the_driver_is_not_offered_when_no_speaker_was_chosen() {
     let port = scripted(|s| s.playback.speaker = None);
-    let mut h = H::new(port.clone(), Box::new(CantHearView::new(port.clone())), snap("pc-plain"));
-    assert!(h.has("If a speaker you pick stays silent, reinstalling the app’s sound driver may help. \
-        Windows asks for administrator approval first."));
-    h.click("Reinstall the sound driver");
-    assert_eq!(h.acts(), vec![Act::ReinstallDriver]);
+    let h = H::new(port.clone(), Box::new(CantHearView::new(port)), snap("pc-plain"));
+    assert!(!h.has("Reinstall the sound driver"));
 }
 
 #[test]
@@ -1044,6 +1129,7 @@ fn cant_hear_offers_to_install_the_sound_driver_again_and_says_what_happened() {
 fn cant_hear_offers_the_one_fix_of_the_first_broken_step() {
     let port = scripted(|s| s.playback.volume = Some(Err(Volume::Muted)));
     let mut h = H::new(port.clone(), Box::new(CantHearView::new(port)), snap("kitchen-playing"));
+    assert!(!h.has("Reinstall the sound driver"));
     h.click("Unmute");
     assert_eq!(h.asks(), vec![Asked::Command(Command::SetMuted { owner: VolumeOwner::Speaker(crate::model::samples::kitchen()), muted: false })]);
     // The level sent to Music Assistant is the app's own to set.
@@ -1101,6 +1187,7 @@ fn cant_hear_offers_the_one_fix_of_the_first_broken_step() {
         s.playback.volume = None;
     });
     let mut h = H::new(port.clone(), Box::new(CantHearView::new(port)), snap("kitchen-playing"));
+    assert!(h.has("Reinstall the sound driver"));
     assert!(h.has("Stream To Speaker can’t get this PC’s sound.") && h.has("It keeps trying. Kitchen is silent meanwhile."));
     assert!(!h.shows("Connected to") && !h.shows("Everything this PC can check looks right."));
     h.click("Switch to this PC");
@@ -1174,6 +1261,15 @@ fn cant_hear_offers_the_one_fix_of_the_first_broken_step() {
     assert!(h.shows("Everything this PC can check looks right."));
     h.click("Play a test chime");
     assert_eq!(h.asks(), vec![Asked::Command(Command::PlayTestSound(crate::model::samples::kitchen()))]);
+}
+
+#[test]
+fn a_silent_homepod_pair_offers_a_report_before_another_chime() {
+    let port = scripted(|s| s.playback.untested = true);
+    let h = H::new(port.clone(), Box::new(CantHearView::new(port)), snap("kitchen-playing"));
+    assert!(h.shows("If Kitchen is silent, the app may be the cause.") && !h.shows("speaker itself"));
+    let mut words = h.texts.iter();
+    assert!(words.any(|t| t.text == "Report a problem") && words.any(|t| t.text == "Play a test chime"));
 }
 
 #[test]
@@ -1411,6 +1507,7 @@ fn cant_hear_says_why_the_sound_stayed_on_this_pc() {
     let mut h = H::new(port.clone(), Box::new(CantHearView::new(port)), Arc::new(crate::model::view::view(scene, None, false, 1)));
     assert!(h.has("Your sound is on this PC.") && h.has("Windows didn’t switch its sound output to Kitchen."));
     assert!(h.shows("Try again, or choose the Stream To Speaker output device in Windows’ sound settings.") && !h.shows("Pick a speaker in the panel"));
+    assert!(h.has("If Windows still won’t switch, reinstalling the sound driver may help. Windows asks for administrator approval, and sound may play briefly on this PC."));
     h.click("Try Kitchen again");
     assert_eq!(h.asks(), vec![Asked::Command(Command::Switch { place: crate::model::state::Place::Speaker(kitchen), way: None })]);
     h.click("Open Windows’ sound settings");
@@ -1438,7 +1535,8 @@ fn music_assistant_says_when_a_public_network_may_keep_it_out() {
         s.ma.public_network = Some("HomeNet".into());
         s.ma.found_by = None;
         s.ma.code = None;
-        s.ma.paired_with = vec!["Music Assistant (Home)".into()];
+        s.ma.paired_with = vec![("home-id".into(), "Music Assistant (Home)".into())];
+        s.ma.paired_connection = s.ma.found_by.is_some();
     });
     let h = H::new(port.clone(), Box::new(MusicAssistantView::new(port)), snap("kitchen-playing"));
     assert!(h.shows(line) && h.shows("isn’t connected to this PC right now"));
@@ -1466,7 +1564,8 @@ fn music_assistant_on_another_network_is_told_what_it_needs_while_it_hasnt_found
     let port = scripted(|s| {
         s.ma.found_by = None;
         s.ma.code = None;
-        s.ma.paired_with = vec!["Music Assistant (Home)".into()];
+        s.ma.paired_with = vec![("home-id".into(), "Music Assistant (Home)".into())];
+        s.ma.paired_connection = s.ma.found_by.is_some();
     });
     let h = H::new(port.clone(), Box::new(MusicAssistantView::new(port).with_elsewhere_open()), snap("kitchen-playing"));
     assert!(h.shows(advice));
@@ -1483,10 +1582,14 @@ fn music_assistant_and_about_act_at_once() {
     h.click_link("Allow pairing again");
     h.flip("Let Music Assistant play this PC’s sound");
     assert_eq!(h.acts(), vec![Act::AllowPairingAgain, Act::OfferToMa(false)]);
-    let port = scripted(|s| s.ma.paired_with = vec!["Music Assistant (Home)".into()]);
+    let port = scripted(|s| s.ma.paired_with = vec![("home-id".into(), "Music Assistant (Home)".into())]);
     let mut h = H::new(port.clone(), Box::new(MusicAssistantView::new(port)), snap("kitchen-playing"));
     h.click_link("Unpair");
-    assert_eq!(h.acts(), vec![Act::Unpair("Music Assistant (Home)".into())]);
+    assert!(h.acts().is_empty() && h.shows("Unpair Music Assistant (Home)?"));
+    h.click("Cancel");
+    h.click_link("Unpair");
+    h.click("Unpair");
+    assert_eq!(h.acts(), vec![Act::Unpair("home-id".into())]);
 
     let port = scripted(|s| s.about.updates.state = UpdateState::UpToDate { at: Seen::Today(crate::model::text::LocalTime::new(9, 12)) });
     let mut h = H::new(port.clone(), Box::new(super::AboutView::new(port)), snap("kitchen-playing"));
@@ -1857,7 +1960,6 @@ fn every_view(port: Arc<ScriptedSettings>) -> Vec<(String, Box<dyn crate::shell:
         ("settings".into(), Box::new(SettingsView::new(p.clone()))),
         ("missing".into(), Box::new(MissingView::new(p.clone()).by_hand())),
         ("missing upnp".into(), Box::new(MissingView::new(p.clone()).by_hand_upnp())),
-        ("check".into(), Box::new(CheckView::new(p.clone()))),
         ("cant hear".into(), Box::new(CantHearView::new(p.clone()))),
         ("music assistant".into(), Box::new(MusicAssistantView::new(p.clone()))),
         ("about".into(), Box::new(super::AboutView::new(p.clone()))),
@@ -1985,8 +2087,13 @@ fn every_view_holds_at_the_panels_width_at_200_percent_with_longer_words_and_lon
                         s.probe = Probe::Nothing { address: "192.168.1.20".into() };
                     }
                 });
-                let h = H::sized(port.clone(), view, snap("kitchen-playing"), crate::surface::panel::WIDTH, scale);
+                let mut h = H::sized(port.clone(), view, snap("kitchen-playing"), crate::surface::panel::WIDTH, scale);
                 assert_clean(&h.texts, crate::surface::panel::WIDTH, &format!("{what} {names:?} at {scale}"));
+                if what == "settings" {
+                    h.click(&crate::settings::words::longer("Show the code and link"));
+                    assert!(h.has(&port.privacy().phone.unwrap().link.unwrap()));
+                    assert_clean(&h.texts, h.width, &format!("phone link {names:?} at {scale}"));
+                }
             }
         }
     }
@@ -2019,16 +2126,23 @@ pub(in crate::settings) fn say_everything() -> Vec<String> {
     missing_names_the_room_its_address_or_last_sighting_and_its_return();
     playback_help_names_the_pc_output_or_the_player_that_needs_attention();
     a_shared_name_explains_how_to_identify_and_rename_the_speaker();
+    checks_this_pcs_current_output_and_volume();
+    missing_help_follows_its_speaker();
     let lang = crate::model::text::Lang::English;
     quitting_explains_the_silence_only_for_chosen_apps();
-    the_playback_check_shows_only_chosen_apps_after_the_roles_return();
     replacing_the_scripts_key_explains_the_effect_before_and_afterwards();
     unsaved_closings_and_an_unreadable_scripts_key_say_so_with_their_way_out();
     advanced_reset_restores_every_value_and_expires_on_edit_or_close();
     recording_keeps_shift_for_the_large_step();
+    recording_each_shortcut_keeps_the_other_and_explains_rejected_keys();
+    setup_uses_the_current_connection_and_can_pick_music_assistant();
+    two_servers_with_the_same_name_can_be_told_apart_before_unpairing();
+    credentials_can_be_forgotten_independently();
+    music_assistant_and_about_act_at_once();
     reset_and_remove_only_act_after_confirmation();
     a_busy_chime_asks_in_the_page_before_playing();
     the_discovery_check_explains_why_search_is_off();
+    a_search_reports_its_progress_and_lists_the_visible_rooms();
     cant_hear_allows_a_refused_device_for_the_speaker_and_says_so_in_place();
     cant_hear_says_a_refused_device_while_the_speaker_takes_the_sound();
     cant_hear_gives_each_refused_device_its_own_line_and_button();
@@ -2036,6 +2150,7 @@ pub(in crate::settings) fn say_everything() -> Vec<String> {
     cant_hear_says_when_an_airplay_speaker_hasnt_reached_this_pc();
     cant_hear_says_when_windows_treats_the_speakers_network_as_public();
     cant_hear_says_why_the_sound_stayed_on_this_pc();
+    silence_explains_how_to_start_each_available_source();
     tone_name_and_speaker_commands();
     a_groups_page_says_which_rooms_play_and_what_the_volume_moves();
     speaker_missing_says_what_a_pair_waiting_for_a_homepod_is_and_what_to_do();
@@ -2075,7 +2190,8 @@ pub(in crate::settings) fn say_everything() -> Vec<String> {
             s.ma.failed = Some("port 8928 is in use".into());
             s.ma.found_by = None;
             s.ma.code = None;
-            s.ma.paired_with = vec!["Music Assistant (Home)".into()];
+            s.ma.paired_with = vec![("home-id".into(), "Music Assistant (Home)".into())];
+            s.ma.paired_connection = s.ma.found_by.is_some();
             s.ma.played = Some(Some(Date { day: 12, month: 10 }));
             s.about.updates.state = UpdateState::Failed { why: "no network".into() };
             s.carried_over = Some(CarriedOver { airplay_ms: Some(500), homepod_ms: Some(150), homepod_buffered: true, speakers: vec![] });
@@ -2132,21 +2248,23 @@ pub(in crate::settings) fn say_everything() -> Vec<String> {
             s.playback.windows = Some(Err(WindowsSends::InputLost));
             s.playback.connected = Some(Err(()));
             s.about.updates.state = UpdateState::Downloading { version: None, received: 0, size: None };
-            s.ma.found_by = Some(("Music Assistant (Home)".into(), None));
+            s.ma.found_by = Some("Music Assistant (Home)".into());
         },
         |s| {
             s.playback.taking = Some(Ok(Taking::CantTell));
             s.about.updates.speaker = Some("Kitchen".into());
             s.about.updates.state = UpdateState::ReadyToInstall { version: "0.2.1".into() };
             s.ma.code = None;
-            s.ma.paired_with = vec!["x".into()];
+            s.ma.paired_with = vec![("home-id".into(), "x".into())];
+            s.ma.paired_connection = s.ma.found_by.is_some();
             s.ma.played = None;
         },
         |s| {
             s.playback.volume = Some(Err(Volume::Muted));
             s.about.updates.state = UpdateState::ReadyToInstall { version: "0.2.1".into() };
             s.ma.code = None;
-            s.ma.paired_with = vec!["x".into()];
+            s.ma.paired_with = vec![("home-id".into(), "x".into())];
+            s.ma.paired_connection = s.ma.found_by.is_some();
             s.ma.played = Some(None);
         },
         |s| {
@@ -2154,7 +2272,8 @@ pub(in crate::settings) fn say_everything() -> Vec<String> {
             s.general.shortcuts.as_mut().unwrap().on = false;
             s.ma.found_by = None;
             s.ma.code = None;
-            s.ma.paired_with = vec!["x".into()];
+            s.ma.paired_with = vec![("home-id".into(), "x".into())];
+            s.ma.paired_connection = s.ma.found_by.is_some();
             s.ma.public_network = Some("HomeNet".into());
         },
         |s| s.about.updates.state = UpdateState::Downloading { version: Some("0.2.1".into()), received: 120_000, size: Some(500_000) },
@@ -2172,7 +2291,7 @@ pub(in crate::settings) fn say_everything() -> Vec<String> {
             s.about.updates.state = UpdateState::Available { version: "0.2.1".into(), at: None };
             s.about.updates.installs_here = true;
             s.playback.connected = Some(Err(()));
-            s.ma.found_by = Some(("Music Assistant (Home)".into(), Some("192.168.1.10".into())));
+            s.ma.found_by = Some("Music Assistant (Home)".into());
             s.ma.code = Some(("482917".into(), Some(171)));
             s.ma.paired_with.clear();
         },
@@ -2180,7 +2299,8 @@ pub(in crate::settings) fn say_everything() -> Vec<String> {
             s.playback.taking = Some(Ok(Taking::CantTell));
             s.playback.on_short = true;
             s.ma.code = None;
-            s.ma.paired_with = vec!["x".into()];
+            s.ma.paired_with = vec![("home-id".into(), "x".into())];
+            s.ma.paired_connection = s.ma.found_by.is_some();
             s.ma.played = Some(Some(Date { day: 12, month: 10 }));
         },
         |s| {
@@ -2320,14 +2440,7 @@ pub(in crate::settings) fn say_everything() -> Vec<String> {
     let lost = scripted(|s| s.playback.windows = Some(Err(WindowsSends::InputLost)));
     look(&H::new(lost.clone(), Box::new(CantHearView::new(lost)), snap("kitchen-playing")));
     let mut h = H::new(port.clone(), Box::new(SettingsView::new(port.clone())), snap("kitchen-playing"));
-    h.click("Change…");
-    look(&h);
-    for _ in 0..2 {
-        h.run(vec![Event::Key { key: egui::Key::Minus, physical_key: None, pressed: true,
-            repeat: false, modifiers: egui::Modifiers::CTRL }]);
-        h.run(vec![Event::Key { key: egui::Key::Minus, physical_key: None, pressed: false,
-            repeat: false, modifiers: egui::Modifiers::CTRL }]);
-    }
+    h.click_link_in("25 ms more delay", "Change…");
     look(&h);
     port.set(|s| s.rejected_shortcut = Some(vec!["Ctrl".into(), "F9".into()]));
     h.run(vec![Event::Key { key: egui::Key::F9, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::CTRL }]);
@@ -2364,10 +2477,10 @@ fn first_run_shows_the_output_note_and_its_action_above_the_speakers() {
 #[test]
 fn first_run_explains_routing_for_chosen_apps() {
     for (sample, chimed, title) in [
-        ("pc-welcome-pick", true, "Where should your selected apps play?"),
-        ("pc-welcome-chime", false, "Play your selected apps on Kitchen?"),
+        ("pc-welcome-pick", true, "Where should selected apps play?"),
+        ("pc-welcome-chime", false, "Play selected apps on Kitchen?"),
         ("pc-welcome-chime", true, "Did you hear the chime on Kitchen?"),
-        ("kitchen-welcome-done", true, "Kitchen is ready for your selected apps"),
+        ("kitchen-welcome-done", true, "Kitchen is ready for selected apps"),
     ] {
         let mut scene = snap(sample).scene.clone();
         scene.situation.only_some_apps = true;
@@ -2380,25 +2493,43 @@ fn first_run_explains_routing_for_chosen_apps() {
         assert!(page.has(title), "{title}");
         assert!(!page.shows("this PC’s sound"));
         if sample == "kitchen-welcome-done" {
-            assert!(page.has("Play sound in an app so Windows lists it. Set its output device in Windows to the one with “Stream To Speaker” in its name. Some apps need a restart. To undo this, choose Default."));
+            assert!(page.has("Start the app you want to select and play something so Windows lists it. Set its output device in Windows to the one with “Stream To Speaker” in its name. Windows remembers your choice. Some apps need to restart before the change takes effect. To undo this, choose Default."));
             assert!(page.has("Selected apps are silent whenever Stream To Speaker isn’t running."));
             let warning = page.find("Selected apps are silent whenever Stream To Speaker isn’t running.").unwrap();
-            let icon = page.texts.iter().find(|t| t.text.starts_with("The app’s icon")).unwrap();
-            assert!(warning.top() >= icon.rect.bottom());
+            let icon = page.find("Click the icon or open Stream To Speaker from the Start menu to return to your speakers and volume.").unwrap();
+            assert!(warning.top() >= icon.bottom());
             assert!(warning.bottom() <= page.find("Start when I sign in to Windows").unwrap().top());
             page.click("Select apps in Windows…");
             assert_eq!(page.asks(), [Asked::Open(Open::VolumeMixer)]);
         } else if sample == "pc-welcome-chime" {
             assert!(page.has(if chimed {
-                "If you did, your selected apps will play on Kitchen."
+                "If you did, selected apps will play on Kitchen."
             } else {
-                "Kitchen can’t play a test chime first. Switch to it, then play something in one of your selected apps."
+                "Kitchen can’t play a test chime first. Switch to it, then play something in a selected app."
             }));
         }
     }
 }
 
 pub(crate) fn draw_welcome_words() {
+    welcome_pages_and_their_controls();
+    for sample in ["pc-welcome-no-speaker-chosen", "pc-welcome-no-speaker-before-switch"] {
+        let mut page = welcome_page(snap(sample));
+        assert!(page.has("No speaker chosen") && page.shows("switches the output device in Windows"));
+        page.click("Close");
+        assert_eq!(page.asks(), [Asked::Command(Command::CloseNote)]);
+    }
+    let mut page = welcome_page(snap("kitchen-welcome-done"));
+    for (location, words) in [(crate::shell::tray_guide::Location::Taskbar, "The app’s icon is in the system tray on the taskbar."),
+        (crate::shell::tray_guide::Location::Overflow, "Open the ^ arrow (Show hidden icons) in the system tray on the taskbar to find the app’s icon.")] {
+        location.set(&page.ctx);
+        page.settle();
+        assert!(page.has(words));
+    }
+    let mut scene = snap("pc-welcome-pick").scene.clone();
+    scene.search.searching = true;
+    let searching = welcome_page(Arc::new(crate::model::view::view(scene, None, false, 1)));
+    assert!(searching.has("Searching for more speakers…"));
     first_run_explains_routing_for_chosen_apps();
     welcome_without_chime();
     for sample in ["pc-welcome-pick", "pc-welcome-busy", "pc-welcome-looking", "pc-welcome-none-found", "pc-welcome-chime", "kitchen-welcome-done"] {
@@ -2430,7 +2561,7 @@ fn welcome_pages_and_their_controls() {
     // same, as the welcome does.
     assert_eq!(engine.snapshot().panel.list.rows.len(), engine.snapshot().scene.speakers.len());
     let mut h = welcome_page(engine.snapshot());
-    ordered(&h, &["Where should this PC’s sound play?", "Click a speaker to hear a short chime on it.", "Bedroom", "Kitchen", "Office", "Searching for more speakers…", "Speaker missing?", "Settings"]);
+    ordered(&h, &["Where should this PC’s sound play?", "Click a speaker to hear a short chime on it.", "Bedroom", "Kitchen", "Office", "New speakers appear here as they’re found.", "Speaker missing?", "Settings", "Use this PC for now"]);
     assert!(!h.view.has_back() && !h.has("This PC") && !h.has("Can’t hear it?"));
     assert_eq!(h.find("Kitchen").unwrap().left(), 46.0);
     h.click("Kitchen");
@@ -2442,8 +2573,16 @@ fn welcome_pages_and_their_controls() {
     assert!(page("pc-welcome-looking").has("Searching for speakers…"));
     let mut h = page("pc-welcome-none-found");
     assert!(!h.has("Click a speaker to hear a short chime on it.") && !h.has("Click a speaker to play this PC’s sound on it."));
-    ordered(&h, &["No speakers found on the network.", "Why?", "Speaker missing?", "Settings"]);
-    h.click("Why?");
+    ordered(&h, &["No speakers found on the network.",
+        "Speaker search finds Sonos, other UPnP speakers and AirPlay speakers such as HomePods and Apple TVs. Switch the speaker on and connect it to the same network as this PC.",
+        "For a Bluetooth speaker, pair it with Windows and choose it under This PC.",
+        "Stream To Speaker can’t play to Chromecast or other Google Cast speakers.", "Search again", "Speaker missing?", "Settings", "Use this PC for now"]);
+    assert!(!h.has("Why?"));
+    h.click("Search again");
+    assert_eq!(h.asks(), [Asked::Command(Command::SearchAgain)]);
+    h.click("Use this PC for now");
+    assert_eq!(h.asks(), [command(A::Close)]);
+    h.click("Speaker missing?");
     assert_eq!(h.asks(), [Asked::Open(Open::SpeakerMissing(None))]);
     let mut h = page("pc-welcome-busy");
     ordered(&h, &["Kitchen", "Kitchen is playing something else. A test chime stops it, and it may not start again by itself.", "Play a test chime", "Cancel", "Living Room + Dining Room"]);
@@ -2453,15 +2592,14 @@ fn welcome_pages_and_their_controls() {
     }
 
     let mut h = page("pc-welcome-chime");
-    ordered(&h, &["Did you hear the chime on Kitchen?", "If you did, this PC’s sound will play on Kitchen.", "I heard it", "I didn’t hear it", "Kitchen volume", "25", "Play it again", "Use Kitchen without checking", "Choose another speaker"]);
+    ordered(&h, &["Did you hear the chime on Kitchen?", "If you did, this PC’s sound will play on Kitchen.", "I heard it", "I didn’t hear it", "Kitchen volume", "25", "Play it again", "Choose another speaker"]);
     assert!(h.view.has_back() && !h.has("Bedroom"));
     h.click_at(egui::pos2(170.0, h.find("25").unwrap().center().y));
     let levels = h.asks();
     assert!(matches!(levels.last(), Some(Asked::Command(Command::FirstRunAction(A::ChimeVolume(v)))) if *v > 25));
-    for (a, b) in [("I heard it", "I didn’t hear it"), ("Play it again", "Use Kitchen without checking")] {
-        assert_eq!(h.find(a).unwrap().center().y, h.find(b).unwrap().center().y);
-    }
-    for (word, act) in [("Choose another speaker", A::ChooseAnother), ("I heard it", A::Heard), ("Play it again", A::ChimeAgain), ("Use Kitchen without checking", A::UseWithoutChecking)] {
+    assert!(!h.has("Use Kitchen anyway"));
+    assert_eq!(h.find("I heard it").unwrap().center().y, h.find("I didn’t hear it").unwrap().center().y);
+    for (word, act) in [("Choose another speaker", A::ChooseAnother), ("I heard it", A::Heard), ("Play it again", A::ChimeAgain)] {
         h.click(word);
         assert_eq!(h.asks(), [command(act)]);
     }
@@ -2469,10 +2607,36 @@ fn welcome_pages_and_their_controls() {
     let dest = Open::CantHear(Some(sid("kitchen")));
     assert_eq!(h.asks(), [Asked::Open(dest.clone())]);
     let views = SettingsViews::new(h.port.clone());
-    let help = H::new(h.port.clone(), views.view(&dest, &h.snap).unwrap(), h.snap.clone());
-    assert!(help.has("The app sent the chime to Kitchen."));
+    let mut help = H::new(h.port.clone(), views.view(&dest, &h.snap).unwrap(), h.snap.clone());
+    assert!(help.has("This PC can’t tell whether the chime reached Kitchen."));
+    assert!(help.has("If you heard the chime in another room, that speaker is called “Kitchen” in this app."));
+    assert!(!help.has("Open network settings"));
+    for (check, line) in [
+        (ChimeCheck::Waiting, "Waiting for Kitchen to ask for the chime…"),
+        (ChimeCheck::Requested, "This PC received a request for the chime on Kitchen."),
+        (ChimeCheck::Reached, "Kitchen connected back to this PC during the chime."),
+        (ChimeCheck::NotReached(None), "Kitchen hasn’t connected back to this PC."),
+        (ChimeCheck::NotFetched(None), "This PC hasn’t received a request for the chime on Kitchen."),
+    ] {
+        help.port.set(|s| s.chime = check);
+        help.settle();
+        assert!(help.has(line), "{line}");
+    }
+    assert!(!help.has("Kitchen volume") && !help.shows("Turn up the volume"));
+    help.click("Open Windows Security");
+    assert_eq!(help.asks(), [Asked::Open(Open::WindowsSecurity)]);
+    help.click("Use Kitchen anyway");
+    assert_eq!(help.asks(), [command(A::UseWithoutChecking), Asked::Back]);
+    help.port.set(|s| s.chime = ChimeCheck::NotFetched(Some(("Wi-Fi".into(), false))));
+    help.settle();
+    help.click("Open network settings");
+    assert_eq!(help.asks(), [Asked::Open(Open::NetworkSettings)]);
+    help.click("Play it again");
+    assert_eq!(help.asks(), [command(A::ChimeAgain)]);
+    help.click("Choose another speaker");
+    assert_eq!(help.asks(), [command(A::ChooseAnother), Asked::Back]);
     let mut h = page("kitchen-welcome-done");
-    ordered(&h, &["Kitchen now plays this PC’s sound", "If Kitchen can’t play the sound, it moves to this PC and the app tells you why.", "The app’s icon is in the system tray on the taskbar, or under its ^ arrow (Show hidden icons). Click the icon to open these controls again.", "Start when I sign in to Windows", "Done"]);
+    ordered(&h, &["Kitchen now plays this PC’s sound", "If Kitchen can’t play the sound, it moves to this PC and the app tells you why.", "Click the icon or open Stream To Speaker from the Start menu to return to your speakers and volume.", "Start when I sign in to Windows", "Done"]);
     assert!(!h.view.has_back());
     h.flip("Start when I sign in to Windows");
     assert_eq!(h.asks(), [command(A::StartAtSignIn(false))]);
@@ -2526,7 +2690,7 @@ fn a_first_run_failure_outlives_its_row_and_shows_once_above_the_list() {
 }
 
 #[test]
-fn first_run_shows_only_the_failure_title_under_its_speaker() {
+fn first_run_failure_under_its_speaker_offers_the_secret_it_needs() {
     use crate::model::situation::{PickFailed, PickWhy, SwitchBy, SwitchFrom};
     let mut scene = snap("pc-welcome-pick").scene.clone();
     for why in [PickWhy::Refused, PickWhy::CouldntStart, PickWhy::NoNetwork, PickWhy::NotResponding,
@@ -2535,9 +2699,21 @@ fn first_run_shows_only_the_failure_title_under_its_speaker() {
         scene.situation.pick_failed = Some(PickFailed { speaker: sid("kitchen"), why, by: SwitchBy::FirstRun, from: SwitchFrom::Window });
         let (title, sentence) = crate::model::notes::didnt_get_ready(&scene, &sid("kitchen"), why);
         let h = welcome_page(Arc::new(crate::model::view::view(scene.clone(), None, false, 1)));
+        let mut h = h;
         let line = h.find(&title).unwrap();
         assert!(h.find("Kitchen").unwrap().bottom() <= line.top() && line.bottom() <= h.find("Office").unwrap().top());
         assert!(!h.has(&sentence));
+        match why {
+            PickWhy::NeedsSecret(crate::model::state::Secret::Code) | PickWhy::WrongSecret(crate::model::state::Secret::Code) => {
+                h.click("Enter the code…");
+                assert_eq!(h.asks(), [Asked::Command(Command::FirstRunAction(crate::model::command::FirstRunAction::Chime(sid("kitchen"))))]);
+            }
+            PickWhy::NeedsSecret(crate::model::state::Secret::Password) | PickWhy::WrongSecret(crate::model::state::Secret::Password) => {
+                h.click("Enter the password…");
+                assert_eq!(h.asks(), [Asked::Open(Open::WelcomePassword(sid("kitchen")))]);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -2568,13 +2744,23 @@ fn welcome_done_follows_the_place_and_its_note() {
 }
 
 #[test]
+fn leaving_a_reopened_welcome_keeps_the_playing_speaker() {
+    let mut scene = snap("kitchen-playing").scene.clone();
+    scene.situation.first_run = Some(crate::model::situation::FirstRunStep::One);
+    let mut h = welcome_page(Arc::new(crate::model::view::view(scene, None, false, 1)));
+    assert!(!h.has("Use this PC for now"));
+    h.click("Close");
+    assert_eq!(h.asks(), [Asked::Command(Command::FirstRunAction(crate::model::command::FirstRunAction::Close))]);
+}
+
+#[test]
 fn welcome_done_without_tray_omits_the_icon_sentence() {
     let snap = snap("kitchen-welcome-done");
     let mut page = FirstRunPage::new(snap.scene.situation.first_run.clone().unwrap());
     page.tray = false;
     let h = H::new(scripted(|_| ()), Box::new(page), snap);
     assert!(h.has("Kitchen now plays this PC’s sound") && h.has("Switch to this PC"));
-    assert!(!h.shows("system tray"));
+    assert!(!h.shows("system tray") && !h.shows("Start menu"));
 }
 
 #[test]
@@ -2588,6 +2774,8 @@ fn welcome_with_search_off_never_shows_a_search_in_progress() {
         assert_eq!(search.as_ref().map(|s| s.spinner), empty.then_some(false));
         let h = welcome_page(Arc::new(crate::model::view::view(scene, None, false, 1)));
         assert_eq!(h.has("No speakers found on the network."), empty);
+        assert_eq!(h.shows("Speaker search finds Sonos"), empty);
+        assert_eq!(h.has("Not searching for speakers: speaker search was turned off when the app was started."), empty);
         assert!(!h.shows("Looking for") && !h.shows("Searching"));
     }
 }
@@ -2656,31 +2844,48 @@ fn the_speaker_page_links_to_delay_shortcuts_in_settings() {
             }
             if visible {
                 h.click(label);
-                assert_eq!(h.asks(), [Asked::Open(Open::Settings)]);
+                assert_eq!(h.asks(), [Asked::Open(Open::DelayShortcutSettings)]);
             }
         }
     }
 }
 
 #[test]
+fn opening_the_delay_shortcuts_scrolls_to_and_focuses_the_switch() {
+    let port = scripted(|_| ());
+    let snapshot = snap("kitchen-playing");
+    let mut h = H::new(port.clone(), Box::new(SettingsView::new(port.clone())), snapshot.clone());
+    h.vs.cap = Some(220.0);
+    h.settle();
+    h.view = SettingsViews::new(port).view(&Open::DelayShortcutSettings, &snapshot).unwrap();
+    for _ in 0..12 { h.run(vec![]); }
+    let label = h.find("Keyboard shortcuts for the delay").unwrap();
+    assert!(label.height() > 10.0 && label.bottom() <= 220.0);
+    let focused = h.ctx.memory(|m| m.focused()).and_then(|id| h.ctx.read_response(id)).unwrap();
+    assert!((focused.rect.center().y - label.center().y).abs() < 35.0);
+    h.key(egui::Key::Space);
+    assert!(h.acts().iter().any(|act| matches!(act, Act::Shortcuts(_))));
+}
+
+#[test]
 fn recording_keeps_shift_for_the_large_step() {
     let port = scripted(|_| ());
     let mut h = H::new(port.clone(), Box::new(SettingsView::new(port)), snap("kitchen-playing"));
-    h.click("Change…");
-    h.acts();
     let press = |key, modifiers| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
     for (what, key) in [("less delay", egui::Key::ArrowDown), ("more delay", egui::Key::ArrowUp)] {
+        h.click_link_in(&format!("25 ms {what}"), "Change…");
+        assert_eq!(h.acts(), [Act::RecordShortcuts(true)]);
         let modifiers = egui::Modifiers::CTRL | egui::Modifiers::SHIFT;
         h.run(vec![press(egui::Key::F9, modifiers)]);
         h.run(vec![Event::Key { key: egui::Key::F9, physical_key: None, pressed: false, repeat: false, modifiers }]);
         assert!(h.has(&format!("Shift is reserved for the 100 ms step. Press other keys for 25 ms {what}… (Esc to cancel)")), "{what}");
         assert!(h.acts().is_empty());
         h.run(vec![press(key, egui::Modifiers::CTRL)]);
+        assert!(matches!(h.acts().as_slice(), [Act::ShortcutKeys(_), Act::RecordShortcuts(false)]));
+        h.settle();
     }
-    assert_eq!(h.acts(), [
-        Act::ShortcutKeys(crate::platform::DelayKeys(["Down", "Up"].map(|key| vec!["Ctrl".into(), key.into()]))),
-        Act::RecordShortcuts(false),
-    ]);
+    let saved = h.port.general().shortcuts.unwrap();
+    assert_eq!([saved.remove, saved.add], ["Down", "Up"].map(|key| vec![String::from("Ctrl"), key.into()]));
 }
 
 #[test]
@@ -2774,6 +2979,11 @@ fn a_disconnected_adapter_can_be_changed_to_all_networks() {
     });
     let mut h = H::new(port.clone(), Box::new(MissingView::new(port)), snap("pc-plain"));
     assert_eq!(h.acts(), [Act::ResetProbe]);
+    assert!(!h.has("Search again"));
+    h.click("Search all networks");
+    assert_eq!(h.acts(), [Act::LookOn(None)]);
+    h.port.set(|s| s.speakers.networks.as_mut().unwrap().chosen = Some("missing".into()));
+    h.settle();
     h.click("USB Ethernet");
     h.click("All networks");
     assert_eq!(h.acts(), [Act::LookOn(None)]);
@@ -2826,17 +3036,17 @@ fn missing_names_the_room_its_address_or_last_sighting_and_its_return() {
     });
     let page = Box::new(MissingView::new(port.clone()).for_target(Some(target.clone())));
     let mut h = H::new(port.clone(), page, snap("kitchen-playing"));
-    assert!(h.has("Garage was added by its address, 192.168.1.9, and doesn’t answer there."));
-    assert!(h.has("Check that it is switched on. If its address has changed, add it again using its new address."));
+    assert!(h.has("Garage was added by its address and isn’t responding at 192.168.1.9."));
+    assert!(h.has("Check that the speaker is on. If its address changed, add it below with its new address."));
     port.set(|s| s.pages.iter_mut().find(|s| s.row.id == "garage").unwrap().row.added_by_address = false);
     h.settle();
-    assert!(h.has("Garage can’t be found on the network."));
+    assert!(h.has("This PC can’t find Garage."));
     assert!(h.has("Last found yesterday 22:10. It appears again when this PC finds it on the network."));
     let mut scene = h.snap.scene.clone();
     scene.situation.speakers.iter_mut().find(|s| s.id == target).unwrap().state = crate::model::situation::RowState::Plain;
     h.snap = Arc::new(crate::model::view::view(scene, None, false, 2));
     h.settle();
-    assert!(h.has("This PC has found Garage again."));
+    assert!(h.has("This PC found Garage."));
 }
 
 #[test]
@@ -2889,4 +3099,168 @@ fn the_welcome_picker_shows_a_discovered_room_after_a_rest() {
     h.frame += 20;
     h.settle();
     assert!(h.has("Kitchen"));
+}
+
+#[test]
+fn setup_uses_the_current_connection_and_can_pick_music_assistant() {
+    let port = scripted(|s| {
+        s.ma.found_by = None;
+        s.ma.paired_with = vec![("old".into(), "Old server".into())];
+    });
+    let mut settings = H::new(port.clone(), Box::new(SettingsView::new(port.clone())), snap("pc-plain"));
+    assert!(settings.has("Music Assistant isn’t connected right now."));
+    settings.click("Music Assistant’s settings");
+    assert_eq!(settings.asks(), [Asked::Open(Open::MusicAssistantSettings)]);
+    assert!(settings.acts().is_empty());
+    port.set(|s| { s.ma.found_by = Some("New server".into()); s.ma.played = Some(None); });
+    let mut h = H::new(port.clone(), Box::new(MusicAssistantView::new(port.clone())), snap("pc-plain"));
+    assert!(h.has("Being set up") && !h.has("Send this PC’s sound to Music Assistant"));
+    port.set(|s| { s.ma.paired_connection = true; s.ma.played = None; });
+    h.settle();
+    assert!(h.has("Being set up"));
+    h.click("Send this PC’s sound to Music Assistant");
+    assert_eq!(h.asks(), [Asked::Command(Command::Switch { place: Place::MusicAssistant, way: None })]);
+    port.set(|s| { s.ma.picked = true; s.ma.previous_name = Some("Earlier name".into()); });
+    h.settle();
+    assert!(h.shows("Music Assistant is picked. Play something on this PC.") && !h.has("Send this PC’s sound to Music Assistant"));
+    port.set(|s| s.ma.played = Some(None));
+    h.settle();
+    assert!(h.has("Ready") && h.shows("Earlier name") && h.has("Music Assistant gets this name the next time it connects."));
+    assert!(h.shows("give it only to a server you run.") && h.has("Copy token"));
+    assert!(!h.shows("SP:0") && !h.shows("••••"));
+    h.click("Show the token");
+    assert!(h.shows("SP:0"));
+    h.click("Hide the token");
+    assert!(!h.shows("SP:0"));
+}
+
+#[test]
+fn two_servers_with_the_same_name_can_be_told_apart_before_unpairing() {
+    let port = scripted(|s| {
+        s.ma.paired_with = ["old", "live"].map(|id| (id.into(), "Music Assistant".into())).to_vec();
+        s.ma.paired_connection = true;
+        s.ma.connected_at = Some(("live".into(), "192.168.1.15".parse().unwrap()));
+    });
+    let mut h = H::new(port.clone(), Box::new(MusicAssistantView::new(port)), snap("kitchen-playing"));
+    assert!(h.shows("Music Assistant (device ID old)"));
+    h.click_link_in("Paired with Music Assistant at 192.168.1.15.", "Unpair");
+    assert!(h.shows("Unpair Music Assistant at 192.168.1.15?"));
+    h.click("Unpair");
+    assert_eq!(h.acts(), [Act::Unpair("live".into())]);
+    assert_eq!(h.port.music_assistant().paired_with.len(), 1);
+    assert!(!h.port.music_assistant().paired_connection);
+}
+
+#[test]
+fn credentials_can_be_forgotten_independently() {
+    let mut h = speaker_in("kitchen", "kitchen-playing", |s| {
+        let page = s.pages.iter_mut().find(|p| p.row.id == "kitchen").unwrap();
+        page.saved_password = true;
+        page.saved_pairing = true;
+    });
+    h.click_link("Forget the password");
+    assert_eq!(h.acts(), [Act::ForgetPassword("kitchen".into())]);
+    assert!(h.shows("Password forgotten."));
+    h.click_link("Forget the pairing…");
+    assert!(h.shows("Forget this PC’s pairing with Kitchen?"));
+    h.click("Cancel");
+    assert!(h.acts().is_empty());
+    h.click_link("Forget the pairing…");
+    h.click("Forget the pairing");
+    assert_eq!(h.acts(), [Act::ForgetPairing("kitchen".into())]);
+    assert!(!h.shows("This PC has a saved pairing"));
+}
+
+#[test]
+fn settings_puts_daily_choices_first_and_keeps_a_save_warning_on_editing_pages() {
+    let port = scripted(|_| ());
+    let snap = snap("notice-settings-save");
+    let mut h = H::new(port.clone(), Box::new(SettingsView::new(port.clone())), snap.clone());
+    let mut y = 0.0;
+    for label in ["General", "Start when I sign in to Windows", "Show pop-ups about where the sound is playing",
+        "Sound", "Send only selected apps to the speaker", "Use the speaker as the default communication device",
+        "Switch back to this PC after 30 minutes with nothing playing",
+        "Keyboard shortcuts for the delay", "Other devices on this network", "Let any device on this network get this PC’s sound", "Let Music Assistant play this PC’s sound", "Control from your phone",
+        "Show the code and link", "Let scripts and home automation control this app"] {
+        let r = h.find(label).unwrap();
+        assert!(r.top() > y, "{label}");
+        y = r.bottom();
+    }
+    let label = "Open the settings folder";
+    h.click_link(label);
+    assert_eq!(h.asks(), [Asked::Open(Open::SettingsFolder)]);
+    let mut speaker = H::new(port.clone(), Box::new(SpeakerOptions::new(port, "kitchen")), snap);
+    speaker.click_link(label);
+    assert_eq!(speaker.asks(), [Asked::Open(Open::SettingsFolder)]);
+    assert!(speaker.find("Name in this app").unwrap().top() < speaker.find("Delay").unwrap().top());
+}
+
+#[test]
+fn checks_this_pcs_current_output_and_volume() {
+    use crate::model::situation::Doing;
+    let mut scene = snap("pc-plain").scene.clone();
+    let owner = VolumeOwner::PcOutput(scene.situation.pc_output.clone().unwrap());
+    for (doing, level, muted, line, action) in [
+        (Doing::Playing, 40, false, "This PC can’t check what you hear.", None),
+        (Doing::Playing, 40, true, "This PC is muted.", Some(("Unmute", Asked::Command(Command::SetMuted { owner: owner.clone(), muted: false })))),
+        (Doing::Playing, 0, false, "This PC’s volume is 0.", Some(("Set to 20", Asked::Command(Command::SetVolume { owner, level: 20 })))),
+        (Doing::OutputWontPlay, 40, false, "Windows can’t play on this PC’s Speakers", Some(("Open Windows’ sound settings", Asked::Open(Open::SoundSettings)))),
+        (Doing::NothingPlaying, 40, false, "Nothing on this PC is playing right now.", None),
+        (Doing::NothingToPlayOn, 40, false, "Connect speakers or headphones", None),
+    ] {
+        scene.situation.doing = doing;
+        let volume = scene.volume.pc.as_mut().unwrap();
+        volume.value = level;
+        volume.muted = muted;
+        let port = scripted(|s| s.playback.speaker = None);
+        let mut h = H::new(port.clone(), Box::new(CantHearView::new(port)), Arc::new(crate::model::view::view(scene.clone(), None, false, 1)));
+        assert!(h.shows(line), "{line}");
+        if let Some((button, expected)) = action {
+            h.click(button);
+            assert_eq!(h.asks(), [expected]);
+        }
+    }
+}
+
+#[test]
+fn manual_address_has_one_add_and_preserves_the_address_when_switching_modes() {
+    let port = scripted(|_| ());
+    let mut h = H::new(port.clone(), Box::new(MissingView::new(port).with_address("garage.local")), snap("pc-plain"));
+    h.click("Enter the details yourself…");
+    assert_eq!(h.texts.iter().filter(|t| t.text == "Add").count(), 1);
+    assert!(h.shows("Leave this empty") && !h.has("7000"));
+    h.click("Let the app find the details");
+    assert!(h.has("garage.local") && !h.has("Port"));
+    h.click("Enter the details yourself…");
+    h.acts();
+    h.click("Add");
+    assert_eq!(h.acts(), [Act::AddByHand { airplay: true, host: "garage.local".into(), port: String::new(), description: String::new(), name: String::new() }]);
+}
+
+#[test]
+fn missing_help_follows_its_speaker() {
+    use crate::model::situation::RowState;
+    let id = sid("garage");
+    let mut scene = snap("pc-plain").scene.clone();
+    let port = scripted(|s| {
+        let page = s.pages.iter_mut().find(|p| p.row.id == "garage").unwrap();
+        page.row.added_by_address = true;
+        page.details.address = Some("garage.local".into());
+    });
+    let mut h = H::new(port.clone(), Box::new(MissingView::new(port.clone()).for_target(Some(id.clone()))), snap("pc-plain"));
+    assert!(h.has("Garage was added by its address and isn’t responding at garage.local."));
+    port.set(|s| s.pages.iter_mut().find(|p| p.row.id == "garage").unwrap().row.added_by_address = false);
+    h.settle();
+    assert!(h.has("This PC can’t find Garage."));
+    for (state, line, button, command) in [
+        (RowState::NotResponding, "Garage is on the network but isn’t responding.", "Try Garage again", Command::TryAgain(id.clone())),
+        (RowState::Plain, "This PC found Garage.", "Switch to Garage", Command::Switch { place: Place::of_speaker(&id), way: None }),
+    ] {
+        scene.situation.speakers.iter_mut().find(|r| r.id == id).unwrap().state = state;
+        h.snap = Arc::new(crate::model::view::view(scene.clone(), None, false, 1));
+        h.settle();
+        assert!(h.has(line));
+        h.click(button);
+        assert_eq!(h.asks(), [Asked::Command(command)]);
+    }
 }

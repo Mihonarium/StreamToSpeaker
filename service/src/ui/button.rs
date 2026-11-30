@@ -158,7 +158,7 @@ impl Widget for Button<'_> {
         let name = self.name.clone().unwrap_or_else(|| self.text.to_owned());
         response.widget_info(|| WidgetInfo::labeled(if link { WidgetType::Link } else { WidgetType::Button }, self.enabled, &name));
         let mut l = look_as(ui, &response, &name);
-        l.enabled = self.enabled;
+        l.enabled = self.enabled && (t.mode.contrast().is_none() || ui.is_enabled());
         if ui.is_rect_visible(rect) {
             let colors = colors(&t, self.kind, l);
             let p = ui.painter();
@@ -208,6 +208,15 @@ struct Colors {
 
 fn colors(t: &Theme, kind: Kind, l: Look) -> Colors {
     let c = &t.c;
+    if let Some(system) = t.mode.contrast() {
+        if kind == Kind::Link {
+            return Colors { fill: None, border: None, text: if l.enabled { system.link } else { system.disabled } };
+        }
+        let (fill, text) = if !l.enabled { (system.button, system.disabled) }
+            else if l.hovered || l.pressed { (system.highlight, system.highlight_text) }
+            else { (system.button, system.button_text) };
+        return Colors { fill: Some(fill), border: Some(system.text), text };
+    }
     if !l.enabled {
         return match kind {
             Kind::Link => Colors { fill: None, border: None, text: c.text_disabled },
@@ -321,7 +330,7 @@ impl<'a> IconButton<'a> {
         if ui.is_rect_visible(rect) {
             let p = ui.painter();
             if l.enabled && (l.hovered || l.pressed) {
-                p.rect_filled(rect, radius::CONTROL, if l.pressed { t.c.pressed } else { t.c.hover });
+                t.hover_plate(p, rect, radius::CONTROL, l.pressed);
             }
             let color = if !self.enabled {
                 t.c.text_disabled

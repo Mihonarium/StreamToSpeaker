@@ -614,6 +614,18 @@ fn try_again_is_a_switch_tried_once() {
 }
 
 #[test]
+fn first_run_explains_an_output_chosen_before_start_until_a_speaker_is_picked() {
+    let mut w = world();
+    w.set_playback(OutputRef::Ours);
+    let mut r = Rig::with(Kept::default(), w.clone());
+    assert!(r.sit().standing.contains(&Standing::NoSpeakerChosen));
+    r.cmd(Command::FirstRunAction(FirstRunAction::Chime(id(K)))).unwrap();
+    assert!(!r.sit().standing.contains(&Standing::NoSpeakerChosen));
+    let done = Rig::with(Kept { first_run_done: true, ..Kept::default() }, w);
+    assert!(!done.sit().standing.contains(&Standing::NoSpeakerChosen));
+}
+
+#[test]
 fn first_run_rows_only_play_a_chime() {
     fn first_run() -> Rig {
         Rig::with(Kept::default(), world())
@@ -685,14 +697,14 @@ fn first_run_rows_only_play_a_chime() {
             },
         },
         Row {
-            name: "the × ends first run",
+            name: "the × ends first run until the next start",
             given: first_run,
             when: |r| {
                 r.cmd(Command::FirstRunAction(FirstRunAction::Close)).unwrap();
             },
             then: |r, _| {
                 assert_eq!(r.sit().first_run, None);
-                assert!(r.core.kept().first_run_done);
+                assert!(!r.core.kept().first_run_done);
                 assert_eq!(r.sit().spot, Spot::ThisPc(Some(out("speakers"))));
             },
         },
@@ -770,6 +782,9 @@ fn welcome_checks_only_the_chime_then_switches_or_closes() {
         for command in crate::shell::main_window::close_commands(true, true) { r.cmd(command).unwrap(); }
         assert_eq!(r.sit().first_run, None);
         assert_eq!(popup(&r), Some(Popup::WindowClosed));
+        assert!(!r.core.kept().first_run_done);
+        assert_eq!(r.restart(world(), StartKind::Normal).sit().first_run, Some(FirstRunStep::One));
+        r.switch_to(K);
         assert_eq!(r.restart(world(), StartKind::Normal).sit().first_run, None);
     }
 }

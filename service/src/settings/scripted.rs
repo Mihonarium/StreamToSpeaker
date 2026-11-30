@@ -39,9 +39,12 @@ pub struct State {
     pub advanced: AdvancedSettings,
     pub carried_over: Option<CarriedOver>,
     pub counters: Option<Vec<(String, String)>>,
+    pub chime: ChimeCheck,
     pub playback: PlaybackCheck,
     pub driver_again: DriverAgain,
     pub report_save: ReportSave,
+    pub pending_save: Option<crossbeam_channel::Receiver<ReportSave>>,
+    pub issue_result: Result<(), String>,
     /// How many reports were made (the real one reads the log file).
     pub reports_made: usize,
     pub discovery: DiscoveryCheck,
@@ -177,6 +180,7 @@ impl SettingsPort for ScriptedSettings {
     fn live_counters(&self) -> Option<Vec<(String, String)>> {
         self.state.lock().unwrap().counters.clone()
     }
+    fn chime_check(&self, _: &crate::model::SpeakerId) -> ChimeCheck { self.state.lock().unwrap().chime.clone() }
     fn playback_check(&self) -> PlaybackCheck {
         self.state.lock().unwrap().playback.clone()
     }
@@ -233,8 +237,14 @@ impl SettingsPort for ScriptedSettings {
         lines.join("\n")
     }
 
-    fn save_report(&self, _: &str) -> ReportSave {
-        self.state.lock().unwrap().report_save
+    fn open_report_issue(&self) -> Result<(), String> { self.state.lock().unwrap().issue_result.clone() }
+
+    fn save_report(&self, _: &str) -> crossbeam_channel::Receiver<ReportSave> {
+        let mut s = self.state.lock().unwrap();
+        if let Some(wait) = s.pending_save.take() { return wait; }
+        let (send, result) = crossbeam_channel::bounded(1);
+        send.send(s.report_save.clone()).unwrap();
+        result
     }
 
     fn act(&self, act: Act) {
@@ -337,7 +347,21 @@ fn apply(s: &mut State, act: &Act) {
         }
         Act::Language(l) => s.general.language = Some(l.clone()),
         Act::OfferToMa(on) => s.ma.offer = Some(*on),
-        Act::Unpair(server) => s.ma.paired_with.retain(|p| p != server),
+        Act::ForgetPassword(id) | Act::ForgetPairing(id) => {
+            if let Some(page) = s.pages.iter_mut().find(|p| &p.row.id == id) {
+                if matches!(act, Act::ForgetPassword(_)) { page.saved_password = false; } else { page.saved_pairing = false; }
+            }
+        }
+        Act::Unpair(server) => {
+            s.ma.paired_with.retain(|(id, _)| id != server);
+            if s.ma.paired_with.is_empty() { s.ma.played = None; }
+            if s.ma.paired_with.is_empty() || s.ma.connected_at.as_ref().is_some_and(|(id, _)| id == server) {
+                s.ma.connected_at = None;
+                s.ma.picked = false;
+                s.ma.paired_connection = false;
+                s.ma.found_by = None;
+            }
+        }
         Act::AllowPairingAgain => s.ma.paused = false,
         Act::AppearsAs(n) => s.ma.appears_as = n.clone(),
         Act::OnlyPlaying(on) => {
@@ -418,7 +442,7 @@ fn apply(s: &mut State, act: &Act) {
         Act::Find { address, .. } => s.probe = Probe::Checking { address: address.clone() },
         Act::AddFound { .. } | Act::AddByHand { .. } => s.probe = Probe::Added,
         Act::ResetProbe => s.probe = Probe::Idle,
-        Act::SubmitCode { .. } | Act::CancelPairing(_) | Act::CancelPassword(_) | Act::CancelSendspin(_) | Act::CancelMaPairing => s.wanted = None,
+        Act::SubmitCode { .. } | Act::CancelPairing(_) | Act::CancelPassword(_) | Act::CancelSendspin(_) | Act::CloseMaCode => s.wanted = None,
         // Windows asks for approval first.
         Act::ReinstallDriver => s.driver_again = DriverAgain::Asking,
         _ => {}
@@ -439,6 +463,8 @@ fn row(id: &str, name: &str, kind: SpeakerKind, presence: Presence) -> SpeakerRo
 fn page(row: SpeakerRow, model: Option<&str>) -> SpeakerView {
     let name = row.name.clone();
     SpeakerView {
+        saved_password: false,
+        saved_pairing: false,
         row,
         volume_limit: Some(100),
         tone: Some((0.0, 0.0)),
@@ -532,12 +558,16 @@ pub fn example() -> State {
             language: Some(None),
         },
         ma: MaView {
+            previous_name: None,
             offer: Some(true),
             failed: None,
             appears_as: "DESKTOP-7Q".into(),
             // As the app is told: Music Assistant's name, without its
             // address.
-            found_by: Some(("Music Assistant (Home)".into(), None)),
+            found_by: Some("Music Assistant (Home)".into()),
+            paired_connection: false,
+            connected_at: None,
+            picked: false,
             code: Some(("482917".into(), Some(102))),
             paired_with: vec![],
             played: None,
@@ -592,8 +622,11 @@ pub fn example() -> State {
             ("Last problem".into(), "none".into()),
         ]),
         carried_over: None,
-        report_save: ReportSave::Opened,
+        report_save: ReportSave::Saved("report.txt".into()),
+        issue_result: Ok(()),
+        pending_save: None,
         reports_made: 0,
+        chime: ChimeCheck::Unknown,
         playback: PlaybackCheck {
             speaker: Some("Kitchen".into()),
             playing: Some(Ok(None)),

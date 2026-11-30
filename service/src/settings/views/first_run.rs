@@ -59,12 +59,28 @@ fn show_note(ui: &mut Ui, note: &NoteView, ask: &mut dyn FnMut(Ask)) {
     }
 }
 
-fn question(ui: &mut Ui, snap: &Snapshot, speaker: &SpeakerId) -> Option<Command> {
+pub(super) fn question(ui: &mut Ui, snap: &Snapshot, speaker: &SpeakerId) -> Option<Command> {
     if let Some(failure) = snap.scene.situation.pick_failed.as_ref().filter(|p|
         &p.speaker == speaker && (p.by == crate::model::situation::SwitchBy::FirstRun
             || matches!(snap.scene.situation.first_run, Some(FirstRunStep::Two { .. })))) {
         let (title, _) = crate::model::notes::didnt_get_ready(&snap.scene, speaker, failure.why);
         plain(ui, &title);
+        use crate::model::{situation::PickWhy, state::Secret};
+        if matches!(snap.scene.situation.first_run, Some(FirstRunStep::One)) && snap.scene.speaker(speaker).is_some() {
+            match failure.why {
+                PickWhy::NeedsSecret(Secret::Password) | PickWhy::WrongSecret(Secret::Password) => {
+                    if page_button(&t!(snap.lang, EnterThePassword)).show(ui).clicked() {
+                        return Some(Command::Open(Open::WelcomePassword(speaker.clone())));
+                    }
+                }
+                PickWhy::NeedsSecret(Secret::Code) | PickWhy::WrongSecret(Secret::Code) => {
+                    if page_button(&t!(snap.lang, EnterTheCode)).show(ui).clicked() {
+                        return Some(Command::FirstRunAction(FirstRunAction::Chime(speaker.clone())));
+                    }
+                }
+                _ => {}
+            }
+        }
         return None;
     }
     let Some(q) = snap
@@ -166,6 +182,13 @@ impl ViewContent for FirstRunPage {
     fn show(&mut self, ui: &mut Ui, snap: &Snapshot, ask: &mut dyn FnMut(Ask)) {
         let lang = snap.lang;
         ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+        if matches!(self.step, FirstRunStep::One | FirstRunStep::Two { level: None, .. })
+            && snap.scene.situation.standing.contains(&Standing::NoSpeakerChosen) {
+            plain(ui, &t!(lang, NoSpeakerChosen));
+            plain(ui, &if snap.scene.situation.only_some_apps { t!(lang, ClickSpeakerApps) } else { t!(lang, NoSpeakerChosenWelcome) });
+            if page_button(&t!(lang, Close)).show(ui).clicked() { ask(Ask::Command(Command::CloseNote)); }
+            gap(ui);
+        }
         match &self.step {
             FirstRunStep::One => {
                 let can_chime = snap.scene.speakers.iter().any(|s| snap.scene.situation.speaker(&s.id)
@@ -192,6 +215,25 @@ impl ViewContent for FirstRunPage {
                         }
                     }
                 });
+                use crate::model::facts::SearchPhase;
+                if snap.scene.speakers.is_empty() {
+                    if let Some(adapter) = &snap.scene.notices.adapter_off {
+                        plain(ui, &t!(lang, NoticeNotLooking, adapter = adapter));
+                        if page_button(&t!(lang, SetLookEverywhere)).show(ui).clicked() { ask(Ask::Command(Command::SearchAllNetworks)); }
+                    } else if matches!(snap.scene.search.phase, SearchPhase::NoneFound | SearchPhase::Off) {
+                        if snap.scene.search.phase == SearchPhase::Off {
+                            plain(ui, &t!(lang, SetFindSearchOff));
+                        } else {
+                            plain(ui, &t!(lang, NoSpeakersOnNetwork));
+                        }
+                        plain(ui, &t!(lang, SetShowsUpWhen));
+                        plain(ui, &t!(lang, KindsBluetooth));
+                        plain(ui, &t!(lang, KindsCast));
+                        if snap.scene.search.phase == SearchPhase::NoneFound && page_button(&t!(lang, SetSearchAgain)).show(ui).clicked() {
+                            ask(Ask::Command(Command::SearchAgain));
+                        }
+                    }
+                }
             }
             // Nothing to hear yet, so no volume to choose: the speaker
             // starts at its own level.
@@ -227,19 +269,9 @@ impl ViewContent for FirstRunPage {
                 if let Some(c) = question(ui, snap, speaker) { ask(Ask::Command(c)); }
                 gap(ui);
                 chime_volume(ui, snap, &name, *level, *limit, ask);
-                ui.horizontal(|ui| {
-                    if page_button(&t!(lang, PlayAgain)).show(ui).clicked() {
-                        action(ask, FirstRunAction::ChimeAgain);
-                    }
-                    let remaining = ui.available_width();
-                    if page_button(&t!(lang, UseWithoutChecking, speaker = &name))
-                        .max_width(remaining)
-                        .show(ui)
-                        .clicked()
-                    {
-                        action(ask, FirstRunAction::UseWithoutChecking);
-                    }
-                });
+                if page_button(&t!(lang, PlayAgain)).show(ui).clicked() {
+                    action(ask, FirstRunAction::ChimeAgain);
+                }
             }
             FirstRunStep::Three { speaker } => {
                 if snap.scene.situation.place_speaker() == Some(speaker) {
@@ -253,7 +285,11 @@ impl ViewContent for FirstRunPage {
                 if let About::Note(note) = &snap.panel.about {
                     show_note(ui, note, ask);
                 }
-                if self.tray { plain(ui, &t!(lang, FirstIcon)); }
+                if self.tray {
+                    crate::shell::tray_guide::show(ui);
+                    plain(ui, &crate::shell::tray_guide::sentence(ui, lang));
+                    plain(ui, &t!(lang, FirstIcon));
+                }
                 gap(ui);
                 if snap.scene.situation.only_some_apps {
                     super::settings_list::selected_apps_silence(ui, lang, snap.scene.start_at_sign_in);
@@ -294,6 +330,10 @@ impl ViewContent for FirstRunPage {
                     if page_link(&label).show(ui).clicked() {
                         ask(Ask::Open(page));
                     }
+                }
+                let leave = if snap.scene.situation.place_speaker().is_some() { t!(snap.lang, Close) } else { t!(snap.lang, FirstUsePcForNow) };
+                if page_link(&leave).show(ui).clicked() {
+                    action(ask, FirstRunAction::Close);
                 }
             }
             FirstRunStep::Two { .. } => {

@@ -80,7 +80,7 @@ fn a_busy_speaker_gets_the_chime_only_after_confirmation() {
     r.send(Command::PlayChime { speaker: id(), confirmed: true });
     r.settle();
     assert_eq!(fake.soap_actions(), ["GetTransportInfo", "GetMediaInfo", "SetAVTransportURI", "Play"]);
-    assert!(fake.requests().iter().any(|r| r.soap_action() == Some("SetAVTransportURI") && r.body_text().contains(crate::app::CHIME_PATH)));
+    assert!(fake.requests().iter().any(|r| r.soap_action() == Some("SetAVTransportURI") && r.body_text().contains("/chime.wav?play=")));
 }
 
 #[test]
@@ -343,6 +343,37 @@ fn an_airplay_password_request_depends_on_what_was_typed_for_this_connect() {
         let title = crate::model::notes::didnt_get_ready(&scene, &speaker, expected).0;
         assert_eq!(title, if expected == needed { "Office needs its password" } else { "That password didn’t work" });
     }
+}
+
+#[test]
+fn a_welcome_password_chimes_then_asks_whether_it_was_heard() {
+    use crate::model::{command::FirstRunAction, situation::FirstRunStep};
+    use crate::settings::{port::AfterPassword, real::AppSettings, Act, SettingsPort};
+    let receiver = FakeRaop::start(|req| {
+        if req.header("Authorization").is_some() { Answer::Normal }
+        else { Answer::Reply(crate::airplay::fake_raop::Reply::status(401, "Unauthorized")
+            .header("WWW-Authenticate", r#"Digest realm="raop", nonce="1""#)) }
+    });
+    let mut r = airplay_rig(&receiver, UserConfig::in_memory(), None);
+    let speaker = SpeakerId::new("airplay:0A1B2C3D4E5F");
+    let retry = Command::FirstRunAction(FirstRunAction::Chime(speaker.clone()));
+    r.send(retry.clone());
+    r.settle();
+    assert_eq!(r.driver.situation().pick_failed.unwrap().why,
+        crate::model::situation::PickWhy::NeedsSecret(Secret::Password));
+    let (sent, commands) = bounded(1);
+    r.app.set_command_sink(Box::new(move |from, cmd| {
+        sent.send((from, cmd)).unwrap();
+        crate::model::command::ticket().1
+    }));
+    AppSettings::new(r.app.clone()).act(Act::SubmitPassword { id: speaker.as_str().into(),
+        password: "entered".into(), after: AfterPassword::Chime(speaker.clone()) });
+    let (from, cmd) = commands.try_recv().unwrap();
+    assert_eq!(cmd, retry);
+    r.driver.command(from, &cmd).unwrap();
+    r.settle();
+    assert!(matches!(r.driver.situation().first_run, Some(FirstRunStep::Two { speaker: id, level: Some(_), .. }) if id == speaker));
+    assert!(r.driver.situation().place_speaker().is_none());
 }
 
 #[test]
@@ -863,7 +894,7 @@ fn each_chime_obeys_the_limit_on_its_transport_identity() {
         settings.volume_limit = Some(limit);
         r.app.set_speaker_settings(id, settings);
         let alias = if id == DEN { "127.0.0.1" } else { "airplay:0A1B2C3D4E5F/0a1b2c3d4e5f@office._raop._tcp.local." };
-        r.app.chime_beside(alias, true, Some(40), true).unwrap();
+        r.app.chime_beside(alias, true, Some(40), true, 1).unwrap();
     }
     assert!(fake.requests().iter().any(|q| q.soap_action() == Some("SetVolume") && q.body_text().contains(">18<")));
     let levels: Vec<_> = receiver.requests().into_iter().filter_map(|q| {
@@ -1058,7 +1089,7 @@ fn a_chime_without_a_level_only_turns_down_a_speaker_above_its_limit() {
     for level in [60, 10] {
         volume.store(level, Ordering::Relaxed);
         let before = den.requests().len();
-        r.app.chime_beside(DEN, true, None, true).unwrap();
+        r.app.chime_beside(DEN, true, None, true, 1).unwrap();
         let requests = den.requests();
         let sent = &requests[before..];
         let play = sent.iter().position(|r| r.soap_action() == Some("Play")).unwrap();

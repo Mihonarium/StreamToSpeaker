@@ -122,7 +122,11 @@ pub fn show(ui: &mut Ui, link: &str) {
     let unit = 3.0;
     let (rect, _) =
         ui.allocate_exact_size(egui::Vec2::splat((SIDE + 8) as f32 * unit), Sense::hover());
-    ui.painter().rect_filled(rect, 0.0, Color32::WHITE);
+    let mode = crate::ui::theme::Theme::of(ui.ctx()).mode;
+    let (paper, ink) = mode.contrast().map_or((Color32::WHITE, Color32::BLACK), |c| {
+        if mode.is_dark() { (c.text, c.window) } else { (c.window, c.text) }
+    });
+    ui.painter().rect_filled(rect, 0.0, paper);
     for (y, row) in grid.iter().enumerate() {
         for (x, dark) in row.iter().enumerate() {
             if *dark == Some(true) {
@@ -131,9 +135,41 @@ pub fn show(ui: &mut Ui, link: &str) {
                     ui.painter()
                         .round_rect_to_pixels(Rect::from_min_size(pos, egui::Vec2::splat(unit))),
                     0.0,
-                    Color32::BLACK,
+                    ink,
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::{preview, theme::{self, Contrast, Mode}};
+
+    #[test]
+    fn the_qr_code_uses_dark_modules_and_a_light_margin_in_either_contrast_theme() {
+        let c = preview::CONTRAST;
+        let day = Contrast { window: c.text, text: c.window, ..c };
+        let ctx = preview::context(crate::fonts::definitions(&[], &mut |_| None).0, Mode::Light);
+        for (mode, paper, ink) in [
+            (Mode::Contrast(c), c.text, c.window),
+            (Mode::Contrast(day), day.window, day.text),
+            (Mode::Dark, Color32::WHITE, Color32::BLACK),
+        ] {
+            theme::apply(&ctx, mode);
+            let out = ctx.run(preview::input(egui::Vec2::splat(240.0), 1.0, 0.0), |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| show(ui, "example"));
+            });
+            let mut squares = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.fill != Color32::TRANSPARENT => Some(r),
+                _ => None,
+            });
+            let margin = squares.next().unwrap();
+            assert_eq!(margin.fill, paper);
+            let modules: Vec<_> = squares.collect();
+            assert!(!modules.is_empty());
+            assert!(modules.iter().all(|r| r.fill == ink && margin.rect.contains_rect(r.rect)));
         }
     }
 }

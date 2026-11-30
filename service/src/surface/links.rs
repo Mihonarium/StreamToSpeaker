@@ -38,7 +38,7 @@ pub(super) fn draw_link(
     let color = if l.hovered || l.pressed {
         t.c.accent_strong
     } else {
-        t.c.accent
+        t.link()
     };
     let g = one(ui, job(&a.label, t.font(em), color), words.width());
     let bounds = line(words.min, 0.0, g.size().x, words.height() / 2.0, g.size().y);

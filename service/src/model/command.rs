@@ -57,6 +57,8 @@ pub enum Command {
     HideUpdate(String),
     /// A visible panel displayed the donation line.
     DonationShown,
+    SearchAgain,
+    SearchAllNetworks,
     /// Open a window, page or dialog, ours or Windows'.
     Open(Open),
     /// The panel was opened or closed (notifications wait while it is open;
@@ -135,7 +137,7 @@ pub enum FirstRunAction {
     ChimeVolume(u8),
     /// *I heard it*: the speaker becomes the place.
     Heard,
-    /// *Use Kitchen without checking*: the speaker becomes the place.
+    /// *Use Kitchen anyway*: the speaker becomes the place.
     UseWithoutChecking,
     /// *I didn't hear it*: the playback check opens; first run stays on
     /// step 2.
@@ -200,7 +202,10 @@ pub enum Open {
     Settings,
     /// A speaker's page in Settings.
     SpeakerSettings(SpeakerId),
+    DelayShortcutSettings,
     MusicAssistantSettings,
+    SettingsFolder,
+    ShowSettingsCopy,
     /// How to make Music Assistant start playing this PC's sound.
     MusicAssistantHowTo,
     /// The "Can't hear it?" check, for a speaker when there is one.
@@ -208,8 +213,10 @@ pub enum Open {
     /// The "Can't find your speaker?" check.
     SpeakerMissing(Option<SpeakerId>),
     AddByAddress,
+    SearchNetworks,
     /// The code or password dialog of a speaker.
     Pair(SpeakerId),
+    WelcomePassword(SpeakerId),
     /// The release notes of the version that runs.
     WhatsNew,
     /// The page with the newer version's installer, as About's *Open the

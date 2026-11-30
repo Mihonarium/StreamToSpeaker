@@ -1547,7 +1547,10 @@ fn keys_after_hiding_settings(close: bool) {
     };
     draw(vec![]);
     let pos = draw(vec![]).shapes.iter().find_map(|s| match &s.shape {
-        egui::Shape::Text(t) if t.galley.text() == "Change…" => Some(t.pos + t.galley.size() / 2.0),
+        egui::Shape::Text(t) if t.galley.text().ends_with("Change…") => {
+            let i = t.galley.text().chars().count() - 3;
+            Some(t.pos + t.galley.pos_from_cursor(&t.galley.from_ccursor(egui::text::CCursor::new(i))).center().to_vec2())
+        }
         _ => None,
     }).unwrap();
     draw(vec![egui::Event::PointerMoved(pos)]);

@@ -893,7 +893,7 @@ function Remove-TestCertificateFromStores([string]$Thumbprint) {
 # (LocalSubnet), so that a speaker in the same room plays and nothing from
 # beyond that network reaches the app. Everyone else on those subnets can
 # reach it too: which of them gets the sound this PC plays is the app's own
-# setting, "Let any device on this network listen".
+# setting, "Let any device on this network get this PC's sound".
 function Get-FirewallRuleSpec([string]$Program, [switch]$Public) {
     $spec = @{
         Name        = $StsFirewallRuleName

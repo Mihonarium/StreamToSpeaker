@@ -116,6 +116,8 @@ impl PlaceDriver {
                 self.list_at = None;
                 Ok(Effect::Done)
             }
+            Command::SearchAgain => { app.trigger_rescan(); Ok(Effect::Done) }
+            Command::SearchAllNetworks => { app.set_discovery_adapter(None); Ok(Effect::Done) }
             Command::DonationShown => {
                 if !self.donation_showing && app.should_show_donation_prompt() {
                     self.donation_showing = true;

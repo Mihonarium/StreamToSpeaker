@@ -24,19 +24,17 @@ pub struct SettingsView {
     just_turned_off_apps: bool,
     show_phone_link: bool,
     key_replaced: Option<bool>,
-    recording: Option<Recording>,
+    focus_shortcuts: bool,
+    recording: Option<usize>,
+    held_shortcut: Option<egui::Key>,
     rejected_keys: Option<RejectedKeys>,
 }
 
 enum RejectedKeys {
+    NeedsModifier(String),
     Shift,
     Windows(String),
     OtherShortcut(String),
-}
-
-enum Recording {
-    Remove,
-    Add { remove: Vec<String> },
 }
 
 impl SettingsView {
@@ -47,11 +45,15 @@ impl SettingsView {
             advanced: Default::default(),
             just_turned_off_apps: false,
             show_phone_link: false,
+            focus_shortcuts: false,
+            held_shortcut: None,
             key_replaced: None,
             recording: None,
             rejected_keys: None,
         }
     }
+
+    pub(super) fn at_shortcuts(mut self) -> Self { self.focus_shortcuts = true; self }
 
     fn end_recording(&mut self) {
         self.rejected_keys = None;
@@ -89,6 +91,7 @@ impl ViewContent for SettingsView {
     fn show(&mut self, ui: &mut Ui, snap: &Snapshot, ask: &mut dyn FnMut(Ask)) {
         let lang = self.port.lang();
         ui.spacing_mut().item_spacing.y = 6.0;
+        super::parts::save_warning(ui, snap, ask);
         let g = self.port.general();
         let p = self.port.privacy();
         let ma = self.port.music_assistant();
@@ -113,17 +116,89 @@ impl ViewContent for SettingsView {
             }
             gap(ui);
         }
+        let group = |ui: &mut Ui, title: String| {
+            thin(ui);
+            crate::settings::widgets::strong(ui, &title, crate::ui::theme::size::BODY);
+        };
+        group(ui, w!(lang, SetGeneralGroup));
+        if let Some(start) = &g.start_at_sign_in {
+            if let Some(on) = switch_line(ui, &w!(lang, SetStartAtSignIn), *start.as_ref().unwrap_or(&false)) { self.port.act(Act::StartAtSignIn(on)); }
+            if let Err(why) = start { marked(ui, Mark::Error, Tone::Red, &w!(lang, SetSignInFailed, why = why), &[]); }
+            gap(ui);
+        }
+        if let Some(on) = setting(ui, &w!(lang, SetNotesSwitch), Some(w!(lang, SetNotesHelp)), g.notes_by_clock) { self.port.act(Act::NotesByClock(on)); }
+        gap(ui);
+        if let Some(chosen) = &g.language {
+            let label = w!(lang, SetLanguage);
+            let options = [w!(lang, SetLanguageWindows, language = &w!(lang, SetEnglish)), w!(lang, SetEnglish)];
+            let refs: Vec<&str> = options.iter().map(String::as_str).collect();
+            let i = if chosen.is_some() { 1 } else { 0 };
+            if let Some(i) = super::parts::drop_line(ui, "settings-language", &label, None, &refs, i) {
+                self.port.act(Act::Language(if i == 0 { None } else { Some("en".into()) }));
+            }
+        }
+        group(ui, w!(lang, SetSoundGroup));
+        if let Some(mode) = g.what_plays {
+            let some = mode == WhatPlays::OnlySentApps;
+            // What the switch does by itself, then what the person does in Windows.
+            let help = w!(lang, SetSomeAppsRest);
+            if let Some(on) = setting(ui, &w!(lang, SetOnlySomeApps), Some(help), some) {
+                self.just_turned_off_apps = !on;
+                self.port.act(Act::WhatPlays(if on { WhatPlays::OnlySentApps } else { WhatPlays::Everything }));
+            }
+            if some {
+                selected_apps_silence(ui, lang, matches!(g.start_at_sign_in, Some(Ok(true))));
+                if let Some(line) = open_apps_line(snap) { sentence(ui, &line); }
+            }
+            if let Some(routing) = snap.scene.situation.confirm_under_routing.filter(|_| !some) {
+                if let crate::model::panel::About::Question(q) = &snap.panel.about {
+                    if routing == RoutingQuestion::TakePlayback {
+                        let theme = crate::ui::theme::Theme::of(ui.ctx());
+                        ui.label(crate::surface::grid::box_title(ui, &q.title, ui.available_width(), &theme));
+                    } else {
+                        sentence(ui, &q.title);
+                    }
+                    sentence(ui, &q.sentence);
+                    super::parts::buttons(ui, |ui| {
+                        for answer in [&q.yes, &q.no] {
+                            if page_button(&answer.label).show(ui).clicked() {
+                                ask(Ask::Command(answer.command.clone()));
+                            }
+                        }
+                    });
+                }
+            }
+            if some { sentence(ui, &w!(lang, SetSomeAppsHelp)); }
+            if !some && self.just_turned_off_apps {
+                sentence(ui, &w!(lang, SetSomeAppsStillSet));
+            }
+            if (some || self.just_turned_off_apps) && page_button(&w!(lang, ChooseApps)).show(ui).clicked() { ask(Ask::Open(Open::VolumeMixer)); }
+            gap(ui);
+        }
+        if let Some(on) = g.play_calls.filter(|_| g.what_plays != Some(WhatPlays::OnlySentApps)) {
+            if let Some(on) = setting(ui, &w!(lang, SetPlayCalls), Some(w!(lang, SetCallsHelp)), on) { self.port.act(Act::PlayCalls(on)); }
+            gap(ui);
+        }
+        if let Some(on) = switch_line(ui, &w!(lang, SetQuietSwitch), g.switch_back_after_quiet) { self.port.act(Act::SwitchBackAfterQuiet(on)); }
+        gap(ui);
         if !g.shortcuts.as_ref().is_some_and(|k| k.on) || !ui.input(|i| i.focused) {
             self.end_recording();
         }
         if let Some(k) = &g.shortcuts {
-            if let Some(on) = setting(ui, &w!(lang, SetShortcutsSwitch), Some(w!(lang, SetKeysHelp)), k.on) {
+            let label = w!(lang, SetShortcutsSwitch);
+            let focus = std::mem::take(&mut self.focus_shortcuts);
+            let changed = control_line(ui, &label, None, |ui| {
+                crate::ui::inputs::Switch::new(k.on, &label).without_words().show_focused(ui, focus)
+            });
+            crate::settings::widgets::note(ui, &w!(lang, SetKeysHelp));
+            if let Some(on) = changed {
                 self.port.act(Act::Shortcuts(on));
                 if !on { self.end_recording(); }
             }
             if k.on { self.shortcuts(ui, lang, k); }
             gap(ui);
         }
+        group(ui, w!(lang, SetNetworkGroup));
         super::devices::listening_switch(ui, self.port.as_ref(), p.only_playing, p.only_playing_unsaved, false);
         for r in super::devices::refused_now(&p) {
             // One that asked while no speaker played is listed beside none.
@@ -143,6 +218,23 @@ impl ViewContent for SettingsView {
             if stop { self.port.act(Act::StopAllowing { address: a.device.address.clone(), speaker: a.speaker.clone() }); }
         }
         gap(ui);
+        if let Some(offer) = ma.offer {
+            if let Some(on) = setting(ui, &w!(lang, SetMaOffer), (!offer).then(|| w!(lang, SetMaHelp)), offer) {
+                self.port.act(Act::OfferToMa(on));
+                if on { ask(Ask::Open(Open::MusicAssistantSettings)); }
+            }
+            if offer {
+                use crate::model::text::Key;
+                let state = match super::music_assistant::state_key(&ma) {
+                    Key::SetMaStateNotConnected => Some(w!(lang, SetMaNotConnectedNow)),
+                    Key::SetMaStateSettingUp => Some(w!(lang, SetMaSetupUnfinished)),
+                    _ => None,
+                };
+                if let Some(line) = state { sentence(ui, &line); }
+                if page_link(&w!(lang, MaGear)).show(ui).clicked() { ask(Ask::Open(Open::MusicAssistantSettings)); }
+            }
+            gap(ui);
+        }
         if let Some(phone) = &p.phone {
             if let Some(on) = setting(ui, &w!(lang, SetPhone), Some(w!(lang, SetPhoneHelp)), phone.on) {
                 self.port.act(Act::Phone(on));
@@ -173,63 +265,6 @@ impl ViewContent for SettingsView {
                         self.st.copied = None;
                     }
                 });
-            }
-            gap(ui);
-        }
-        if let Some(on) = g.play_calls.filter(|_| g.what_plays != Some(WhatPlays::OnlySentApps)) {
-            if let Some(on) = setting(ui, &w!(lang, SetPlayCalls), Some(w!(lang, SetCallsHelp)), on) { self.port.act(Act::PlayCalls(on)); }
-            gap(ui);
-        }
-        if let Some(mode) = g.what_plays {
-            let some = mode == WhatPlays::OnlySentApps;
-            // What the switch does by itself, then what the person does in Windows.
-            let mut help = w!(lang, SetSomeAppsRest);
-            if some { help = format!("{help} {}", w!(lang, SetSomeAppsHelp)); }
-            if let Some(on) = setting(ui, &w!(lang, SetOnlySomeApps), Some(help), some) {
-                self.just_turned_off_apps = !on;
-                self.port.act(Act::WhatPlays(if on { WhatPlays::OnlySentApps } else { WhatPlays::Everything }));
-            }
-            if some {
-                selected_apps_silence(ui, lang, matches!(g.start_at_sign_in, Some(Ok(true))));
-                if let Some(line) = open_apps_line(snap) { sentence(ui, &line); }
-            }
-            if let Some(routing) = snap.scene.situation.confirm_under_routing.filter(|_| !some) {
-                if let crate::model::panel::About::Question(q) = &snap.panel.about {
-                    if routing == RoutingQuestion::TakePlayback {
-                        let theme = crate::ui::theme::Theme::of(ui.ctx());
-                        ui.label(crate::surface::grid::box_title(ui, &q.title, ui.available_width(), &theme));
-                    } else {
-                        sentence(ui, &q.title);
-                    }
-                    sentence(ui, &q.sentence);
-                    super::parts::buttons(ui, |ui| {
-                        for answer in [&q.yes, &q.no] {
-                            if page_button(&answer.label).show(ui).clicked() {
-                                ask(Ask::Command(answer.command.clone()));
-                            }
-                        }
-                    });
-                }
-            }
-            if !some && self.just_turned_off_apps {
-                sentence(ui, &w!(lang, SetSomeAppsStillSet));
-            }
-            if (some || self.just_turned_off_apps) && page_button(&w!(lang, ChooseApps)).show(ui).clicked() { ask(Ask::Open(Open::VolumeMixer)); }
-            gap(ui);
-        }
-        if let Some(start) = &g.start_at_sign_in {
-            if let Some(on) = switch_line(ui, &w!(lang, SetStartAtSignIn), *start.as_ref().unwrap_or(&false)) { self.port.act(Act::StartAtSignIn(on)); }
-            if let Err(why) = start { marked(ui, Mark::Error, Tone::Red, &w!(lang, SetSignInFailed, why = why), &[]); }
-            gap(ui);
-        }
-        if let Some(on) = switch_line(ui, &w!(lang, SetQuietSwitch), g.switch_back_after_quiet) { self.port.act(Act::SwitchBackAfterQuiet(on)); }
-        gap(ui);
-        if let Some(on) = setting(ui, &w!(lang, SetNotesSwitch), Some(w!(lang, SetNotesHelp)), g.notes_by_clock) { self.port.act(Act::NotesByClock(on)); }
-        gap(ui);
-        if let Some(offer) = ma.offer {
-            if let Some(on) = setting(ui, &w!(lang, SetMaOffer), Some(w!(lang, SetMaHelp)), offer) {
-                self.port.act(Act::OfferToMa(on));
-                if on { ask(Ask::Open(Open::MusicAssistantSettings)); }
             }
             gap(ui);
         }
@@ -272,18 +307,7 @@ impl ViewContent for SettingsView {
             }
             gap(ui);
         }
-        if let Some(chosen) = &g.language {
-            let label = w!(lang, SetLanguage);
-            let options = [w!(lang, SetLanguageWindows, language = &w!(lang, SetEnglish)), w!(lang, SetEnglish)];
-            let refs: Vec<&str> = options.iter().map(String::as_str).collect();
-            let i = if chosen.is_some() { 1 } else { 0 };
-            if let Some(i) = super::parts::drop_line(ui, "settings-language", &label, None, &refs, i) {
-                self.port.act(Act::Language(if i == 0 { None } else { Some("en".into()) }));
-            }
-        }
 
-        thin(ui);
-        self.advanced.show(ui, self.port.as_ref());
         thin(ui);
         super::parts::buttons(ui, |ui| {
             if page_link(&w!(lang, SetReportProblem)).show(ui).clicked() { super::open_dialog(&self.port, Dialog::Report(ReportDialog::default()), ask); }
@@ -294,6 +318,8 @@ impl ViewContent for SettingsView {
         let some = g.what_plays.map_or(snap.scene.situation.only_some_apps, |mode| mode == WhatPlays::OnlySentApps);
         let label = if some { w!(lang, QuitLeavingAppsSilent) } else if snap.scene.situation.place_speaker().is_some() { w!(lang, QuitAndPlayOnPc) } else { w!(lang, Quit) };
         if page_button(&label).show(ui).clicked() { ask(Ask::Command(crate::model::Command::Quit)); }
+        thin(ui);
+        self.advanced.show(ui, self.port.as_ref());
     }
 }
 
@@ -315,22 +341,18 @@ pub(super) fn retry_revocation(ui: &mut Ui, lang: crate::model::text::Lang, a: &
 
 impl SettingsView {
     fn shortcuts(&mut self, ui: &mut Ui, lang: crate::model::text::Lang, k: &Shortcuts) {
-        if self.recording.is_some() { self.record(ui); }
-        let remove = match &self.recording {
-            Some(Recording::Add { remove }) => remove,
-            _ => &k.remove,
-        };
+        self.record(ui);
         let lines =
-            [(w!(lang, SetShortcutRemove, ms = 25u32), words::shortcut_name(remove), k.status[0]), (w!(lang, SetShortcutAdd, ms = 25u32), words::shortcut_name(&k.add), k.status[1])];
+            [(w!(lang, SetShortcutRemove, ms = 25u32), words::shortcut_name(&k.remove), k.status[0]), (w!(lang, SetShortcutAdd, ms = 25u32), words::shortcut_name(&k.add), k.status[1])];
         let failure = |status| match status {
             crate::platform::KeyStatus::Registered => None,
             crate::platform::KeyStatus::Taken => Some(w!(lang, SetShortcutTaken)),
             crate::platform::KeyStatus::Rejected => Some(w!(lang, SetShortcutRejected)),
         };
-        let recording = self.recording.as_ref().map(|r| usize::from(matches!(r, Recording::Add { .. })));
         for (i, (what, keys, status)) in lines.iter().enumerate() {
-            if recording == Some(i) {
+            if self.recording == Some(i) {
                 let prompt = match &self.rejected_keys {
+                    Some(RejectedKeys::NeedsModifier(keys)) => w!(lang, SetNeedsCtrlOrAlt, keys = keys, what = what),
                     Some(RejectedKeys::Shift) => w!(lang, SetShiftKeptForLargeStep, what = what),
                     Some(RejectedKeys::Windows(keys)) => w!(lang, SetPressOtherKeysFor, keys = keys, what = what),
                     Some(RejectedKeys::OtherShortcut(keys)) => w!(lang, SetKeysAlreadyFor, keys = keys, other = &lines[1 - i].0, what = what),
@@ -340,13 +362,14 @@ impl SettingsView {
                 continue;
             }
             let line = w!(lang, SetShortcutLine, what = what, keys = keys);
-            if i == 0 && recording == Some(1) {
-                sentence(ui, &line);
-            } else if let Some(message) = failure(*status) {
-                marked(ui, Mark::Warning, Tone::Amber, &format!("{line}. {message}"), &[]);
-            } else {
-                marked(ui, Mark::Done, Tone::Secondary, &line, &[]);
-            }
+            let (mark, tone, line) = match failure(*status) {
+                Some(message) => (Mark::Warning, Tone::Amber, format!("{line}. {message}")),
+                None => (Mark::Done, Tone::Secondary, line),
+            };
+            let label = w!(lang, SetChangeKeys);
+            let spoken = w!(lang, SetChangeShortcutSpoken, what = what);
+            if crate::ui::text::Para::new(&line).mark(mark).tone(tone).size(crate::ui::theme::size::SECONDARY)
+                .named_link(&label, &spoken).show(ui).is_some() { self.start_recording(i); }
         }
         let large = w!(lang, SetHoldForLarge, key = &k.larger, ms = 100u32);
         if let Some(message) = failure(k.status[2]) {
@@ -354,16 +377,19 @@ impl SettingsView {
         } else {
             sentence(ui, &large);
         }
-        if page_button(&w!(lang, SetChangeKeys)).show(ui).clicked() {
-            self.start_recording();
-        }
     }
 
     fn record(&mut self, ui: &mut Ui) {
         let mut presses = Vec::new();
         ui.input_mut(|input| input.events.retain(|event| {
-            if let egui::Event::Key { key, pressed: true, repeat, modifiers, .. } = event {
-                if *key == egui::Key::Escape || modifiers.ctrl || modifiers.alt || modifiers.shift {
+            if let egui::Event::Key { key, pressed, repeat, modifiers, .. } = event {
+                if self.held_shortcut == Some(*key) && (!pressed || *repeat) {
+                    if !pressed { self.held_shortcut = None; }
+                    return false;
+                }
+                let navigation = matches!(key, egui::Key::Tab | egui::Key::Enter | egui::Key::Space |
+                    egui::Key::ArrowLeft | egui::Key::ArrowRight | egui::Key::ArrowUp | egui::Key::ArrowDown);
+                if self.recording.is_some() && *pressed && (!navigation || modifiers.ctrl || modifiers.alt) {
                     if !repeat { presses.push((*key, *modifiers)); }
                     return false;
                 }
@@ -376,10 +402,10 @@ impl SettingsView {
         }
     }
 
-    pub(super) fn start_recording(&mut self) {
-        self.port.act(Act::RecordShortcuts(true));
+    pub(super) fn start_recording(&mut self, index: usize) {
+        if self.recording.is_none() { self.port.act(Act::RecordShortcuts(true)); }
         self.rejected_keys = None;
-        self.recording = Some(Recording::Remove);
+        self.recording = Some(index);
     }
 
     pub(super) fn record_press(&mut self, key: egui::Key, m: egui::Modifiers) {
@@ -415,27 +441,26 @@ impl SettingsView {
             _ => key.symbol_or_name(),
         };
         keys.push(name.to_string());
-        let candidate = match &self.recording {
-            Some(Recording::Remove) => [keys.clone(), Vec::new()],
-            Some(Recording::Add { remove }) => [remove.clone(), keys.clone()],
-            None => return,
-        };
+        let Some(index) = self.recording else { return };
+        if !m.ctrl && !m.alt {
+            self.rejected_keys = Some(RejectedKeys::NeedsModifier(words::shortcut_name(&keys)));
+            return;
+        }
+        let Some(current) = self.port.general().shortcuts else { self.end_recording(); return };
+        let mut candidate = [current.remove, current.add];
+        candidate[index] = keys.clone();
         if candidate[0] == candidate[1] {
             self.rejected_keys = Some(RejectedKeys::OtherShortcut(words::shortcut_name(&keys)));
             return;
         }
-        if !self.port.accepts_shortcuts(&crate::platform::DelayKeys(candidate)) {
+        let mut probe = [Vec::new(), Vec::new()];
+        probe[index] = keys.clone();
+        if !self.port.accepts_shortcuts(&crate::platform::DelayKeys(probe)) {
             self.rejected_keys = Some(RejectedKeys::Windows(words::shortcut_name(&keys)));
             return;
         }
-        self.rejected_keys = None;
-        match &mut self.recording {
-            Some(Recording::Remove) => self.recording = Some(Recording::Add { remove: keys }),
-            Some(Recording::Add { remove }) => {
-                self.port.act(Act::ShortcutKeys(crate::platform::DelayKeys([std::mem::take(remove), keys])));
-                self.end_recording();
-            }
-            None => {}
-        }
+        self.held_shortcut = Some(key);
+        self.port.act(Act::ShortcutKeys(crate::platform::DelayKeys(candidate)));
+        self.end_recording();
     }
 }
