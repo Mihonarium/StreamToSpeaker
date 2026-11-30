@@ -109,7 +109,7 @@ fn collect(shape: &Shape, d: &mut Drawn) {
                 .collect();
             d.texts.push(Text {
                 text: t.galley.text().to_string(),
-                rect: Rect::from_min_size(t.pos, t.galley.size()),
+                rect: t.galley.rect.translate(t.pos.to_vec2()),
                 words_per_row,
                 row_rects: t.galley.rows.iter().map(|r| r.rect.translate(t.pos.to_vec2())).collect(),
             });
@@ -622,16 +622,31 @@ fn airplay_speaker_pages_fit_at_windows_scales() {
 
 
 #[test]
-fn listening_check_pages_fit_from_100_to_300_percent() {
-    let pages = stream_to_speaker::settings::scenes();
-    let fonts = fonts();
-    let checks: Vec<_> = pages.iter().filter(|s| s.name.starts_with("delay-check-")).collect();
-    assert_eq!(checks.len(), 5);
-    for page in checks {
-        for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0] {
-            let image = preview::render(page, &fonts, preview::Settings { mode: Mode::Light, scale, time: 0.25 })
-                .unwrap_or_else(|e| panic!("{} at {scale}: {e}", page.name));
-            assert_eq!(image.width, (page.size[0] * scale).round() as u32);
+fn delay_matching_pages_fit_from_100_to_300_percent() {
+    use stream_to_speaker::settings::views::scenes::delay_check_example;
+    use stream_to_speaker::shell::page::{show_view, ViewState};
+    let width = stream_to_speaker::surface::panel::WIDTH;
+    for state in ["before", "approach", "high-tick", "result", "no-ticks"] {
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 2.75, 3.0] {
+            let (mut page, snap) = delay_check_example(state);
+            let mut view_state = ViewState::default();
+            let mut d = draw(width, scale, |ui| {
+                show_view(ui, &mut page, &snap, &mut view_state, 0);
+            });
+            let title = d.texts.iter().find(|t| t.text == "Check the delay").unwrap().rect;
+            let close = d.texts.iter().find(|t| t.text == "Close").unwrap().rect;
+            let part = Rect::from_min_max(
+                egui::pos2(d.used.left() + 16.0, title.top()), egui::pos2(d.used.left() + width - 16.0, close.bottom()),
+            );
+            d.texts.retain(|t| (title.top()..=close.bottom()).contains(&t.rect.center().y));
+            d.used = part;
+            assert_clean(&d, &format!("{state} at {scale}"));
+            if matches!(state, "approach" | "high-tick") {
+                for t in d.texts.iter().filter(|t| matches!(t.text.as_str(), "0.01 s" | "0.1 s")) {
+                    assert!(d.fills.iter().any(|(r, _)| r.height() <= 32.0 && r.contains_rect(t.rect) && part.contains_rect(*r)),
+                        "step button outside the check or too small for its label at {scale}");
+                }
+            }
         }
     }
 }

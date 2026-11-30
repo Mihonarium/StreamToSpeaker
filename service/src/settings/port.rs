@@ -51,8 +51,8 @@ pub trait SettingsPort: Send + Sync {
     fn advanced(&self) -> AdvancedSettings;
     fn carried_over(&self) -> Option<CarriedOver>;
     fn live_counters(&self) -> Option<Vec<(String, String)>>;
-    fn start_delay_check(&self, connection: u64, way: crate::model::situation::WayChoice) -> Option<crate::delay::check::Check>;
-    fn finish_delay_check(&self, run: &crate::delay::check::Check, heard: Option<crate::airplay::record::Heard>, ms: Option<u32>) -> bool;
+    fn start_delay_check(&self, connection: u64, way: crate::model::situation::WayChoice, shown_ms: u32) -> Option<crate::delay::check::Check>;
+    fn finish_delay_check(&self, run: &crate::delay::check::Check, heard: crate::airplay::record::Heard) -> bool;
     fn chime_check(&self, speaker: &crate::model::SpeakerId) -> ChimeCheck;
     fn playback_check(&self) -> PlaybackCheck;
     /// Installing the sound driver again, offered at the end of *Can't hear

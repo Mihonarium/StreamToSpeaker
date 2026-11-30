@@ -247,7 +247,7 @@ impl PlaceDriver {
                     delay::FigureFrom::Reported => DelayFrom::Reported,
                 },
             };
-            if let Some(ms) = self.app.tapped_delay_ms(&status, way, way == state.way) {
+            if let Some(ms) = self.app.checked_delay_ms(&status, way, way == state.way) {
                 delay.from = DelayFrom::Measured(ms);
             }
             // Music Assistant owns the setting. Its page can still show a listening check.

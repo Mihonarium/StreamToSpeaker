@@ -108,7 +108,7 @@ fn run_with(app: Arc<App>, source: Box<dyn AudioSource>, reopen: Reopen, timing:
     while !app.is_shutting_down() {
         // A listening check is real audio even when capture is idle. Deliver
         // its frames at the wire rate instead of the optional keep-alive rate.
-        let pace = if app.tick_audio().is_some() { duration_of(SILENCE_FRAMES) }
+        let pace = if app.ticks_playing() { duration_of(SILENCE_FRAMES) }
             else { Duration::from_millis(app.silence_pace_ms.load(Ordering::Relaxed).max(1)) };
         let wake = match back.wake_at() {
             Some(at) => at.min(feed.wake_at()),
@@ -332,12 +332,8 @@ impl Output {
         }
         // The tap for local playback above still gets the PC. Only replace the
         // samples headed to the speaker, before EQ, keep-alive and rate trim.
-        let checking = app.tick_audio().and_then(|audio| {
-            let source_heard = crate::silence::has_sound(&pkt.samples);
-            let now = Instant::now();
-            let ingress = match &origin { PacketOrigin::Source(_, at) | PacketOrigin::Idle(at) => *at };
-            audio.lock().unwrap().replace(&mut pkt.samples, ingress, now).then_some(source_heard)
-        });
+        let ingress = match &origin { PacketOrigin::Source(_, at) | PacketOrigin::Idle(at) => *at };
+        let checking = app.replace_with_ticks(&mut pkt.samples, ingress);
         if checking.is_some() || !excluded {
             self.eq.process(&mut pkt.samples);
         }

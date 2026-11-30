@@ -45,7 +45,7 @@ fn collect(shape: &Shape, texts: &mut Vec<Text>, circles: &mut Vec<Pos2>) {
         Shape::Vec(v) => v.iter().for_each(|s| collect(s, texts, circles)),
         Shape::Text(t) if !t.galley.text().trim().is_empty() => texts.push(Text {
             words: t.galley.text().into(),
-            rect: Rect::from_min_size(t.pos, t.galley.size()),
+            rect: t.galley.rect.translate(t.pos.to_vec2()),
             rows: t.galley.rows.iter().map(|r| r.text()).collect(),
             row_rects: t.galley.rows.iter().map(|r| r.rect.translate(t.pos.to_vec2())).collect(),
             cut: t.galley.elided,
@@ -2192,37 +2192,64 @@ fn the_contrast_theme_colours_the_playing_state_question_links_and_actions() {
 
 
 #[test]
-fn the_listening_check_shows_its_words_and_only_taps_mark_progress() {
+fn the_delay_check_lane_steps_and_sentences_fit_in_both_themes() {
     use stream_to_speaker::settings::views::scenes::delay_check_example;
-    use stream_to_speaker::shell::ViewContent;
+    use stream_to_speaker::shell::page::{show_view, ViewState};
+    use stream_to_speaker::ui::theme::Theme;
+    let matching = &[
+        "Adjust the delay until the ball crosses the center mark on each tick you hear.",
+        "Once every 4 ticks, the tick sounds higher and the center mark lights up.",
+        "Delay", "0.26 s", "Tick before the ball?", "Shorter", "Tick after the ball?", "Longer",
+        "0.01 s", "0.1 s", "Use Left or Right for 0.01 s, or hold Shift for 0.1 s.", "Done", "I hear no ticks",
+    ][..];
     for (state, words) in [
-        ("before", vec!["Start ticks"]),
-        ("three-taps", vec!["Tap", "3 of 8", "I hear no ticks"]),
-        ("result", vec!["about 0.26 s delay", "Kitchen plays about 0.26 s after this PC."]),
-        ("uneven", vec!["The taps were too uneven to tell the delay.", "Try again"]),
-        ("no-ticks", vec!["Played nothing on Kitchen last time", "Back to Buffered"]),
+        ("before", &["Kitchen will play ticks instead of this PC’s sound until you finish the check.", "Start ticks"][..]),
+        ("approach", matching),
+        ("high-tick", matching),
+        ("result", &["about 0.26 s delay", "Kitchen plays about 0.26 s after this PC."][..]),
+        ("no-ticks", &["Played nothing on Kitchen last time", "Switch Kitchen back to Buffered?", "Back to Buffered"][..]),
     ] {
         for scale in [1.0, 1.25, 2.0, 3.0] {
-            let ctx = preview::context(stream_to_speaker::fonts::definitions(&[], &mut |_| None).0, Mode::Light);
-            let (mut page, snap) = delay_check_example(state);
-            let draw = |time, page: &mut dyn ViewContent| {
-                let output = ctx.run(preview::input(vec2(WIDTH, 2400.0), scale, time), |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| page.show(ui, &snap, &mut |_| ()));
+            for mode in [Mode::Light, Mode::Dark] {
+                let ctx = preview::context(stream_to_speaker::fonts::definitions(&[], &mut |_| None).0, mode);
+                let (mut page, snap) = delay_check_example(state);
+                let mut view_state = ViewState::default();
+                let mut draw = |time| ctx.run(preview::input(vec2(WIDTH, 2400.0), scale, time), |ctx| {
+                    egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
+                        show_view(ui, &mut page, &snap, &mut view_state, 0);
+                    });
                 });
+                draw(0.0);
+                draw(0.05);
+                let frame = draw(0.1);
                 let mut texts = Vec::new();
-                for shape in output.shapes { collect(&shape.shape, &mut texts, &mut Vec::new()); }
-                texts
-            };
-            draw(0.0, &mut page);
-            let a = draw(0.1, &mut page);
-            for word in words.iter().copied().chain(["Check the delay", "Close"]) {
-                assert!(a.iter().any(|t| t.words == word && !t.cut && t.rect.right() <= WIDTH),
-                    "{state} at {scale}: missing or clipped {word}");
-            }
-            if state == "three-taps" {
-                let b = draw(0.85, &mut page);
-                let positions = |f: Vec<Text>| f.into_iter().map(|t| (t.words, t.rect)).collect::<Vec<_>>();
-                assert_eq!(positions(a), positions(b));
+                for shape in &frame.shapes { collect(&shape.shape, &mut texts, &mut Vec::new()); }
+                for word in words.iter().copied().chain(["Check the delay", "Close"]) {
+                    assert!(texts.iter().any(|t| t.words == word && !t.cut && t.rect.right() <= WIDTH),
+                        "{state} at {scale}: missing or clipped {word}; bounds {:?}", texts.iter().filter(|t| t.words == word).map(|t| t.rect).collect::<Vec<_>>());
+                }
+                if !matches!(state, "approach" | "high-tick") { continue; }
+                for amount in ["0.01 s", "0.1 s"] {
+                    assert_eq!(texts.iter().filter(|t| t.words == amount).count(), 2);
+                }
+                let colors = Theme::new(mode).c;
+                let lane = frame.shapes.iter().find_map(|s| match &s.shape {
+                    Shape::Rect(r) if r.fill == colors.chrome && r.rect.height() == 54.0 => Some(r.rect),
+                    _ => None,
+                }).expect("wide lane");
+                assert!(lane.width() >= WIDTH - 40.0 && lane.left() >= 0.0 && lane.right() <= WIDTH);
+                let lit = state == "high-tick";
+                let mark_size = if lit { vec2(8.0, 46.0) } else { vec2(2.0, 34.0) };
+                let mark_ink = if lit { colors.accent } else { colors.text_secondary };
+                assert!(frame.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r)
+                    if r.rect == Rect::from_center_size(lane.center(), mark_size) && r.fill == mark_ink)));
+                let ball = frame.shapes.iter().find_map(|s| match &s.shape {
+                    Shape::Circle(c) if c.radius == 8.0 && c.fill == colors.accent && lane.contains(c.center) => Some(c.center),
+                    _ => None,
+                }).expect("ball in lane");
+                assert_eq!(ball.y, lane.center().y);
+                if lit { assert_eq!(ball.x, lane.center().x); }
+                else { assert!(ball.x < lane.center().x - 30.0); }
             }
         }
     }

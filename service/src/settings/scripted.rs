@@ -180,11 +180,18 @@ impl SettingsPort for ScriptedSettings {
     fn live_counters(&self) -> Option<Vec<(String, String)>> {
         self.state.lock().unwrap().counters.clone()
     }
-    fn start_delay_check(&self, connection: u64, way: crate::model::situation::WayChoice) -> Option<crate::delay::check::Check> {
+    fn start_delay_check(&self, connection: u64, way: crate::model::situation::WayChoice, shown_ms: u32) -> Option<crate::delay::check::Check> {
         use crate::delay::check::{Check, Route, Setting};
-        Some(Check::new(String::new(), connection, way, Setting { route: Route::Sendspin, own_ms: 150, floor_ms: 0, change_ms: 0 }))
+        use crate::airplay::record::AirPlayWay;
+        use crate::model::situation::WayChoice;
+        let route = match way {
+            WayChoice::Native => Route::Upnp(crate::stream_profile::StreamProfile::Wav),
+            WayChoice::AirPlayShort => Route::AirPlay(AirPlayWay::AIRPLAY2_REALTIME),
+            WayChoice::AirPlaySteady => Route::AirPlay(AirPlayWay::AIRPLAY2_BUFFERED),
+        };
+        Some(Check::new(String::new(), connection, way, Setting { route, own_ms: 150, floor_ms: 0, change_ms: 0 }, shown_ms))
     }
-    fn finish_delay_check(&self, _run: &crate::delay::check::Check, _heard: Option<crate::airplay::record::Heard>, _ms: Option<u32>) -> bool { true }
+    fn finish_delay_check(&self, _run: &crate::delay::check::Check, _heard: crate::airplay::record::Heard) -> bool { true }
     fn chime_check(&self, _: &crate::model::SpeakerId) -> ChimeCheck { self.state.lock().unwrap().chime.clone() }
     fn playback_check(&self) -> PlaybackCheck {
         self.state.lock().unwrap().playback.clone()

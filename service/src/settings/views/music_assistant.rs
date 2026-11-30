@@ -159,7 +159,7 @@ impl ViewContent for MusicAssistantView {
         let name = w!(lang, MaName);
         if let Some(way) = snap.scene.speaker(&id).and_then(|s| s.ways.first()) {
             if matches!(way.delay.from, crate::model::facts::DelayFrom::Measured(_)) {
-                sentence(ui, &w!(lang, SetTappedResult, speaker = &name, delay = &crate::model::panel::delay_figure(lang, way.delay)));
+                sentence(ui, &w!(lang, SetMatchedResult, speaker = &name, delay = &crate::model::panel::delay_figure(lang, way.delay)));
             }
         }
         self.check.show(ui, snap, &id, &name, self.port.as_ref(), ask);

@@ -7096,7 +7096,7 @@ impl App {
     // Test sound, refused devices, advanced settings, Music Assistant's level, limits
     // -------------------------------------------------------------------
 
-    pub(crate) fn start_delay_check(&self, connection: u64, way: crate::model::situation::WayChoice) -> Option<crate::delay::check::Check> {
+    pub(crate) fn start_delay_check(&self, connection: u64, way: crate::model::situation::WayChoice, shown_ms: u32) -> Option<crate::delay::check::Check> {
         use crate::delay::check::{Check, Setting};
         let status = self.delay_status()?;
         use crate::model::situation::WayChoice;
@@ -7110,21 +7110,23 @@ impl App {
         let session = guard.as_ref().filter(|s| self.session_number() == connection && s.stable_id() == status.id)?;
         let setting = Setting { route: session.delay_route(), own_ms: status.figure.own_ms,
             floor_ms: status.figure.floor_ms, change_ms: status.change_ms };
-        let check = Check::new(status.id, connection, way, setting);
+        let check = Check::new(status.id, connection, way, setting, shown_ms);
         self.delay_check.lock().unwrap().active = Arc::downgrade(&check.audio);
         Some(check)
     }
 
-    pub(crate) fn finish_delay_check(&self, check: &crate::delay::check::Check, heard: Option<crate::airplay::record::Heard>, result: Option<u32>) -> bool {
+    pub(crate) fn finish_delay_check(&self, check: &crate::delay::check::Check, heard: crate::airplay::record::Heard) -> bool {
         use crate::delay::check::{Measurement, Route};
         {
             let mut slot = self.delay_check.lock().unwrap();
             if !slot.active.ptr_eq(&Arc::downgrade(&check.audio)) { return false; }
             slot.active = Default::default();
+            if !check.audio.lock().unwrap().playing(Instant::now()) { return false; }
         }
         let Some(status) = self.delay_status().filter(|s| s.id == check.id && s.change_ms == check.setting.change_ms
             && s.progress == crate::delay::Progress::Done) else { return false };
-        let measured = result.map(|ms| Measurement { setting: check.setting, ms });
+        let measured = (heard == crate::airplay::record::Heard::Plays)
+            .then(|| Measurement { setting: check.setting, ms: check.delay_ms() });
         {
             let guard = self.session.lock().unwrap();
             let Some(session) = guard.as_ref() else { return false };
@@ -7137,24 +7139,24 @@ impl App {
             }
         }
         let realtime = check.way == crate::model::situation::WayChoice::AirPlayShort;
-        if let (Some(answer), Route::AirPlay(way)) = (heard, check.setting.route) {
-            if answer == crate::airplay::record::Heard::Plays || realtime {
-                self.record_airplay_answer(&check.id, Some(way), realtime, answer);
+        if let Route::AirPlay(way) = check.setting.route {
+            if heard == crate::airplay::record::Heard::Plays || realtime {
+                self.record_airplay_answer(&check.id, Some(way), realtime, heard);
             }
         }
         if let Some(m) = measured.filter(|_| !crate::airplay::discovery::is_instance_id(&check.id)) {
             let mut cfg = self.user_config.lock().unwrap();
-            cfg.speaker_settings.entry(check.id.clone()).or_default().tapped_delay.insert(check.way, m);
+            cfg.speaker_settings.entry(check.id.clone()).or_default().checked_delay.insert(check.way, m);
             cfg.save();
         }
         true
     }
 
-    pub(crate) fn tapped_delay_ms(&self, status: &crate::delay::DelayStatus, way: crate::model::situation::WayChoice, selected: bool) -> Option<u32> {
+    pub(crate) fn checked_delay_ms(&self, status: &crate::delay::DelayStatus, way: crate::model::situation::WayChoice, selected: bool) -> Option<u32> {
         let measurement = if crate::airplay::discovery::is_instance_id(&status.id) {
             self.delay_check.lock().unwrap().temporary.filter(|(w, _)| *w == way).map(|(_, m)| m)
         } else {
-            self.user_config.lock().unwrap().speaker_settings.get(&status.id)?.tapped_delay.get(&way).copied()
+            self.user_config.lock().unwrap().speaker_settings.get(&status.id)?.checked_delay.get(&way).copied()
         }?;
         let route = if selected {
             self.session.lock().unwrap().as_ref().filter(|s| s.stable_id() == status.id).map(|s| s.delay_route())
@@ -7163,10 +7165,19 @@ impl App {
         measurement.adjusted(route, status.figure.own_ms, status.figure.floor_ms, status.change_ms)
     }
 
-    pub(crate) fn tick_audio(&self) -> Option<Arc<Mutex<crate::delay::check::TickAudio>>> {
-        let audio = self.delay_check.lock().unwrap().active.upgrade()?;
-        let playing = audio.lock().unwrap().playing(Instant::now());
-        playing.then_some(audio)
+    pub(crate) fn ticks_playing(&self) -> bool {
+        self.delay_check.lock().unwrap().active.upgrade()
+            .is_some_and(|audio| audio.lock().unwrap().playing(Instant::now()))
+    }
+
+    /// Replace just this packet. Return whether the original PC sound was
+    /// audible so the normal playback indicator still describes its source.
+    pub(crate) fn replace_with_ticks(&self, samples: &mut [i16], ingress: Instant) -> Option<bool> {
+        let slot = self.delay_check.lock().unwrap();
+        let audio = slot.active.upgrade()?;
+        let mut audio = audio.lock().unwrap();
+        let source_heard = crate::silence::has_sound(samples);
+        audio.replace(samples, ingress, Instant::now()).then_some(source_heard)
     }
 
     /// Play the test sound on whatever plays now: two short notes mixed
@@ -8775,7 +8786,7 @@ mod tests {
         use crate::model::situation::WayChoice;
         let app = test_app();
         bind(&app, upnp_session(""));
-        let run = app.start_delay_check(app.session_number(), WayChoice::Native).unwrap();
+        let run = app.start_delay_check(app.session_number(), WayChoice::Native, 200).unwrap();
         let receiver = app.hub.subscribe();
         let audio = app.clone();
         let worker = std::thread::spawn(move || {
@@ -8807,36 +8818,53 @@ mod tests {
         use crate::model::situation::WayChoice;
         let app = test_app();
         bind(&app, upnp_session(""));
-        let begin = || app.start_delay_check(app.session_number(), WayChoice::Native).unwrap();
+        let begin = || app.start_delay_check(app.session_number(), WayChoice::Native, 200).unwrap();
+        let next_packet = || {
+            let mut pc = [1000; 4];
+            let replaced = app.replace_with_ticks(&mut pc, Instant::now()).is_some();
+            assert_eq!(pc, if replaced { [0; 4] } else { [1000; 4] });
+            replaced
+        };
         let closed = begin();
-        assert!(app.tick_audio().is_some());
+        assert!(next_packet());
         drop(closed);
-        assert!(app.tick_audio().is_none());
+        assert!(!next_packet());
+
+        let mut expired = begin();
+        // Date the last change three minutes ago, without waiting in the test.
+        expired.set_delay(210, Instant::now() - crate::delay::check::IDLE_LIMIT);
+        assert!(!next_packet());
+        assert!(!app.finish_delay_check(&expired, crate::airplay::record::Heard::Plays));
 
         let stale = begin();
         bind(&app, upnp_session(""));
-        assert!(app.tick_audio().is_none());
-        let current = begin();
-        assert!(!app.finish_delay_check(&stale, None, Some(1000)));
-        assert!(app.tick_audio().is_some());
-        assert!(app.finish_delay_check(&current, Some(crate::airplay::record::Heard::Plays), Some(260)));
-        assert!(app.tick_audio().is_none());
-        let saved = app.speaker_settings(&current.id).tapped_delay;
+        assert!(!next_packet());
+        let silent = begin();
+        assert!(app.finish_delay_check(&silent, crate::airplay::record::Heard::Silent));
+        assert!(!next_packet());
+        assert!(app.speaker_settings(&silent.id).checked_delay.is_empty());
+        let mut current = begin();
+        current.set_delay(260, Instant::now());
+        assert!(!app.finish_delay_check(&stale, crate::airplay::record::Heard::Plays));
+        assert!(next_packet());
+        assert!(app.finish_delay_check(&current, crate::airplay::record::Heard::Plays));
+        assert!(!next_packet());
+        let saved = app.speaker_settings(&current.id).checked_delay;
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[&WayChoice::Native].ms, 260);
         assert_eq!(saved[&WayChoice::Native].setting, current.setting);
 
-        assert_eq!(app.tapped_delay_ms(&app.delay_status().unwrap(), WayChoice::Native, true), Some(260));
-        assert!(app.start_delay_check(app.session_number(), WayChoice::AirPlayShort).is_none());
+        assert_eq!(app.checked_delay_ms(&app.delay_status().unwrap(), WayChoice::Native, true), Some(260));
+        assert!(app.start_delay_check(app.session_number(), WayChoice::AirPlayShort, 300).is_none());
         let changed = begin();
         app.change_delay(Some(&current.id), crate::delay::Request::Add(25)).unwrap();
-        assert!(!app.finish_delay_check(&changed, None, Some(990)));
-        assert_eq!(app.speaker_settings(&current.id).tapped_delay, saved);
-        assert_eq!(app.tapped_delay_ms(&app.delay_status().unwrap(), WayChoice::Native, true), Some(285));
+        assert!(!app.finish_delay_check(&changed, crate::airplay::record::Heard::Plays));
+        assert_eq!(app.speaker_settings(&current.id).checked_delay, saved);
+        assert_eq!(app.checked_delay_ms(&app.delay_status().unwrap(), WayChoice::Native, true), Some(285));
         let mut other = upnp_session("");
         if let ActiveSession::Upnp(s) = &mut other { s.profile = StreamProfile::L16; }
         bind(&app, other);
-        assert_eq!(app.tapped_delay_ms(&app.delay_status().unwrap(), WayChoice::Native, true), None);
+        assert_eq!(app.checked_delay_ms(&app.delay_status().unwrap(), WayChoice::Native, true), None);
     }
 
     #[test]

@@ -358,8 +358,8 @@ pub enum AutoConnect {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SpeakerSettings {
     /// The listening check for each way, including the setting and actual transport.
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub tapped_delay: HashMap<crate::model::situation::WayChoice, crate::delay::check::Measurement>,
+    #[serde(default, rename = "tapped_delay", skip_serializing_if = "HashMap::is_empty")]
+    pub checked_delay: HashMap<crate::model::situation::WayChoice, crate::delay::check::Measurement>,
     /// The network where this speaker was last found.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<crate::engine::place::NetId>,
@@ -2590,7 +2590,7 @@ mod tests {
                         firmware: Some("os=27.3 airplay=1010.1".into()),
                     }),
                 }],
-                tapped_delay: [(crate::model::situation::WayChoice::Native, crate::delay::check::Measurement {
+                checked_delay: [(crate::model::situation::WayChoice::Native, crate::delay::check::Measurement {
                     setting: crate::delay::check::Setting { route: crate::delay::check::Route::Sendspin, own_ms: 500, floor_ms: 100, change_ms: -50 },
                     ms: 260,
                 })].into(),

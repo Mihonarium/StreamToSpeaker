@@ -913,10 +913,14 @@ pub fn delay_figure(lang: Lang, delay: SpeakerDelay) -> String {
     speaker_figure(lang, delay, true)
 }
 
+pub(crate) fn hundredths_seconds(lang: Lang, ms: u32) -> String {
+    let hundredths = (u64::from(ms) + 5) / 10;
+    format!("{}{}{:02}", hundredths / 100, lang.decimal_separator(), hundredths % 100)
+}
+
 fn speaker_figure(lang: Lang, delay: SpeakerDelay, seconds: bool) -> String {
     if let super::facts::DelayFrom::Measured(ms) = delay.from {
-        let hundredths = (u64::from(ms) + 5) / 10;
-        let value = format!("{}{}{:02}", hundredths / 100, lang.decimal_separator(), hundredths % 100);
+        let value = hundredths_seconds(lang, ms);
         t!(lang, FigureAbout, seconds = &value)
     } else {
         format_delay(lang, delay.total_ms(), false, seconds)

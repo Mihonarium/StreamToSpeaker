@@ -26,9 +26,9 @@ pub fn scenes() -> Vec<Scene> {
     let s = |name, h: f32, draw| Scene { name, size: [WIDTH + 2.0 * MARGIN, h], draw };
     vec![
         s("delay-check-before", 0.0, |ui, _| draw_delay_check(ui, "before")),
-        s("delay-check-three-taps", 0.0, |ui, _| draw_delay_check(ui, "three-taps")),
+        s("delay-check-approach", 0.0, |ui, _| draw_delay_check(ui, "approach")),
         s("delay-check-result", 0.0, |ui, _| draw_delay_check(ui, "result")),
-        s("delay-check-uneven", 0.0, |ui, _| draw_delay_check(ui, "uneven")),
+        s("delay-check-high-tick", 0.0, |ui, _| draw_delay_check(ui, "high-tick")),
         s("delay-check-no-ticks", 0.0, |ui, _| draw_delay_check(ui, "no-ticks")),
         s("view-speaker-airplay-fixed", 0.0, |ui, _| speaker_view(ui, "airplay-fixed", "kitchen-fixed-way", Names::Usual, "kitchen", |_| (), |v| v)),
         s("view-speaker-airplay-recovery", 0.0, |ui, _| speaker_view(ui, "airplay-recovery", "airplay-recovery", Names::Usual, "kitchen", |_| (), |v| v)),
@@ -371,16 +371,36 @@ pub fn delay_check_example(state: &str) -> (SpeakerOptions, Snapshot) {
     let mut view = SpeakerOptions::new(settings.clone(), "kitchen");
     view.check.phase = match state {
         "before" => Phase::Before,
-        "three-taps" => {
-            let mut run = settings.start_delay_check(scene.connection, way).unwrap();
-            run.taps = vec![std::time::Instant::now(); 3];
+        "approach" | "high-tick" => {
+            use std::time::{Duration, Instant};
+            use crate::delay::check::{TICK_INTERVAL, PICTURE_LAG};
+            let run = settings.start_delay_check(scene.connection, way, 260).unwrap();
+            let now = Instant::now();
+            let mut audio = run.audio.lock().unwrap();
+            // A packet containing the first tick, then a still from the approach
+            // to the third crossing or the exact frame of the fourth (high) one.
+            let mut packet = vec![0; crate::WIRE_SAMPLE_RATE as usize * crate::WIRE_CHANNELS as usize];
+            audio.replace(&mut packet, now, now);
+            let crossing = audio.first_tick().unwrap() + Duration::from_millis(260) - PICTURE_LAG;
+            view.check.preview_now = Some(if state == "approach" {
+                crossing + TICK_INTERVAL * 2 - Duration::from_millis(160)
+            } else {
+                crossing + TICK_INTERVAL * 3
+            });
+            drop(audio);
             Phase::Listening(run)
         }
         "result" => {
-            kitchen.ways.iter_mut().find(|w| w.way == way).unwrap().delay.from = DelayFrom::Measured(260);
-            Phase::Result(260)
+            let current = kitchen.ways.iter_mut().find(|w| w.way == way).unwrap();
+            current.delay.from = DelayFrom::Measured(260);
+            Phase::Result(crate::delay::check::Measurement {
+                ms: 260,
+                setting: crate::delay::check::Setting {
+                    route: crate::delay::check::Route::Upnp(crate::stream_profile::StreamProfile::Wav),
+                    own_ms: current.delay.own_ms, floor_ms: current.delay.floor_ms, change_ms: current.delay.change_ms,
+                },
+            })
         }
-        "uneven" => Phase::Uneven,
         "no-ticks" => {
             kitchen.realtime.heard = Some(crate::airplay::record::Heard::Silent);
             kitchen.realtime.back_to_buffered = false;

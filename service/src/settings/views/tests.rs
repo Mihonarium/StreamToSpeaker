@@ -219,32 +219,62 @@ fn sid(id: &str) -> SpeakerId {
 // -------------------------------------------------------------------------
 
 #[test]
-fn delay_check_uses_space_down_and_pointer_down_once_and_releases_on_a_switch() {
-    use crate::model::situation::WayChoice;
-    use std::time::{Duration, Instant};
+fn delay_check_starts_at_the_way_figure_and_steps_with_keys_buttons_and_slider() {
+    use crate::model::facts::DelayFrom;
     let port = scripted(|_| ());
-    let mut page = SpeakerOptions::new(port.clone(), "kitchen");
-    let run = port.start_delay_check(1, WayChoice::Native).unwrap();
-    let audio = Arc::downgrade(&run.audio);
-    let now = Instant::now();
-    run.audio.lock().unwrap().replace(&mut vec![0; crate::WIRE_SAMPLE_RATE as usize * 2], now - Duration::from_secs(1), now);
-    page.check.phase = super::delay_check::Phase::Listening(run);
-    let mut h = H::new(port, Box::new(page), snap("kitchen-playing"));
-    let key = |pressed, repeat| Event::Key { key: egui::Key::Space, physical_key: None, pressed, repeat, modifiers: Default::default() };
-    h.run(vec![key(true, false)]);
-    assert!(h.has("1 of 8"));
-    h.run(vec![key(true, true)]);
-    h.run(vec![key(false, false)]);
-    assert!(h.has("1 of 8"));
-    let pos = h.find("Tap").unwrap().center();
-    let press = |pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-    h.run(vec![Event::PointerMoved(pos), press(true)]);
-    assert!(h.has("2 of 8"));
-    h.run(vec![press(false)]);
-    assert!(h.has("2 of 8"));
-    h.snap = snap("pc-plain");
+    let page = SpeakerOptions::new(port.clone(), "kitchen");
+    let mut scene = crate::model::samples::named("kitchen-playing");
+    let sp = scene.speakers.iter_mut().find(|s| s.id == sid("kitchen")).unwrap();
+    sp.ways.iter_mut().find(|w| w.way == sp.way).unwrap().delay.from = DelayFrom::Measured(264);
+    let snap = Arc::new(crate::model::view::view(scene, None, false, 1));
+    let mut h = H::new(port, Box::new(page), snap);
+    h.click("Check the delay");
+    h.click("Start ticks");
+    assert!(h.has("0.26 s"));
+    h.key(egui::Key::ArrowRight);
+    assert!(h.has("0.27 s"));
+    h.run(vec![Event::Key { key: egui::Key::ArrowLeft, pressed: true, repeat: false,
+        physical_key: None, modifiers: egui::Modifiers::SHIFT }]);
+    assert!(h.has("0.17 s"));
+    h.click("0.01 s");
+    assert!(h.has("0.16 s"));
+    let longer = h.texts.iter().rfind(|t| t.text == "0.1 s").unwrap().rect.center();
+    h.click_at(longer);
+    assert!(h.has("0.26 s"));
+    h.ctx.enable_accesskit();
     h.settle();
-    assert!(audio.upgrade().is_none());
+    let (_, slider) = h.tree.as_ref().unwrap().nodes.iter().find(|(_, n)|
+        n.role() == egui::accesskit::Role::Slider && n.name() == Some("Delay")).unwrap();
+    let track = bounds(slider);
+    h.click_at(egui::pos2(track.right() - 2.0, track.center().y));
+    assert!(h.has("3.00 s"));
+    h.key(egui::Key::ArrowRight);
+    assert!(h.has("3.00 s"));
+    h.click("Done");
+    assert!(h.has("Kitchen plays about 3.00 s after this PC."));
+}
+
+#[test]
+fn delay_check_releases_the_audio_when_the_speaker_changes_or_the_check_expires() {
+    use crate::model::situation::WayChoice;
+    use std::time::Instant;
+    for expired in [false, true] {
+        let port = scripted(|_| ());
+        let mut page = SpeakerOptions::new(port.clone(), "kitchen");
+        let run = port.start_delay_check(1, WayChoice::Native, 200).unwrap();
+        let audio = Arc::downgrade(&run.audio);
+        page.check.phase = super::delay_check::Phase::Listening(run);
+        if expired { page.check.preview_now = Some(Instant::now() + crate::delay::check::IDLE_LIMIT); }
+        let mut h = H::new(port, Box::new(page), snap("kitchen-playing"));
+        if !expired {
+            assert!(h.has("Done"));
+            h.snap = snap("pc-plain");
+            h.settle();
+        }
+        assert!(!h.has("I hear no ticks"));
+        assert!(audio.upgrade().is_none());
+        assert!(h.asked.is_empty());
+    }
 }
 
 #[test]
@@ -253,14 +283,14 @@ fn delay_check_stops_on_exit_and_no_ticks_offers_the_right_action() {
         let mut h = speaker_in("kitchen", scenario, |_| ());
         h.click("Check the delay");
         h.click("Start ticks");
-        assert!(h.has("0 of 8"));
+        assert!(h.has("I hear no ticks"));
         h.click("Close");
-        assert!(!h.has("Tap"));
+        assert!(!h.has("I hear no ticks"));
         h.click("Check the delay");
         h.click("Start ticks");
         h.view.hidden();
         h.settle();
-        assert!(!h.has("Tap"));
+        assert!(!h.has("I hear no ticks"));
         h.click("Check the delay");
         h.click("Start ticks");
         h.click("I hear no ticks");
@@ -2193,7 +2223,7 @@ fn tab_goes_through_a_speakers_view_in_reading_order() {
 /// Every view in each of its states, for the test that every sentence of
 /// the table's Settings block is said: what they drew.
 pub(in crate::settings) fn say_everything() -> Vec<String> {
-    for state in ["before", "three-taps", "result", "uneven", "no-ticks"] {
+    for state in ["before", "approach", "result", "high-tick", "no-ticks"] {
         let (page, snap) = scenes::delay_check_example(state);
         H::new(Arc::new(ScriptedSettings::new()), Box::new(page), Arc::new(snap));
     }

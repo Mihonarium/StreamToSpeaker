@@ -956,8 +956,8 @@ impl SettingsPort for AppSettings {
         }
     }
 
-    fn start_delay_check(&self, connection: u64, way: crate::model::situation::WayChoice) -> Option<crate::delay::check::Check> { self.app.start_delay_check(connection, way) }
-    fn finish_delay_check(&self, run: &crate::delay::check::Check, heard: Option<crate::airplay::record::Heard>, ms: Option<u32>) -> bool { self.app.finish_delay_check(run, heard, ms) }
+    fn start_delay_check(&self, connection: u64, way: crate::model::situation::WayChoice, shown_ms: u32) -> Option<crate::delay::check::Check> { self.app.start_delay_check(connection, way, shown_ms) }
+    fn finish_delay_check(&self, run: &crate::delay::check::Check, heard: crate::airplay::record::Heard) -> bool { self.app.finish_delay_check(run, heard) }
     fn chime_check(&self, speaker: &crate::model::SpeakerId) -> ChimeCheck {
         use crate::http_server::ChimeEvidence;
         let observation = self.app.hub.chime.lock().unwrap().as_ref()

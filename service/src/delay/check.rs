@@ -7,72 +7,51 @@ use crate::model::situation::WayChoice;
 use crate::{WIRE_CHANNELS, WIRE_SAMPLE_RATE};
 use serde::{Deserialize, Serialize};
 
-pub const TICKS: usize = 8;
-const REACTION_MS: i64 = 250;
-const EARLY_MS: i64 = 25;
-const USABLE_LATER_TAPS: usize = 4;
-const MAX_SPREAD_MS: i64 = 100;
-const MATCH_WINDOW_MS: i64 = 200;
+pub const TICK_INTERVAL: Duration = Duration::from_secs(1);
+/// One 60 Hz refresh, estimated for frame presentation and scan-out.
+pub const PICTURE_LAG: Duration = Duration::from_millis(17);
+pub const IDLE_LIMIT: Duration = Duration::from_secs(3 * 60);
+const MARK_LIGHT: Duration = Duration::from_millis(80);
+const SHORT_RANGE_MS: u32 = 3000;
+const LONG_RANGE_MS: u32 = 7000;
 const MAX_BASE_CHANGE_MS: u32 = 150;
 const RATE: usize = WIRE_SAMPLE_RATE as usize;
 const LEAD_FRAMES: usize = RATE * 3 / 4;
 const CLICK_FRAMES: usize = RATE * 8 / 1000;
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum NoEstimate {
-    Incomplete,
-    Uneven,
+pub(crate) struct Ball {
+    /// -1 and 1 are the ends of the lane; zero is the mark.
+    pub x: f32,
+    /// Zero-based tick whose crossing is still visible.
+    pub crossing: Option<u64>,
 }
 
-/// Use the first reaction to resolve whole-beat ambiguity. Fit each later press to
-/// a real onset, retaining at most one press per tick (the first in its window).
-pub fn estimate(ticks: &[Instant], taps: &[Instant]) -> Result<u32, NoEstimate> {
-    if ticks.len() != TICKS || !ticks.windows(2).all(|p| p[0] < p[1]) || !taps.is_sorted() {
-        return Err(NoEstimate::Incomplete);
+/// Constant speed between turns. Before the first approach the ball waits
+/// at the left end, so a long delay never shows crossings for unheard ticks.
+pub(crate) fn ball(
+    now: Instant,
+    first: Instant,
+    interval: Duration,
+    delay: Duration,
+    lag: Duration,
+) -> Ball {
+    let visible = now + lag;
+    let heard = first + delay;
+    let elapsed = visible.saturating_duration_since(heard);
+    let seconds = elapsed.as_secs_f64() - heard.saturating_duration_since(visible).as_secs_f64();
+    let beats = (seconds / interval.as_secs_f64()).max(-0.5);
+    let phase = (beats + 0.5).rem_euclid(2.0);
+    let crossing = (visible >= heard
+        && elapsed.as_nanos() % interval.as_nanos() < MARK_LIGHT.as_nanos())
+    .then(|| (elapsed.as_nanos() / interval.as_nanos()) as u64);
+    Ball {
+        x: (1.0 - 2.0 * (phase - 1.0).abs()) as f32,
+        crossing,
     }
-    let first = taps.first().ok_or(NoEstimate::Incomplete)?;
-    let elapsed = |tap: Instant, tick: Instant| -> i64 {
-        if tap >= tick {
-            (tap - tick).as_millis() as i64
-        } else {
-            -((tick - tap).as_millis() as i64)
-        }
-    };
-    let coarse = elapsed(*first, ticks[0]) - REACTION_MS;
-    if coarse < -MATCH_WINDOW_MS {
-        return Err(NoEstimate::Uneven);
-    }
-    let mut values = [None; TICKS];
-    for &tap in &taps[1..] {
-        let (index, fine) = ticks
-            .iter()
-            .enumerate()
-            .map(|(i, &tick)| (i, elapsed(tap, tick) + EARLY_MS))
-            .min_by_key(|(_, fine)| (fine - coarse).abs())
-            .unwrap();
-        if index != 0 && (fine - coarse).abs() <= MATCH_WINDOW_MS {
-            values[index].get_or_insert(fine);
-        }
-    }
-    // Without the final beat a missed first tick is indistinguishable from
-    // a longer path. Never report that extra second.
-    if values[TICKS - 1].is_none() {
-        return Err(NoEstimate::Incomplete);
-    }
-    let mut usable: Vec<_> = values.into_iter().flatten().collect();
-    if usable.len() < USABLE_LATER_TAPS {
-        return Err(NoEstimate::Incomplete);
-    }
-    usable.sort_unstable();
-    if usable[usable.len() - 1] - usable[0] > MAX_SPREAD_MS {
-        return Err(NoEstimate::Uneven);
-    }
-    let mid = usable.len() / 2;
-    let twice_median = usable[mid] + usable[(usable.len() - 1) / 2];
-    if twice_median < -2 * EARLY_MS {
-        return Err(NoEstimate::Uneven);
-    }
-    Ok(((twice_median.max(0) + 10) / 20 * 10) as u32)
+}
+
+fn high_tick(tick: u64, period: u32) -> bool {
+    tick % u64::from(period) == u64::from(period - 1)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,7 +85,10 @@ impl Measurement {
         {
             return None;
         }
-        Some((i64::from(self.ms) + i64::from(change) - i64::from(at.change_ms)).clamp(0, u32::MAX.into()) as u32)
+        Some(
+            (i64::from(self.ms) + i64::from(change) - i64::from(at.change_ms))
+                .clamp(0, u32::MAX.into()) as u32,
+        )
     }
 }
 
@@ -125,202 +107,320 @@ pub struct Check {
     pub way: WayChoice,
     pub setting: Setting,
     pub audio: Arc<Mutex<TickAudio>>,
-    pub taps: Vec<Instant>,
+    delay_ms: u32,
+    pub max_ms: u32,
+    pub period: u32,
 }
 
 impl Check {
-    pub fn new(id: String, connection: u64, way: WayChoice, setting: Setting) -> Self {
-        let tail = Duration::from_millis(
-            u64::from(setting.own_ms.saturating_add_signed(setting.change_ms))
-                .saturating_add(1500)
-                .max(4500),
-        );
+    pub fn new(
+        id: String,
+        connection: u64,
+        way: WayChoice,
+        setting: Setting,
+        shown_ms: u32,
+    ) -> Self {
+        let delay_ms = hundredth(shown_ms);
+        let usual_max = match (setting.route, way) {
+            (Route::Upnp(_), _) | (Route::AirPlay(_), WayChoice::AirPlayShort) => SHORT_RANGE_MS,
+            _ => LONG_RANGE_MS,
+        };
+        // Include even an unusually large receiver report or previous result.
+        let max_ms = usual_max.max(delay_ms);
+        let period = (max_ms / TICK_INTERVAL.as_millis() as u32 + 1)
+            .next_power_of_two()
+            .max(4);
         Self {
             id,
             connection,
             way,
             setting,
-            audio: Arc::new(Mutex::new(TickAudio::new(tail))),
-            taps: Vec::new(),
+            delay_ms,
+            max_ms,
+            period,
+            audio: Arc::new(Mutex::new(TickAudio::new(period, Instant::now()))),
         }
     }
 
-    pub fn tap(&mut self, now: Instant) {
-        let mut audio = self.audio.lock().unwrap();
-        if now >= audio.deadline || self.taps.len() >= TICKS * 8 {
-            return;
-        }
-        if let Some(first) = audio.onsets.first() {
-            if now < *first {
-                return;
+    pub fn delay_ms(&self) -> u32 {
+        self.delay_ms
+    }
+
+    pub fn set_delay(&mut self, ms: u32, now: Instant) {
+        let ms = hundredth(ms.min(self.max_ms));
+        if ms != self.delay_ms {
+            let mut audio = self.audio.lock().unwrap();
+            if audio.playing(now) {
+                self.delay_ms = ms;
+                audio.deadline = now + IDLE_LIMIT;
             }
-            if self.taps.is_empty() {
-                // Leave time for the last heard tick, even on a multi-second path.
-                audio.tail = now - *first + Duration::from_millis(200);
-                audio.update_deadline();
-            }
-            self.taps.push(now);
         }
     }
 
-    pub fn result(&self, now: Instant) -> Option<Result<u32, NoEstimate>> {
-        let audio = self.audio.lock().unwrap();
-        (now >= audio.deadline).then(|| estimate(&audio.onsets, &self.taps))
+    pub(crate) fn high(&self, crossing: Option<u64>) -> bool {
+        crossing.is_some_and(|i| high_tick(i, self.period))
     }
 }
 
+fn hundredth(ms: u32) -> u32 {
+    ms.saturating_add(5) / 10 * 10
+}
+
 pub struct TickAudio {
-    position: usize,
-    onsets: Vec<Instant>,
-    tail: Duration,
+    lead_left: usize,
+    first: Option<Instant>,
+    next_tick: u32,
+    /// Sample within the previous tick if it straddled a packet boundary.
+    tail: Option<usize>,
+    period: u32,
     deadline: Instant,
 }
 
 impl TickAudio {
-    fn new(tail: Duration) -> Self {
+    fn new(period: u32, now: Instant) -> Self {
         Self {
-            position: 0,
-            onsets: Vec::with_capacity(TICKS),
-            tail,
-            deadline: Instant::now() + Duration::from_secs(12) + tail,
+            lead_left: LEAD_FRAMES,
+            first: None,
+            next_tick: 0,
+            tail: None,
+            period,
+            deadline: now + IDLE_LIMIT,
         }
     }
 
-    pub(crate) fn playing(&self, now: Instant) -> bool { now < self.deadline }
-
-    fn update_deadline(&mut self) {
-        if self.onsets.len() == TICKS {
-            self.deadline = self.onsets[TICKS - 1] + self.tail;
-        }
+    pub(crate) fn playing(&self, now: Instant) -> bool {
+        now < self.deadline
     }
 
-    /// Replace the captured packet, including the quiet lead-in and gaps.
-    /// A click spanning two packets continues from its next sample.
+    pub(crate) fn first_tick(&self) -> Option<Instant> {
+        self.first
+    }
+
+    /// Keep the original quiet lead-in. Date the first tick at its exact
+    /// sample within its packet, then schedule each subsequent tick against
+    /// that clock so capture-rate drift cannot accumulate against the picture.
     pub(crate) fn replace(&mut self, samples: &mut [i16], ingress: Instant, now: Instant) -> bool {
-        if now >= self.deadline {
+        if !self.playing(now) {
             return false;
         }
         samples.fill(0);
-        let frames = samples.len() / WIRE_CHANNELS as usize;
-        for tick in 0..TICKS {
-            let onset = LEAD_FRAMES + tick * RATE;
-            let start = self.position.max(onset);
-            let end = (self.position + frames).min(onset + CLICK_FRAMES);
-            if start >= end {
-                continue;
+        let channels = WIRE_CHANNELS as usize;
+        let frames = samples.len() / channels;
+        let first = match self.first {
+            Some(at) => at,
+            None if self.lead_left >= frames => {
+                self.lead_left -= frames;
+                return true;
             }
-            if start == onset {
-                self.onsets.push(ingress + duration_of(start - self.position));
-            }
-            for frame in start..end {
-                let t = (frame - onset) as f32 / RATE as f32;
-                let wave = (std::f32::consts::TAU * 1800.0 * t).cos() * (-900.0 * t).exp();
-                let i = (frame - self.position) * WIRE_CHANNELS as usize;
-                samples[i..i + WIRE_CHANNELS as usize].fill((10000.0 * wave) as i16);
-            }
+            None => *self.first.insert(ingress + duration_of(self.lead_left)),
+        };
+        if let Some(offset) = self.tail.take() {
+            self.tail = self.click(samples, self.next_tick - 1, offset);
         }
-        self.position += frames;
-        self.update_deadline();
+        // If capture was interrupted, resume on the same beat and accent.
+        let age = ingress.saturating_duration_since(first);
+        let beat = (age.as_nanos() / TICK_INTERVAL.as_nanos()) as u32;
+        self.next_tick = self.next_tick.max(beat);
+        loop {
+            let at = first + TICK_INTERVAL * self.next_tick;
+            let frame = (at.saturating_duration_since(ingress).as_secs_f64() * RATE as f64).round()
+                as usize;
+            if frame >= frames {
+                break;
+            }
+            if ingress.saturating_duration_since(at) < duration_of(CLICK_FRAMES) {
+                self.tail = self.click(&mut samples[frame * channels..], self.next_tick, 0);
+            }
+            self.next_tick += 1;
+        }
         true
+    }
+
+    fn click(&self, samples: &mut [i16], tick: u32, offset: usize) -> Option<usize> {
+        let pitch = if high_tick(tick.into(), self.period) {
+            2400.0
+        } else {
+            1200.0
+        };
+        let frames = (samples.len() / WIRE_CHANNELS as usize).min(CLICK_FRAMES - offset);
+        for (i, frame) in samples
+            .chunks_exact_mut(WIRE_CHANNELS as usize)
+            .take(frames)
+            .enumerate()
+        {
+            let t = (offset + i) as f32 / RATE as f32;
+            let wave = (std::f32::consts::TAU * pitch * t).cos() * (-900.0 * t).exp();
+            frame.fill((10000.0 * wave) as i16);
+        }
+        (offset + frames < CLICK_FRAMES).then_some(offset + frames)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn run(delay: u64) -> (Vec<Instant>, Vec<Instant>) {
-        let now = Instant::now();
-        let ticks: Vec<_> = (0..TICKS).map(|i| now + Duration::from_secs(i as u64)).collect();
-        let taps = ticks
-            .iter()
-            .enumerate()
-            .map(|(i, &t)| t + Duration::from_millis(if i == 0 { delay + 250 } else { delay - 25 }))
-            .collect();
-        (ticks, taps)
-    }
+
     #[test]
-    fn steady_at_short_and_multi_second_delays() {
-        for ms in [120, 300, 2100, 2900] {
-            let (ticks, taps) = run(ms);
-            assert_eq!(estimate(&ticks, &taps), Ok(ms as u32));
-        }
-    }
-    #[test]
-    fn jitter_and_a_missed_middle_tick() {
-        let (ticks, mut taps) = run(260);
-        for (tap, jitter) in taps[1..].iter_mut().zip([22, -35, 12, 0, -12, 5, -8]) {
-            *tap = *tap + Duration::from_millis((40 + jitter) as u64) - Duration::from_millis(40);
-        }
-        taps.remove(1);
-        assert_eq!(estimate(&ticks, &taps), Ok(260));
-    }
-    #[test]
-    fn missing_the_first_tick_cannot_claim_an_extra_second() {
-        let (ticks, mut taps) = run(120);
-        taps.remove(0);
-        taps[0] = ticks[1] + Duration::from_millis(370);
-        assert_eq!(estimate(&ticks, &taps), Err(NoEstimate::Incomplete));
-    }
-    #[test]
-    fn stray_presses_between_beats_and_too_few_later_ticks() {
-        let (ticks, taps) = run(120);
-        let mut extra = taps.clone();
-        extra.push(ticks[3] + Duration::from_millis(600));
-        extra.sort_unstable();
-        assert_eq!(estimate(&ticks, &extra), Ok(120));
-        assert_eq!(
-            estimate(&ticks, &[taps[0], taps[1], taps[4], taps[7]]),
-            Err(NoEstimate::Incomplete)
-        );
-    }
-    #[test]
-    fn double_presses_count_only_once_per_tick() {
-        let (ticks, taps) = run(300);
-        let twice: Vec<_> = taps
-            .into_iter()
-            .flat_map(|t| [t, t + Duration::from_millis(75)])
-            .collect();
-        assert_eq!(estimate(&ticks, &twice), Ok(300));
-        assert!(estimate(&ticks, &twice[..6]).is_err());
-    }
-    #[test]
-    fn random_and_disagreeing_taps_do_not_give_a_number() {
-        let (ticks, mut taps) = run(300);
-        let random: Vec<_> = [135, 241, 1091, 1448, 2601, 4932, 5321, 5977, 7430]
-            .map(|ms| ticks[0] + Duration::from_millis(ms))
-            .into();
-        assert!(estimate(&ticks, &random).is_err());
-        taps[3] += Duration::from_millis(110);
-        assert_eq!(estimate(&ticks, &taps), Err(NoEstimate::Uneven));
-    }
-    #[test]
-    fn packet_boundaries_and_tail_restore() {
-        let start = Instant::now();
-        let mut run = TickAudio::new(Duration::from_secs(3));
-        let mut frame = 0;
-        while frame < RATE * 8 {
-            let mut pcm = [32767; 494];
-            assert!(run.replace(&mut pcm, start + duration_of(frame), start + duration_of(frame)));
-            for (offset, pair) in pcm.chunks_exact(2).enumerate() {
-                let f = frame + offset;
-                assert_eq!(pair[0], pair[1]);
-                if f < LEAD_FRAMES || (f - LEAD_FRAMES) % RATE >= CLICK_FRAMES {
-                    assert_eq!(pair[0], 0);
-                } else if (f - LEAD_FRAMES) % RATE == 0 {
-                    assert_eq!(pair[0], 10000);
+    fn ball_crosses_once_per_tick_at_full_speed_and_the_delay_shifts_every_crossing() {
+        let first = Instant::now();
+        let ms = Duration::from_millis;
+        for lag in [Duration::ZERO, PICTURE_LAG] {
+            for delay in [ms(0), ms(260), ms(2900), ms(7000)] {
+                for tick in 0..16 {
+                    let at = first + TICK_INTERVAL * tick + delay - lag;
+                    let frame = |offset| ball(at + offset, first, TICK_INTERVAL, delay, lag);
+                    assert_eq!(frame(ms(0)).x, 0.0);
+                    assert_eq!(frame(ms(0)).crossing, Some(tick.into()));
+                    let sign = if tick % 2 == 0 { 1.0 } else { -1.0 };
+                    for dt in [1, 10, 250, 500, 750, 990, 999] {
+                        let expected = sign * (dt.min(1000 - dt) as f32 / 500.0);
+                        assert!((frame(ms(dt)).x - expected).abs() < 0.00001);
+                    }
+                    let moved = ball(at + ms(100), first, TICK_INTERVAL, delay + ms(100), lag);
+                    assert_eq!(moved.x, 0.0);
+                    assert_eq!(moved.crossing, Some(tick.into()));
+                    assert_ne!(frame(ms(100)).x, 0.0);
                 }
             }
-            frame += 247;
         }
-        assert_eq!(run.onsets.len(), TICKS);
-        for (i, &time) in run.onsets.iter().enumerate() {
-            let expected = start + duration_of(LEAD_FRAMES + i * RATE);
-            assert!(time.max(expected) - time.min(expected) <= Duration::from_nanos(1));
-        }
-        let mut pc = [123; 4];
-        assert!(!run.replace(&mut pc, run.deadline, run.deadline));
-        assert_eq!(pc, [123; 4]);
+        let lead = ball(first, first, TICK_INTERVAL, ms(2000), PICTURE_LAG);
+        assert_eq!((lead.x, lead.crossing), (-1.0, None));
     }
+
+    #[test]
+    fn the_accent_period_exceeds_each_ways_entire_control_range() {
+        use crate::airplay::record::AirPlayWay;
+        use WayChoice::*;
+        for (route, way, shown, max, period) in [
+            (
+                Route::Upnp(crate::stream_profile::StreamProfile::Wav),
+                Native,
+                200,
+                3000,
+                4,
+            ),
+            (
+                Route::AirPlay(AirPlayWay::AIRPLAY1),
+                AirPlayShort,
+                135,
+                3000,
+                4,
+            ),
+            (
+                Route::AirPlay(AirPlayWay::AIRPLAY2_REALTIME),
+                AirPlayShort,
+                2000,
+                3000,
+                4,
+            ),
+            (
+                Route::AirPlay(AirPlayWay::AIRPLAY2_BUFFERED),
+                AirPlaySteady,
+                2000,
+                7000,
+                8,
+            ),
+            (
+                Route::MusicAssistant("127.0.0.1".parse().unwrap()),
+                Native,
+                0,
+                7000,
+                8,
+            ),
+            (Route::Sendspin, Native, 500, 7000, 8),
+            (Route::Sendspin, Native, 8100, 8100, 16),
+        ] {
+            let setting = Setting {
+                route,
+                own_ms: shown,
+                floor_ms: 0,
+                change_ms: 0,
+            };
+            let run = Check::new(String::new(), 1, way, setting, shown);
+            assert_eq!((run.max_ms, run.period), (max, period));
+            assert!(TICK_INTERVAL * period > Duration::from_millis(max.into()));
+            let first = Instant::now();
+            let delay = Duration::from_millis(run.delay_ms().into());
+            for i in 0..2 * period {
+                let at = first + TICK_INTERVAL * i + delay - PICTURE_LAG;
+                let lit = |t| run.high(ball(t, first, TICK_INTERVAL, delay, PICTURE_LAG).crossing);
+                assert_eq!(lit(at), (i + 1) % period == 0);
+                assert!(!lit(at - Duration::from_millis(1)));
+                assert!(!lit(at + MARK_LIGHT));
+            }
+        }
+    }
+
+    #[test]
+    fn accent_pitch_and_packet_timestamps_keep_matching_after_the_eighth_tick() {
+        let start = Instant::now();
+        for period in [4, 8] {
+            let mut audio = TickAudio::new(period, start);
+            let mut frame = 0;
+            let mut onsets = 0;
+            while frame < RATE * 18 {
+                // The click can span three of these packets.
+                let mut samples = [32767; 2 * 163];
+                let ingress = start + duration_of(frame);
+                assert!(audio.replace(&mut samples, ingress, ingress + Duration::from_millis(11)));
+                for (i, pair) in samples.chunks_exact(2).enumerate() {
+                    let pos = frame + i;
+                    assert_eq!(pair[0], pair[1]);
+                    let expected = if pos >= LEAD_FRAMES
+                        && (pos - LEAD_FRAMES) % RATE < CLICK_FRAMES
+                    {
+                        let tick = (pos - LEAD_FRAMES) / RATE;
+                        let offset = (pos - LEAD_FRAMES) % RATE;
+                        if offset == 0 {
+                            onsets += 1;
+                        }
+                        let hz = if (tick + 1) % period as usize == 0 {
+                            2400.0
+                        } else {
+                            1200.0
+                        };
+                        let t = offset as f32 / RATE as f32;
+                        (10000.0 * ((std::f32::consts::TAU * hz * t).cos() * (-900.0 * t).exp()))
+                            as i16
+                    } else {
+                        0
+                    };
+                    assert_eq!(pair[0], expected, "tick sample at frame {pos}");
+                }
+                frame += samples.len() / 2;
+            }
+            assert_eq!(onsets, 18);
+            let first = audio.first_tick().unwrap();
+            let expected = start + duration_of(LEAD_FRAMES);
+            assert!(first.max(expected) - first.min(expected) <= Duration::from_nanos(1));
+        }
+    }
+
+    #[test]
+    fn only_a_change_extends_the_idle_limit_and_expiry_restores_the_next_packet() {
+        let setting = Setting {
+            route: Route::Sendspin,
+            own_ms: 500,
+            floor_ms: 0,
+            change_ms: 0,
+        };
+        let mut run = Check::new(String::new(), 1, WayChoice::Native, setting, 500);
+        let original_end = run.audio.lock().unwrap().deadline;
+        let changed = original_end - Duration::from_secs(1);
+        run.set_delay(510, changed);
+        run.set_delay(510, original_end);
+        let end = changed + IDLE_LIMIT;
+        let mut audio = run.audio.lock().unwrap();
+        assert_eq!(audio.deadline, end);
+        assert!(audio.playing(original_end));
+        let mut pc = [123; 4];
+        assert!(!audio.replace(&mut pc, end, end));
+        assert_eq!(pc, [123; 4]);
+        drop(audio);
+        run.set_delay(520, end);
+        assert_eq!(run.delay_ms(), 510);
+    }
+
     #[test]
     fn calibration_tracks_adjustments_and_rejects_changed_connections() {
         let m = Measurement {
