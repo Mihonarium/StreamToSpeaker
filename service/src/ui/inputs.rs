@@ -102,6 +102,46 @@ fn titled(ui: &Ui, left: f32, top: f32, width: f32, title: &str, description: Op
     (out, h)
 }
 
+/// The selected radio row owns a group's one Tab stop. The stable ID follows
+/// the selection when the model publishes the result of a keyboard choice.
+pub(crate) struct RadioGroup {
+    id: egui::Id,
+    selected: usize,
+    pub target: Option<usize>,
+}
+
+impl RadioGroup {
+    pub(crate) fn new(ui: &Ui, name: impl std::hash::Hash, selected: usize, count: usize, enabled: bool) -> Self {
+        let id = ui.make_persistent_id(name);
+        let mut target = None;
+        if enabled && count > 1 && ui.memory(|m| m.has_focus(id)) {
+            ui.input_mut(|i| {
+                use egui::{Key::*, Modifiers};
+                if i.consume_key(Modifiers::NONE, ArrowDown) || i.consume_key(Modifiers::NONE, ArrowRight) {
+                    target = Some((selected + 1) % count);
+                } else if i.consume_key(Modifiers::NONE, ArrowUp) || i.consume_key(Modifiers::NONE, ArrowLeft) {
+                    target = Some((selected + count - 1) % count);
+                }
+            });
+        }
+        Self { id, selected, target }
+    }
+
+    pub(crate) fn row(&self, ui: &Ui, rect: Rect, index: usize, enabled: bool) -> egui::Response {
+        let current = index == self.selected;
+        let id = if current { self.id } else { self.id.with(index) };
+        let sense = Sense { click: enabled, drag: false, focusable: enabled && current };
+        let r = ui.interact(rect, id, sense);
+        if r.clicked() { ui.memory_mut(|m| m.request_focus(self.id)); }
+        if enabled && current {
+            ui.memory_mut(|m| m.set_focus_lock_filter(self.id, egui::EventFilter {
+                horizontal_arrows: true, vertical_arrows: true, ..Default::default()
+            }));
+        }
+        r
+    }
+}
+
 /// One of a set of choices (a radio button), with its title and an
 /// optional description under it.
 #[must_use = "call .show(ui)"]
@@ -130,12 +170,12 @@ impl<'a> Choice<'a> {
     /// Draw it; true when the person chose it (and it wasn't chosen).
     pub fn show(self, ui: &mut Ui) -> bool {
         let selected = self.selected;
-        self.clicked(ui) && !selected
+        self.clicked(ui, None) && !selected
     }
 
     /// A click also counts when the person explicitly chooses the displayed default.
-    pub(crate) fn clicked(self, ui: &mut Ui) -> bool {
-        let (rect, l, resp) = mark_row(ui, self.title, self.description, self.enabled, WidgetType::RadioButton, self.selected);
+    pub(crate) fn clicked(self, ui: &mut Ui, group: Option<(&RadioGroup, usize)>) -> bool {
+        let (rect, l, resp) = mark_row(ui, self.title, self.description, self.enabled, WidgetType::RadioButton, self.selected, group);
         let t = Theme::of(ui.ctx());
         let p = ui.painter();
         let c = egui::pos2(rect.left() + 9.0, rect.top() + 1.0 + 9.0);
@@ -174,7 +214,7 @@ impl<'a> Choice<'a> {
         if l.focused {
             focus_ring(p, Rect::from_center_size(c, Vec2::splat(18.0)), 9.0, true, &t);
         }
-        self.enabled && resp.clicked()
+        self.enabled && (resp.clicked() || group.is_some_and(|(g, i)| g.target == Some(i)))
     }
 }
 
@@ -206,7 +246,7 @@ impl<'a> Check<'a> {
     pub fn show(mut self, ui: &mut Ui) -> Option<bool> {
         let t = Theme::of(ui.ctx());
         if t.mode.contrast().is_some() { self.enabled &= ui.is_enabled(); }
-        let (rect, l, resp) = mark_row(ui, self.title, self.description, self.enabled, WidgetType::Checkbox, self.checked);
+        let (rect, l, resp) = mark_row(ui, self.title, self.description, self.enabled, WidgetType::Checkbox, self.checked, None);
         let p = ui.painter();
         let b = Rect::from_min_size(egui::pos2(rect.left(), rect.top() + 1.0), Vec2::splat(18.0));
         if self.checked {
@@ -241,14 +281,17 @@ impl<'a> Check<'a> {
 
 /// A row for a choice or tick box: an 18-point mark at the left, the title
 /// and description beside it; the whole row is clickable.
-fn mark_row(ui: &mut Ui, title: &str, description: Option<&str>, enabled: bool, typ: WidgetType, on: bool) -> (Rect, Look, egui::Response) {
+fn mark_row(ui: &mut Ui, title: &str, description: Option<&str>, enabled: bool, typ: WidgetType, on: bool, group: Option<(&RadioGroup, usize)>) -> (Rect, Look, egui::Response) {
     let width = ui.available_width();
     let text_left = 28.0;
     let probe = ui.cursor().min;
     let (galleys, text_h) = titled(ui, probe.x + text_left, probe.y, width - text_left, title, description, enabled);
     let height = text_h.max(20.0);
     let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), sense);
+    let (rect, resp) = if let Some((g, index)) = group {
+        let (_, rect) = ui.allocate_space(Vec2::new(width, height));
+        (rect, g.row(ui, rect, index, enabled))
+    } else { ui.allocate_exact_size(Vec2::new(width, height), sense) };
     resp.widget_info(|| WidgetInfo::selected(typ, enabled, on, title));
     if let Some(description) = description {
         ui.ctx().accesskit_node_builder(resp.id, |node| node.set_description(description));
@@ -365,6 +408,11 @@ impl<'a> DropDown<'a> {
         }
         picked.filter(|i| *i != self.chosen)
     }
+}
+
+/// A single-line editor releases the keyboard when Enter submits its value.
+pub(crate) fn submitted(response: &egui::Response) -> bool {
+    response.lost_focus() && response.ctx.input(|i| i.key_pressed(egui::Key::Enter))
 }
 
 /// A one-line text field.

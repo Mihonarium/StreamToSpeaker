@@ -310,7 +310,7 @@ fn draw_confirmation(remove: bool, confirm: bool) -> Vec<Command> {
     use crate::shell::WindowContent;
     let port = scripted(|_| ());
     let snap = snap("kitchen-playing");
-    let mut dialog = super::speaker::ConfirmSettings { id: sid("kitchen"), name: "Kitchen".into(), remove, port: port.clone() };
+    let mut dialog = super::speaker::ConfirmSettings { id: sid("kitchen"), name: "Kitchen".into(), remove, focus_cancel: true, port: port.clone() };
     let ctx = preview::context(crate::fonts::definitions(&[], &mut |_| None).0, Mode::Light);
     let mut commands = Vec::new();
     let mut pos = Pos2::ZERO;
@@ -324,8 +324,15 @@ fn draw_confirmation(remove: bool, confirm: bool) -> Vec<Command> {
             dialog.show(ctx, &snap, &mut |a| if let crate::shell::Ask::Command(c) = a { commands.push(c); });
         });
         if frame == 1 {
+            let focused = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).expect("Cancel has initial focus");
             let mut text = Vec::new(); for s in out.shapes { collect(&s.shape, s.clip_rect, &mut text); }
-            if remove { assert!(text.iter().any(|t| t.text == "The sound moves to this PC.")); }
+            assert!(focused.rect.contains(text.iter().find(|t| t.text == "Cancel").unwrap().rect.center()));
+            if remove {
+                assert!(text.iter().any(|t| t.text == "The sound moves to this PC."));
+            } else {
+                assert!(text.iter().any(|t| t.text.starts_with("Erases Kitchen’s pairing")));
+                assert!(!text.iter().any(|t| t.text.contains("take it off the list")));
+            }
             let label = if !confirm { "Cancel" } else if remove { "Remove" } else { "Reset" };
             pos = text.iter().find(|t| t.text == label).unwrap().rect.center();
         }
@@ -499,6 +506,7 @@ fn exact_delay_can_be_dismissed_and_is_hidden_for_a_fixed_way() {
             h.key(egui::Key::Tab);
             h.key(egui::Key::Enter);
         }
+        assert!(!h.has("Discard what you typed?"));
         assert!(h.asks().is_empty() && h.has("Type an exact delay…"));
     }
     let h = speaker_in("kitchen", "kitchen-fixed-way", |_| ());
@@ -521,7 +529,7 @@ fn tone_name_and_speaker_commands() {
     h.click_at(egui::pos2(label.left()+40.0,label.bottom()+20.0));
     h.type_text(" shelf"); h.key(egui::Key::Enter);
     assert!(matches!(h.acts().as_slice(), [Act::ShowAs(id, _)] if id == "kitchen"));
-    assert!(h.has("Saved"));
+    assert!(h.has("Name changed"));
     h.click("Technical details"); assert!(h.shows("Connection:") && h.has("Copy"));
     h.click("Hide from the list"); assert_eq!(h.acts(), vec![Act::HideSpeaker("kitchen".into())]);
     let mut h = speaker_in("den", "pc-den-needs-code", |_| ());
@@ -1056,7 +1064,7 @@ fn speaker_missing_checks_the_network_and_hidden_rooms_before_other_ways() {
     let mut h = H::new(port.clone(), Box::new(MissingView::new(port)), snap("kitchen-playing"));
     h.acts();
     assert!(h.has("Searching on Wi-Fi “HomeNet” and Ethernet 2"), "no count of speakers");
-    assert!(h.find("Hidden from the list").unwrap().bottom() < h.find("Have a different kind of speaker?").unwrap().top());
+    assert!(h.find("Hidden speakers").unwrap().bottom() < h.find("Have a different kind of speaker?").unwrap().top());
     h.click("Search again");
     h.click("Show");
     h.flip("Use Sendspin speakers");
@@ -2071,6 +2079,16 @@ fn every_view(port: Arc<ScriptedSettings>) -> Vec<(String, Box<dyn crate::shell:
         v.push((id.into(), Box::new(SpeakerOptions::new(p.clone(), id).with_open("bands").with_open("details"))));
     }
     v
+}
+
+pub(in crate::settings) fn keyboard_focus_in_every_view() {
+    let port = scripted(|_| ());
+    for (name, view) in every_view(port.clone()) {
+        let mut h = H::new(port.clone(), view, snap("kitchen-playing"));
+        crate::ui::look::set_focus_visible(&h.ctx, false);
+        h.key(egui::Key::Tab);
+        assert!(crate::ui::look::focus_visible(&h.ctx), "{name}");
+    }
 }
 
 fn assert_clean(texts: &[Text], right: f32, what: &str) {
@@ -3303,7 +3321,7 @@ fn credentials_can_be_forgotten_independently() {
     h.click_link("Forget the pairing…");
     h.click("Forget the pairing");
     assert_eq!(h.acts(), [Act::ForgetPairing("kitchen".into())]);
-    assert!(!h.shows("This PC has a saved pairing"));
+    assert!(!h.shows("This PC is paired with"));
 }
 
 #[test]
@@ -3855,4 +3873,117 @@ fn welcome_only_offers_the_current_switch_action() {
             assert_eq!(h.asks(), [Asked::Command(Command::Confirm { yes: false })]);
         }
     }
+}
+
+#[test]
+fn field_rule_manual_details_submit_from_each_field() {
+    for airplay in [true, false] {
+        for last in [true, false] {
+            let port = scripted(|_| ());
+            let v = MissingView::new(port.clone()).with_address("garage.local");
+            let v = if airplay { v.by_hand() } else { v.by_hand_upnp() };
+            let mut h = H::new(port, Box::new(v), snap("pc-plain"));
+            let label = h.find(if airplay { "Port" } else { "Device description URL" }).unwrap();
+            h.click_at(egui::pos2(label.left() + 20.0, label.bottom() + 20.0));
+            h.type_text(if airplay { "7000" } else { "http://garage.local/device.xml" });
+            if !last { h.click("garage.local"); }
+            h.acts();
+            h.key(egui::Key::Enter);
+            assert!(matches!(h.acts().as_slice(), [Act::AddByHand { .. }]), "airplay={airplay}, last={last}");
+        }
+    }
+}
+
+#[test]
+fn field_rule_manual_drafts_include_each_detail() {
+    let port = scripted(|_| ());
+    for (airplay, label, text) in [(true, "Port", "5000"), (false, "Device description URL", "http://garage/device.xml")] {
+        let page = MissingView::new(port.clone());
+        let mut h = H::new(port.clone(), Box::new(if airplay { page.by_hand() } else { page.by_hand_upnp() }), snap("pc-plain"));
+        let r = h.find(label).unwrap();
+        h.click_at(egui::pos2(r.left() + 20.0, r.bottom() + 20.0));
+        h.type_text(text);
+        assert!(h.view.holds_unused_text(), "{label} alone is an unfinished draft");
+    }
+}
+
+#[test]
+fn field_rule_shortcut_recording_ends_when_focus_leaves() {
+    for which in ["25 ms less delay", "25 ms more delay"] {
+        for modifiers in [egui::Modifiers::NONE, egui::Modifiers::SHIFT] {
+            let port = scripted(|_| ());
+            let mut h = H::new(port.clone(), Box::new(SettingsView::new(port)), snap("kitchen-playing"));
+            h.click_link_in(which, "Change…");
+            h.acts();
+            let press = |key, modifiers| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+            h.run(vec![press(egui::Key::Tab, modifiers)]);
+            h.run(vec![press(egui::Key::F9, egui::Modifiers::CTRL)]);
+            assert_eq!(h.acts(), [Act::RecordShortcuts(false)]);
+        }
+    }
+}
+
+#[test]
+fn field_rule_speaker_feedback_describes_the_observed_result() {
+    for scenario in ["kitchen-playing", "notice-settings-save", "notice-settings-refused", "notice-settings-disk-full"] {
+        let mut h = speaker_in("kitchen", scenario, |_| ());
+        let label = h.find("Name in this app").unwrap();
+        h.click_at(egui::pos2(label.left() + 40.0, label.bottom() + 20.0));
+        h.type_text(" shelf");
+        h.key(egui::Key::Enter);
+        assert!(h.has("Name changed"), "the change is known in memory, {scenario}");
+        h.click("Hide from the list");
+        assert!(h.shows("stays in the list until you choose another speaker"), "the page says why the speaker is still listed");
+    }
+}
+
+#[test]
+fn reopening_home_preserves_the_stack_when_any_view_holds_a_draft() {
+    use crate::shell::{main_window::{MainWindow, Windows}, views::ViewMemory};
+    for elapsed in [1.0, 120.0] {
+        for draft in [false, true] {
+            let port = scripted(|_| ());
+            let mut windows = Windows::default();
+            let main = windows.open(|| MainWindow::new(None, None));
+            let page = MissingView::new(port.clone()).with_address(if draft { "garage.local" } else { "" });
+            main.page(Box::new(page), true);
+            main.page(Box::new(SettingsView::new(port)), true);
+            let mut memory = ViewMemory::default();
+            windows.close(&mut memory, 0.0, false);
+            let main = windows.open(|| MainWindow::new(None, None));
+            main.pages = memory.reopen(elapsed, |(v, _)| v.holds_unused_text());
+            main.home();
+            assert_eq!(main.pages.len(), if draft { 2 } else { 0 });
+        }
+    }
+}
+
+#[test]
+fn arrows_choose_each_stream_permission_and_discovery_method() {
+    use crate::user_config::ListeningMode::*;
+    for speaker_page in [false, true] {
+        let port = scripted(|s| s.privacy.mode = TellMe);
+        let view: Box<dyn ViewContent> = if speaker_page { Box::new(SpeakerOptions::new(port.clone(), "kitchen")) }
+            else { Box::new(SettingsView::new(port.clone())) };
+        let mut h = H::new(port, view, snap("kitchen-playing"));
+        h.click("Let it play and tell me");
+        h.acts();
+        for (key, mode) in [(egui::Key::ArrowLeft, AlwaysBlock), (egui::Key::ArrowDown, TellMe),
+            (egui::Key::ArrowRight, AlwaysAllow), (egui::Key::ArrowUp, TellMe)] {
+            h.key(key);
+            assert_eq!(h.acts(), [Act::ListeningMode(mode)]);
+        }
+    }
+    let port = scripted(|_| ());
+    let page = MissingView::new(port.clone()).with_address("garage.local");
+    port.set(|s| s.probe = Probe::Found { address: "garage.local".into(), ways: vec![
+        Found { name: "Garage".into(), kind: SpeakerKind::Sonos, delay_ms: 200, way: Way::Upnp },
+        Found { name: "Garage".into(), kind: SpeakerKind::AirPlay, delay_ms: 2000, way: Way::AirPlay },
+    ] });
+    let mut h = H::new(port, Box::new(page), snap("pc-plain"));
+    h.click("AirPlay");
+    h.key(egui::Key::ArrowUp);
+    h.acts();
+    h.click("Add Garage");
+    assert_eq!(h.acts(), [Act::AddFound { way: Way::Upnp, name: "Garage".into() }]);
 }

@@ -737,10 +737,16 @@ fn pairing_boxes_follow_the_keyboard_and_accept_digits_on_the_opening_frame() {
     assert_eq!(carets.len(), 1);
     assert_eq!(rings, carets);
     let third = carets[0];
+    let arrow = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+    let (left, _) = frame(true, 0.005, vec![arrow(egui::Key::ArrowLeft)]);
+    assert_eq!(left, [third - egui::vec2(64.0, 0.0)], "the ring must follow the insertion point");
+    let select_right = Event::Key { key: egui::Key::ArrowRight, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::SHIFT };
+    frame(true, 0.007, vec![select_right]);
+    frame(true, 0.008, vec![Event::Text("9".into())]);
     assert_eq!(frame(false, 0.01, vec![]), (vec![], vec![]));
     let (rings, carets) = frame(true, 0.02, vec![Event::Text("34".into())]);
     assert!(rings.is_empty() && carets.is_empty(), "all four boxes are full");
-    assert_eq!(port.acts(), vec![Act::SubmitCode { id: "den".into(), code: "1234".into() }]);
+    assert_eq!(port.acts(), vec![Act::SubmitCode { id: "den".into(), code: "1934".into() }]);
 
     ask(CodeStage::Wrong);
     ctx.memory_mut(|m| m.request_focus(egui::Id::new("another control")));

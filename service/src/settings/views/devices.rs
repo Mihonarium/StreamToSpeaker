@@ -52,8 +52,11 @@ pub(super) fn listening_choices(ui: &mut Ui, port: &dyn crate::settings::Setting
     use crate::user_config::ListeningMode::*;
     let lang = port.lang();
     super::parts::sentence(ui, &w!(lang, ListeningChoice));
-    for (mode, title) in [(TellMe, w!(lang, ListeningTellMe)), (AlwaysAllow, w!(lang, ListeningAlwaysAllow)), (AlwaysBlock, w!(lang, ListeningAlwaysBlock))] {
-        if crate::ui::inputs::Choice::new(mode == p.mode, &title).clicked(ui) {
+    let choices = [(TellMe, w!(lang, ListeningTellMe)), (AlwaysAllow, w!(lang, ListeningAlwaysAllow)), (AlwaysBlock, w!(lang, ListeningAlwaysBlock))];
+    let selected = choices.iter().position(|(mode, _)| *mode == p.mode).unwrap();
+    let group = crate::ui::inputs::RadioGroup::new(ui, "listening-mode", selected, choices.len(), true);
+    for (index, (mode, title)) in choices.into_iter().enumerate() {
+        if crate::ui::inputs::Choice::new(mode == p.mode, &title).clicked(ui, Some((&group, index))) {
             port.act(crate::settings::port::Act::ListeningMode(mode));
         }
     }

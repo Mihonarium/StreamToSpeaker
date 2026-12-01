@@ -87,19 +87,21 @@ fn resolve(ui: &Ui, response: &Response, name: &str, exact: bool) -> Look {
     l
 }
 
-fn focus_visible_id() -> Id {
-    Id::new("stream_to_speaker::ui::look::focus_visible")
+fn focus_visible_id(ctx: &egui::Context) -> Id {
+    Id::new(("stream_to_speaker::ui::look::focus_visible", ctx.viewport_id()))
 }
 
 /// Whether the keyboard focus ring shows. As in Windows, it shows once the
 /// keyboard is used and hides again after a click; until a window says
 /// otherwise it shows.
 pub fn focus_visible(ctx: &egui::Context) -> bool {
-    ctx.data(|d| d.get_temp::<bool>(focus_visible_id())).unwrap_or(true)
+    let id = focus_visible_id(ctx);
+    ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or(true)
 }
 
 pub fn set_focus_visible(ctx: &egui::Context, visible: bool) {
-    ctx.data_mut(|d| d.insert_temp(focus_visible_id(), visible));
+    let id = focus_visible_id(ctx);
+    ctx.data_mut(|d| d.insert_temp(id, visible));
 }
 
 /// Show the focus ring after a key press and hide it after a click; call

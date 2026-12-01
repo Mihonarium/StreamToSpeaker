@@ -26,6 +26,7 @@ pub struct SettingsView {
     key_replaced: Option<bool>,
     focus_shortcuts: bool,
     recording: Option<usize>,
+    focus_recorder: bool,
     held_shortcut: Option<egui::Key>,
     rejected_keys: Option<RejectedKeys>,
 }
@@ -49,6 +50,7 @@ impl SettingsView {
             held_shortcut: None,
             key_replaced: None,
             recording: None,
+            focus_recorder: false,
             rejected_keys: None,
         }
     }
@@ -355,7 +357,8 @@ pub(super) fn retry_revocation(ui: &mut Ui, lang: crate::model::text::Lang, a: &
 
 impl SettingsView {
     fn shortcuts(&mut self, ui: &mut Ui, lang: crate::model::text::Lang, k: &Shortcuts) {
-        self.record(ui);
+        // Keep filtering releases of a shortcut that was just accepted.
+        if self.recording.is_none() { self.record(ui); }
         let lines =
             [(w!(lang, SetShortcutRemove, ms = 25u32), words::shortcut_name(&k.remove), k.status[0]), (w!(lang, SetShortcutAdd, ms = 25u32), words::shortcut_name(&k.add), k.status[1])];
         let failure = |status| match status {
@@ -372,7 +375,22 @@ impl SettingsView {
                     Some(RejectedKeys::OtherShortcut(keys)) => w!(lang, SetKeysAlreadyFor, keys = keys, other = &lines[1 - i].0, what = what),
                     None => w!(lang, SetPressKeysFor, what = what),
                 };
-                sentence(ui, &prompt);
+                let id = ui.make_persistent_id(("shortcut-recorder", i));
+                let start = ui.cursor().min;
+                let label = ui.scope(|ui| sentence(ui, &prompt)).response.rect;
+                let r = ui.interact(egui::Rect::from_min_max(start, label.max), id, egui::Sense::focusable_noninteractive());
+                r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, &prompt));
+                if std::mem::take(&mut self.focus_recorder) { r.request_focus(); }
+                let tab = ui.input(|i| i.key_pressed(egui::Key::Tab));
+                if r.has_focus() && !tab {
+                    ui.memory_mut(|m| m.set_focus_lock_filter(id, egui::EventFilter { escape: true, horizontal_arrows: true, vertical_arrows: true, ..Default::default() }));
+                    if crate::ui::look::look(ui, &r).focused {
+                        crate::ui::theme::focus_ring(ui.painter(), r.rect, 2.0, true, &crate::ui::theme::Theme::of(ui.ctx()));
+                    }
+                    self.record(ui);
+                } else {
+                    self.end_recording();
+                }
                 continue;
             }
             let line = w!(lang, SetShortcutLine, what = what, keys = keys);
@@ -403,13 +421,16 @@ impl SettingsView {
                 }
                 let navigation = matches!(key, egui::Key::Tab | egui::Key::Enter | egui::Key::Space |
                     egui::Key::ArrowLeft | egui::Key::ArrowRight | egui::Key::ArrowUp | egui::Key::ArrowDown);
-                if self.recording.is_some() && *pressed && (!navigation || modifiers.ctrl || modifiers.alt) {
+                if self.recording.is_some() && *key != egui::Key::Tab && *pressed && (!navigation || modifiers.ctrl || modifiers.alt) {
                     if !repeat { presses.push((*key, *modifiers)); }
                     return false;
                 }
             }
             true
         }));
+        if !presses.is_empty() {
+            ui.ctx().request_discard("show the result of recording a shortcut");
+        }
         for (key, modifiers) in presses {
             if self.recording.is_none() { break; }
             self.record_press(key, modifiers);
@@ -420,6 +441,7 @@ impl SettingsView {
         if self.recording.is_none() { self.port.act(Act::RecordShortcuts(true)); }
         self.rejected_keys = None;
         self.recording = Some(index);
+        self.focus_recorder = true;
     }
 
     pub(super) fn record_press(&mut self, key: egui::Key, m: egui::Modifiers) {

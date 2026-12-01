@@ -29,6 +29,7 @@ pub struct Button<'a> {
     icon: Option<Icon>,
     enabled: bool,
     default: bool,
+    initial_focus: bool,
     width: Option<f32>,
     text_size: Option<f32>,
     name: Option<String>,
@@ -38,7 +39,7 @@ pub struct Button<'a> {
 
 impl<'a> Button<'a> {
     fn new(text: &'a str, kind: Kind) -> Self {
-        Button { text, kind, small: false, icon: None, enabled: true, default: false, width: None, text_size: None, name: None, max_width: None, grid_padding: None }
+        Button { text, kind, small: false, icon: None, enabled: true, default: false, initial_focus: false, width: None, text_size: None, name: None, max_width: None, grid_padding: None }
     }
 
     pub fn primary(text: &'a str) -> Self {
@@ -112,6 +113,18 @@ impl<'a> Button<'a> {
         self
     }
 
+    pub(crate) fn initial_focus(mut self, focus: bool) -> Self {
+        self.initial_focus = focus;
+        self
+    }
+
+    /// Press the outlined action when Enter has no focused control to activate.
+    pub(crate) fn default_clicked(self, ui: &mut Ui) -> bool {
+        let fallback = self.enabled && ui.is_enabled() && ui.memory(|m| m.focused().is_none())
+            && ui.input_mut(|i| i.focused && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        self.default_action(true).show(ui).clicked() || fallback
+    }
+
     pub fn show(self, ui: &mut Ui) -> Response {
         self.ui(ui)
     }
@@ -154,6 +167,10 @@ impl Widget for Button<'_> {
         let width = self.width.unwrap_or(natural);
         let sense = if self.enabled { Sense::click() } else { Sense::hover() };
         let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), sense);
+        if self.initial_focus && self.enabled {
+            response.request_focus();
+            super::look::set_focus_visible(ui.ctx(), true);
+        }
         let response = if cut { response.on_hover_text(self.text) } else { response };
         let name = self.name.clone().unwrap_or_else(|| self.text.to_owned());
         response.widget_info(|| WidgetInfo::labeled(if link { WidgetType::Link } else { WidgetType::Button }, self.enabled, &name));

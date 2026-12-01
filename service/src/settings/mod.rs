@@ -16,7 +16,7 @@ pub(crate) mod words;
 pub(crate) mod common;
 pub mod views;
 
-mod dialogs;
+pub(crate) mod dialogs;
 #[cfg(windows)]
 mod save_dialog;
 mod scenes;
@@ -44,14 +44,24 @@ pub(crate) struct PageState {
     /// Folds open (*Details*, …), by a name of their own.
     pub open: HashSet<String>,
     /// Text being typed, by field, until it is kept.
-    pub typing: HashMap<String, String>,
+    typing: HashMap<String, FieldDraft>,
     /// What was just copied, and when (the button says *Copied*).
     pub copied: Option<(String, f64)>,
     /// The pairing token is shown in clear.
     pub token_shown: bool,
 }
 
+#[derive(Clone, Debug, Default)]
+struct FieldDraft {
+    model: String,
+    text: String,
+}
+
 impl PageState {
+    fn has_edit(&self, key: &str) -> bool {
+        self.typing.get(key).is_some_and(|draft| draft.text.trim() != draft.model)
+    }
+
     pub fn is_open(&self, fold: &str) -> bool {
         self.open.contains(fold)
     }

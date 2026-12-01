@@ -266,6 +266,10 @@ impl WindowContent for DialogWindow {
     fn closed(&mut self) {
         self.dialog.cancel(self.port.as_ref());
     }
+
+    fn request_close(&mut self) -> bool {
+        self.dialog.request_close(self.port.as_ref())
+    }
 }
 
 /// Decides when the dialog the app wants opens by itself: when no dialog

@@ -30,6 +30,14 @@ pub enum Dialog {
     Sendspin(SendspinDialog),
     MaCode(MaCodeDialog),
     Report(ReportDialog),
+    Discard(Box<Dialog>),
+}
+
+/// Finishing a task closes it immediately. A request to leave must consult the draft.
+enum DialogAction {
+    Stay,
+    Dismiss,
+    Finished,
 }
 
 /// The space between a dialog's edge and its contents.
@@ -60,6 +68,7 @@ impl Dialog {
             Dialog::Sendspin(_) => [560.0, 300.0],
             Dialog::MaCode(_) => [600.0, 340.0],
             Dialog::Report(_) => [840.0, 560.0],
+            Dialog::Discard(d) => d.size(),
         }
     }
 
@@ -76,24 +85,55 @@ impl Dialog {
     /// once it should close (done, cancelled, or no longer needed).
     pub fn show_in(&mut self, ui: &mut Ui, port: &dyn SettingsPort) -> bool {
         let lang = port.lang();
-        let esc = ui.input(|i| i.key_pressed(Key::Escape));
-        let keep = match self {
+        if let Dialog::Discard(_) = self {
+            let mut decision = None;
+            frame(ui, |ui| decision = discard_prompt(ui, lang));
+            if let Some(discard) = decision {
+                let Dialog::Discard(previous) = std::mem::replace(self, Dialog::MaCode(Default::default())) else { unreachable!() };
+                *self = *previous;
+                if discard { self.cancel(port); return false; }
+            }
+            return true;
+        }
+        let action = match self {
             Dialog::Code(d) => d.show(ui, port, lang),
             Dialog::Password(d) => d.show(ui, port, lang),
             Dialog::Sendspin(d) => d.show(ui, port, lang),
             Dialog::MaCode(d) => d.show(ui, port, lang),
             Dialog::Report(d) => d.show(ui, port, lang),
+            Dialog::Discard(_) => unreachable!(),
         };
-        if esc && keep && !matches!(self, Dialog::Report(d) if d.saving.is_some()) {
-            self.cancel(port);
-            return false;
+        match action {
+            DialogAction::Finished => false,
+            DialogAction::Dismiss => !self.request_close(port),
+            DialogAction::Stay if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) => !self.request_close(port),
+            DialogAction::Stay => true,
         }
-        keep
+    }
+
+    pub(crate) fn request_close(&mut self, port: &dyn SettingsPort) -> bool {
+        // Only a report holds typing worth asking about: a code, a
+        // password or a token is typed again in seconds.
+        let dirty = match self {
+            Dialog::Report(d) if d.saving.is_some() => return false,
+            Dialog::Report(d) => !d.what.is_empty(),
+            Dialog::Discard(_) => return false,
+            Dialog::Code(_) | Dialog::Password(_) | Dialog::Sendspin(_) | Dialog::MaCode(_) => false,
+        };
+        if dirty {
+            let previous = std::mem::replace(self, Dialog::MaCode(Default::default()));
+            *self = Dialog::Discard(Box::new(previous));
+            false
+        } else {
+            self.cancel(port);
+            true
+        }
     }
 
     /// What closing the dialog with its × or Esc does.
-    pub fn cancel(&mut self, port: &dyn SettingsPort) {
+    pub(crate) fn cancel(&mut self, port: &dyn SettingsPort) {
         match self {
+            Dialog::Discard(d) => d.cancel(port),
             Dialog::Code(d) => port.act(Act::CancelPairing(d.id.clone())),
             Dialog::Password(d) if d.asked => port.act(Act::CancelPassword(d.id.clone())),
             Dialog::Sendspin(d) => port.act(Act::CancelSendspin(d.id.clone())),
@@ -145,6 +185,43 @@ fn at_right<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add).inner
 }
 
+fn footer_action(ui: &mut Ui, help: Option<&str>, button: impl FnOnce(&mut Ui) -> bool) -> bool {
+    at_right(ui, |ui| {
+        let clicked = button(ui);
+        if let Some(help) = help {
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| note(ui, help));
+        }
+        clicked
+    })
+}
+
+fn button_row<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let id = ui.next_auto_id().with("footer-width");
+    let width = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(0.0);
+    at_right(ui, |ui| {
+        let row = ui.allocate_ui_with_layout(Vec2::new(width, crate::ui::theme::space::BUTTON_HEIGHT),
+            egui::Layout::left_to_right(egui::Align::Center), add);
+        let used = row.response.rect.width();
+        if (used - width).abs() > 0.5 {
+            ui.data_mut(|d| d.insert_temp(id, used));
+            ui.ctx().request_discard("measure dialog buttons");
+        }
+        row.inner
+    })
+}
+
+/// A dirty editor can leave only after an explicit Discard. Escape keeps the draft.
+pub(crate) fn discard_prompt(ui: &mut Ui, lang: Lang) -> Option<bool> {
+    title(ui, &w!(lang, SetDiscardTyping));
+    ui.push_id("discard-typing", |ui| ui.horizontal(|ui| {
+        let keep = Button::standard(&w!(lang, SetKeepEditing)).default_action(true).show(ui);
+        if ui.memory(|m| m.focused().is_none()) { keep.request_focus(); }
+        if keep.clicked() || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) { Some(false) }
+        else if Button::danger(&w!(lang, SetDiscard)).show(ui).clicked() { Some(true) }
+        else { None }
+    }).inner).inner
+}
+
 /// An error bar in a dialog.
 fn error(ui: &mut Ui, text: &str) {
     let _ = info_bar(ui, &InfoBar { kind: BarKind::Error, title: None, text, action: None });
@@ -175,11 +252,11 @@ impl CodeDialog {
         CodeDialog { id: id.into(), ..Default::default() }
     }
 
-    fn show(&mut self, ui: &mut Ui, port: &dyn SettingsPort, lang: Lang) -> bool {
+    fn show(&mut self, ui: &mut Ui, port: &dyn SettingsPort, lang: Lang) -> DialogAction {
         let ask = match port.wanted_dialog() {
             Some(Wanted::PairingCode(a)) if a.id == self.id => a,
             // Paired (or given up elsewhere): the connection goes on.
-            _ => return false,
+            _ => return DialogAction::Finished,
         };
         if self.last != Some(ask.stage) {
             if ask.stage == CodeStage::Wrong || ask.stage == CodeStage::Showing {
@@ -191,8 +268,9 @@ impl CodeDialog {
             }
             self.last = Some(ask.stage);
         }
-        let mut keep = true;
+        let mut action = DialogAction::Stay;
         let name = ask.name.clone();
+        let advice = if ask.stage == CodeStage::Checking { w!(lang, SetPairMayFinish) } else { w!(lang, SetPairOnce) };
         let compact = ui.available_width() < 560.0;
         let mut foot = frame(ui, |ui| {
             title(ui, &w!(lang, SetPairWith, speaker = &name));
@@ -226,13 +304,13 @@ impl CodeDialog {
                             CodeStage::Checking => busy(ui, &w!(lang, SetCheckingCode)),
                             CodeStage::NoAnswer => {
                                 error(ui, &w!(lang, SetNoAnswerPairing, speaker = &name));
-                                if Button::standard(&w!(lang, SetTryAgain)).show(ui).clicked() {
+                                if Button::standard(&w!(lang, SetTryAgain)).default_clicked(ui) {
                                     port.act(Act::NewCode(self.id.clone()));
                                 }
                             }
                             CodeStage::TimedOut => {
                                 error(ui, &w!(lang, SetTimeRanOut));
-                                if Button::primary(&w!(lang, SetNewCode)).show(ui).clicked() {
+                                if Button::primary(&w!(lang, SetNewCode)).default_clicked(ui) {
                                     port.act(Act::NewCode(self.id.clone()));
                                 }
                             }
@@ -257,19 +335,19 @@ impl CodeDialog {
                     });
                 }
             });
-            if compact { note(ui, &w!(lang, SetPairOnce)); }
+            if compact { note(ui, &advice); }
         });
         {
             let ui = &mut foot;
-            if !compact { note(ui, &w!(lang, SetPairOnce)); }
-            at_right(ui, |ui| {
-                if Button::standard(&w!(lang, SetCancel)).show(ui).clicked() {
-                    port.act(Act::CancelPairing(self.id.clone()));
-                    keep = false;
-                }
-            });
+            let label = if ask.stage == CodeStage::Checking { w!(lang, SetStopConnecting) } else { w!(lang, SetCancel) };
+            // Never the default action: Enter pressed by habit after the
+            // fourth digit must not stop the pairing it has just started.
+            let clicked = footer_action(ui, (!compact).then_some(advice.as_str()), |ui| Button::standard(&label).show(ui).clicked());
+            if clicked {
+                action = DialogAction::Dismiss;
+            }
         }
-        keep
+        action
     }
 }
 
@@ -317,6 +395,15 @@ fn digit_boxes(ui: &mut Ui, typed: &mut String, count: usize, focus: &mut bool, 
     if std::mem::take(focus) {
         ui.memory_mut(|m| m.request_focus(id));
     }
+    if ui.memory(|m| m.has_focus(id)) {
+        ui.input_mut(|input| {
+            for event in &mut input.events {
+                if let egui::Event::Text(text) | egui::Event::Paste(text) = event {
+                    text.retain(|c| c.is_ascii_digit());
+                }
+            }
+        });
+    }
     let edit = egui::TextEdit::singleline(typed).id(id).char_limit(count).frame(false).desired_width(width);
     let resp = crate::ui::inside(ui, rect, |ui| {
         ui.set_opacity(0.0);
@@ -325,7 +412,22 @@ fn digit_boxes(ui: &mut Ui, typed: &mut String, count: usize, focus: &mut bool, 
     resp.widget_info(|| WidgetInfo::labeled(WidgetType::TextEdit, true, name));
     typed.retain(|c| c.is_ascii_digit());
     let now = ui.input(|i| i.time);
-    let restart_blink = resp.changed() || resp.gained_focus();
+    let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+    let mut range = state.cursor.char_range().unwrap_or_default();
+    // The visible digits are spaced farther apart than the invisible text.
+    let slot = |pos: egui::Pos2| (((pos.x - rect.left() + gap / 2.0) / (side + gap)).floor() as usize).min(typed.len());
+    if resp.is_pointer_button_down_on() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let end = egui::text::CCursor::new(slot(pos));
+            let anchor = ui.input(|i| i.pointer.press_origin()).map_or(end, |p| egui::text::CCursor::new(slot(p)));
+            range = egui::text::CCursorRange::two(anchor, end);
+            state.cursor.set_char_range(Some(range));
+            state.store(ui.ctx(), id);
+        }
+    }
+    let [start, end] = range.sorted();
+    let selected = start.index..end.index;
+    let restart_blink = resp.changed() || resp.gained_focus() || ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. })));
     let last_edit = ui.data_mut(|d| {
         let time = d.get_temp_mut_or_insert_with(id.with("caret"), || now);
         if restart_blink { *time = now; }
@@ -336,11 +438,12 @@ fn digit_boxes(ui: &mut Ui, typed: &mut String, count: usize, focus: &mut bool, 
     let digit_font = t.strong(24.0);
     for i in 0..count {
         let b = Rect::from_min_size(egui::pos2(rect.left() + i as f32 * (side + gap), rect.top()), Vec2::new(side, side));
-        if resp.has_focus() && i == digits.len() {
+        if resp.has_focus() && digits.len() < count && i == range.primary.index.min(digits.len()) {
             p.add(crate::ui::delay::field_shapes(b, Look { enabled: true, focused: true, ..Default::default() }, &t));
             focus_ring(p, b, radius::CONTROL, true, &t);
             let digit = p.layout_no_wrap("0".into(), digit_font.clone(), t.c.text);
-            let caret = Rect::from_center_size(b.center(), Vec2::new(0.0, digit.mesh_bounds.height()));
+            let x = if i < digits.len() { b.center().x - digit.size().x / 2.0 - 2.0 } else { b.center().x };
+            let caret = Rect::from_center_size(egui::pos2(x, b.center().y), Vec2::new(0.0, digit.mesh_bounds.height()));
             egui::text_selection::visuals::paint_text_cursor(ui, p, caret, now - last_edit);
         } else {
             p.rect_filled(b, radius::CONTROL, t.c.control);
@@ -349,7 +452,13 @@ fn digit_boxes(ui: &mut Ui, typed: &mut String, count: usize, focus: &mut bool, 
         }
         if let Some(c) = digits.get(i) {
             let g = p.layout_no_wrap(c.to_string(), digit_font.clone(), t.c.text);
-            p.galley(b.center() - g.size() / 2.0, g, t.c.text);
+            let pos = b.center() - g.size() / 2.0;
+            if resp.has_focus() && selected.contains(&i) {
+                p.rect_filled(Rect::from_min_size(pos, g.size()), 0.0, ui.visuals().selection.bg_fill);
+                p.galley_with_override_text_color(pos, g, t.mode.contrast().map_or(t.c.on_accent, |c| c.highlight_text));
+            } else {
+                p.galley(pos, g, t.c.text);
+            }
         }
     }
     if digits.len() == count {
@@ -392,16 +501,16 @@ impl PasswordDialog {
         PasswordDialog { id: id.into(), name: name.into(), after: AfterPassword::Connect, ..Default::default() }
     }
 
-    fn show(&mut self, ui: &mut Ui, port: &dyn SettingsPort, lang: Lang) -> bool {
+    fn show(&mut self, ui: &mut Ui, port: &dyn SettingsPort, lang: Lang) -> DialogAction {
         let ask = match port.wanted_dialog() {
             Some(Wanted::Password(a)) if a.id == self.id => Some(a),
-            _ if self.asked => return false,
+            _ if self.asked => return DialogAction::Finished,
             _ => None,
         };
         let wrong = ask.as_ref().map_or(self.wrong, |a| a.wrong);
         let once = ask.as_ref().map_or_else(|| port.password_once(&self.id), |a| a.once);
         let name = ask.as_ref().map_or(self.name.clone(), |a| a.name.clone());
-        let mut keep = true;
+        let mut action = DialogAction::Stay;
         let mut submit = false;
         let mut foot = frame(ui, |ui| {
             title(ui, &w!(lang, SetPasswordFor, speaker = &name));
@@ -418,7 +527,7 @@ impl PasswordDialog {
                     r.request_focus();
                     self.focus_done = true;
                 }
-                if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !self.typed.is_empty() {
+                if crate::ui::inputs::submitted(&r) && !self.typed.is_empty() {
                     submit = true;
                 }
                 if Button::link(&show_label).show(ui).clicked() {
@@ -429,21 +538,18 @@ impl PasswordDialog {
         });
         {
             let ui = &mut foot;
-            at_right(ui, |ui| {
-                if Button::standard(&w!(lang, SetCancel)).show(ui).clicked() {
-                    if self.asked {
-                        port.act(Act::CancelPassword(self.id.clone()));
-                    }
-                    keep = false;
-                }
+            button_row(ui, |ui| {
                 let label = match self.after {
                     AfterPassword::Save => w!(lang, SetSavePassword),
                     AfterPassword::Connect => w!(lang, SetConnect),
                     AfterPassword::Chime(_) if once => w!(lang, PlayTestChime),
                     AfterPassword::Chime(_) => w!(lang, SetSaveAndChime),
                 };
-                if Button::primary(&label).enabled(!self.typed.is_empty()).default_action(true).show(ui).clicked() {
+                if Button::primary(&label).enabled(!self.typed.is_empty()).default_clicked(ui) {
                     submit = true;
+                }
+                if Button::standard(&w!(lang, SetCancel)).show(ui).clicked() {
+                    action = DialogAction::Dismiss;
                 }
             });
         }
@@ -452,10 +558,10 @@ impl PasswordDialog {
             // Asked while connecting: stays open until the speaker says
             // whether it worked. From the page: done.
             if !self.asked {
-                keep = false;
+                action = DialogAction::Finished;
             }
         }
-        keep
+        action
     }
 }
 
@@ -471,6 +577,7 @@ pub struct SendspinDialog {
     typed: String,
     /// Typing the token instead of a code.
     token: bool,
+    other_input: String,
     focus_done: bool,
 }
 
@@ -479,14 +586,15 @@ impl SendspinDialog {
         SendspinDialog { id: id.into(), ..Default::default() }
     }
 
-    fn show(&mut self, ui: &mut Ui, port: &dyn SettingsPort, lang: Lang) -> bool {
+    fn show(&mut self, ui: &mut Ui, port: &dyn SettingsPort, lang: Lang) -> DialogAction {
         let ask = match port.wanted_dialog() {
             Some(Wanted::SendspinCode(a)) if a.id == self.id => a,
-            _ => return false,
+            _ => return DialogAction::Finished,
         };
-        let token = self.token || !ask.live_code;
+        use crate::sendspin_app::PairPromptKind;
+        let token = self.token || ask.kind == PairPromptKind::TokenOnly;
         let name = ask.name.clone();
-        let mut keep = true;
+        let mut action = DialogAction::Stay;
         let mut submit = false;
         let mut foot = frame(ui, |ui| {
             title(ui, &w!(lang, SetPairWith, speaker = &name));
@@ -498,26 +606,32 @@ impl SendspinDialog {
             if ask.wrong {
                 error(ui, &w!(lang, SetSendspinWrong));
             }
-            body(ui, &if token { w!(lang, SetPasteToken, speaker = &name) } else { w!(lang, SetSpeakerShowsCode, speaker = &name) });
+            let instruction = match ask.kind {
+                _ if token => w!(lang, SetPasteToken, speaker = &name),
+                PairPromptKind::StaticCodeOrToken => w!(lang, SetPrintedCode, speaker = &name),
+                PairPromptKind::LiveCode => w!(lang, SetSpeakerShowsCode, speaker = &name),
+                PairPromptKind::TokenOnly => w!(lang, SetPasteToken, speaker = &name),
+            };
+            body(ui, &instruction);
             let field = if token { w!(lang, SetTokenName) } else { w!(lang, SetCodeName) };
             let r = TextField::new(&mut self.typed, &field).show(ui);
             if !self.focus_done {
                 r.request_focus();
                 self.focus_done = true;
             }
-            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !self.typed.trim().is_empty() {
+            if crate::ui::inputs::submitted(&r) && !self.typed.trim().is_empty() {
                 submit = true;
             }
             ui.horizontal(|ui| {
                 if let Some(s) = ask.seconds_left.filter(|_| !token) {
                     note(ui, &words::left(lang, s));
                 }
-                if ask.live_code {
+                if ask.kind != PairPromptKind::TokenOnly {
                     at_right(ui, |ui| {
                         let label = if token { w!(lang, SetUseCodeInstead) } else { w!(lang, SetNoCodeToken) };
                         if Button::link(&label).show(ui).clicked() {
                             self.token = !self.token;
-                            self.typed.clear();
+                            std::mem::swap(&mut self.typed, &mut self.other_input);
                             self.focus_done = false;
                         }
                     });
@@ -526,13 +640,12 @@ impl SendspinDialog {
         });
         {
             let ui = &mut foot;
-            at_right(ui, |ui| {
-                if Button::standard(&w!(lang, SetCancel)).show(ui).clicked() {
-                    port.act(Act::CancelSendspin(self.id.clone()));
-                    keep = false;
-                }
-                if Button::primary(&w!(lang, SetPair)).enabled(!self.typed.trim().is_empty()).default_action(true).show(ui).clicked() {
+            button_row(ui, |ui| {
+                if Button::primary(&w!(lang, SetPair)).enabled(!self.typed.trim().is_empty()).default_clicked(ui) {
                     submit = true;
+                }
+                if Button::standard(&w!(lang, SetCancel)).show(ui).clicked() {
+                    action = DialogAction::Dismiss;
                 }
             });
         }
@@ -540,7 +653,7 @@ impl SendspinDialog {
             port.act(Act::SubmitSendspin { id: self.id.clone(), code: self.typed.trim().to_string() });
             self.typed.clear();
         }
-        keep
+        action
     }
 }
 
@@ -560,12 +673,12 @@ pub struct MaCodeDialog {
 }
 
 impl MaCodeDialog {
-    fn show(&mut self, ui: &mut Ui, port: &dyn SettingsPort, lang: Lang) -> bool {
+    fn show(&mut self, ui: &mut Ui, port: &dyn SettingsPort, lang: Lang) -> DialogAction {
         let show = match port.wanted_dialog() {
             Some(Wanted::MaCode(s)) => s,
-            _ => return false,
+            _ => return DialogAction::Finished,
         };
-        let mut keep = true;
+        let mut action = DialogAction::Stay;
         let t = Theme::of(ui.ctx());
         let compact = ui.available_width() < 560.0;
         let mut foot = frame(ui, |ui| {
@@ -600,15 +713,12 @@ impl MaCodeDialog {
         });
         {
             let ui = &mut foot;
-            if !compact { note(ui, &w!(lang, SetClosesItself)); }
-            at_right(ui, |ui| {
-                if Button::standard(&w!(lang, Close)).show(ui).clicked() {
-                    port.act(Act::CloseMaCode);
-                    keep = false;
-                }
-            });
+            let note = (!compact).then(|| w!(lang, SetClosesItself));
+            if footer_action(ui, note.as_deref(), |ui| Button::standard(&w!(lang, Close)).default_clicked(ui)) {
+                action = DialogAction::Dismiss;
+            }
         }
-        keep
+        action
     }
 }
 
@@ -641,7 +751,7 @@ impl ReportDialog {
         ReportDialog { what: what.into(), ..Default::default() }
     }
 
-    fn show(&mut self, ui: &mut Ui, port: &dyn SettingsPort, lang: Lang) -> bool {
+    fn show(&mut self, ui: &mut Ui, port: &dyn SettingsPort, lang: Lang) -> DialogAction {
         if let Some(save) = &self.saving {
             let result = match save.try_recv() {
                 Ok(result) => Some(result),
@@ -666,10 +776,10 @@ impl ReportDialog {
         self.form(ui, port, lang)
     }
 
-    fn form(&mut self, ui: &mut Ui, port: &dyn SettingsPort, lang: Lang) -> bool {
+    fn form(&mut self, ui: &mut Ui, port: &dyn SettingsPort, lang: Lang) -> DialogAction {
         self.parts.get_or_insert_with(ReportParts::default);
         let mut text = String::new();
-        let mut keep = true;
+        let mut action = DialogAction::Stay;
         let t = Theme::of(ui.ctx());
         let narrow = ui.available_width() < 580.0;
         let mut foot = frame_with_footer(ui, if narrow { 120.0 } else { 72.0 }, |ui| {
@@ -732,35 +842,44 @@ impl ReportDialog {
         });
         {
             let ui = &mut foot;
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true), |ui| {
-                ui.set_row_height(crate::ui::theme::space::BUTTON_HEIGHT);
-                let enabled = self.saving.is_none();
-                if Button::standard(&w!(lang, SetCancel)).enabled(enabled).show(ui).clicked() {
-                    keep = false;
-                }
-                if Button::standard(&w!(lang, SetOpenIssue)).icon(Icon::External).enabled(enabled).show(ui).clicked() {
-                    // The issue page can't be given the text: it is copied
-                    // to paste there.
+            let enabled = self.saving.is_none();
+            let copy_save = |ui: &mut Ui, report: &mut Self| {
+                if Button::primary(&w!(lang, SetCopyReport)).icon(Icon::Copy).enabled(enabled).default_clicked(ui) {
                     ui.ctx().copy_text(text.clone());
-                    self.reveal_result = true;
-                    self.done = Some(match port.open_report_issue() {
+                    report.reveal_result = true;
+                    report.done = Some((Mark::Done, w!(lang, SetReportCopied)));
+                }
+                if Button::standard(&w!(lang, SetSaveReport)).enabled(enabled).show(ui).clicked() {
+                    report.done = None;
+                    report.saving = Some(port.save_report(&text));
+                    ui.ctx().request_repaint();
+                }
+            };
+            let mut issue_cancel = |ui: &mut Ui, report: &mut Self| {
+                if Button::standard(&w!(lang, SetOpenIssue)).icon(Icon::External).enabled(enabled).show(ui).clicked() {
+                    ui.ctx().copy_text(text.clone());
+                    report.reveal_result = true;
+                    report.done = Some(match port.open_report_issue() {
                         Ok(()) => (Mark::Done, w!(lang, SetIssueOpened)),
                         Err(address) => (Mark::Warning, w!(lang, SetIssueNotOpened, address = &address)),
                     });
                 }
-                if narrow { ui.end_row(); }
-                if Button::standard(&w!(lang, SetSaveReport)).enabled(enabled).show(ui).clicked() {
-                    self.done = None;
-                    self.saving = Some(port.save_report(&text));
-                    ui.ctx().request_repaint();
+                if Button::standard(&w!(lang, SetCancel)).enabled(enabled).show(ui).clicked() {
+                    action = DialogAction::Dismiss;
                 }
-                if Button::primary(&w!(lang, SetCopyReport)).icon(Icon::Copy).enabled(enabled).show(ui).clicked() {
-                    ui.ctx().copy_text(text.clone());
-                    self.reveal_result = true;
-                    self.done = Some((Mark::Done, w!(lang, SetReportCopied)));
-                }
-            });
+            };
+            if narrow {
+                ui.vertical(|ui| {
+                    button_row(ui, |ui| issue_cancel(ui, self));
+                    button_row(ui, |ui| copy_save(ui, self));
+                });
+            } else {
+                button_row(ui, |ui| {
+                    copy_save(ui, self);
+                    issue_cancel(ui, self);
+                });
+            }
         }
-        keep
+        action
     }
 }

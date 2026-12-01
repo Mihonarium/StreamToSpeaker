@@ -208,7 +208,8 @@ impl ViewContent for MissingView {
     }
 
     fn holds_unused_text(&self) -> bool {
-        !self.address.trim().is_empty() && self.added.is_none()
+        [&self.address, &self.port_typed, &self.description].iter().any(|field| !field.is_empty())
+            && !(self.added.is_some() && matches!(self.port.probe(), Probe::Added))
     }
 }
 
@@ -230,11 +231,12 @@ impl MissingView {
                 + 34.0;
             let field_w = if self.by_hand { ui.available_width() } else { (ui.available_width() - button_w - 8.0).max(80.0) };
             let r = TextField::new(&mut self.address, &w!(lang, SetAddress)).hint(&w!(lang, SetAddressHint)).width(field_w).show(ui);
+            if r.changed() { self.added = None; self.adding = false; }
             if std::mem::take(&mut self.focus_address) {
                 r.request_focus();
                 r.scroll_to_me(Some(egui::Align::Center));
             }
-            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            if crate::ui::inputs::submitted(&r) {
                 go = true;
             }
             if self.by_hand { return; }
@@ -258,7 +260,7 @@ impl MissingView {
             }
             return;
         }
-        if go && !self.address.trim().is_empty() {
+        if go && !self.address.trim().is_empty() && !matches!(probe, Probe::Checking { .. }) {
             self.adding = true;
             self.way = None;
             self.added = None;
@@ -307,14 +309,16 @@ impl MissingView {
         }
         plain(ui, &w!(lang, SetFoundTwoWaysNamed, speaker = &first.name));
         let way = self.way.unwrap_or(first.way);
-        for f in ways {
+        let selected = ways.iter().position(|f| f.way == way).unwrap_or(0);
+        let group = crate::ui::inputs::RadioGroup::new(ui, "found-ways", selected, ways.len(), true);
+        for (index, f) in ways.iter().enumerate() {
             let label = match f.way {
                 Way::Upnp if ways.iter().filter(|w| w.way != f.way).all(|w| f.delay_ms < w.delay_ms) =>
                     w!(lang, SetWayLessDelay, way = &f.kind.native_connection(lang)),
                 Way::Upnp => f.kind.native_connection(lang),
                 Way::AirPlay => w!(lang, SetWayPlain, way = &w!(lang, KindAirPlay)),
             };
-            if Choice::new(f.way == way, &label).description(&words::estimated_delay(lang, f.delay_ms)).show(ui) {
+            if Choice::new(f.way == way, &label).description(&words::estimated_delay(lang, f.delay_ms)).clicked(ui, Some((&group, index))) {
                 self.way = Some(f.way);
             }
         }
@@ -338,17 +342,21 @@ impl MissingView {
         if let Some(i) = super::parts::drop_line(ui, "by-hand-kind", &label, Some(&w!(lang, SetConnectionHint)), &refs, if self.airplay { 0 } else { 1 }) {
             self.airplay = i == 0;
         }
-        if self.airplay {
+        let detail = if self.airplay {
             let p = w!(lang, SetPort);
             plain(ui, &p);
-            let _ = TextField::new(&mut self.port_typed, &p).show(ui);
+            let response = TextField::new(&mut self.port_typed, &p).show(ui);
             sentence(ui, &w!(lang, SetPortHint));
+            response
         } else {
             let d = w!(lang, SetDescriptionAddress);
             plain(ui, &d);
-            let _ = TextField::new(&mut self.description, &d).show(ui);
+            let response = TextField::new(&mut self.description, &d).show(ui);
             sentence(ui, &w!(lang, SetDescriptionHint));
-        }
+            response
+        };
+        if detail.changed() { self.added = None; }
+        let enter = enter || crate::ui::inputs::submitted(&detail);
         let ready = if self.airplay { !self.address.trim().is_empty() } else { !self.description.trim().is_empty() };
         if Button::standard(&w!(lang, SetAddButton)).enabled(ready).show(ui).clicked() || (enter && ready) {
             self.added = Some(if self.airplay { &self.address } else { &self.description }.trim().to_string());

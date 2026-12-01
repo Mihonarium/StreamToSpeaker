@@ -268,8 +268,7 @@ impl ViewContent for MusicAssistantView {
     }
 
     fn holds_unused_text(&self) -> bool {
-        let shown = self.port.music_assistant().appears_as;
-        self.st.typing.get("appears-as").is_some_and(|t| t.trim() != shown)
+        self.st.has_edit("appears-as")
     }
 }
 

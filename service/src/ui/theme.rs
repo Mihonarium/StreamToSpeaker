@@ -378,6 +378,9 @@ fn theme_id() -> egui::Id {
 /// [`Theme::of`] returns it.
 pub fn apply(ctx: &egui::Context, mode: Mode) {
     let theme = Theme::new(mode);
+    if ctx.data(|d| d.get_temp::<Theme>(theme_id()).is_none()) {
+        ctx.on_begin_pass("keyboard focus visibility", std::sync::Arc::new(super::look::follow_input));
+    }
     ctx.data_mut(|d| d.insert_temp(theme_id(), theme));
     ctx.style_mut(|style| style_for(style, &theme));
 }

@@ -637,7 +637,7 @@ impl<'v, 's> DelayControl<'v, 's> {
                     }
                 }
             });
-            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            let enter = crate::ui::inputs::submitted(&edit);
             if enter {
                 if let Some(n) = typed {
                     chosen = Some((dir, v.limits.allowed(v.change_ms, dir, n)));

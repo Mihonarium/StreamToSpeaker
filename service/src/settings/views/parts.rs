@@ -144,14 +144,16 @@ pub fn field_line(ui: &mut Ui, st: &mut PageState, key: &str, label: &str, value
 }
 
 pub fn edit_field(ui: &mut Ui, st: &mut PageState, key: &str, label: &str, value: &str) -> Option<String> {
-    let text = st.typing.entry(key.to_string()).or_insert_with(|| value.to_string());
-    let resp = TextField::new(text, label).show(ui);
-    let done = resp.lost_focus();
-    if !resp.has_focus() && !done && *text != value {
-        *text = value.to_string();
+    let draft = st.typing.entry(key.to_owned()).or_default();
+    if draft.model != value {
+        if draft.text == draft.model { draft.text = value.to_owned(); }
+        draft.model = value.to_owned();
     }
-    if done && text.trim() != value {
-        return Some(text.trim().to_string());
+    let response = TextField::new(&mut draft.text, label).show(ui);
+    if response.lost_focus() && draft.text.trim() != value {
+        let submitted = draft.text.trim().to_owned();
+        draft.text = value.to_owned();
+        return Some(submitted);
     }
     None
 }

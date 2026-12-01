@@ -41,7 +41,7 @@ impl Windows {
     pub(crate) fn close(&mut self, memory: &mut super::views::ViewMemory<OpenView>, now: f64, first_run: bool) -> bool {
         let Some(mut window) = self.main.take() else { return false };
         if let Some((page, _)) = window.pages.last_mut() { page.hidden(); }
-        if first_run { memory.forget(); } else { memory.closed(window.pages, now); }
+        if first_run && !window.has_draft() { memory.forget(); } else { memory.closed(window.pages, now); }
         true
     }
 }
@@ -102,15 +102,21 @@ impl MainWindow {
         }
     }
 
+    fn has_draft(&self) -> bool {
+        self.pages.iter().any(|(view, _)| view.holds_unused_text())
+    }
+
     pub fn home(&mut self) {
-        self.pages.clear();
-        self.panel.focus_place();
+        if !self.has_draft() {
+            self.pages.clear();
+            self.panel.focus_place();
+        }
     }
 
     pub fn page(&mut self, view: Box<dyn ViewContent>, push: bool) {
         if let Some((current, _)) = self.pages.last_mut() { current.hidden(); }
         if !push {
-            self.pages.clear();
+            self.home();
         }
         self.pages.push((view, ViewState::opened()));
     }

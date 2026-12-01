@@ -42,6 +42,15 @@ pub fn scenes() -> Vec<Scene> {
             dialog(ui, Dialog::Password(d), |_| ());
         }},
         Scene { name: "dialog-password-wrong", size: [520.0, 360.0], draw: password_wrong },
+        Scene { name: "dialog-sendspin-printed", size: [560.0, 300.0], draw: |ui, _| {
+            dialog(ui, Dialog::Sendspin(SendspinDialog::new("desk")), |s| {
+                sendspin_ask(false)(s);
+                if let Some(Wanted::SendspinCode(ask)) = &mut s.wanted { ask.kind = crate::sendspin_app::PairPromptKind::StaticCodeOrToken; ask.seconds_left = None; }
+            });
+        }},
+        Scene { name: "dialog-discard-draft", size: [840.0, 560.0], draw: |ui, _| {
+            dialog(ui, Dialog::Discard(Box::new(Dialog::Report(ReportDialog::with_text(REPORT)))), |_| ());
+        }},
         Scene { name: "dialog-sendspin-code", size: [560.0, 300.0], draw: sendspin },
         Scene { name: "dialog-sendspin-identity", size: [560.0, 360.0], draw: sendspin_identity },
         Scene { name: "dialog-music-assistant-code", size: [600.0, 340.0], draw: ma_code },
@@ -103,7 +112,7 @@ fn sendspin_ask(identity_changed: bool) -> impl FnOnce(&mut State) {
         s.wanted = Some(Wanted::SendspinCode(SendspinAsk {
             id: "desk".into(),
             name: "Desk Speaker".into(),
-            live_code: true,
+            kind: crate::sendspin_app::PairPromptKind::LiveCode,
             seconds_left: Some(160),
             identity_changed,
             lost: false,

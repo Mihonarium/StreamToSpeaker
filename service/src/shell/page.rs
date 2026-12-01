@@ -87,9 +87,9 @@ pub fn show_view(
     st: &mut ViewState,
     depth: usize,
 ) -> ViewOutput {
+    let popup = ui.memory(|m| m.any_popup_open());
     view.page_input(ui);
     let mut out = ViewOutput::default();
-    crate::ui::look::follow_input(ui.ctx());
     let t = Theme::of(ui.ctx());
     let width = ui.available_width();
     let origin = ui.cursor().min;
@@ -266,7 +266,7 @@ pub fn show_view(
         Sense::hover(),
     );
 
-    out.back = has_back && (back || back_keys(ui));
+    out.back = has_back && (back || !popup && back_keys(ui));
     out.asks = asks;
     out
 }

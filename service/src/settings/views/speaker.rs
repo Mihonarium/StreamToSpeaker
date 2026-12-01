@@ -21,7 +21,7 @@ pub struct SpeakerOptions {
     id: String,
     pub(super) exact_delay: Option<(WayChoice, ExactDelay)>,
     st: PageState,
-    saved_at: Option<f64>,
+    pub(super) renamed_at: Option<f64>,
     focus_volume_limit: bool,
     gone: bool,
     pub(super) check: super::delay_check::DelayCheck,
@@ -29,7 +29,7 @@ pub struct SpeakerOptions {
 
 impl SpeakerOptions {
     pub fn new(port: Arc<dyn SettingsPort>, id: &str) -> Self {
-        Self { port, id: id.into(), exact_delay: None, st: PageState::default(), saved_at: None, focus_volume_limit: false, gone: false, check: Default::default() }
+        Self { port, id: id.into(), exact_delay: None, st: PageState::default(), renamed_at: None, focus_volume_limit: false, gone: false, check: Default::default() }
     }
 
     pub(super) fn open_exact_delay(&mut self, way: &crate::model::scene::WaySeen) {
@@ -161,14 +161,15 @@ impl ViewContent for SpeakerOptions {
             let label = w!(lang, SetNameInApp);
             ui.horizontal(|ui| {
                 plain(ui, &label);
-                if self.saved_at.is_some_and(|at| ui.input(|i| i.time) - at < 2.0) {
-                    widgets::note(ui, &w!(lang, SetNameSaved));
+                if self.renamed_at.is_some_and(|at| ui.input(|i| i.time) - at < 2.0) {
+                    widgets::note(ui, &w!(lang, SetNameChanged));
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
                 }
             });
             if let Some(n) = edit_field(ui, &mut self.st, "name-here", &label, value) {
                 self.port.act(Act::ShowAs(self.id.clone(), n));
-                self.saved_at = Some(ui.input(|i| i.time));
+                let changed = self.port.speaker(&self.id).and_then(|s| s.show_as).is_some_and(|name| name != *value);
+                self.renamed_at = changed.then(|| ui.input(|i| i.time));
             }
         }
         // The Delay part is there while the speaker's delay can be seen or
@@ -276,7 +277,7 @@ impl ViewContent for SpeakerOptions {
         let hidden = self.port.speakers().hidden.iter().any(|r| r.id == self.id);
         buttons(ui, |ui| {
             if page_button(&w!(lang, SetResetSettings)).show(ui).clicked() {
-                ask(Ask::Dialog(Box::new(ConfirmSettings { port: self.port.clone(), id: id.clone(), name: name.into(), remove: false })));
+                ask(Ask::Dialog(Box::new(ConfirmSettings { port: self.port.clone(), id: id.clone(), name: name.into(), remove: false, focus_cancel: true })));
             }
             let hide = if hidden { w!(lang, SetShowInList) } else { w!(lang, SetHideFromList) };
             if page_button(&hide).show(ui).clicked() {
@@ -285,10 +286,13 @@ impl ViewContent for SpeakerOptions {
             if remove {
                 let label = w!(lang, SetRemoveNamed, speaker = name);
                 if page_button(&label).max_width(ui.max_rect().width()).show(ui).clicked() {
-                    ask(Ask::Dialog(Box::new(ConfirmSettings { port: self.port.clone(), id: id.clone(), name: name.into(), remove: true })));
+                    ask(Ask::Dialog(Box::new(ConfirmSettings { port: self.port.clone(), id: id.clone(), name: name.into(), remove: true, focus_cancel: true })));
                 }
             }
         });
+        if here || hidden && row.is_some() {
+            widgets::note(ui, &w!(lang, SetHiddenKept, speaker = name));
+        }
         widgets::note(ui, &w!(lang, SetHiddenHelp));
         if page_link(&w!(lang, SetTechnicalDetails)).show(ui).clicked() { self.st.toggle("details"); }
         if self.st.is_open("details") {
@@ -307,8 +311,7 @@ impl ViewContent for SpeakerOptions {
     fn page_input(&mut self, ui: &Ui) { self.check.page_input(ui); }
 
     fn holds_unused_text(&self) -> bool {
-        self.exact_delay.as_ref().is_some_and(|(_, editor)| editor.has_edit()) || self.port.speaker(&self.id).and_then(|v| v.show_as)
-            .is_some_and(|shown| self.st.typing.get("name-here").is_some_and(|t| t.trim() != shown))
+        self.exact_delay.as_ref().is_some_and(|(_, editor)| editor.has_edit()) || self.st.has_edit("name-here")
     }
 }
 
@@ -317,27 +320,35 @@ pub(super) struct ConfirmSettings {
     pub id: SpeakerId,
     pub name: String,
     pub remove: bool,
+    pub focus_cancel: bool,
 }
 
 impl WindowContent for ConfirmSettings {
     fn title(&self, snap: &Snapshot) -> String { w!(snap.lang, AppName) }
     fn sizes(&self) -> (egui::Vec2, egui::Vec2) { (egui::vec2(420.0, 260.0), egui::vec2(320.0, 220.0)) }
     fn show(&mut self, ctx: &egui::Context, snap: &Snapshot, ask: &mut dyn FnMut(Ask)) -> bool {
+        egui::CentralPanel::default().frame(egui::Frame::none().fill(Theme::of(ctx).c.surface)).show(ctx, |ui| {
+            crate::shell::fit_content(ui, self.sizes().1, |ui| self.show_in(ui, snap, ask))
+        }).inner
+    }
+}
+
+impl ConfirmSettings {
+    pub(super) fn show_in(&mut self, ui: &mut Ui, snap: &Snapshot, ask: &mut dyn FnMut(Ask)) -> bool {
         let lang = snap.lang;
-        egui::CentralPanel::default().frame(egui::Frame::none().fill(Theme::of(ctx).c.surface)).show(ctx, |ui| crate::shell::fit_content(ui, self.sizes().1, |ui| {
-            let mut footer = crate::settings::dialogs::frame(ui, |ui| {
-                let text = if self.remove { w!(lang, SetRemoveQuestion, speaker = &self.name) } else { w!(lang, SetResetQuestion, speaker = &self.name) };
-                plain(ui, &text);
-                if self.remove && snap.scene.situation.place_speaker() == Some(&self.id) { plain(ui, &if snap.scene.situation.pc_output.is_some() { w!(lang, SetRemovalToPc) } else { w!(lang, NothingToPlayOn) }); }
-            });
-            let label = if self.remove { w!(lang, SetRemove) } else { w!(lang, Reset) };
-            if page_button(&label).show(&mut footer).clicked() {
-                self.port.act(Act::ClearSpeakerCredentials(self.id.as_str().into()));
-                ask(Ask::Command(if self.remove { Command::RemoveSpeaker(self.id.clone()) } else { Command::ResetSpeaker(self.id.clone()) }));
-                return true;
-            }
-            page_button(&w!(lang, SetCancel)).show(&mut footer).clicked() || ctx.input(|i| i.key_pressed(egui::Key::Escape))
-        })).inner
+        let mut footer = crate::settings::dialogs::frame(ui, |ui| {
+            let text = if self.remove { w!(lang, SetRemoveQuestion, speaker = &self.name) } else { w!(lang, SetResetQuestion, speaker = &self.name) };
+            plain(ui, &text);
+            if self.remove && snap.scene.situation.place_speaker() == Some(&self.id) { plain(ui, &if snap.scene.situation.pc_output.is_some() { w!(lang, SetRemovalToPc) } else { w!(lang, NothingToPlayOn) }); }
+        });
+        let label = if self.remove { w!(lang, SetRemove) } else { w!(lang, Reset) };
+        if page_button(&label).show(&mut footer).clicked() {
+            self.port.act(Act::ClearSpeakerCredentials(self.id.as_str().into()));
+            ask(Ask::Command(if self.remove { Command::RemoveSpeaker(self.id.clone()) } else { Command::ResetSpeaker(self.id.clone()) }));
+            return true;
+        }
+        page_button(&w!(lang, SetCancel)).initial_focus(std::mem::take(&mut self.focus_cancel)).default_clicked(&mut footer)
+            || ui.input(|i| i.key_pressed(egui::Key::Escape))
     }
 }
 

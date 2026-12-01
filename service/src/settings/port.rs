@@ -771,9 +771,8 @@ pub struct PasswordAsk {
 pub struct SendspinAsk {
     pub id: String,
     pub name: String,
-    /// The speaker shows or says a code now (otherwise only a token
-    /// works).
-    pub live_code: bool,
+    /// Where to find the credential the speaker accepts.
+    pub kind: crate::sendspin_app::PairPromptKind,
     pub seconds_left: Option<u32>,
     pub identity_changed: bool,
     /// It was paired but forgot it.

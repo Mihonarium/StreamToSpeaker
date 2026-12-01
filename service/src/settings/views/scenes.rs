@@ -45,6 +45,13 @@ pub fn scenes() -> Vec<Scene> {
             s.playback.on_short = true;
             s.playback.taking = Some(Taking::CantTell);
         })),
+        Scene { name: "dialog-reset-speaker", size: [420.0, 260.0], draw: |ui, _| confirm(ui, false) },
+        Scene { name: "dialog-remove-speaker", size: [420.0, 260.0], draw: |ui, _| confirm(ui, true) },
+        s("view-speaker-name-changed", 0.0, |ui, _| {
+            let mut v = SpeakerOptions::new(port(Names::Usual, |_| ()), "kitchen");
+            v.renamed_at = Some(ui.input(|i| i.time));
+            frame(ui, "rename", &mut v, &snap("notice-settings-disk-full"));
+        }),
         s("view-speaker-sonos-playing", 0.0, speaker_kitchen),
         s("view-speaker-office", 1220.0, speaker_office),
         s("view-speaker-office-sonos", 1220.0, speaker_office_short),
@@ -74,7 +81,7 @@ pub fn scenes() -> Vec<Scene> {
             |s| s.pages.iter_mut().find(|p| p.row.id == "kitchen").unwrap().volume_limit = Some(0), |v| v.at_volume_limit())),
         Scene { name: "dialog-remove-selected-speaker", size: [420.0, 260.0], draw: |ui, _| {
             use crate::shell::WindowContent;
-            let mut dialog = super::speaker::ConfirmSettings { port: port(Names::Usual, |_| ()), id: crate::model::SpeakerId::new("kitchen"), name: "Kitchen".into(), remove: true };
+            let mut dialog = super::speaker::ConfirmSettings { port: port(Names::Usual, |_| ()), id: crate::model::SpeakerId::new("kitchen"), name: "Kitchen".into(), remove: true, focus_cancel: true };
             dialog.show(ui.ctx(), &snap("kitchen-playing"), &mut |_| ());
         } },
         s("view-speaker-amount", 0.0, speaker_exact_delay),
@@ -484,6 +491,14 @@ pub fn delay_check_example(state: &str) -> (SpeakerOptions, Snapshot) {
 fn draw_delay_check(ui: &mut Ui, state: &str) {
     let (mut page, snap) = delay_check_example(state);
     frame(ui, state, &mut page, &snap);
+}
+
+fn confirm(ui: &mut Ui, remove: bool) {
+    let mut dialog = super::speaker::ConfirmSettings {
+        port: port(Names::Usual, |_| ()), id: crate::model::samples::kitchen(),
+        name: "Kitchen".into(), remove, focus_cancel: true,
+    };
+    dialog.show_in(ui, &snap("kitchen-playing"), &mut |_| {});
 }
 
 fn speaker_kitchen(ui: &mut Ui, _: &mut Stage) {

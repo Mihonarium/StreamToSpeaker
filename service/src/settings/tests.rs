@@ -58,6 +58,7 @@ struct Harness {
     pass: usize,
     texts: Vec<Text>,
     clipboard: String,
+    focus_rings: Vec<Rect>,
 }
 
 impl Harness {
@@ -67,7 +68,7 @@ impl Harness {
     }
 
     fn with(dialog: Dialog, port: ScriptedSettings, size: Vec2, scale: f32) -> Self {
-        let mut h = Harness { ctx: preview::context(fonts(), Mode::Light), port: Arc::new(port), dialog: Some(dialog), size, scale, pass: 0, texts: Vec::new(), clipboard: String::new() };
+        let mut h = Harness { ctx: preview::context(fonts(), Mode::Light), port: Arc::new(port), dialog: Some(dialog), size, scale, pass: 0, texts: Vec::new(), clipboard: String::new(), focus_rings: Vec::new() };
         h.settle();
         h
     }
@@ -88,6 +89,11 @@ impl Harness {
                 }
             });
         });
+        let outer = crate::ui::theme::Theme::of(&self.ctx).c.focus_outer;
+        self.focus_rings = out.shapes.iter().filter_map(|s| match &s.shape {
+            Shape::Rect(r) if r.stroke.color == outer => Some(r.rect),
+            _ => None,
+        }).collect();
         self.texts.clear();
         if !out.platform_output.copied_text.is_empty() {
             self.clipboard = out.platform_output.copied_text;
@@ -116,6 +122,10 @@ impl Harness {
 
     fn has(&self, text: &str) -> bool {
         self.find(text).is_some()
+    }
+
+    fn focused_rect(&self) -> Option<Rect> {
+        self.ctx.memory(|m| m.focused()).and_then(|id| self.ctx.read_response(id)).map(|r| r.rect)
     }
 
     fn click_at(&mut self, at: Pos2) {
@@ -185,7 +195,7 @@ fn the_code_goes_in_by_itself_after_the_fourth_digit() {
 
 #[test]
 fn the_password_window_says_whether_the_password_is_saved() {
-    let saved = "Saved on this PC for next time.";
+    let saved = "The app saves it on this PC for next time.";
     let once = "Used for this connection only: another speaker reports the same device ID, so it isn’t saved.";
     // Opened by the person, from the speaker's page or its row.
     let h = Harness::dialog(Dialog::Password(PasswordDialog::to_connect("office", "Office")), ScriptedSettings::new());
@@ -262,7 +272,7 @@ fn a_sendspin_code_or_its_token() {
         s.wanted = Some(Wanted::SendspinCode(SendspinAsk {
             id: "desk".into(),
             name: "Desk Speaker".into(),
-            live_code: true,
+            kind: crate::sendspin_app::PairPromptKind::LiveCode,
             seconds_left: Some(160),
             identity_changed: false,
             lost: false,
@@ -363,7 +373,7 @@ fn every_dialog() -> Vec<(Dialog, fn(&mut State))> {
             s.wanted = Some(Wanted::SendspinCode(SendspinAsk {
                 id: "desk".into(),
                 name: CHINESE_NAME.into(),
-                live_code: true,
+                kind: crate::sendspin_app::PairPromptKind::LiveCode,
                 seconds_left: Some(160),
                 identity_changed: true,
                 lost: false,
@@ -447,6 +457,12 @@ fn every_sentence_of_the_settings_block_is_said_and_none_is_left_unfilled() {
     let mut look = |h: &Harness| drawn.extend(h.texts.iter().map(|t| t.text.clone()));
     // Every dialog, in each of its states.
     let mut dialogs = every_dialog();
+    dialogs.push((Dialog::Discard(Box::new(Dialog::Report(ReportDialog::with_text("draft")))), |_| ()));
+    dialogs.push((Dialog::Sendspin(SendspinDialog::new("desk")), |s| {
+        s.wanted = Some(Wanted::SendspinCode(SendspinAsk { id: "desk".into(), name: "Desk".into(),
+            kind: crate::sendspin_app::PairPromptKind::StaticCodeOrToken, seconds_left: None,
+            identity_changed: false, lost: false, wrong: false }));
+    }));
     dialogs.push((Dialog::Code(CodeDialog::new("den")), |s| {
         s.wanted = Some(Wanted::PairingCode(CodeAsk { id: "den".into(), name: "Den TV".into(), stage: CodeStage::Starting, seconds_left: None }))
     }));
@@ -468,7 +484,7 @@ fn every_sentence_of_the_settings_block_is_said_and_none_is_left_unfilled() {
         s.wanted = Some(Wanted::SendspinCode(SendspinAsk {
             id: "desk".into(),
             name: "Desk".into(),
-            live_code: false,
+            kind: crate::sendspin_app::PairPromptKind::TokenOnly,
             seconds_left: None,
             identity_changed: false,
             lost: true,
@@ -1618,4 +1634,154 @@ fn the_native_save_dialog_owns_the_report_until_it_finishes() {
     assert!(!h.shows("Saved as") && !h.shows("Couldn’t save"));
     h.click("Copy report");
     assert!(!h.clipboard.is_empty());
+}
+
+fn key_down(key: egui::Key) -> Event {
+    Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }
+}
+
+#[test]
+fn field_rule_each_dialog_shows_keyboard_focus_after_pointer_input() {
+    super::views::tests::keyboard_focus_in_every_view();
+    for (dialog, set) in every_dialog() {
+        let port = ScriptedSettings::new();
+        port.set(set);
+        let mut h = Harness::dialog(dialog, port);
+        crate::ui::look::set_focus_visible(&h.ctx, false);
+        h.run(vec![key_down(egui::Key::Tab)]);
+        assert!(crate::ui::look::focus_visible(&h.ctx), "Tab left the focus ring hidden in {:?}", h.dialog);
+    }
+}
+
+#[test]
+fn field_rule_escape_closes_at_once_and_asks_only_before_losing_a_report() {
+    for native_close in [false, true] {
+        for (dialog, set) in every_dialog() {
+            let port = ScriptedSettings::new();
+            port.set(set);
+            let mut h = Harness::dialog(dialog, port);
+            if matches!(h.dialog, Some(Dialog::MaCode(_))) { continue; }
+            if matches!(h.dialog, Some(Dialog::Report(_))) {
+                let label = h.find("What happened?").unwrap();
+                h.click_at(label.left_bottom() + egui::vec2(20.0, 18.0));
+                h.type_text("draft report");
+                assert!(h.shows("draft report"));
+            } else {
+                // A code, a password or a token is typed again in seconds:
+                // one Escape (or the window's ×) leaves, focus in the field or not.
+                h.type_text("12");
+                if native_close {
+                    assert!(h.dialog.as_mut().unwrap().request_close(h.port.as_ref()));
+                } else {
+                    h.run(vec![key_down(egui::Key::Escape)]);
+                    h.settle();
+                    assert!(!h.open(), "one Escape closes the dialog");
+                }
+                assert!(!h.has("Discard what you typed?"));
+                continue;
+            }
+            let ask = |h: &mut Harness| {
+                if native_close {
+                    assert!(!h.dialog.as_mut().unwrap().request_close(h.port.as_ref()));
+                } else {
+                    h.run(vec![key_down(egui::Key::Escape)]);
+                }
+                h.settle();
+            };
+            ask(&mut h);
+            assert!(h.open() && h.has("Discard what you typed?"), "draft has a discard choice");
+            h.run(vec![key_down(egui::Key::Escape)]);
+            h.settle();
+            assert!(h.open() && !h.has("Discard what you typed?"));
+            assert!(h.acts().is_empty());
+            ask(&mut h);
+            h.click("Discard");
+            assert!(!h.open());
+        }
+    }
+}
+
+#[test]
+fn field_rule_credentials_only_describe_what_the_app_knows() {
+    let pw = Harness::dialog(Dialog::Password(PasswordDialog::change("den", "Den")), ScriptedSettings::new());
+    assert!(pw.has("The app saves it on this PC for next time."), "the note says what the app does; nothing is saved yet");
+    for stage in [CodeStage::Showing, CodeStage::Starting, CodeStage::Checking, CodeStage::Wrong, CodeStage::TimedOut, CodeStage::NoAnswer] {
+        let port = ScriptedSettings::new();
+        port.set(|s| s.wanted = Some(Wanted::PairingCode(CodeAsk { id: "den".into(), name: "Den".into(), stage, seconds_left: None })));
+        let h = Harness::dialog(Dialog::Code(CodeDialog::new("den")), port);
+        assert_eq!(h.shows("The pairing is remembered"), stage != CodeStage::Checking);
+        assert_eq!(h.has("Stop connecting"), stage == CodeStage::Checking);
+        assert_eq!(h.has("If you stop connecting now, the speaker may still pair with this PC."), stage == CodeStage::Checking);
+    }
+}
+
+#[test]
+fn enter_pressed_after_the_last_digit_does_not_stop_the_pairing() {
+    for stage in [CodeStage::Starting, CodeStage::Checking] {
+        let port = ScriptedSettings::new();
+        port.set(|s| s.wanted = Some(Wanted::PairingCode(CodeAsk { id: "den".into(), name: "Den".into(), stage, seconds_left: None })));
+        let mut h = Harness::dialog(Dialog::Code(CodeDialog::new("den")), port);
+        h.run(vec![key_down(egui::Key::Enter)]);
+        h.settle();
+        assert!(h.open(), "Enter leaves the pairing going");
+        assert!(!h.acts().iter().any(|a| matches!(a, Act::CancelPairing(_))));
+        h.run(vec![key_down(egui::Key::Escape)]);
+        h.settle();
+        assert!(!h.open(), "Escape stops it");
+        assert!(h.acts().iter().any(|a| matches!(a, Act::CancelPairing(_))));
+    }
+}
+
+#[test]
+fn every_sendspin_prompt_names_its_code_source_and_keeps_both_inputs() {
+    use crate::sendspin_app::PairPromptKind::*;
+    for (kind, instruction) in [
+        (LiveCode, "Desk is showing or saying a code. Type it here."),
+        (StaticCodeOrToken, "Look for the pairing code on Desk or its leaflet. Type it here."),
+        (TokenOnly, "Paste Desk’s pairing token here. It starts with SP:"),
+    ] {
+        let port = ScriptedSettings::new();
+        port.set(|s| s.wanted = Some(Wanted::SendspinCode(SendspinAsk {
+            id: "desk".into(), name: "Desk".into(), kind, seconds_left: None,
+            identity_changed: false, lost: false, wrong: false,
+        })));
+        let mut h = Harness::dialog(Dialog::Sendspin(SendspinDialog::new("desk")), port);
+        assert!(h.has(instruction));
+        if kind != TokenOnly {
+            h.type_text("123");
+            h.click("No code? Paste its pairing token (starts with SP:)");
+            h.type_text("SP:abc");
+            h.click("Type a code instead");
+            assert!(h.has("123"));
+        }
+    }
+}
+
+#[test]
+fn enter_uses_the_focused_footer_button_before_the_default() {
+    for (dialog, set) in every_dialog() {
+        let port = ScriptedSettings::new();
+        port.set(set);
+        let mut h = Harness::dialog(dialog, port);
+        // Each dialog has a safe way out. Tab until its painted button has focus.
+        let label = if matches!(h.dialog, Some(Dialog::MaCode(_))) { "Close" } else { "Cancel" };
+        if matches!(h.dialog, Some(Dialog::Password(_) | Dialog::Sendspin(_))) { h.type_text("example"); }
+        let button = h.find(label).unwrap();
+        let mut reached = false;
+        for _ in 0..24 {
+            h.run(vec![key_down(egui::Key::Tab)]);
+            if h.focused_rect().is_some_and(|r| r.contains(button.center())) {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "Tab reaches {label} in {:?}", h.dialog);
+        h.settle();
+        assert!(h.focus_rings.iter().any(|r| r.contains(button.center())), "{label} has a painted focus ring");
+        h.run(vec![key_down(egui::Key::Enter)]);
+        h.settle();
+        assert!(!h.open(), "Enter on {label} requested dismissal");
+        assert!(!h.acts().iter().any(|a| matches!(a, Act::SubmitPassword { .. } | Act::SubmitSendspin { .. } | Act::SubmitCode { .. })));
+        assert!(h.clipboard.is_empty());
+    }
 }

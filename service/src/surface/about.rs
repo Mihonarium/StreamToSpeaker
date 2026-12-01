@@ -290,8 +290,10 @@ impl<'a> Layout<'a> {
                             .fold(WAY_NAME_MIN, f32::max);
                         let x = (TEXT + widest + GAP).min(RIGHT - NAME_MIN);
                         let mut y = GUTTER + head.size().y + INSET;
-                        for (w, notes) in lines.iter().zip(history) {
-                            way_line(ui, o, y, x, w, d.dimmed, t, out);
+                        let selected = lines.iter().position(|w| w.chosen).unwrap_or(0);
+                        let group = crate::ui::inputs::RadioGroup::new(ui, ("playback-way", &d.speaker), selected, lines.len(), !d.dimmed);
+                        for (index, (w, notes)) in lines.iter().zip(history).enumerate() {
+                            way_line(ui, o, y, x, w, d.dimmed, &group, index, t, out);
                             y += WAY;
                             for g in notes {
                                 paragraph(ui, o, TEXT, y, g);
@@ -366,6 +368,8 @@ fn way_line(
     x: f32,
     w: &WayLine,
     dim: bool,
+    group: &crate::ui::inputs::RadioGroup,
+    index: usize,
     t: &Theme,
     out: &mut Drawn,
 ) {
@@ -390,8 +394,9 @@ fn way_line(
     // ends before that link, so the two hit targets remain unambiguous.
     let end_of_radio = if w.connecting.is_some() { end } else { RIGHT };
     let r = rect(o, LEFT, y, end_of_radio - LEFT, WAY);
-    let enabled = w.command.is_some() && !dim;
-    let resp = hit(ui, r, enabled);
+    let enabled = !dim && (w.chosen || w.command.is_some());
+    let resp = group.row(ui, r, index, enabled);
+    if group.target == Some(index) { out.commands.extend(w.command.clone()); }
     resp.widget_info(|| {
         WidgetInfo::selected(WidgetType::RadioButton, enabled, w.chosen, &w.spoken)
     });

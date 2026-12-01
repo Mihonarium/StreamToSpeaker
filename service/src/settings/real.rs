@@ -21,7 +21,7 @@ use crate::manual_speakers::{self, ManualKind};
 use crate::model::facts::NetworkSeen;
 use crate::model::situation::ConnKind;
 use crate::model::text::{Lang, LocalTime};
-use crate::sendspin_app::{is_sendspin_id, PairPromptKind, MA_OUTPUT_ID};
+use crate::sendspin_app::{is_sendspin_id, MA_OUTPUT_ID};
 
 use super::port::*;
 use super::words::w;
@@ -1163,7 +1163,7 @@ impl SettingsPort for AppSettings {
             return Some(Wanted::SendspinCode(SendspinAsk {
                 id: p.id,
                 name: clean_name(&p.name),
-                live_code: p.kind != PairPromptKind::TokenOnly,
+                kind: p.kind,
                 seconds_left: p.until.map(seconds_until),
                 identity_changed: p.identity_changed,
                 lost: p.lost_credential,

@@ -349,6 +349,10 @@ pub trait WindowContent {
     /// dialog the app no longer needs).
     fn show(&mut self, ctx: &egui::Context, snap: &Snapshot, ask: &mut dyn FnMut(Ask)) -> bool;
     /// The window's × was clicked: undo what an open dialog started.
+    /// The window's × or Escape asks to close; false keeps it open (a
+    /// report being typed asks first).
+    fn request_close(&mut self) -> bool { true }
+    /// The window is closed without asking: undo what an open dialog started.
     fn closed(&mut self) {}
     /// A later output choice dismisses this connection prompt.
     fn connection_prompt(&self) -> bool { false }

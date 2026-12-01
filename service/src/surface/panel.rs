@@ -453,7 +453,6 @@ pub(crate) fn page_scroll(ui: &Ui, panel: &Panel, state: &mut PanelUi, height: f
 /// where it scrolls, it shows whole rows, and what is left over goes to the
 /// part about the place (see [`plan`]).
 pub fn show(ui: &mut Ui, panel: &Panel, state: &mut PanelUi, max_height: f32) -> Drawn {
-    crate::ui::look::follow_input(ui.ctx());
     let t = Theme::of(ui.ctx());
     let pointer = pointer(ui);
     let aimed_at = pointer_holds(ui, state);

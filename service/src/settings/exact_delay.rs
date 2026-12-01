@@ -53,7 +53,7 @@ impl ExactDelay {
             let allowed = value.filter(|ms| (i64::from(min)..=i64::from(max)).contains(ms));
             let set = Button::standard(&w!(lang, SetDelayValue)).text_size(size::BODY)
                 .enabled(allowed.is_some()).show(ui).clicked();
-            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            let enter = crate::ui::inputs::submitted(&field);
             let close = IconButton::new(Icon::Close, &w!(lang, Close)).show(ui).clicked();
             let step = allowed.filter(|_| set || enter).map(|ms| way.delay.exact_step(ms as u32));
             if let Some(ms) = value.filter(|_| allowed.is_none() && field.lost_focus()) {

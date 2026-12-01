@@ -316,7 +316,7 @@ fn expected(p: &Panel, tab: bool) -> Vec<(String, bool, Option<Command>)> {
                 for w in lines {
                     v.push((
                         w.spoken.clone(),
-                        w.command.is_some() && !d.dimmed,
+                        !d.dimmed && if tab { w.chosen } else { w.chosen || w.command.is_some() },
                         w.command.clone().filter(|_| !d.dimmed),
                     ));
                     if let Some(a) = &w.connecting {
@@ -1273,8 +1273,8 @@ fn tab_visits_only_the_focused_rows_actions_in_both_directions() {
     else {
         panic!()
     };
-    let airplay = lines[1].spoken.clone();
-    for name in [why, &garage.gear.label, &airplay] {
+    let chosen_way = lines.iter().find(|line| line.chosen).unwrap().spoken.clone();
+    for name in [why, &garage.gear.label, &chosen_way] {
         h.tab_to(name, Modifiers::NONE);
     }
     for name in [&garage.gear.label, why, &garage.spoken] {
@@ -2317,4 +2317,20 @@ fn spaces_in_a_typed_room_never_activate_the_focused_row() {
             }
         }
     }
+}
+
+#[test]
+fn field_rule_arrows_choose_the_next_playback_row() {
+    each_at(&[1.25], |name, h| {
+        let About::Delay(d) = &h.view.about else { return };
+        let DelayHead::Ways { lines, .. } = &d.head else { return };
+        if d.dimmed || lines.len() < 2 { return; }
+        let index = lines.iter().position(|w| w.chosen).unwrap();
+        let chosen = lines[index].spoken.clone();
+        let expected = lines[(index + 1) % lines.len()].command.clone();
+        let f = h.settle();
+        h.click(get(&f, &chosen).rect.center());
+        let result = h.frame(vec![key_event(Key::ArrowDown, Modifiers::NONE, true)]);
+        assert_eq!(result.out.commands, expected.into_iter().collect::<Vec<_>>(), "{name}");
+    });
 }

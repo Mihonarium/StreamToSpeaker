@@ -797,9 +797,8 @@ impl Shell {
             self.dialog_scroll.apply(ctx);
             dialog_pass(ctx, &mut passes, content.as_mut(), snap);
         });
-        if passes.asked_to_close {
-            // Its ×: undo what the dialog started.
-            content.closed();
+        if passes.asked_to_close && !passes.done {
+            passes.asked_to_close = content.request_close();
         }
         if !passes.ends_the_window() {
             self.dialog = Some(content);

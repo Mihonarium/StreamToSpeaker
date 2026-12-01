@@ -165,7 +165,6 @@ pub fn card(ui: &mut Ui, content: Contents<'_>, lang: crate::model::Lang) -> (f3
         }
         if let Some(link) = content.link {
             ui.add_space(10.0);
-            crate::ui::look::follow_input(ui.ctx());
             if Button::link(&link.label).text_size(14.0).accessible_name(link.spoken.as_ref().unwrap_or(&link.label)).show(ui).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 clicked = Some(link.command.clone());
             }
