@@ -10947,7 +10947,12 @@ mod tests {
                     while app.rescan_in_flight.load(Ordering::Acquire) && Instant::now() < until {
                         std::thread::sleep(Duration::from_millis(10));
                     }
-                    assert_eq!(app.last_rescan_finished_unix.load(Ordering::Acquire) > 0, ssdp);
+                    // The sweep is pinned to the loopback address. Where that
+                    // carries no multicast (Windows) it ends in an error,
+                    // which still shows that it ran.
+                    let error = app.search_status.lock().unwrap().error.clone();
+                    let swept = app.last_rescan_finished_unix.load(Ordering::Acquire) > 0 || error.is_some();
+                    assert_eq!(swept, ssdp, "the network sweep runs exactly when its search is on (error: {error:?})");
                     assert_eq!(starts.load(Ordering::SeqCst), 2 * enabled, "AirPlay={airplay}, Sendspin={sendspin}");
                 }
             }
