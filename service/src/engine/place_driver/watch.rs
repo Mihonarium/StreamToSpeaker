@@ -52,8 +52,8 @@ fn changes(old: &Observation, obs: &Observation, at_ms: u64) -> Vec<Event> {
         events.push(Event::Network);
     }
     for (from, to, signal) in [(before, now, SpeakerSignal::Announced), (now, before, SpeakerSignal::Unannounced)] {
-        for s in to.speakers.iter().filter(|s| s.found) {
-            if !from.speakers.iter().any(|p| p.id == s.id && p.found) {
+        for s in to.speakers.iter().filter(|s| s.available()) {
+            if !from.speakers.iter().any(|p| p.id == s.id && p.available()) {
                 events.push(Event::Speaker { id: s.id.clone(), signal: signal.clone() });
             }
         }
@@ -269,6 +269,7 @@ impl PlaceDriver {
                     for row in self.app.listening_requests().into_iter().filter(|r| r.session == session && r.playing && !r.hidden && !r.stopped) {
                         if !self.app.stream_gate.grants_peer(row.address) && self.notified_devices.insert(row.address) {
                             let popup = crate::model::situation::Popup::OtherDevicePlaying {
+                                reading: self.app.hub.listeners().contains(&row.address),
                                 speaker: speaker.clone(), name: (row.name != row.address.to_string()).then_some(row.name), address: row.address,
                             };
                             self.core.raise_popup(popup, w, now);
@@ -531,7 +532,7 @@ impl PlaceDriver {
                 u.members = g.members.iter().filter(|m| m.uuid != unit && !m.invisible).map(|m| m.uuid.clone()).collect();
             }
         }
-        if app.speaker_is_fetching(&id) {
+        if app.session_has_reader(&id) {
             u.seen_ms = Some(now.mono_ms);
             u.reported = false;
         } else if !u.reported

@@ -56,6 +56,13 @@ pub fn sentence(ui: &mut Ui, text: &str) {
     let _ = Para::new(text).size(size::SECONDARY).show(ui);
 }
 
+/// Opens the Windows output choices without leaving the current page.
+pub(super) fn open_sound_settings(ui: &mut Ui, lang: crate::model::Lang, ask: &mut dyn FnMut(crate::shell::Ask)) {
+    if page_link(&crate::model::text::t!(lang, OpenWindowsSound)).show(ui).clicked() {
+        ask(crate::shell::Ask::Open(crate::model::Open::SoundSettings));
+    }
+}
+
 /// A grey sentence with links after it; the link clicked.
 pub fn sentence_links(ui: &mut Ui, text: &str, links: &[&str]) -> Option<usize> {
     let mut p = Para::new(text).size(size::SECONDARY);
@@ -96,6 +103,10 @@ pub fn thin(ui: &mut Ui) {
 /// share the line it goes above the slider. `spoken` is what a reader of
 /// the display says (*Bass, minus 2 decibels*).
 pub fn slider_line(ui: &mut Ui, label: &str, shown: &str, value: f32, range: std::ops::RangeInclusive<f32>, step: f32, spoken: &str) -> Option<f32> {
+    slider_row(ui, label, shown, Slider::new(value, range, spoken).step(step), false)
+}
+
+pub(super) fn slider_row(ui: &mut Ui, label: &str, shown: &str, slider: Slider<'_>, focus: bool) -> Option<f32> {
     let t = Theme::of(ui.ctx());
     let label_w = ui.painter().layout_no_wrap(label.to_owned(), t.font(size::BODY), t.c.text).size().x;
     let value_w = ui.painter().layout_no_wrap(shown.to_owned(), t.font(size::BODY), t.c.text).size().x.max(36.0);
@@ -115,7 +126,7 @@ pub fn slider_line(ui: &mut Ui, label: &str, shown: &str, value: f32, range: std
         let slider_w = (ui.available_width() - value_w - 10.0).max(60.0);
         let mut out = None;
         ui.allocate_ui(Vec2::new(slider_w, 24.0), |ui| {
-            out = Slider::new(value, range, spoken).step(step).show(ui);
+            out = slider.show_with_focus(ui, focus);
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(egui::RichText::new(shown).font(t.font(size::BODY)).color(t.c.text));

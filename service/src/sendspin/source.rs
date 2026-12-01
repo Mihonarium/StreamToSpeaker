@@ -343,7 +343,7 @@ impl SourceService {
     /// The 6-digit code to show while a server is pairing with us: the
     /// code, the server, and when the attempt ends at the latest.
     pub fn pairing_code(&self) -> Option<(String, String, Instant)> {
-        self.shared.code.lock().unwrap().as_ref().map(|(_, c, s, until)| (c.clone(), s.clone(), *until))
+        self.shared.code.lock().unwrap().as_ref().filter(|(_, _, _, until)| *until > Instant::now()).map(|(_, c, s, until)| (c.clone(), s.clone(), *until))
     }
 
     /// Puts a code on display as a pairing attempt does.

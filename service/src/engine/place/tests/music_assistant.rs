@@ -15,7 +15,7 @@ fn this_pc() -> Spot {
 /// A world where Music Assistant is turned on and its server is connected.
 fn with_server() -> World {
     let mut w = world();
-    w.speakers.push(SpeakerWorld { shows_doing: false, can_chime: false, ways: Vec::new(), ..SpeakerWorld::found(ma().as_str()) });
+    w.speakers.push(SpeakerWorld { shows_doing: false, can_chime: false, ..SpeakerWorld::found(ma().as_str()) });
     w
 }
 

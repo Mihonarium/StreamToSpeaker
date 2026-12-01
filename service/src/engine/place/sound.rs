@@ -130,6 +130,10 @@ impl Detector {
         self.runs.iter().any(|((_, o), r)| o == output && !r.ended)
     }
 
+    pub fn active_on(&self, output: &OutputRef, now_ms: u64) -> bool {
+        self.audible_on(output) || self.real_on(output, now_ms)
+    }
+
     /// Sound was heard on `output` in the sample taken at `now_ms`. A run in
     /// the quiet before its end isn't sounding, and between two samples
     /// nothing is: the answer counts when a sample has just been taken.

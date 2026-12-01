@@ -88,7 +88,7 @@ pub trait Remote: Send + Sync {
     /// in its words; `None` until the app has a view.
     fn status(&self) -> Option<crate::model::phone::Status>;
     /// `POST /api/select`: switch to `id`, a speaker's or This PC's.
-    fn select(&self, id: &str) -> Result<(), Declined>;
+    fn select(&self, id: &str, from_phone: bool) -> Result<(), Declined>;
     /// `POST /api/volume`: `place` is the place the asker saw (an id the
     /// status gave); a request about a place that isn't the place any
     /// more changes nothing.
@@ -133,6 +133,8 @@ pub enum DelayAsk {
     Step(crate::model::DelayStep),
     /// The delay itself, in ms.
     To(u32),
+    /// The delay shown in the phone editor, including a listening check.
+    Heard(u32),
     /// The speaker's own delay again.
     Default,
 }
@@ -1143,6 +1145,7 @@ impl Ctx {
         let ask = match (body.remove_ms, body.add_ms, body.delay_ms, body.use_default) {
             (Some(ms), None, None, None) if (1..=5000).contains(&ms) => DelayAsk::Step(crate::model::DelayStep::Remove(ms)),
             (None, Some(ms), None, None) if (1..=5000).contains(&ms) => DelayAsk::Step(crate::model::DelayStep::Add(ms)),
+            (None, None, Some(ms), None) if phone => DelayAsk::Heard(ms),
             (None, None, Some(ms), None) if ms <= 60_000 => DelayAsk::To(ms),
             (None, None, None, Some(true)) => DelayAsk::Default,
             _ => {
@@ -1155,7 +1158,7 @@ impl Ctx {
         if phone {
             if let Err(reply) = self.check_phone_control(|s| s.delay.as_ref().is_some_and(|d| {
                 if body.speaker.as_ref() != Some(&d.speaker_id) || body.connection.as_ref() != Some(&d.connection) { return false; }
-                if body.delay_ms.is_some() { return d.exact.is_some(); }
+                if let Some(ms) = body.delay_ms { return d.exact.as_ref().is_some_and(|e| (e.min_ms..=e.max_ms).contains(&ms)); }
                 d.columns.iter().filter(|c| c.enabled).flat_map(|c| &c.buttons).any(|b| match b.change {
                     "remove" => body.remove_ms == Some(b.ms),
                     "add" => body.add_ms == Some(b.ms),
@@ -1294,7 +1297,7 @@ impl Ctx {
         // The app behind the phone page tells a switch it refuses (409) from
         // one that didn't happen (500).
         if let Some(remote) = &self.remote {
-            return Self::done(remote.select(&id));
+            return Self::done(remote.select(&id, phone));
         }
         let Some(cb) = &self.speaker_select else {
             return Reply::error(503, "speaker switching unavailable");
@@ -2158,7 +2161,7 @@ const STATUS_PAGE_JS: &str = include_str!("phone_page/app.js");
 
 /// The phone page in `lang`, for this PC, `pc`: the words its script needs
 /// when the app can't be asked go into the page as attributes.
-fn phone_page(lang: crate::model::Lang, pc: &str) -> String {
+pub fn phone_page(lang: crate::model::Lang, pc: &str) -> String {
     let w = crate::model::phone::page_words(lang, pc);
     let attribute = |name: &str, value: &str| format!(" data-{name}=\"{}\"", html_escape(value));
     let words = [
@@ -3678,7 +3681,7 @@ mod tests {
             let sample = crate::model::samples::named("kitchen-playing");
             Some(crate::model::phone::status(&crate::model::view::view(sample, None, false, 7)))
         }
-        fn select(&self, id: &str) -> Result<(), Declined> {
+        fn select(&self, id: &str, _from_phone: bool) -> Result<(), Declined> {
             let answer = self.refuse.lock().unwrap().clone().map_or(Ok(()), Err);
             if answer.is_ok() {
                 self.picked.lock().unwrap().push(id.to_string());

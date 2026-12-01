@@ -58,6 +58,7 @@ impl Views for SettingsViews {
         let port = self.port.clone();
         Some(match open {
             Open::SpeakerSettings(id) => Box::new(SpeakerOptions::new(port, id.as_str())),
+            Open::SpeakerVolumeLimit(id) => Box::new(SpeakerOptions::new(port, id.as_str()).at_volume_limit()),
             Open::DelayShortcutSettings => Box::new(SettingsView::new(port).at_shortcuts()),
             Open::Settings => Box::new(SettingsView::new(port)),
             Open::SpeakerMissing(target) => Box::new(MissingView::new(port).for_target(target.clone())),

@@ -206,6 +206,7 @@ pub enum Open {
     Settings,
     /// A speaker's page in Settings.
     SpeakerSettings(SpeakerId),
+    SpeakerVolumeLimit(SpeakerId),
     DelayShortcutSettings,
     MusicAssistantSettings,
     SettingsFolder,

@@ -39,6 +39,20 @@ fn world_with_headphones(default: bool) -> World {
 }
 
 #[test]
+fn the_disconnect_note_names_speakers_only_when_they_are_the_return_output() {
+    for kind in [None, Some(OutputKind::Display), Some(OutputKind::Speakers)] {
+        let mut rig = with_headphones();
+        rig.w.outputs.retain(|o| o.id == out("headphones"));
+        if let Some(kind) = kind {
+            rig.w.outputs.push(OutputWorld { id: out("return"), kind, name: "Return output".into() });
+        }
+        assert_eq!(rig.sit().disconnect_to_speakers, kind == Some(OutputKind::Speakers));
+        rig.unplug_headphones();
+        assert_eq!(rig.sit().pc_output, kind.map(|_| out("return")));
+    }
+}
+
+#[test]
 fn headphones_are_this_pc() {
     run(&[
         Row {

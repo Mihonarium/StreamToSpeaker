@@ -108,7 +108,7 @@ impl PlaceDriver {
             })
             .unwrap_or(Progress::Settled);
         let mut search = SearchFacts::default();
-        if self.app.discovery.is_none() && self.app.airplay_discovery.is_none() {
+        if !self.app.speaker_search_enabled() {
             search.phase = SearchPhase::Off;
         } else {
             let status = self.app.search_status.lock().unwrap();

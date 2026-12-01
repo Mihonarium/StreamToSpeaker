@@ -208,10 +208,13 @@ fn at_the_edges() {
             given: Rig::on_kitchen,
             when: |r| {
                 r.sources.push(Source { app: AppKey::new(CHROME), player: None, output: Some(OutputRef::Pc(out("speakers"))) });
+                r.sources.push(Source { app: AppKey::new("Music"), player: None, output: Some(OutputRef::Pc(out("speakers"))) });
                 r.wait(4_000);
             },
             then: |r, _| {
-                assert!(r.sit().standing.contains(&Standing::AppElsewhere { app: CHROME.into(), output: out("speakers") }));
+                for app in [CHROME, "Music"] {
+                    assert!(r.sit().standing.contains(&Standing::AppElsewhere { app: app.into(), output: out("speakers") }));
+                }
             },
         },
         Row {
@@ -850,4 +853,65 @@ fn a_pair_with_a_speaker_missing_is_grey_with_its_count() {
     r.wait(61_000);
     assert_eq!(row(&r, B), RowState::PairWaiting { found: 1, of: 2 });
     assert!(row(&r, B).grey());
+}
+
+#[test]
+fn truth_pc_activity_belongs_to_the_selected_output() {
+    for mask in 0..8 {
+        let mut r = Rig::new();
+        r.plug_headphones(false);
+        for (bit, output) in [OutputRef::Pc(out("speakers")), OutputRef::Pc(out("headphones")), OutputRef::Ours].into_iter().enumerate() {
+            if mask & (1 << bit) != 0 {
+                r.sources.push(Source { app: AppKey::new(CHROME), player: None, output: Some(output) });
+            }
+        }
+        r.wait(250);
+        assert_eq!(r.sit().pc_output, Some(out("speakers")));
+        assert_eq!(r.sit().input_active, mask & 4 != 0);
+        assert_eq!(r.sit().doing == Doing::Playing, mask & 1 != 0, "output mask {mask}");
+    }
+}
+
+#[test]
+fn truth_a_pc_switch_needs_an_output_even_if_the_command_is_stale() {
+    for selected_apps in [false, true] {
+        for command in [Command::StayOnThisPc, Command::Switch { place: Place::ThisPc, way: None }] {
+            let mut r = Rig::playing_on_kitchen();
+            r.w.settings.only_some_apps = selected_apps;
+            r.w.outputs.clear();
+            r.take();
+            assert_eq!(r.cmd(command), Err(Refusal::ControlChanged));
+            assert_eq!(r.sit().spot, Spot::Speaker(id(K)));
+            assert!(r.take().is_empty());
+        }
+    }
+}
+
+#[test]
+fn cancel_without_a_pc_output_only_offers_to_drop_a_pending_switch() {
+    let mut r = Rig::playing_on_kitchen();
+    r.w.outputs.clear();
+    r.speaker(K, SpeakerSignal::NotResponding);
+    r.wait(500);
+    let panel = |r: &Rig| {
+        let mut scene = crate::model::samples::named("kitchen-playing");
+        scene.outputs.clear();
+        scene.situation = r.sit();
+        crate::model::panel::panel(&scene)
+    };
+    assert_eq!(r.sit().doing, Doing::Trying);
+    let before = panel(&r);
+    r.cmd(Command::CancelSwitch).unwrap();
+    assert_eq!(panel(&r), before);
+    assert!(before.place.state.link.is_none(), "Cancel cannot return to a PC without an output");
+    let mut r = Rig::playing_on_kitchen();
+    r.w.outputs.clear();
+    r.cmd(Command::Switch { place: Place::Speaker(id(B)), way: None }).unwrap();
+    let crate::model::panel::About::Line { link: Some(cancel), .. } = panel(&r).about else { panic!("pending pick needs Cancel") };
+    assert_eq!(cancel.command, Command::CancelSwitch);
+    r.cmd(cancel.command).unwrap();
+    assert!(r.sit().picking.is_none());
+    assert_eq!(r.sit().spot, Spot::Speaker(id(K)));
+    assert_eq!(r.sit().doing, Doing::Playing);
+    assert!(panel(&r).place.state.link.is_none());
 }

@@ -2,11 +2,11 @@
 //!
 //!     cargo run --example ui_preview -- --out DIR [--fonts DIR]
 //!         [--theme light,dark,contrast] [--scale 100,150] [--time SECONDS] [--list]
-//!         [--phone-ways SAMPLE] [SCENE | PREFIX* ...]
+//!         [--phone-ways SAMPLE | --phone-page SAMPLE] [SCENE | PREFIX* ...]
 //!
 //! The optional phone picture uses Node with Playwright and Chromium to draw the
 //! actual phone page. Set PHONE_PREVIEW_CHANNEL=chrome to use installed Chrome.
-//! It crops the connection choices from the named model sample.
+//! Choose the whole phone page or just its connection choices.
 //!
 //! Each picture is written as `DIR/<scene>.<theme>.<scale>.png`. `--fonts`
 //! names a folder holding the fonts by their Windows file names
@@ -30,7 +30,7 @@ struct Args {
     time: f64,
     list: bool,
     patterns: Vec<String>,
-    phone_ways: Option<String>,
+    phone: Option<(String, bool)>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -42,7 +42,7 @@ fn parse_args() -> Result<Args, String> {
         time: 0.25,
         list: false,
         patterns: vec![],
-        phone_ways: None,
+        phone: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -50,7 +50,8 @@ fn parse_args() -> Result<Args, String> {
         match arg.as_str() {
             "--out" => a.out = Some(value("--out")?.into()),
             "--fonts" => a.fonts = Some(value("--fonts")?.into()),
-            "--phone-ways" => a.phone_ways = Some(value("--phone-ways")?),
+            "--phone-ways" => a.phone = Some((value("--phone-ways")?, false)),
+            "--phone-page" => a.phone = Some((value("--phone-page")?, true)),
             "--theme" => {
                 a.modes = value("--theme")?
                     .split(',')
@@ -102,20 +103,20 @@ fn main() -> ExitCode {
             if !e.is_empty() {
                 eprintln!("ui_preview: {e}");
             }
-            eprintln!("usage: ui_preview --out DIR [--fonts DIR] [--theme light,dark,contrast] [--scale 100,150] [--time S] [--list] [--phone-ways SAMPLE] [SCENE|PREFIX* ...]");
+            eprintln!("usage: ui_preview --out DIR [--fonts DIR] [--theme light,dark,contrast] [--scale 100,150] [--time S] [--list] [--phone-ways SAMPLE | --phone-page SAMPLE] [SCENE|PREFIX* ...]");
             return ExitCode::from(2);
         }
     };
     let all = stream_to_speaker::ui::scenes();
     let chosen = match preview::select(&all, &args.patterns) {
-        Ok(_) if args.phone_ways.is_some() && args.patterns.is_empty() => vec![],
+        Ok(_) if args.phone.is_some() && args.patterns.is_empty() => vec![],
         Ok(c) => c,
         Err(e) => {
             eprintln!("ui_preview: {e}");
             return ExitCode::FAILURE;
         }
     };
-    let phone_sample = if let Some(name) = &args.phone_ways {
+    let phone_sample = if let Some((name, _)) = &args.phone {
         let Some(sample) = stream_to_speaker::model::samples::all().into_iter().find(|s| s.name == name) else {
             eprintln!("ui_preview: no phone sample named {name}");
             return ExitCode::FAILURE;
@@ -124,11 +125,13 @@ fn main() -> ExitCode {
     } else {
         None
     };
+    let whole_phone = args.phone.as_ref().is_some_and(|(_, whole)| *whole);
+    let prefix = if whole_phone { "phone-page" } else { "phone-ways" };
     if args.list {
         for s in &chosen {
             println!("{}  {}×{}", s.name, s.size[0], s.size[1]);
         }
-        if let Some(sample) = phone_sample { println!("phone-ways-{}", sample.name); }
+        if let Some(sample) = phone_sample { println!("{prefix}-{}", sample.name); }
         return ExitCode::SUCCESS;
     }
     let Some(out) = args.out else {
@@ -191,11 +194,12 @@ fn main() -> ExitCode {
         let scales = args.scales.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
         for mode in args.modes {
             let result = std::process::Command::new("node").arg(&script).arg(&out).arg(sample.name)
-                .arg(mode.name()).arg(&scales).arg(serde_json::to_string(&status).unwrap()).status();
+                .arg(mode.name()).arg(&scales).arg(serde_json::to_string(&status).unwrap()).arg(prefix)
+                .arg(stream_to_speaker::http_server::phone_page(view.lang, "Desktop")).status();
             match result {
                 Ok(exit) if exit.success() => written += args.scales.len(),
-                Ok(exit) => failures.push(format!("phone-ways-{}.{}: {exit}", sample.name, mode.name())),
-                Err(e) => failures.push(format!("phone-ways-{}: {e}", sample.name)),
+                Ok(exit) => failures.push(format!("{prefix}-{}.{}: {exit}", sample.name, mode.name())),
+                Err(e) => failures.push(format!("{prefix}-{}: {e}", sample.name)),
             }
         }
     }

@@ -15,7 +15,7 @@ impl Core {
         };
         // *Playing* follows the sound at once; on a speaker only while the
         // speaker is connected, since what arrives before isn't heard there.
-        let at_speaker = self.sent_to_speaker(now);
+        let input_active = self.input_active(now);
         let doing = match &spot {
             Spot::ThisPc(None) => Doing::NothingToPlayOn,
             Spot::ThisPc(Some(id)) if self.pass.as_ref() == Some(id)
@@ -23,11 +23,10 @@ impl Core {
             Spot::Speaker(_) => match self.stream {
                 Stream::Trying(_) => Doing::Trying,
                 Stream::Connecting { .. } | Stream::WaitNet { .. } => Doing::Connecting,
-                // Heard on this PC while the speaker can't play it.
-                Stream::On { .. } | Stream::OnPc if at_speaker => Doing::Playing,
+                Stream::On { .. } if input_active => Doing::Playing,
                 _ => Doing::NothingPlaying,
             },
-            _ if self.detector.real_where(now.mono_ms, |_| true) || self.detector.audible_where(|_| true) => Doing::Playing,
+            Spot::ThisPc(Some(id)) if self.detector.active_on(&OutputRef::Pc(id.clone()), now.mono_ms) => Doing::Playing,
             _ => Doing::NothingPlaying,
         };
         let away = match (&spot, &self.stream) {
@@ -47,8 +46,15 @@ impl Core {
         let note = self.note_now(w, now).map(|(note, _)| note);
         // The badge: sound isn't heard where it should be, or the app moved
         // it for a failure that still stands. A closed note changes neither.
-        let unheard = self.implied_note(w, now).is_some_and(|n| n.ahead == Some(Ahead::InAFewSeconds));
-        let standing = self.standing(w, now);
+        let unheard = self.implied_note(w, now).is_some_and(|n| n.ahead == Some(Ahead::Connecting));
+        let mut standing = self.standing(w, now);
+        if let Spot::ThisPc(Some(selected)) = &spot {
+            if doing == Doing::NothingPlaying {
+                if let Some(other) = w.outputs.iter().find(|o| &o.id != selected && self.detector.active_on(&OutputRef::Pc(o.id.clone()), now.mono_ms)) {
+                    standing.push(Standing::SoundOnOutput(other.id.clone()));
+                }
+            }
+        }
         let silent = standing.iter().any(|s| matches!(s, Standing::CantReadSound { .. }));
         let amber = unheard || silent || self.note.as_ref().is_some_and(|n| n.note.shows() && n.note.failure());
         let picking = self.switch.as_ref().map(|s| Picking {
@@ -93,12 +99,20 @@ impl Core {
             }
             FirstRun::Three(k) => Some(FirstRunStep::Three { speaker: k.clone() }),
         };
+        let disconnect_to_speakers = self.headphones.as_ref().is_some_and(|h| {
+            if self.after_headphones != AfterHeadphones::StayOnThisPc { return false; }
+            let remaining = w.outputs.iter().filter(|o| o.id != h.output);
+            outputs::preferred_output(&self.last_outputs, remaining)
+                .is_some_and(|o| o.kind == crate::model::facts::OutputKind::Speakers)
+        });
         Situation {
+            disconnect_to_speakers,
             only_some_apps: w.settings.only_some_apps,
             spot,
             pc_output,
             away,
             doing,
+            input_active,
             amber,
             note,
             picking,
@@ -135,20 +149,19 @@ impl Core {
     }
 
     /// The note that follows from the state alone, where one does. While a
-    /// speaker is the place and can't play: the sound moves to this PC in a
-    /// few seconds (the tries, a slow start), or when sound starts (nothing
-    /// plays). While This PC is the place: headphones took the sound from a
+    /// speaker is the place and can't play, it may still be connecting, or
+    /// waiting for sound to start. While This PC is the place: headphones took the sound from a
     /// speaker and are still connected.
     pub(super) fn implied_note(&self, w: &World, now: Clock) -> Option<Note> {
         let ahead = |cause: Cause, at: Option<LocalTime>, ahead: Ahead| Note { cause, at, available_again: false, ahead: Some(ahead) };
         match &self.place {
             Some(k) if !self.device_missing => {
                 if let Stream::Trying(t) = &self.stream {
-                    return Some(ahead(t.cause.clone(), Some(t.at), Ahead::InAFewSeconds));
+                    return Some(ahead(t.cause.clone(), Some(t.at), Ahead::Connecting));
                 }
                 if let Some(why) = self.slow_start(now) {
                     let cause = Cause::NotRespondingAtStart { speaker: k.clone(), why };
-                    return Some(ahead(cause, None, Ahead::InAFewSeconds));
+                    return Some(ahead(cause, None, Ahead::Connecting));
                 }
                 if matches!(self.stream, Stream::Off | Stream::ShortWait { .. } | Stream::ShortOnPc { .. }) {
                     // The cause the move will have; its moment is still to
@@ -173,7 +186,7 @@ impl Core {
     /// whatever else the state implies.
     pub(super) fn note_now(&self, w: &World, now: Clock) -> Option<(Note, NoteFrom)> {
         let implied = self.implied_note(w, now).filter(|n| self.closed.as_ref() != Some(n));
-        if let Some(n) = implied.as_ref().filter(|n| n.ahead == Some(Ahead::InAFewSeconds)) {
+        if let Some(n) = implied.as_ref().filter(|n| n.ahead == Some(Ahead::Connecting)) {
             return Some((n.clone(), NoteFrom::State));
         }
         if let Some((p, _)) = &self.pick_failed {
@@ -203,15 +216,17 @@ impl Core {
                     let apps = self.detector.apps_on(&OutputRef::Ours, now.mono_ms).iter().map(|app| app.as_str().to_owned()).collect();
                     standing.push(Standing::OnlySomeApps { none_playing: !self.detector.audible_on(&OutputRef::Ours), apps });
                 }
-            } else if let Some((app, output)) = w.outputs.iter().find_map(|o| {
-                let at = OutputRef::Pc(o.id.clone());
-                if self.detector.real_on(&at, now.mono_ms) {
-                    self.detector.apps_on(&at, now.mono_ms).into_iter().next().map(|a| (a, o.id.clone()))
-                } else {
-                    None
+            } else {
+                for output in &w.outputs {
+                    let at = OutputRef::Pc(output.id.clone());
+                    if self.detector.real_on(&at, now.mono_ms) {
+                        for app in self.detector.apps_on(&at, now.mono_ms) {
+                            if !app.as_str().is_empty() {
+                                standing.push(Standing::AppElsewhere { app: app.as_str().into(), output: output.id.clone() });
+                            }
+                        }
+                    }
                 }
-            }) {
-                standing.push(Standing::AppElsewhere { app: app.as_str().to_string(), output });
             }
             if k.is_music_assistant() && matches!(self.stream, Stream::On { .. }) {
                 // Its server connects to the app, so the app can be sending
@@ -265,6 +280,9 @@ impl Core {
         }
         if let Some((found, of)) = s.pair_waiting {
             return RowState::PairWaiting { found, of };
+        }
+        if s.unsupported() {
+            return RowState::CantPlay;
         }
         if !s.found && !self.in_grace(now) {
             return RowState::NotFound;

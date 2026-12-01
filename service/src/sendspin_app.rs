@@ -266,11 +266,12 @@ impl App {
     /// down, like AirPlay and UPnP discovery. Safe to call any time; slow
     /// when it restarts the browse, so not on the GUI thread.
     pub(crate) fn sync_sendspin_discovery(&self) {
+        self.search_sendspin(false);
+    }
+
+    pub(crate) fn search_sendspin(&self, refresh: bool) {
         let mut browse = self.sendspin.browse.lock().unwrap();
-        let wanted = self.sendspin.discovery_allowed.load(Ordering::SeqCst)
-            && self.is_sendspin_available()
-            && self.is_sendspin_enabled();
-        if !wanted {
+        if !self.sendspin_search_enabled() {
             *self.sendspin.discovery.lock().unwrap() = None;
             *self.sendspin.discovery_error.lock().unwrap() = None;
             if let Some(ctl) = browse.take() {
@@ -288,7 +289,7 @@ impl App {
                 move || st.clear(),
             )
         });
-        let result = ctl.apply(&self.current_discovery_scope());
+        let result = ctl.search(&self.current_discovery_scope(), refresh);
         let mut error = self.sendspin.discovery_error.lock().unwrap();
         match result {
             Ok(()) => {
@@ -319,6 +320,10 @@ impl App {
         if self.sendspin_discovery_error().is_some() {
             self.sync_sendspin_discovery();
         }
+    }
+
+    pub(crate) fn sendspin_search_enabled(&self) -> bool {
+        self.sendspin.discovery_allowed.load(Ordering::SeqCst) && self.is_sendspin_available() && self.is_sendspin_enabled()
     }
 
     /// Why Sendspin speaker discovery is on but not running, for the window.

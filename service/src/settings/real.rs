@@ -398,7 +398,7 @@ impl AppSettings {
             .filter_map(|s| {
                 let facts = listed.iter().find(|f| f.id.as_str() == s.id)?;
                 if s.id.starts_with("airplay:") && facts.twin.is_some() { return None; }
-                let (name, unsupported) = clean_name(&s.friendly_name);
+                let name = &facts.own_name;
                 let twin_active = facts.twin.as_ref().is_some_and(|id| Some(id.as_str()) == view.active_id.as_deref());
                 let presence = if s.active || twin_active {
                     if sending {
@@ -406,19 +406,19 @@ impl AppSettings {
                     } else {
                         Presence::Ready
                     }
-                } else if connecting.as_deref().is_some_and(|c| clean_name(c).0 == name) {
+                } else if connecting.as_deref().is_some_and(|c| clean_name(c) == *name) {
                     Presence::Connecting
+                } else if facts.presence == crate::model::facts::Presence::CantPlay {
+                    Presence::CantPlay
                 } else {
                     Presence::Available
                 };
-                let stored = app.speaker_settings(&s.id);
                 let row = SpeakerRow {
                     id: s.id.clone(),
-                    name: stored.show_as.clone().filter(|n| !n.trim().is_empty()).unwrap_or(name),
+                    name: facts.name.clone(),
                     kind: facts.kind.clone(),
                     presence,
                     added_by_address: s.manual,
-                    cant_play: unsupported.then_some(CantPlay::AirPlayOff),
                 };
                 Some((row, s.hidden))
             })
@@ -523,10 +523,9 @@ impl AppSettings {
 }
 
 /// A speaker list name without the suffixes the old window added (*(AirPlay)*,
-/// *(Sendspin)*, *, password*…); and whether one said the app can't play to it.
-fn clean_name(name: &str) -> (String, bool) {
+/// *(Sendspin)*, *, password*…).
+fn clean_name(name: &str) -> String {
     let mut n = name.trim().to_string();
-    let mut unsupported = false;
     loop {
         let Some(open) = n.rfind(" (") else { break };
         if !n.ends_with(')') {
@@ -537,13 +536,12 @@ fn clean_name(name: &str) -> (String, bool) {
         if !ours {
             break;
         }
-        unsupported |= inside.contains("unsupported");
         n.truncate(open);
     }
     if let Some(stripped) = n.strip_suffix(", password") {
         n = stripped.to_string();
     }
-    (n, unsupported)
+    n
 }
 
 /// What answers at `address`: an AirPlay receiver, a Sonos, or both.
@@ -615,7 +613,7 @@ impl SettingsPort for AppSettings {
     fn speakers(&self) -> SpeakersView {
         let app = &self.app;
         let (hidden, shown): (Vec<_>, Vec<_>) = self.rows().into_iter().partition(|(_, h)| *h);
-        let networks = app.discovery.is_some().then(|| {
+        let networks = app.speaker_search_enabled().then(|| {
             let st = app.discovery_net_status();
             let adapters = app.network_adapters();
             let networks = self.networks();
@@ -662,7 +660,7 @@ impl SettingsPort for AppSettings {
                 .unwrap_or_else(|| w!(self.lang(), KindSpeaker));
             drop(cfg);
             Some(SpeakerRow { id: id.into(), kind: self.kind_of(id), name, presence: Presence::NotFound { last_seen: None },
-                added_by_address: false, cant_play: None })
+                added_by_address: false })
         })?;
         let shown_name = row.name.clone();
         let stored = app.speaker_settings(id);
@@ -975,13 +973,12 @@ impl SettingsPort for AppSettings {
         }
     }
 
-    fn playback_check(&self) -> PlaybackCheck {
-        use crate::model::situation::{Doing, Standing};
+    fn playback_check(&self, scene: &crate::model::scene::Scene) -> PlaybackCheck {
+        use crate::model::situation::Standing;
         let app = &self.app;
-        let view = app.engine_view();
-        let place = view.as_ref().and_then(|view| view.scene.situation.place_speaker().map(|id| (&view.scene, id)));
+        let place = scene.situation.place_speaker();
         let mut c = PlaybackCheck {
-            speaker: place.map(|(scene, id)| scene.speaker_name(id)),
+            speaker: place.map(|id| scene.speaker_name(id)),
             playing: None,
             windows: None,
             connected: None,
@@ -998,7 +995,7 @@ impl SettingsPort for AppSettings {
             on_short: false,
             server_away: false,
         };
-        let Some((scene, id)) = place else {
+        let Some(id) = place else {
             return c;
         };
         c.apple_tv = scene.speaker(id).is_some_and(|row| row.kind == SpeakerKind::AppleTv);
@@ -1009,17 +1006,17 @@ impl SettingsPort for AppSettings {
         //
         // 1. Something plays: sound that goes to the place, or an app that
         // stayed on another output of this PC, which is then named.
-        let elsewhere = scene.situation.standing.iter().find_map(|s| match s {
+        let elsewhere: Vec<_> = scene.situation.standing.iter().filter_map(|s| match s {
             Standing::AppElsewhere { app, output } => {
                 let output = scene.outputs.iter().find(|o| o.id == *output).map_or_else(|| output.as_str().to_string(), |o| scene.output_label(o));
-                Some(WindowsSends::AppElsewhere { app: app.clone(), output })
+                Some((app.clone(), output))
             }
             _ => None,
-        });
-        let sent = matches!(scene.situation.doing, Doing::Playing | Doing::Connecting | Doing::Trying);
-        c.playing = Some(match &elsewhere {
+        }).collect();
+        let sent = scene.situation.input_active;
+        c.playing = Some(match elsewhere.first() {
             _ if sent => Ok(None),
-            Some(WindowsSends::AppElsewhere { app, .. }) => Ok(Some(app.clone())),
+            Some((app, _)) => Ok(Some(app.clone())),
             _ => Err(None),
         });
         // 2. Windows sends it to the app's output, and the app reads it
@@ -1027,6 +1024,7 @@ impl SettingsPort for AppSettings {
         // while nothing goes to the place: the speaker may be playing the
         // rest, and the links after this one say whether it does.
         let lost = sent && app.sound_input_lost();
+        let elsewhere = (!elsewhere.is_empty()).then_some(WindowsSends::AppsElsewhere(elsewhere));
         c.windows = Some(match elsewhere {
             _ if lost => Err(WindowsSends::InputLost),
             Some(found) if sent => Ok(found),
@@ -1042,7 +1040,13 @@ impl SettingsPort for AppSettings {
         // choosing Music Assistant binds a session with or without it.
         c.server_away = id.is_music_assistant()
             && !matches!(app.sendspin_source_state(), Some(crate::sendspin::source::SourceState::Connected { .. }));
-        let bound = app.is_speaker_bound() && !app.selected_session_dead() && !c.server_away;
+        let bound = {
+            let session = app.session.lock().unwrap();
+            if scene.connection != 0 && session.is_some() && app.session_number() != scene.connection {
+                return c;
+            }
+            !c.server_away && scene.connection != 0 && session.as_ref().is_some_and(|s| !s.is_dead())
+        };
         c.connected = Some(if bound { Ok(()) } else { Err(()) });
         if !bound {
             return c;
@@ -1055,7 +1059,7 @@ impl SettingsPort for AppSettings {
         // not heard: the panel's note says the same.
         let paused = scene.situation.standing.iter().any(|s| matches!(s, Standing::PausedAtSpeaker { .. }));
         let taking = match kind {
-            _ if paused => Err(Taking::Paused),
+            _ if paused => Taking::Paused,
             Some(Kind::Upnp) => {
                 // The devices privacy turned away during this connection,
                 // whether the speaker takes the sound or not: one may play
@@ -1065,22 +1069,26 @@ impl SettingsPort for AppSettings {
                 if !c.turned_away.is_empty() {
                     c.group_leader = self.group_rooms(id.as_str()).map(|g| g.leader);
                 }
-                if app.listening_connection().is_some_and(|(key, _)| app.speaker_is_fetching(&key)) {
-                    Ok(Taking::Yes)
-                } else {
-                    // Nothing fetches the sound. With no device turned
-                    // away either, nothing reached this PC for it: a
-                    // network Windows treats as public may be why. Windows
-                    // Firewall is stricter there, and such networks often
-                    // keep their devices apart.
-                    if c.turned_away.is_empty() {
-                        if let Some((network, near)) = self.public_network_toward_speaker() {
-                            c.public_network = Some(network);
-                            c.public_network_near = near;
+                match app.upnp_reception(scene.connection) {
+                    Some(crate::app::UpnpReception::Renderer { coordinator: Some(name) }) => Taking::Renderer(name),
+                    Some(crate::app::UpnpReception::Renderer { coordinator: None }) => Taking::Yes,
+                    Some(crate::app::UpnpReception::Other(name)) => Taking::OtherReader(name),
+                    None => return c,
+                    Some(crate::app::UpnpReception::NoReader) => {
+                        // Nothing fetches the sound. With no device turned
+                        // away either, nothing reached this PC for it: a
+                        // network Windows treats as public may be why. Windows
+                        // Firewall is stricter there, and such networks often
+                        // keep their devices apart.
+                        if c.turned_away.is_empty() {
+                            if let Some((network, near)) = self.public_network_toward_speaker() {
+                                c.public_network = Some(network);
+                                c.public_network_near = near;
+                            }
                         }
+                        // The speaker can be reached by AirPlay as well.
+                        Taking::NotAsking { two_ways: scene.speaker(id).is_some_and(|row| row.airplay_way().is_some()) }
                     }
-                    // The speaker can be reached by AirPlay as well.
-                    Err(Taking::NotAsking { two_ways: scene.speaker(id).is_some_and(|row| row.airplay_way().is_some()) })
                 }
             }
             Some(Kind::AirPlay { .. } | Kind::HomePod { .. } | Kind::HomePodPair { .. }) => {
@@ -1103,14 +1111,15 @@ impl SettingsPort for AppSettings {
                         }
                     }
                 }
-                Ok(Taking::CantTell)
+                Taking::CantTell
             }
             // Music Assistant's server is connected and hasn't started this
             // PC's sound: the panel's note says the same.
-            _ if scene.situation.standing.contains(&Standing::MusicAssistantNotStarted) => Err(Taking::NotAsking { two_ways: false }),
-            _ => Ok(Taking::Yes),
+            _ if scene.situation.standing.contains(&Standing::MusicAssistantNotStarted) => Taking::NotAsking { two_ways: false },
+            Some(Kind::MusicAssistant) if matches!(app.sendspin_source_state(), Some(crate::sendspin::source::SourceState::Connected { streaming: true, .. })) => Taking::Yes,
+            _ => Taking::CantTell,
         };
-        let broken = taking.is_err();
+        let broken = matches!(taking, Taking::NotAsking { .. } | Taking::Paused | Taking::OtherReader(_));
         c.taking = Some(taking);
         if broken {
             return c;
@@ -1147,13 +1156,13 @@ impl SettingsPort for AppSettings {
     fn wanted_dialog(&self) -> Option<Wanted> {
         let app = &self.app;
         if let Some(mut ask) = app.pairing_code_ask() {
-            ask.name = clean_name(&ask.name).0;
+            ask.name = clean_name(&ask.name);
             return Some(Wanted::PairingCode(ask));
         }
         if let Some(p) = app.pending_sendspin_pairing() {
             return Some(Wanted::SendspinCode(SendspinAsk {
                 id: p.id,
-                name: clean_name(&p.name).0,
+                name: clean_name(&p.name),
                 live_code: p.kind != PairPromptKind::TokenOnly,
                 seconds_left: p.until.map(seconds_until),
                 identity_changed: p.identity_changed,

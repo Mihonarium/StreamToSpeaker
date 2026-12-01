@@ -43,7 +43,7 @@ pub fn scenes() -> Vec<Scene> {
         s("view-speaker-airplay-exact-floor", 0.0, |ui, _| speaker_view(ui, "airplay-exact-floor", "airplay-floor", Names::Usual, "kitchen", |_| (), |v| v)),
         s("view-help-airplay-realtime", 0.0, |ui, _| cant_hear(ui, "airplay-unconfirmed", "airplay-recovery", |s| {
             s.playback.on_short = true;
-            s.playback.taking = Some(Ok(Taking::CantTell));
+            s.playback.taking = Some(Taking::CantTell);
         })),
         s("view-speaker-sonos-playing", 0.0, speaker_kitchen),
         s("view-speaker-office", 1220.0, speaker_office),
@@ -57,12 +57,26 @@ pub fn scenes() -> Vec<Scene> {
         s("view-speaker-needs-password", 1220.0, speaker_needs_password),
         s("view-speaker-not-found", 1120.0, speaker_garage),
         s("view-speaker-homepod-pair", 1220.0, speaker_bedroom),
+        s("view-speaker-pair-searching", 0.0, |ui, _| {
+            let mut scene = crate::model::samples::named("kitchen-pairs");
+            scene.search.searching = true;
+            let snap = crate::model::view::view(scene, None, false, 1);
+            let mut page = SpeakerOptions::new(port(Names::Usual, |_| ()), "bedroom");
+            frame(ui, "pair-searching", &mut page, &snap);
+        }),
         s("view-speaker-pair-waiting", 1100.0, speaker_bedroom_waiting),
         s("view-speaker-sonos-group", 1260.0, speaker_living),
         s("view-speaker-fixed-delay", 1180.0, speaker_den),
         s("view-speaker-sendspin", 1100.0, speaker_desk),
         s("view-speaker-all-bands", 0.0, speaker_bands),
         s("view-speaker-details", 1500.0, speaker_details),
+        s("view-speaker-zero-limit", 0.0, |ui, _| speaker_view(ui, "volume-limit", "kitchen-playing", Names::Usual, "kitchen",
+            |s| s.pages.iter_mut().find(|p| p.row.id == "kitchen").unwrap().volume_limit = Some(0), |v| v.at_volume_limit())),
+        Scene { name: "dialog-remove-selected-speaker", size: [420.0, 260.0], draw: |ui, _| {
+            use crate::shell::WindowContent;
+            let mut dialog = super::speaker::ConfirmSettings { port: port(Names::Usual, |_| ()), id: crate::model::SpeakerId::new("kitchen"), name: "Kitchen".into(), remove: true };
+            dialog.show(ui.ctx(), &snap("kitchen-playing"), &mut |_| ());
+        } },
         s("view-speaker-amount", 0.0, speaker_exact_delay),
         s("view-speaker-busy-chime", 1510.0, speaker_busy),
         s("view-speaker-shared-name", 0.0, |ui, _| {
@@ -110,6 +124,34 @@ pub fn scenes() -> Vec<Scene> {
         s("apps-settings-shift", 0.0, apps_shift),
         s("apps-speaker-delay-key", 0.0, apps_speaker_delay_key),
         s("apps-settings-screen-reader", 0.0, apps_screen_reader),
+        s("view-welcome-unsupported", 0.0, |ui, _| {
+            use crate::model::situation::FirstRunStep;
+            let mut page = super::first_run::FirstRunPage::new(FirstRunStep::One);
+            frame(ui, "welcome-unsupported", &mut page, &snap("pc-unsupported-airplay"));
+        }),
+        s("view-missing-unsupported", 0.0, |ui, _| {
+            let mut v = MissingView::new(port(Names::Usual, |_| ())).for_target(Some(crate::model::samples::kitchen()));
+            frame(ui, "missing-unsupported", &mut v, &snap("pc-unsupported-airplay"));
+        }),
+        s("view-speaker-unsupported", 0.0, |ui, _| speaker_view(ui, "unsupported", "pc-unsupported-airplay", Names::Usual, "kitchen", |s| {
+            let mut receiver = s.pages.iter().find(|p| p.row.id == "den").unwrap().clone();
+            s.privacy.refused = None;
+            receiver.row.id = "kitchen".into();
+            receiver.row.presence = Presence::CantPlay;
+            *s.pages.iter_mut().find(|p| p.row.id == "kitchen").unwrap() = receiver;
+        }, |v| v)),
+        s("view-help-unsupported", 0.0, |ui, _| {
+            let mut v = CantHearView::for_speaker(port(Names::Usual, |_| ()), Some(crate::model::samples::kitchen()));
+            frame(ui, "help-unsupported", &mut v, &snap("pc-unsupported-airplay"));
+        }),
+        s("view-help-realtime-not-reached", 0.0, |ui, _| cant_hear(ui, "realtime-not-reached", "airplay-recovery", |s| {
+            s.playback.taking = Some(Taking::CantTell);
+            s.playback.on_short = true;
+            s.playback.not_reached = true;
+            s.playback.public_network = Some("HomeNet".into());
+        })),
+        s("view-music-assistant-failed", 0.0, |ui, _| ma(ui, "ma-failed", ma_failed)),
+        s("view-settings-music-assistant-failed", 0.0, |ui, _| settings_view(ui, "settings-ma-failed", ma_failed)),
         s("view-missing", 0.0, missing_start),
         s("view-missing-disconnected", 0.0, missing_disconnected),
         s("view-missing-searching", 0.0, missing_searching),
@@ -118,9 +160,14 @@ pub fn scenes() -> Vec<Scene> {
         s("view-missing-nothing", 0.0, missing_nothing),
         s("view-missing-by-hand", 0.0, missing_by_hand),
         s("view-missing-hidden", 0.0, missing_hidden),
-        s("view-missing-pair-waiting", 0.0, missing_pair_waiting),
+        s("view-missing-pair-waiting", 0.0, |ui, _| missing_list(ui, "kitchen-pairs")),
+        s("view-missing-only-pair", 0.0, |ui, _| missing_list(ui, "pc-welcome-pair-only")),
+        s("view-missing-empty-list", 0.0, |ui, _| missing_list(ui, "pc-welcome-none-found")),
         s("view-missing-search-failed", 0.0, check),
         s("view-missing-public", 0.0, check_public),
+        s("view-welcome-help-connecting", 0.0, |ui, _| welcome_retry(ui, "pc-welcome-connecting")),
+        s("view-welcome-help-confirm-switch", 0.0, |ui, _| welcome_retry(ui, "pc-welcome-confirm-switch")),
+        s("view-welcome-chime-limit", 0.0, |ui, _| welcome_retry(ui, "pc-welcome-volume-limit")),
         s("view-welcome-didnt-hear", 0.0, |ui, _| welcome_check(ui, ChimeCheck::Unknown)),
         s("view-cant-hear-welcome-retry-busy", 0.0, |ui, _| welcome_retry(ui, "pc-welcome-retry-busy")),
         s("view-cant-hear-welcome-retry-failed", 0.0, |ui, _| welcome_retry(ui, "pc-welcome-retry-failed")),
@@ -133,6 +180,17 @@ pub fn scenes() -> Vec<Scene> {
         s("view-cant-hear-welcome-not-reached-public", 0.0, |ui, _| welcome_check(ui, ChimeCheck::NotReached(Some(("HomeNet".into(), false))))),
         s("view-cant-hear-welcome-not-reached-near", 0.0, |ui, _| welcome_check(ui, ChimeCheck::NotReached(Some(("HomeNet".into(), true))))),
         s("view-cant-hear-welcome-not-reached-firewall", 0.0, |ui, _| welcome_check(ui, ChimeCheck::NotReached(None))),
+        s("view-cant-hear-pc-elsewhere", 0.0, |ui, _| cant_hear(ui, "pc-elsewhere", "pc-sound-on-headphones", |s| s.playback.speaker = None)),
+        s("view-cant-hear-companion", 0.0, |ui, _| cant_hear(ui, "companion", "kitchen-playing", |s| {
+            s.playback.taking = Some(Taking::OtherReader("Desk radio".into()));
+            s.playback.volume = None;
+        })),
+        s("view-cant-hear-zero-limit", 0.0, |ui, _| {
+            let mut scene = crate::model::samples::named("kitchen-playing");
+            scene.volume.place = Some(crate::model::facts::Level { value: 0, muted: false, limit: Some(0) });
+            let mut v = CantHearView::new(port(Names::Usual, |s| s.playback.volume = Some(Err(Volume::Zero))));
+            frame(ui, "zero-limit", &mut v, &crate::model::view::view(scene, None, false, 1));
+        }),
         s("view-cant-hear-pc-idle", 0.0, |ui, _| pc_check(ui, "idle")),
         s("view-cant-hear-pc-muted", 0.0, |ui, _| pc_check(ui, "muted")),
         s("view-cant-hear-pc-zero", 0.0, |ui, _| pc_check(ui, "zero")),
@@ -351,12 +409,13 @@ fn speaker_view(
         let way = speaker.ways.iter_mut().find(|w| w.way == speaker.way).unwrap();
         way.delay.own_ms = 200;
         way.delay.change_ms = -50;
+        way.delay.from = crate::model::facts::DelayFrom::Measured(260);
         v.open_exact_delay(way);
     }
     if key == "airplay-exact-floor" {
         let way = speaker.ways.iter().find(|w| w.way == speaker.way).unwrap();
         v.open_exact_delay(way);
-        v.exact_delay.as_mut().unwrap().1.show_nearest(way.bounds().0);
+        v.exact_delay.as_mut().unwrap().1.show_nearest(way.shown_bounds().0);
     }
     if key == "busy" {
         scene.situation.confirm_in_panel = Some(Confirm::ChimeBusy { speaker: sid, who: None });
@@ -620,13 +679,12 @@ fn missing_view(ui: &mut Ui, key: &str, f: impl FnOnce(&mut State), tune: impl F
     frame(ui, key, &mut v, &snap("kitchen-playing"));
 }
 
-/// A HomePod pair waits for one of its HomePods.
-fn missing_pair_waiting(ui: &mut Ui, _: &mut Stage) {
+fn missing_list(ui: &mut Ui, sample: &str) {
     let scripted = Arc::new(ScriptedSettings::with_names(Names::Usual));
     let p: Arc<dyn SettingsPort> = scripted.clone();
     let mut v = MissingView::new(p);
     scripted.set(no_hidden);
-    frame(ui, "missing-pair-waiting", &mut v, &snap("kitchen-pairs"));
+    frame(ui, sample, &mut v, &snap(sample));
 }
 
 fn no_hidden(s: &mut State) {
@@ -712,7 +770,8 @@ fn missing_hidden(ui: &mut Ui, _: &mut Stage) {
             let mut tv = s.speakers.hidden[0].clone();
             tv.id = "guest".into();
             tv.name = "Guest Room TV".into();
-            tv.cant_play = Some(CantPlay::AirPlayOff);
+            tv.kind = SpeakerKind::AppleTv;
+            tv.presence = Presence::CantPlay;
             s.speakers.speakers.push(tv);
             s.speakers.sendspin = Some(true);
         },
@@ -771,7 +830,7 @@ fn cant_hear_cant_tell(ui: &mut Ui, _: &mut Stage) {
     cant_hear(ui, "cant-hear-cant-tell", "kitchen-playing", |s| {
         s.playback.speaker = Some("Bedroom".into());
         s.playback.on_short = true;
-        s.playback.taking = Some(Ok(Taking::CantTell));
+        s.playback.taking = Some(Taking::CantTell);
         s.playback.volume = Some(Ok(Volume::Level(18)));
         s.playback.untested = true;
     });
@@ -812,7 +871,7 @@ fn not_connected(s: &mut State) {
 
 fn cant_hear_not_asking(ui: &mut Ui, _: &mut Stage) {
     cant_hear(ui, "cant-hear-not-asking", "kitchen-playing", |s| {
-        s.playback.taking = Some(Err(Taking::NotAsking { two_ways: true }));
+        s.playback.taking = Some(Taking::NotAsking { two_ways: true });
         s.playback.volume = None;
     });
 }
@@ -821,7 +880,7 @@ fn cant_hear_not_asking(ui: &mut Ui, _: &mut Stage) {
 /// treats as public.
 fn cant_hear_not_reached_public(ui: &mut Ui, _: &mut Stage) {
     cant_hear(ui, "cant-hear-not-reached-public-network", "kitchen-playing", |s| {
-        s.playback.taking = Some(Ok(Taking::CantTell));
+        s.playback.taking = Some(Taking::CantTell);
         s.playback.not_reached = true;
         s.playback.public_network = Some("HomeNet".into());
     });
@@ -830,7 +889,7 @@ fn cant_hear_not_reached_public(ui: &mut Ui, _: &mut Stage) {
 /// A speaker that follows this PC's clock and hasn't reached this PC.
 fn cant_hear_not_reached(ui: &mut Ui, _: &mut Stage) {
     cant_hear(ui, "cant-hear-not-reached", "kitchen-playing", |s| {
-        s.playback.taking = Some(Ok(Taking::CantTell));
+        s.playback.taking = Some(Taking::CantTell);
         s.playback.not_reached = true;
     });
 }
@@ -840,10 +899,10 @@ fn cant_hear_not_reached(ui: &mut Ui, _: &mut Stage) {
 fn cant_hear_public_near(ui: &mut Ui, key: &str, airplay: bool) {
     cant_hear(ui, key, "kitchen-playing", |s| {
         if airplay {
-            s.playback.taking = Some(Ok(Taking::CantTell));
+            s.playback.taking = Some(Taking::CantTell);
             s.playback.not_reached = true;
         } else {
-            s.playback.taking = Some(Err(Taking::NotAsking { two_ways: false }));
+            s.playback.taking = Some(Taking::NotAsking { two_ways: false });
             s.playback.volume = None;
         }
         s.playback.public_network = Some("HomeNet".into());
@@ -853,7 +912,7 @@ fn cant_hear_public_near(ui: &mut Ui, key: &str, airplay: bool) {
 
 fn cant_hear_public(ui: &mut Ui, _: &mut Stage) {
     cant_hear(ui, "cant-hear-public-network", "kitchen-playing", |s| {
-        s.playback.taking = Some(Err(Taking::NotAsking { two_ways: false }));
+        s.playback.taking = Some(Taking::NotAsking { two_ways: false });
         s.playback.public_network = Some("HomeNet".into());
         s.playback.volume = None;
     });
@@ -862,7 +921,7 @@ fn cant_hear_public(ui: &mut Ui, _: &mut Stage) {
 fn cant_hear_app(ui: &mut Ui, _: &mut Stage) {
     cant_hear(ui, "cant-hear-app", "kitchen-playing", |s| {
         s.playback.playing = Some(Ok(Some("Chrome".into())));
-        s.playback.windows = Some(Err(WindowsSends::AppElsewhere { app: "Chrome".into(), output: "Speakers".into() }));
+        s.playback.windows = Some(Err(WindowsSends::AppsElsewhere(vec![("Chrome".into(), "Speakers".into())])));
         s.playback.connected = None;
         s.playback.taking = None;
         s.playback.volume = None;
@@ -871,7 +930,10 @@ fn cant_hear_app(ui: &mut Ui, _: &mut Stage) {
 
 fn cant_hear_app_while_playing(ui: &mut Ui, _: &mut Stage) {
     cant_hear(ui, "cant-hear-app-playing", "kitchen-except-an-app", |s| {
-        s.playback.windows = Some(Ok(WindowsSends::AppElsewhere { app: "Chrome".into(), output: "Speakers".into() }));
+        s.playback.windows = Some(Ok(WindowsSends::AppsElsewhere(vec![
+            ("Chrome".into(), "Headphones".into()),
+            ("Music".into(), "Headphones".into()),
+        ])));
     });
 }
 
@@ -895,7 +957,7 @@ fn cant_hear_music_assistant_away(ui: &mut Ui, _: &mut Stage) {
 fn cant_hear_music_assistant(ui: &mut Ui, _: &mut Stage) {
     cant_hear(ui, "cant-hear-music-assistant", "music-assistant-playing", |s| {
         s.playback.speaker = Some("Music Assistant".into());
-        s.playback.taking = Some(Err(Taking::NotAsking { two_ways: false }));
+        s.playback.taking = Some(Taking::NotAsking { two_ways: false });
         s.playback.volume = None;
     });
 }
@@ -908,7 +970,7 @@ fn kitchen_sub(allowed: bool) -> TurnedAway {
 /// Kitchen accepted the connection and nothing fetches the sound; Kitchen
 /// Sub asked for it and was refused (`allowed`: and was allowed since).
 fn not_asking_refused(s: &mut State, allowed: bool) {
-    s.playback.taking = Some(Err(Taking::NotAsking { two_ways: false }));
+    s.playback.taking = Some(Taking::NotAsking { two_ways: false });
     s.playback.turned_away = vec![kitchen_sub(allowed)];
     s.playback.volume = None;
     if allowed {
@@ -975,7 +1037,7 @@ fn speaker_allowed(ui: &mut Ui, _: &mut Stage) {
 
 fn cant_hear_paused(ui: &mut Ui, _: &mut Stage) {
     cant_hear(ui, "cant-hear-paused", "kitchen-playing", |s| {
-        s.playback.taking = Some(Err(Taking::Paused));
+        s.playback.taking = Some(Taking::Paused);
         s.playback.volume = None;
     });
 }
@@ -1022,7 +1084,7 @@ fn pc_check(ui: &mut Ui, state: &str) {
     use crate::model::situation::Doing;
     let mut scene = crate::model::samples::named("pc-plain");
     match state {
-        "idle" => scene.situation.doing = Doing::NothingPlaying,
+        "idle" => { scene.situation.doing = Doing::NothingPlaying; scene.situation.input_active = false; }
         "muted" => scene.volume.pc.as_mut().unwrap().muted = true,
         "zero" => scene.volume.pc.as_mut().unwrap().value = 0,
         "blocked" => scene.situation.doing = Doing::OutputWontPlay,
@@ -1039,6 +1101,15 @@ fn cant_hear_pc(ui: &mut Ui, _: &mut Stage) {
 fn ma(ui: &mut Ui, key: &str, f: impl FnOnce(&mut State)) {
     let mut v = MusicAssistantView::new(port(Names::Usual, f));
     frame(ui, key, &mut v, &snap("kitchen-playing"));
+}
+
+fn ma_failed(s: &mut State) {
+    s.ma.offer = Some(true);
+    s.ma.failed = Some("No network connection".into());
+    s.ma.code = None;
+    s.ma.found_by = None;
+    s.ma.paired_connection = false;
+    s.ma.paired_with.clear();
 }
 
 fn ma_off(ui: &mut Ui, _: &mut Stage) {

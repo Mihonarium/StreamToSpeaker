@@ -177,6 +177,15 @@ pub enum ActiveSession {
     MusicAssistant(crate::sendspin_app::MaOutputSession),
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum UpnpReception {
+    /// A standalone speaker keeps its chosen name. For a group only the
+    /// coordinator’s own request confirms receipt there.
+    Renderer { coordinator: Option<String> },
+    Other(String),
+    NoReader,
+}
+
 impl ActiveSession {
     pub fn stable_id(&self) -> String {
         match self {
@@ -1141,6 +1150,8 @@ pub struct App {
     /// by the rescan thread on exit. Read by the GUI to show a
     /// spinner / "Scanning…" caption.
     pub rescan_in_flight: Arc<AtomicBool>,
+    /// A request for every protocol can arrive during a Sonos topology scan.
+    rescan_browsers: AtomicBool,
     /// Start of the current search and any failure of its requested rescan.
     pub(crate) search_status: Mutex<SearchStatus>,
     /// Unix-seconds timestamp of the last completed rescan; 0 if
@@ -1785,6 +1796,7 @@ impl App {
             update: Mutex::new(UpdateState::default()),
             update_install: crate::update_install::Pipeline::new(crate::update_install::Parts::this_pc()),
             rescan_in_flight: Arc::new(AtomicBool::new(false)),
+            rescan_browsers: AtomicBool::new(false),
             search_status: Mutex::new(SearchStatus { started: Instant::now(), error: None, network_changed: false }),
             last_rescan_finished_unix: Arc::new(AtomicI64::new(0)),
             last_rescan_count: Arc::new(AtomicUsize::new(0)),
@@ -2607,7 +2619,7 @@ impl App {
         let upnp = self.discovery.as_ref().and_then(|d| {
             d.renderers()
                 .into_iter()
-                .find(|r| r.stream_peers().iter().any(|ip| canonical_ip(*ip) == peer))
+                .find(|r| r.own_addresses().any(|ip| canonical_ip(ip) == peer))
                 .map(|r| r.friendly_name)
         });
         let name = upnp.or_else(|| {
@@ -4024,7 +4036,7 @@ impl App {
         let local_ip = self.local_ip_toward(r.ip).map_err(|e| e.to_string())?;
         let (stream_base, callback_url) = local_urls(local_ip, self.stream_port());
         let offer = self.stream_offer(&r, settings_id, stream_base);
-        let (name, ip, peers) = (r.display_name(), r.ip, r.stream_peers());
+        let (name, ip, peers) = (r.room_name().to_owned(), r.ip, r.own_addresses().collect());
         struct ClearDetail<'a>(&'a Mutex<Option<String>>);
         impl Drop for ClearDetail<'_> {
             fn drop(&mut self) {
@@ -5291,7 +5303,7 @@ impl App {
         let old = std::mem::replace(&mut *self.discovery_scope.lock().unwrap(), new.clone());
         let changed_network = std::mem::take(&mut self.search_status.lock().unwrap().network_changed);
         if old == new && !networks_changed {
-            if changed_network && self.discovery.is_some() && !matches!(new, Resolved::Paused { .. }) {
+            if changed_network && !matches!(new, Resolved::Paused { .. }) {
                 self.trigger_rescan();
             }
             self.retry_failed_airplay_discovery(&new);
@@ -5307,17 +5319,17 @@ impl App {
             }
         }
         if let Some(ctl) = self.mdns.lock().unwrap().as_ref() {
-            match ctl.apply(&new) {
+            match ctl.search(&new, true) {
                 Ok(()) => *self.discovery_error.lock().unwrap() = None,
                 Err(e) => self.note_discovery_failure(&e),
             }
         }
-        self.sync_sendspin_discovery();
+        self.search_sendspin(true);
         if let Some(d) = self.discovery.as_ref() {
             d.clear();
         }
         if !matches!(new, Resolved::Paused { .. }) {
-            self.trigger_rescan();
+            self.request_scan(false);
         }
     }
 
@@ -5384,18 +5396,22 @@ impl App {
         }
     }
 
-    /// Fire a one-shot SSDP M-SEARCH on the same interface the periodic
-    /// loop uses. Runs on a detached thread because `discover_once`
-    /// blocks for ~3 s waiting for responses; the GUI button doesn't
-    /// want to freeze. Results land in `DiscoveryState::replace` and
-    /// are picked up by the next `speaker_view()` call.
+    pub(crate) fn speaker_search_enabled(&self) -> bool {
+        self.discovery.is_some() || self.airplay_discovery.is_some() || self.sendspin_search_enabled()
+    }
+
+    /// Refresh every enabled speaker search on the selected network.
     pub fn trigger_rescan(self: &Arc<Self>) {
-        let Some(discovery) = self.discovery.clone() else {
-            warn!("trigger_rescan: discovery disabled");
+        self.request_scan(true);
+    }
+
+    fn request_scan(self: &Arc<Self>, refresh_browsers: bool) {
+        let discovery = self.discovery.clone();
+        if discovery.is_none() && (!refresh_browsers || !self.speaker_search_enabled()) {
             return;
-        };
-        // Skip if a scan is already running — the user can hammer the
-        // button but we don't need two scans racing.
+        }
+        if refresh_browsers { self.rescan_browsers.store(true, Ordering::Release); }
+        // Only one scan can publish results at a time.
         if self.rescan_in_flight.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -5417,30 +5433,44 @@ impl App {
         let spawned = std::thread::Builder::new()
             .name("stream-to-speaker-rescan".to_string())
             .spawn(move || {
-                match crate::ssdp::discover_once(Duration::from_secs(3), iface, discovery.memory()) {
-                    // Searched the old network; the scope moved meanwhile.
-                    Ok(_) if app.ssdp_scope() != scope || app.search_status.lock().unwrap().started != started => {}
-                    Ok(found) => {
-                        let n = found.len();
-                        info!("manual rescan: {} renderer(s) found", n);
-                        discovery.replace(found);
-                        app.follow_topology();
-                        let now = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs() as i64)
-                            .unwrap_or(0);
-                        app.last_rescan_count.store(n, Ordering::Release);
-                        app.last_rescan_finished_unix.store(now, Ordering::Release);
+                if app.rescan_browsers.swap(false, Ordering::AcqRel) {
+                    let _serial = app.scope_apply.lock().unwrap();
+                    let scope = app.current_discovery_scope();
+                    if let Some(ctl) = app.mdns.lock().unwrap().as_ref() {
+                        match ctl.search(&scope, true) {
+                            Ok(()) => *app.discovery_error.lock().unwrap() = None,
+                            Err(e) => app.note_discovery_failure(&e),
+                        }
                     }
-                    Err(e) => {
-                        // A failed scan is not "no speakers found" —
-                        // surface it as an error banner instead of the
-                        // scan-complete label.
-                        app.search_failed(started, e.to_string());
+                    app.search_sendspin(true);
+                }
+                if let Some(discovery) = discovery {
+                    match crate::ssdp::discover_once(Duration::from_secs(3), iface, discovery.memory()) {
+                        // Searched the old network; the scope moved meanwhile.
+                        Ok(_) if app.ssdp_scope() != scope || app.search_status.lock().unwrap().started != started => {}
+                        Ok(found) => {
+                            let n = found.len();
+                            info!("manual rescan: {} renderer(s) found", n);
+                            discovery.replace(found);
+                            app.follow_topology();
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs() as i64)
+                                .unwrap_or(0);
+                            app.last_rescan_count.store(n, Ordering::Release);
+                            app.last_rescan_finished_unix.store(now, Ordering::Release);
+                        }
+                        Err(e) => {
+                            // A failed scan is not "no speakers found" —
+                            // surface it as an error banner instead of the
+                            // scan-complete label.
+                            app.search_failed(started, e.to_string());
+                        }
                     }
                 }
                 app.rescan_in_flight.store(false, Ordering::Release);
-                if app.search_status.lock().unwrap().started != started && !app.is_shutting_down() && app.ssdp_scope().iface().is_some() {
+                let pending = app.rescan_browsers.load(Ordering::Acquire) || app.search_status.lock().unwrap().started != started;
+                if pending && !app.is_shutting_down() && app.ssdp_scope().iface().is_some() {
                     app.trigger_rescan();
                 }
             });
@@ -5930,8 +5960,9 @@ impl App {
             .as_deref()
             .filter(|id| id.starts_with("airplay:"))
             .map(|id| self.airplay_latency_ms_for(id));
+        let searching = self.speaker_search_enabled();
         let discovery = match &*self.discovery_scope.lock().unwrap() {
-            _ if self.config.no_discovery && self.airplay_discovery.is_none() => {
+            _ if !searching => {
                 "off".to_string()
             }
             Resolved::All => match self.config.ssdp_iface {
@@ -6319,12 +6350,16 @@ impl App {
     /// refuses from one that was tried and didn't happen. `id` is a
     /// speaker's, or This PC's ([`crate::model::phone::THIS_PC_ID`]).
     pub(crate) fn switch_from_remote(self: &Arc<Self>, id: &str) -> Result<(), Declined> {
+        self.switch_from_remote_surface(id, crate::model::Surface::Api)
+    }
+
+    pub(crate) fn switch_from_remote_surface(self: &Arc<Self>, id: &str, from: crate::model::Surface) -> Result<(), Declined> {
         if self.is_shutting_down() {
             return Err(Declined::Refused(format!("{} is quitting: no speaker can be chosen now.", PRODUCT_NAME)));
         }
         if id == crate::model::phone::THIS_PC_ID {
             return self.command_and_wait(
-                crate::model::Surface::Api,
+                from,
                 crate::model::Command::Switch { place: crate::model::Place::ThisPc, way: None },
             );
         }
@@ -6336,10 +6371,10 @@ impl App {
             return Err(Declined::Failed(format!("{PRODUCT_NAME} is still starting. Try again in a moment.")));
         }
         if let Some(output) = id.strip_prefix(crate::model::phone::OUTPUT_PREFIX) {
-            return self.command_and_wait(crate::model::Surface::Api,
+            return self.command_and_wait(from,
                 crate::model::Command::SwitchOutput(crate::model::PcOutputId::new(output)));
         }
-        self.switch_from(crate::model::Surface::Api, id)
+        self.switch_from(from, id)
     }
 
     /// Send `cmd` to the engine from `from` and wait for its answer: `Ok`
@@ -6714,7 +6749,7 @@ impl App {
             }
             app.topology_watch.lock().unwrap().search_starts(Instant::now());
             if !app.is_shutting_down() {
-                app.trigger_rescan();
+                app.request_scan(false);
             }
         });
         if spawned.is_err() {
@@ -7694,7 +7729,29 @@ impl App {
 
     pub fn allow_device(&self, address: IpAddr) { self.allow_for("", address, self.speaker_name_at(address)); }
 
-    pub(crate) fn speaker_is_fetching(&self, speaker: &str) -> bool {
+    /// One observation of the bound renderer and the HTTP readers. A changed
+    /// session cannot provide evidence for the connection shown in the panel.
+    pub(crate) fn upnp_reception(&self, connection: u64) -> Option<UpnpReception> {
+        let bound = self.session.lock().unwrap();
+        let ActiveSession::Upnp(room) = bound.as_ref()? else { return None };
+        if self.session_number() != connection { return None; }
+        let listeners = self.hub.listeners();
+        if listeners.iter().any(|p| p.scope == 0 && room.renderer.own_addresses().any(|ip| canonical_ip(ip) == p.ip)) {
+            let coordinator = room.renderer.is_group().then(|| room.renderer.room_name().to_owned());
+            return Some(UpnpReception::Renderer { coordinator });
+        }
+        drop(bound);
+        Some(match listeners.into_iter().find(|p| !p.ip.is_loopback()) {
+            Some(peer) => {
+                let name = (peer.scope == 0).then(|| self.speaker_name_at(peer.ip)).flatten().unwrap_or_else(|| peer.to_string());
+                UpnpReception::Other(name)
+            }
+            None => UpnpReception::NoReader,
+        })
+    }
+
+    /// The reconnect policy keeps an admitted companion's existing stream alive.
+    pub(crate) fn session_has_reader(&self, speaker: &str) -> bool {
         self.hub.listeners().into_iter().any(|peer| self.stream_gate.peer_allowed_for(speaker, peer))
     }
 
@@ -7710,6 +7767,7 @@ impl App {
         let mode = self.listening_mode();
         let allowed = self.allowances();
         let mut notices = Vec::new();
+        let readers = self.hub.listeners();
         for row in rows.iter().filter(|r| r.session == session && !r.hidden && r.speaker.as_deref() == Some(key)) {
             let permission = allowed.iter().find(|(s, d, scope)| s == key && d.address == row.address && *scope != ListeningScope::AwaitingIdentity);
             let state = if row.stopped { Blocked }
@@ -7722,6 +7780,7 @@ impl App {
                 else if !row.playing && mode == ListeningMode::AlwaysBlock { Refused }
                 else { continue };
             notices.push(ListeningNotice {
+                reading: readers.contains(&row.address),
                 part_of: self.reported_member(key, row.address), speaker: place.clone(), session, address: row.address,
                 name: (row.name != row.address.to_string()).then(|| row.name.clone()), state,
                 temporary: permission.map_or(!row.identity.known(), |(_,_,scope)| *scope == ListeningScope::UntilClose),
@@ -7776,7 +7835,7 @@ impl App {
         let upnp = self.discovery.as_ref().and_then(|d| {
             let rooms = d.renderers();
             rooms.iter()
-                .find(|r| canonical_ip(r.ip) == peer || r.host_addrs.iter().any(|ip| canonical_ip(*ip) == peer))
+                .find(|r| r.own_addresses().any(|ip| canonical_ip(ip) == peer))
                 .map(|r| r.room_name().to_owned())
                 .or_else(|| rooms.iter().flat_map(|r| &r.hidden_devices).find(|(ip, _)| canonical_ip(*ip) == peer).map(|(_, name)| name.clone()))
         });
@@ -9150,6 +9209,29 @@ mod tests {
         let listeners = app.push_listeners(&session);
         let mut guard = app.session.lock().unwrap();
         app.bind_session(&mut guard, session, listeners);
+    }
+
+    #[test]
+    fn truth_only_the_bound_renderers_addresses_confirm_its_reception() {
+        for (octet, own) in [(1, true), (2, true), (3, false), (4, false), (5, false)] {
+            let app = App::for_tests();
+            let addr = |n| IpAddr::from([192, 0, 2, n]);
+            let ActiveSession::Upnp(mut room) = upnp_session("") else { unreachable!() };
+            room.renderer.ip = addr(1);
+            room.renderer.host_addrs = vec![addr(2)];
+            if octet == 2 { room.renderer.group_members.push("Den".into()); }
+            room.renderer.group_member_addrs = vec![addr(3)];
+            room.stream_grant = Some(app.grant_session("uuid:kitchen", room.renderer.stream_peers()));
+            app.stream_gate.allow_beside("uuid:kitchen", addr(4));
+            bind(&app, ActiveSession::Upnp(room));
+            let _reader = app.hub.subscribe_from(addr(octet));
+            let connection = app.session_number();
+            let reception = app.upnp_reception(connection);
+            assert_eq!(matches!(reception, Some(UpnpReception::Renderer { .. })), own, "reader {octet}");
+            assert_eq!(matches!(&reception, Some(UpnpReception::Renderer { coordinator: Some(name) }) if name == "Kitchen"), octet == 2);
+            assert_eq!(matches!(reception, Some(UpnpReception::Other(_))), !own);
+            assert_eq!(app.upnp_reception(connection + 1), None);
+        }
     }
 
     fn upnp_session(control_url: &str) -> ActiveSession {
@@ -10837,6 +10919,39 @@ mod tests {
         assert!(!listed(), "listed while Sendspin is off");
         app.user_config.lock().unwrap().sendspin.enabled = true;
         assert!(listed());
+    }
+
+    #[test]
+    fn reported_search_refreshes_each_enabled_browser_even_without_ssdp() {
+        for ssdp in [false, true] {
+            for airplay in [false, true] {
+                for sendspin in [false, true] {
+                    let cfg = AppConfig { ssdp_iface: Some(std::net::Ipv4Addr::LOCALHOST), ..App::test_config() };
+                    let app = App::with_settings(cfg, UserConfig::in_memory(), ssdp.then(DiscoveryState::new), airplay.then(AirPlayDiscoveryState::new));
+                    let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    for (enabled, slot, name) in [(airplay, &app.mdns, "AirPlay"), (sendspin, &app.sendspin.browse, "Sendspin")] {
+                        if enabled {
+                            let n = starts.clone();
+                            let ctl = MdnsController::stub(name, move || { n.fetch_add(1, Ordering::SeqCst); Ok(()) }, || {});
+                            ctl.apply(&Resolved::All).unwrap();
+                            *slot.lock().unwrap() = Some(ctl);
+                        }
+                    }
+                    app.user_config.lock().unwrap().sendspin.enabled = sendspin;
+                    app.sendspin.discovery_allowed.store(sendspin, Ordering::SeqCst);
+                    use crate::settings::{real::AppSettings, SettingsPort};
+                    assert_eq!(AppSettings::new(app.clone()).speakers().networks.is_some(), ssdp || airplay || sendspin);
+                    let enabled = starts.load(Ordering::SeqCst);
+                    app.trigger_rescan();
+                    let until = Instant::now() + Duration::from_secs(10);
+                    while app.rescan_in_flight.load(Ordering::Acquire) && Instant::now() < until {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    assert_eq!(app.last_rescan_finished_unix.load(Ordering::Acquire) > 0, ssdp);
+                    assert_eq!(starts.load(Ordering::SeqCst), 2 * enabled, "AirPlay={airplay}, Sendspin={sendspin}");
+                }
+            }
+        }
     }
 
     #[test]

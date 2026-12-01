@@ -85,8 +85,8 @@ pub enum Spot {
 /// Line 2: what the sound is doing in line 1's place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Doing {
-    /// Sound is playing in line 1's place. It follows the sound at once, a
-    /// short sound too.
+    /// The selected PC output has signal, or the connected speaker has signal
+    /// at the app’s input. Neither observation establishes audibility.
     Playing,
     NothingPlaying,
     /// The place's speaker connects because sound started (or waits for
@@ -258,9 +258,9 @@ pub struct Note {
 /// that can't play and is still the place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Ahead {
-    /// The app is trying the speaker: unless it answers, the sound moves in
-    /// a few seconds.
-    InAFewSeconds,
+    /// The attempt is still in progress.
+    #[serde(rename = "InAFewSeconds")]
+    Connecting,
     /// Nothing plays: sound that starts now plays on this PC.
     WhenSoundStarts,
 }
@@ -277,7 +277,7 @@ pub enum NoteButton {
     /// A switch to the speaker that first asks for its code or password.
     EnterSecret(SpeakerId, Secret),
     /// A switch to This PC, while the app hasn't moved the sound yet. Where
-    /// the move is seconds away ([`Ahead::InAFewSeconds`]) the button only
+    /// the move is seconds away ([`Ahead::Connecting`]) the button only
     /// does at once what the app is about to do, and its words say *now*.
     SwitchToThisPc,
 }
@@ -331,7 +331,7 @@ impl Note {
     /// none: closing it could be taken for stopping the move, and it goes
     /// by itself when the speaker answers or the sound has moved.
     pub fn can_close(&self) -> bool {
-        self.ahead != Some(Ahead::InAFewSeconds)
+        self.ahead != Some(Ahead::Connecting)
     }
 }
 
@@ -421,6 +421,8 @@ pub enum Standing {
     /// The app's sound output was chosen in Windows while no speaker was
     /// chosen: the sound stays on this PC.
     NoSpeakerChosen,
+    /// Windows has an active meter on another local output.
+    SoundOnOutput(PcOutputId),
     /// An app plays on another output of this PC while a speaker is the
     /// place.
     AppElsewhere { app: String, output: PcOutputId },
@@ -465,6 +467,8 @@ pub enum RowState {
     NotResponding,
     /// Grey: not on this network.
     NotFound,
+    /// Announced, with no connection the app can use.
+    CantPlay,
     PlayingElse,
     /// A speaker that can't show what it is doing, from its disconnecting
     /// this PC until a person switches to it.
@@ -502,7 +506,7 @@ pub enum Popup {
     PlayingOn { speaker: SpeakerId },
     /// A room joined the group that is playing.
     AlsoPlayingIn { room: String },
-    OtherDevicePlaying { speaker: SpeakerId, name: Option<String>, address: crate::stream_gate::Peer },
+    OtherDevicePlaying { reading: bool, speaker: SpeakerId, name: Option<String>, address: crate::stream_gate::Peer },
     /// A switch made outside the app's own window didn't get ready; the
     /// sound is still in line 1's place.
     DidntGetReady { speaker: SpeakerId, why: PickWhy },
@@ -619,6 +623,8 @@ pub enum FirstRunStep {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Situation {
     pub only_some_apps: bool,
+    /// The output that took over from a speaker would hand back to PC speakers.
+    pub disconnect_to_speakers: bool,
     /// Line 1.
     pub spot: Spot,
     /// This PC's output now: the one a switch to This PC plays on (This
@@ -628,6 +634,8 @@ pub struct Situation {
     /// place, and sound that starts now plays on this PC.
     pub away: Option<Away>,
     pub doing: Doing,
+    /// Sound at the Stream To Speaker output device, regardless of connection state.
+    pub input_active: bool,
     /// The amber badge on the icon by the clock: sound isn't heard where
     /// it should be (the tries, or a start of sound that waits long enough
     /// for the note to say so), or the app moved the sound off a speaker
@@ -658,7 +666,7 @@ pub struct Situation {
 
 impl Situation {
     pub(crate) fn can_cancel_connection(&self) -> bool {
-        self.picking.as_ref().map_or_else(|| matches!(self.doing, Doing::Connecting | Doing::Trying), |p| p.can_cancel)
+        self.picking.as_ref().map_or_else(|| self.can_switch_to_pc() && matches!(self.doing, Doing::Connecting | Doing::Trying), |p| p.can_cancel)
     }
 
     /// The password or code the speaker asked for after a pick or a move to this PC.
@@ -679,6 +687,10 @@ impl Situation {
             PickWhy::WrongSecret(secret) | PickWhy::NeedsSecret(secret) => Some(secret),
             _ => None,
         }
+    }
+
+    pub fn can_switch_to_pc(&self) -> bool {
+        self.place_speaker().is_some() && self.pc_output.is_some()
     }
 
     pub fn place_speaker(&self) -> Option<&SpeakerId> {
@@ -821,7 +833,7 @@ mod tests {
             Cause::GroupedInto { speaker: k.clone(), with: "Living Room".into() },
         ];
         for cause in causes {
-            for ahead in [Ahead::InAFewSeconds, Ahead::WhenSoundStarts] {
+            for ahead in [Ahead::Connecting, Ahead::WhenSoundStarts] {
                 let note = Note { cause: cause.clone(), at: None, available_again: false, ahead: Some(ahead) };
                 assert_eq!(note.button(), Some(NoteButton::SwitchToThisPc), "{note:?}");
                 assert!(note.failure() && note.shows(), "{note:?}");

@@ -20,8 +20,16 @@ pub fn scenes() -> Vec<Scene> {
         Scene { name: "tray-location-under-arrow", size: [180.0, 90.0], draw: |ui, _| guide(ui, super::tray_guide::Location::Overflow) },
         Scene { name: "tray-location-either", size: [180.0, 90.0], draw: |ui, _| guide(ui, super::tray_guide::Location::Both) },
         Scene { name: "tray-icons", size: [1000.0, 0.0], draw: icons },
+        Scene { name: "tray-unsupported-airplay", size: [320.0, 0.0], draw: |ui, _| menu_of(ui, "This PC", "pc-unsupported-airplay") },
         Scene { name: "tray-airplay", size: [320.0, 0.0], draw: |ui, _| menu_of(ui, "Kitchen", "airplay-recovery") },
         Scene { name: "tray-airplay-upnp", size: [320.0, 0.0], draw: |ui, _| menu_of(ui, "Kitchen", "airplay-upnp") },
+        Scene { name: "words-watcher-stopped", size: [440.0, 0.0], draw: |ui, _| watcher_words(ui, true) },
+        Scene { name: "words-watcher-couldnt-start", size: [440.0, 0.0], draw: |ui, _| watcher_words(ui, false) },
+        Scene { name: "tray-no-pc-output", size: [320.0, 0.0], draw: |ui, _| menu_of(ui, "Kitchen", "kitchen-no-pc-output") },
+        Scene { name: "tray-muted-except-chrome", size: [320.0, 0.0], draw: |ui, _| {
+            let snap = ScriptedEngine::new("kitchen-muted-except-chrome").snapshot();
+            menu_frame(ui.ctx()).show(ui, |ui| { ui.label(&snap.tray.tooltip); });
+        } },
         Scene { name: "tray-menu", size: [900.0, 0.0], draw: menus },
     ];
     macro_rules! popups {
@@ -37,7 +45,7 @@ pub fn scenes() -> Vec<Scene> {
         ($($sample:literal),*) => { $(scenes.push(Scene { name: concat!("window-", $sample),
             size: [super::main_window::WIDTH + 42.0, 0.0], draw: |ui, _| ordinary(ui, $sample, None) });)* };
     }
-    windows!("pc-welcome-no-speaker-chosen", "pc-welcome-no-speaker-before-switch", "pc-welcome-repair", "pc-welcome-output-turned-off", "kitchen-playing", "pc-plain", "pc-kitchen-didnt-respond", "many-speakers",
+    windows!("none-found", "pc-pair-only-no-speaker-chosen", "pc-welcome-mixed", "pc-welcome-pair-only", "pc-welcome-connecting", "pc-welcome-confirm-switch", "pc-welcome-no-speaker-chosen", "pc-welcome-no-speaker-before-switch", "pc-welcome-repair", "pc-welcome-output-turned-off", "kitchen-playing", "pc-plain", "pc-kitchen-didnt-respond", "many-speakers",
         "many-speakers-far", "many-speakers-notice", "first-speakers", "notice-update", "notice-with-problem", "kitchen-muted", "long-names",
         "pc-welcome-pick", "pc-welcome-password", "pc-welcome-code", "pc-welcome-retry-busy", "pc-welcome-retry-failed", "pc-welcome-search-off", "pc-welcome-wifi-disconnected", "pc-welcome-looking", "pc-welcome-none-found", "pc-welcome-busy", "pc-welcome-chime", "kitchen-welcome-done");
     macro_rules! first_run {
@@ -119,7 +127,7 @@ fn ordinary_in(ui: &mut Ui, sample: &str, page: Option<crate::model::Open>, body
     use super::Views;
     let t = Theme::of(ui.ctx());
     let snap = ScriptedEngine::new(sample).snapshot();
-    crate::ui::look::set_focus_visible(ui.ctx(), false);
+    crate::ui::look::set_focus_visible(ui.ctx(), snap.scene.situation.first_run.is_some() && page.is_none());
     let mut window = MainWindow::new(None, None);
     let page_state = egui::Id::new(("window-page", sample));
     window.sync_first_run(snap.scene.situation.first_run.as_ref());
@@ -224,6 +232,21 @@ fn icons(ui: &mut Ui, _st: &mut Stage) {
         });
     });
     ui.add_space(20.0);
+}
+
+/// The text passed to Windows' native task dialog. Windows draws the window.
+fn watcher_words(ui: &mut Ui, stopped: bool) {
+    use crate::watcher::{window_text, SoundAfter, StartFailure, Window};
+    let sound = SoundAfter::On { output: "Speakers".into(), moved: true };
+    let window = if stopped { Window::Stopped { sound } } else { Window::CouldntStart { why: StartFailure::NotReady, sound } };
+    let words = window_text(crate::model::Lang::English, &window, String::new());
+    let theme = Theme::of(ui.ctx());
+    egui::Frame::none().inner_margin(16.0).show(ui, |ui| {
+        ui.label(&words.title);
+        ui.add_space(8.0);
+        ui.label(RichText::new(&words.main).font(theme.strong(17.0)));
+        ui.label(&words.content);
+    });
 }
 
 fn menu_of(ui: &mut Ui, caption: &str, sample: &str) {

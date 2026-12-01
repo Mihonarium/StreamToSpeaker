@@ -1233,7 +1233,7 @@ fn row_navigation_type_ahead_and_activation() {
     let f = h.key(Key::Enter, Modifiers::NONE);
     assert_eq!(f.out.commands, [rows.iter().find(|r| r.name == "Office").unwrap().command.clone().unwrap()]);
     h.at(&f, "Office");
-    h.frame += 20; // start a new prefix after a second
+    h.frame += 20; // Home starts a new prefix regardless of the pause
     let f = h.key(Key::Home, Modifiers::NONE);
     h.at(&f, &h.view.list.this_pc.spoken);
     for r in &rows[2..4] {
@@ -2028,7 +2028,7 @@ fn a_press_on_a_scrolled_speaker_keeps_its_destination_through_discovery() {
 }
 
 #[test]
-fn typing_room_space_and_digits_reaches_the_room_before_space_activates_it() {
+fn typing_room_space_and_digits_reaches_the_room_before_enter_activates_it() {
     let mut h = named("thirty-speakers", 1.0);
     h.state.focus_place();
     h.settle();
@@ -2038,6 +2038,7 @@ fn typing_room_space_and_digits_reaches_the_room_before_space_activates_it() {
     h.frame(vec![key_event(Key::Space, Modifiers::NONE, false), Event::Text("15".into())]);
     let wanted = h.view.list.rows.iter().find(|r| r.name == "Room 15").unwrap().command.clone().unwrap();
     h.frame += 20;
+    assert_eq!(h.key(Key::Enter, Modifiers::NONE).out.commands, [wanted.clone()]);
     assert_eq!(h.key(Key::Space, Modifiers::NONE).out.commands, [wanted]);
 }
 
@@ -2070,7 +2071,7 @@ fn the_pc_caption_shows_the_return_output_and_the_selected_output_only_once() {
 
 #[test]
 fn the_pc_hint_and_empty_search_are_centred_under_the_list() {
-    for (sample, words) in [("pc-plain", "Click a speaker to play this PC’s sound on it."), ("none-found", "No speakers found on the network.")] {
+    for (sample, words) in [("pc-plain", "Click a speaker to play this PC’s sound on it."), ("none-found", "No network speakers in the list yet.")] {
         let frame = named(sample, 1.25).settle();
         let line = frame.texts.iter().find(|t| t.words == words).unwrap().rect;
         let block = if sample == "none-found" {
@@ -2272,6 +2273,47 @@ fn the_delay_check_lane_steps_and_sentences_fit_in_both_themes() {
                 assert_eq!(ball.y, lane.center().y);
                 if lit { assert_eq!(ball.x, lane.center().x); }
                 else { assert!(ball.x < lane.center().x - 30.0); }
+            }
+        }
+    }
+}
+
+#[test]
+fn spaces_in_a_typed_room_never_activate_the_focused_row() {
+    use stream_to_speaker::{
+        model::{command::FirstRunAction, view::view},
+        shell::{main_window::MainWindow, Ask},
+    };
+    for sample in ["pc-plain", "pc-welcome-pick"] {
+        let snap = view(samples::named(sample), None, false, 1);
+        let living = snap.panel.list.rows.iter().find(|r| r.name.starts_with("Living Room")).unwrap();
+        let expected = if sample == "pc-plain" { living.command.clone().unwrap() }
+            else { Command::FirstRunAction(FirstRunAction::Chime(living.place.speaker().unwrap())) };
+        for pause in [0.05, 2.05] {
+            for sends_text in [false, true] {
+                let ctx = named(sample, 1.25).ctx;
+                let mut window = MainWindow::new(None, None);
+                let mut frame = |time, events| {
+                    let mut commands = Vec::new();
+                    let mut input = preview::input(vec2(WIDTH, 700.0), 1.25, time);
+                    input.events = events;
+                    let _ = ctx.run(input, |ctx| {
+                        egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
+                            let body = window.draw(ui, &snap, true, 700.0);
+                            commands.extend(body.commands);
+                            commands.extend(body.asks.into_iter().filter_map(|a| match a { Ask::Command(c) => Some(c), _ => None }));
+                        });
+                    });
+                    commands
+                };
+                frame(0.0, vec![]);
+                frame(0.05, vec![Event::Text("living".into())]);
+                let mut events = vec![key_event(Key::Space, Modifiers::NONE, true)];
+                if sends_text { events.push(Event::Text(" ".into())); }
+                let commands = frame(0.05 + pause, events);
+                assert!(commands.is_empty(), "{sample}, pause {pause}, text event {sends_text}: {commands:?}");
+                frame(0.10 + pause, vec![key_event(Key::Space, Modifiers::NONE, false), Event::Text("room".into())]);
+                assert_eq!(frame(0.15 + pause, vec![key_event(Key::Enter, Modifiers::NONE, true)]), [expected.clone()]);
             }
         }
     }

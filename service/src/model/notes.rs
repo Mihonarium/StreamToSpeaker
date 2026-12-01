@@ -38,7 +38,8 @@ pub(crate) fn didnt_get_ready(
     why: PickWhy,
 ) -> (String, String) {
     let title = failure_title(scene.lang, &scene.speaker_name(speaker), why, speaker.is_music_assistant());
-    let sentence = if scene.situation.only_some_apps { t!(scene.lang, ChosenAppsOn, place = &scene.place_name()) }
+    let sentence = if matches!(scene.situation.spot, super::situation::Spot::ThisPc(None)) { t!(scene.lang, NothingToPlayOn) }
+        else if scene.situation.only_some_apps { t!(scene.lang, ChosenAppsOn, place = &scene.place_name()) }
         else { t!(scene.lang, SoundStillOn, place = &scene.place_name()) };
     (title, sentence)
 }
@@ -88,13 +89,13 @@ fn words(scene: &Scene, n: &Note, name: &str) -> (String, String) {
         return (
             ahead_title(lang, name, &n.cause),
             match ahead {
-                Ahead::InAFewSeconds if scene.situation.only_some_apps => t!(lang, ChosenAppsMoveSoon),
                 Ahead::WhenSoundStarts if matches!(n.cause, Cause::Disconnected { .. }) => {
                     if scene.situation.only_some_apps { t!(lang, AppsDisconnectedWhenStarting, speaker = name) }
                     else { t!(lang, DisconnectedWhenStarting, speaker = name) }
                 }
                 Ahead::WhenSoundStarts if scene.situation.only_some_apps => t!(lang, ChosenAppsWhenStarting, speaker = name),
-                Ahead::InAFewSeconds => t!(lang, MoveInSeconds),
+                Ahead::Connecting if scene.situation.only_some_apps => t!(lang, ChosenAppsMoveSoon),
+                Ahead::Connecting => t!(lang, MoveInSeconds),
                 Ahead::WhenSoundStarts => t!(lang, MoveWhenSoundStarts, speaker = name),
             },
         );
@@ -103,6 +104,7 @@ fn words(scene: &Scene, n: &Note, name: &str) -> (String, String) {
         (
             t!(lang, AvailableAgain, speaker = name),
             if scene.situation.only_some_apps { t!(lang, ChosenAppsOn, place = &scene.place_name()) }
+            else if scene.situation.place_speaker().is_some() { t!(lang, SoundStillOn, place = &scene.place_name()) }
             else { t!(lang, StaysUntilSwitch) },
         )
     };
@@ -127,7 +129,12 @@ fn words(scene: &Scene, n: &Note, name: &str) -> (String, String) {
             (if ma { t!(lang, MaNotConnected) } else { t!(lang, NotifyStoppedTitle, speaker = name) }, sentence)
         }
         Cause::NetworkLost { kind, .. } => (lost_network(lang, *kind), moved()),
-        Cause::NotRespondingAtStart { why, .. } => (away_title(lang, name, *why, ma), moved()),
+        Cause::NotRespondingAtStart { why, .. } => {
+            let sentence = if scene.situation.place_speaker() == Some(n.cause.speaker()) {
+                t!(lang, SoundStillOn, place = &scene.place_name())
+            } else { moved() };
+            (away_title(lang, name, *why, ma), sentence)
+        }
         Cause::NeedsSecret { secret, .. } => (
             match secret {
                 Secret::Code => t!(lang, AsksForCode, speaker = name),
@@ -169,7 +176,9 @@ fn words(scene: &Scene, n: &Note, name: &str) -> (String, String) {
                 .is_some_and(|o| o.kind == OutputKind::Headphones);
             (
                 t!(lang, OutputConnected, name = output),
-                if headphones {
+                if !scene.situation.disconnect_to_speakers {
+                    t!(lang, FromSpeaker, speaker = name)
+                } else if headphones {
                     t!(lang, FromSpeakerHeadphones, speaker = name)
                 } else {
                     t!(lang, FromSpeakerOutput, speaker = name)
@@ -196,10 +205,13 @@ pub(super) fn buffered_after_failure(scene: &Scene, id: &SpeakerId, why: Option<
 pub fn note(scene: &Scene, n: &Note) -> NoteView {
     let lang = scene.lang;
     let name = scene.speaker_name(n.cause.speaker());
-    let (title, sentence) = words(scene, n, &name);
+    let (title, mut sentence) = words(scene, n, &name);
+    if scene.situation.pc_output.is_none() && (n.ahead.is_some() || scene.situation.place_speaker().is_none()) {
+        sentence = t!(lang, NothingToPlayOn);
+    }
     let button = buffered_after_failure(scene, n.cause.speaker(), match n.cause {
         Cause::WayFailed { why, .. } | Cause::DidntGetReady { why, .. } if n.ahead.is_none() => Some(why), _ => None,
-    }).or_else(|| n.button().map(|b| match b {
+    }).or_else(|| n.button().filter(|b| *b != NoteButton::SwitchToThisPc || scene.situation.can_switch_to_pc()).map(|b| match b {
         // Trying can't connect Music Assistant: its server connects to this
         // PC. While it isn't connected, its page says what that takes.
         NoteButton::TryAgain(id)
@@ -222,7 +234,7 @@ pub fn note(scene: &Scene, n: &Note) -> NoteView {
             },
             Open::Pair(id),
         ),
-        NoteButton::SwitchToThisPc if n.ahead == Some(Ahead::InAFewSeconds) => {
+        NoteButton::SwitchToThisPc if n.ahead == Some(Ahead::Connecting) => {
             Act::new(t!(lang, SwitchToPcNow), switch(Place::ThisPc))
         }
         NoteButton::SwitchToThisPc => switch_to_pc(lang),
@@ -238,11 +250,12 @@ pub fn note(scene: &Scene, n: &Note) -> NoteView {
     }
 }
 
-pub(super) fn no_speaker_chosen(scene: &Scene) -> NoteView {
+pub(super) fn no_speaker_chosen(scene: &Scene, can_choose: bool) -> NoteView {
     NoteView {
         mark: Mark::Info,
         title: t!(scene.lang, NoSpeakerChosen),
-        sentence: t!(scene.lang, ChooseInList, place = &scene.place_name()),
+        sentence: if can_choose && matches!(scene.situation.spot, super::situation::Spot::ThisPc(None)) { t!(scene.lang, ChooseInListOnly) }
+            else if can_choose { t!(scene.lang, ChooseInList, place = &scene.place_name()) } else { t!(scene.lang, ChooseSpeakerLater) },
         button: None,
         close: Some(Act::new(t!(scene.lang, Close), Command::CloseNote)),
     }
@@ -259,6 +272,7 @@ pub(crate) fn repair(scene: &Scene) -> NoteView {
     } else {
         scene.repair
     };
+    let on_pc = matches!(scene.situation.spot, super::situation::Spot::ThisPc(Some(_)));
     let (mark, title, sentence, button) = match state {
         RepairNow::Unavailable => (
             Mark::Warn,
@@ -269,7 +283,7 @@ pub(crate) fn repair(scene: &Scene) -> NoteView {
         RepairNow::NotAsked => (
             Mark::Warn,
             t!(lang, AppOutputMissing),
-            t!(lang, RestoreOutputLine),
+            if on_pc { t!(lang, RestoreOutputLine) } else { t!(lang, RepairApproval) },
             repair(),
         ),
         RepairNow::TurnedOff => (
@@ -287,7 +301,7 @@ pub(crate) fn repair(scene: &Scene) -> NoteView {
         RepairNow::Running => (
             Mark::Busy,
             t!(lang, RepairingOutput),
-            t!(lang, StaysMeanwhile),
+            if on_pc { t!(lang, StaysMeanwhile) } else { t!(lang, NothingToPlayOn) },
             None,
         ),
         RepairNow::DidntWork => (
@@ -304,7 +318,7 @@ pub(crate) fn repair(scene: &Scene) -> NoteView {
         RepairNow::NotApproved => (
             Mark::Warn,
             t!(lang, RepairNeedsApproval),
-            t!(lang, ApprovalNotGiven),
+            if on_pc { t!(lang, ApprovalNotGiven) } else { t!(lang, NothingToPlayOn) },
             repair(),
         ),
         RepairNow::Worked => (
@@ -329,7 +343,7 @@ pub(super) fn call_on(scene: &Scene, speaker: &SpeakerId) -> NoteView {
         mark: Mark::Info,
         title: t!(lang, MicInUse),
         sentence: t!(lang, HearCallLate, speaker = &scene.speaker_name(speaker)),
-        button: Some(switch_to_pc(lang)),
+        button: scene.situation.can_switch_to_pc().then(|| switch_to_pc(lang)),
         close: None,
     }
 }
@@ -398,7 +412,7 @@ pub(super) fn standing(scene: &Scene) -> Option<NoteView> {
         mark: Mark::Warn,
         title,
         sentence,
-        button: Some(button),
+        button: Some(button).filter(|a| a.command != switch(Place::ThisPc) || scene.situation.can_switch_to_pc()),
         close: None,
     })
 }

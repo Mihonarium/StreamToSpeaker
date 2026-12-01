@@ -27,6 +27,7 @@ pub struct CantHearView {
     port: Arc<dyn SettingsPort>,
     target: Option<SpeakerId>,
     visible: bool,
+    welcome_default: super::first_run::WelcomeDefault,
 }
 
 impl CantHearView {
@@ -35,7 +36,7 @@ impl CantHearView {
     }
 
     pub fn for_speaker(port: Arc<dyn SettingsPort>, target: Option<SpeakerId>) -> Self {
-        CantHearView { port, target, visible: false }
+        CantHearView { port, target, visible: false, welcome_default: Default::default() }
     }
 }
 
@@ -59,7 +60,9 @@ fn check_other_speaker(ui: &mut Ui, snap: &Snapshot, target: &SpeakerId, port: &
     let lang = scene.lang;
     let name = scene.speaker_name(target);
     let place = scene.place_name();
-    let checking = if scene.situation.only_some_apps {
+    let checking = if matches!(scene.situation.spot, crate::model::situation::Spot::ThisPc(None)) {
+        w!(lang, SetCheckSpeakerOnly, speaker = &name)
+    } else if scene.situation.only_some_apps {
         w!(lang, SetCheckAppsNotOnSpeaker, place = &place, speaker = &name)
     } else {
         w!(lang, SetCheckNotOnSpeaker, place = &place, speaker = &name)
@@ -74,8 +77,9 @@ fn check_other_speaker(ui: &mut Ui, snap: &Snapshot, target: &SpeakerId, port: &
                 if Button::standard(&a.label).max_width(ui.available_width()).show(ui).clicked() { ask(Ask::Command(a.command)); }
             }
         });
-    } else if state.is_none() || state == Some(&RowState::NotFound) {
-        check_line(ui, Found::Bad, &w!(lang, SpeakerNotFound, speaker = &name), None, |ui| {
+    } else if matches!(state, None | Some(RowState::NotFound | RowState::CantPlay)) {
+        let title = if state == Some(&RowState::CantPlay) { w!(lang, SpeakerCantPlay, speaker = &name) } else { w!(lang, SpeakerNotFound, speaker = &name) };
+        check_line(ui, Found::Bad, &title, None, |ui| {
             if Button::standard(&w!(lang, SpeakerMissing)).show(ui).clicked() {
                 ask(Ask::Open(Open::SpeakerMissing(Some(target.clone()))));
             }
@@ -102,7 +106,6 @@ fn pc_check(ui: &mut Ui, snap: &Snapshot, ask: &mut dyn FnMut(Ask)) {
     use crate::model::situation::Doing;
     let lang = snap.lang;
     let scene = &snap.scene;
-    check_line(ui, Found::Info, &w!(lang, SetCheckOnPc), None, |_| ());
     let output = scene.outputs.iter().find(|o| Some(&o.id) == scene.situation.pc_output.as_ref());
     let Some(output) = output.filter(|_| scene.situation.doing != Doing::NothingToPlayOn) else {
         check_line(ui, Found::Bad, &w!(lang, NothingToPlayOn), Some(&w!(lang, SetCheckNothingToPlayOnLine)), |_| ());
@@ -115,8 +118,22 @@ fn pc_check(ui: &mut Ui, snap: &Snapshot, ask: &mut dyn FnMut(Ask)) {
         });
         return;
     }
+    let input_only = scene.situation.input_active && scene.situation.doing != Doing::Playing;
+    if !input_only {
+        check_line(ui, Found::Info, &w!(lang, SetCheckOnPc), None, |_| ());
+    }
+    if let Some(other) = scene.situation.standing.iter().find_map(|s| match s {
+        Standing::SoundOnOutput(id) => scene.output(Some(id)),
+        _ => None,
+    }) {
+        check_line(ui, Found::Warning, &w!(lang, SetCheckPcPlaying, output = &scene.output_label(other)), None, |ui| {
+            if standard(&w!(lang, SetOpenMixer)).show(ui).clicked() { ask(Ask::Open(Open::VolumeMixer)); }
+        });
+        return;
+    }
     if scene.situation.doing != Doing::Playing {
-        check_line(ui, Found::Info, &w!(lang, ReadyLine), Some(&w!(lang, SetCheckStartSomethingNoChime)), |_| ());
+        let quiet = if input_only { w!(lang, SetCheckOutputQuiet, output = &name) } else { w!(lang, ReadyLine) };
+        check_line(ui, Found::Info, &quiet, Some(&w!(lang, SetCheckStartSomethingNoChime)), |_| ());
         return;
     }
     check_line(ui, Found::Good, &w!(lang, SetCheckPlaying), None, |_| ());
@@ -164,7 +181,13 @@ impl ViewContent for CantHearView {
         if let Some(crate::model::situation::FirstRunStep::Two { speaker, level: Some(level), limit }) = &snap.scene.situation.first_run {
             if self.target.as_ref() == Some(speaker) {
                 let name = snap.scene.speaker_name(speaker);
-                if let Some(command) = super::first_run::question(ui, snap, speaker) { ask(Ask::Command(command)); }
+                if let Some(pending) = &snap.welcome_operation {
+                    sentence(ui, pending.title());
+                    pending.show(ui, &mut self.welcome_default, ask);
+                    return;
+                }
+                self.welcome_default.reset();
+                if let Some(command) = super::first_run::question(ui, snap, speaker, &mut self.welcome_default) { ask(Ask::Command(command)); }
                 let check = self.port.chime_check(speaker);
                 match &check {
                     ChimeCheck::Waiting => {
@@ -210,7 +233,12 @@ impl ViewContent for CantHearView {
                 let check_room = !matches!(check, ChimeCheck::NotFetched(_) | ChimeCheck::NotReached(_));
                 if check_room {
                     super::first_run::chime_volume(ui, snap, &name, *level, *limit, ask);
-                    sentence(ui, &w!(lang, FirstDidntHearLouder, speaker = &name));
+                    let advice = if level < limit {
+                        w!(lang, FirstDidntHearLouder, speaker = &name)
+                    } else {
+                        w!(lang, FirstChimeAtLimit, limit = *limit, speaker = &name)
+                    };
+                    sentence(ui, &advice);
                     sentence(ui, &w!(lang, FirstHeardElsewhere, speaker = &name));
                 }
                 if check_room && standard(&w!(lang, HeardIt)).show(ui).clicked() {
@@ -242,7 +270,7 @@ impl ViewContent for CantHearView {
             check_other_speaker(ui, snap, target, self.port.as_ref(), ask);
             return;
         }
-        let c = self.port.playback_check();
+        let c = self.port.playback_check(scene);
         // The speaker the sound is on, for the actions that go to it.
         let id: Option<SpeakerId> = snap.scene.situation.place_speaker().cloned();
         // A test chime is offered where the place can play one.
@@ -261,7 +289,7 @@ impl ViewContent for CantHearView {
                 return;
             };
             let name = snap.scene.speaker_name(&wanted);
-            check_line(ui, Found::Info, &w!(lang, SetCheckOnPc), None, |_| ());
+            if scene.situation.pc_output.is_some() { check_line(ui, Found::Info, &w!(lang, SetCheckOnPc), None, |_| ()); }
             check_line(ui, Found::Warning, &w!(lang, SetCheckWindowsDidntSwitch, speaker = &name), Some(&w!(lang, WindowsDidntSwitchLine)), |ui| {
                 buttons(ui, |ui| {
                     if Button::standard(&w!(lang, TrySpeakerAgain, speaker = &name)).max_width(ui.max_rect().width()).show(ui).clicked() {
@@ -284,7 +312,8 @@ impl ViewContent for CantHearView {
                 Away::NotResponding => w!(lang, DidntRespond, speaker = &speaker),
                 Away::NoNetwork => w!(lang, NoNetworkConnection),
             };
-            let next = if scene.situation.only_some_apps { w!(lang, ChosenAppsWhenStarting, speaker = &speaker) }
+            let next = if scene.situation.pc_output.is_none() { w!(lang, NothingToPlayOn) }
+                else if scene.situation.only_some_apps { w!(lang, ChosenAppsWhenStarting, speaker = &speaker) }
                 else { w!(lang, MoveWhenSoundStarts, speaker = &speaker) };
             check_line(ui, Found::Bad, &title, Some(&next), |ui| {
                 if Button::standard(&w!(lang, TrySpeakerAgain, speaker = &speaker)).max_width(ui.available_width()).show(ui).clicked() {
@@ -340,25 +369,17 @@ impl ViewContent for CantHearView {
         // 2. Windows sends it here.
         if let Some(r) = &c.windows {
             match r {
-                // An app on another output. While the rest goes to the
-                // speaker it is a remark, and the check goes on.
-                Ok(WindowsSends::AppElsewhere { app, output }) | Err(WindowsSends::AppElsewhere { app, output }) => {
+                Ok(WindowsSends::AppsElsewhere(apps)) | Err(WindowsSends::AppsElsewhere(apps)) => {
                     all_good = false;
-                    // The remark says where the rest goes, so the speaker
-                    // isn't taken for silent.
-                    let (found, title) = if r.is_ok() {
-                        (Found::Warning, w!(lang, SetCheckAppElsewhereRest, app = app, output = output, speaker = &speaker))
-                    } else {
-                        (Found::Bad, w!(lang, SetCheckAppElsewhere, app = app, output = output, speaker = &speaker))
-                    };
-                    check_line(ui, found, &title, Some(&w!(lang, SetCheckRestartApp, app = app)), |ui| {
-                        // Windows' page of apps and their outputs: an app
-                        // that was given an output of its own is set back
-                        // there.
-                        if Button::standard(&w!(lang, SetCheckSetOutput, app = app)).max_width(ui.max_rect().width()).show(ui).clicked() {
-                            ask(Ask::Open(crate::model::command::Open::VolumeMixer));
-                        }
-                    });
+                    for (app, output) in apps {
+                        let mark = if r.is_ok() { Found::Warning } else { Found::Bad };
+                        let title = w!(lang, SetCheckAppElsewhere, app = app, output = output);
+                        check_line(ui, mark, &title, Some(&w!(lang, SetCheckRestartApp, app = app)), |ui| {
+                            if Button::standard(&w!(lang, SetCheckSetOutput, app = app)).max_width(ui.max_rect().width()).show(ui).clicked() {
+                                ask(Ask::Open(crate::model::command::Open::VolumeMixer));
+                            }
+                        });
+                    }
                 }
                 Ok(_) => check_line(ui, Found::Good, &w!(lang, SetCheckWindows), None, |_| ()),
                 Err(WindowsSends::InputLost) => {
@@ -366,7 +387,7 @@ impl ViewContent for CantHearView {
                     // The way to hear the sound meanwhile: what plays on
                     // this PC's own output doesn't pass through the app.
                     check_line(ui, Found::Bad, &w!(lang, SetCheckInputLost), Some(&w!(lang, SetCheckInputLostLine, speaker = &speaker)), |ui| {
-                        if Button::standard(&w!(lang, SwitchToPc)).show(ui).clicked() {
+                        if scene.situation.can_switch_to_pc() && Button::standard(&w!(lang, SwitchToPc)).show(ui).clicked() {
                             send(ask, Command::Switch { place: crate::model::state::Place::ThisPc, way: None });
                         }
                     });
@@ -446,22 +467,17 @@ impl ViewContent for CantHearView {
                 }
             };
             match r {
-                Ok(Taking::CantTell) | Err(Taking::CantTell) => {
+                Taking::CantTell => {
                     let row = id.as_ref().and_then(|id| scene.speaker(id));
                     let unconfirmed = c.on_short && row.is_some_and(|s| s.realtime.heard != Some(crate::airplay::record::Heard::Plays));
                     let again = |ui: &mut Ui, ask: &mut dyn FnMut(Ask)| {
-                        if unconfirmed && row.is_some_and(|s| s.offers(crate::model::situation::WayChoice::AirPlaySteady)) {
+                        if let Some(row) = row.filter(|s| unconfirmed && s.offers(crate::model::situation::WayChoice::AirPlaySteady)) {
                             if Button::standard(&w!(lang, SetTrySteady, speaker = &speaker)).max_width(ui.max_rect().width()).show(ui).clicked() {
-                                send(ask, Command::ChooseWay { speaker: row.unwrap().id.clone(), way: crate::model::situation::WayChoice::AirPlaySteady });
+                                send(ask, Command::ChooseWay { speaker: row.id.clone(), way: crate::model::situation::WayChoice::AirPlaySteady });
                             }
                         } else { reconnect(ui, ask); }
                     };
-                    if unconfirmed {
-                        if row.is_some_and(|s| s.offers(crate::model::situation::WayChoice::AirPlaySteady)) {
-                            all_good = false;
-                        }
-                        check_line(ui, Found::Unknown, &w!(lang, SetCheckCantTell, speaker = &speaker), Some(&w!(lang, SetRealtimeSilent)), |ui| again(ui, ask));
-                    } else if c.not_reached {
+                    if c.not_reached {
                         // An AirPlay speaker keeps time with this PC and
                         // connects back to it for that. One that hasn't
                         // is where the sound most likely stops: the step
@@ -490,11 +506,27 @@ impl ViewContent for CantHearView {
                             ui.add_space(8.0);
                             again(ui, ask);
                         });
+                    } else if unconfirmed {
+                        if row.is_some_and(|s| s.offers(crate::model::situation::WayChoice::AirPlaySteady)) {
+                            all_good = false;
+                        }
+                        check_line(ui, Found::Unknown, &w!(lang, SetCheckCantTell, speaker = &speaker), Some(&w!(lang, SetRealtimeSilent)), |ui| again(ui, ask));
                     } else {
-                        check_line(ui, Found::Unknown, &w!(lang, SetCheckCantTell, speaker = &speaker), Some(&w!(lang, SetCheckCantTellLine)), |ui| again(ui, ask));
+                        check_line(ui, Found::Unknown, &w!(lang, SetCheckCantTell, speaker = &speaker), row.filter(|s| s.way != crate::model::situation::WayChoice::Native).map(|_| w!(lang, SetCheckCantTellLine)).as_deref(), |ui| again(ui, ask));
                     }
                 }
-                Ok(_) => {
+                Taking::OtherReader(device) => {
+                    all_good = false;
+                    check_line(ui, Found::Unknown, &w!(lang, SetCheckOtherReader, device = device, speaker = &speaker), None, |ui| {
+                        turned_away(ui, ask, false);
+                        reconnect(ui, ask);
+                    });
+                }
+                Taking::Yes | Taking::Renderer(_) => {
+                    let receiver = match r {
+                        Taking::Renderer(name) => name,
+                        _ => &speaker,
+                    };
                     // A device still refused may be part of the speaker
                     // (its sub, a room grouped with it) that stays silent:
                     // said under the step, which holds, so the check goes
@@ -502,14 +534,14 @@ impl ViewContent for CantHearView {
                     if c.turned_away.iter().any(|t| !t.allowed) {
                         all_good = false;
                     }
-                    check_line(ui, Found::Good, &w!(lang, SetCheckTaking, speaker = &speaker), None, |ui| {
+                    check_line(ui, Found::Good, &w!(lang, SetCheckTaking, speaker = receiver), None, |ui| {
                         if !c.turned_away.is_empty() {
                             ui.add_space(6.0);
                             turned_away(ui, ask, true);
                         }
                     });
                 }
-                Err(Taking::NotAsking { .. }) if id.as_ref().is_some_and(SpeakerId::is_music_assistant) => {
+                Taking::NotAsking { .. } if id.as_ref().is_some_and(SpeakerId::is_music_assistant) => {
                     // Music Assistant's server is connected and hasn't
                     // started this PC's sound: the panel's note, and its
                     // way out.
@@ -520,7 +552,7 @@ impl ViewContent for CantHearView {
                         }
                     });
                 }
-                Err(Taking::NotAsking { two_ways }) => {
+                Taking::NotAsking { two_ways } => {
                     all_good = false;
                     // The same speaker by AirPlay: the choice the panel's
                     // own ways make.
@@ -565,7 +597,7 @@ impl ViewContent for CantHearView {
                         });
                     });
                 }
-                Err(Taking::Paused) => {
+                Taking::Paused => {
                     // The panel's note, and its way out.
                     all_good = false;
                     check_line(ui, Found::Bad, &w!(lang, SetCheckPaused, speaker = &speaker), Some(&w!(lang, PausedBySpeaker)), |ui| {
@@ -575,14 +607,13 @@ impl ViewContent for CantHearView {
                                     send(ask, Command::PlayOnSpeaker(id.clone()));
                                 }
                             }
-                            if Button::standard(&w!(lang, SwitchToPc)).show(ui).clicked() {
+                            if scene.situation.can_switch_to_pc() && Button::standard(&w!(lang, SwitchToPc)).show(ui).clicked() {
                                 send(ask, Command::Switch { place: crate::model::state::Place::ThisPc, way: None });
                             }
                         });
 
                     });
                 }
-                Err(Taking::Yes) => {}
             }
         }
         // 5. Its volume.
@@ -605,14 +636,18 @@ impl ViewContent for CantHearView {
                 }
                 Err(_) => {
                     all_good = false;
-                    check_line(ui, Found::Bad, &w!(lang, SetCheckZero, speaker = &speaker), None, |ui| {
-                        if Button::standard(&w!(lang, SetSetTo, level = 20u8)).show(ui).clicked() {
-                            match &id {
-                                Some(id) => send(ask, Command::SetVolume { owner: volume_owner(id), level: 20 }),
-                                None => self.port.act(Act::SetVolume(20)),
-                            }
-                        }
-                    });
+                    if let Some(id) = &id {
+                        let level = scene.volume.place.and_then(|v| v.limit).unwrap_or(100).min(20);
+                        let (title, label, action) = if level == 0 {
+                            (w!(lang, SetLimitIsZero, speaker = &speaker), w!(lang, SetChangeLimit), Ask::Open(Open::SpeakerVolumeLimit(id.clone())))
+                        } else {
+                            (w!(lang, SetCheckZero, speaker = &speaker), w!(lang, SetSetTo, level = level),
+                                Ask::Command(Command::SetVolume { owner: volume_owner(id), level }))
+                        };
+                        check_line(ui, Found::Bad, &title, None, |ui| {
+                            if standard(&label).show(ui).clicked() { ask(action); }
+                        });
+                    }
                 }
             }
         }
@@ -649,9 +684,9 @@ impl ViewContent for CantHearView {
         // That the list stops at a broken step is said only when it did:
         // not at a step the app is still working on, nor after a remark.
         let connecting = matches!(snap.panel.place.state.sign, Sign::Spinner | Sign::SpinnerWarn);
-        let broken = matches!(c.windows, Some(Err(WindowsSends::AppElsewhere { .. } | WindowsSends::InputLost)))
+        let broken = matches!(c.windows, Some(Err(WindowsSends::AppsElsewhere(_) | WindowsSends::InputLost)))
             || (matches!(c.connected, Some(Err(()))) && !connecting)
-            || matches!(c.taking, Some(Err(Taking::NotAsking { .. } | Taking::Paused)))
+            || matches!(c.taking, Some(Taking::NotAsking { .. } | Taking::Paused))
             || matches!(c.volume, Some(Err(_)));
         let update = if matches!(c.playing, Some(Err(_))) {
             w!(lang, SetCheckWaitsForSound)

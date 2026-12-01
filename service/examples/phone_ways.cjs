@@ -2,14 +2,12 @@
 // The browser renders the same HTML, CSS, JavaScript and accessible names as a phone.
 'use strict';
 const { chromium } = require('playwright');
-const { readFileSync } = require('node:fs');
 const path = require('node:path');
 
-async function draw(out, sample, theme, scales, json) {
+async function draw(out, sample, theme, scales, json, prefix, html) {
   const ways = JSON.parse(json).delay?.ways;
-  if (!ways?.options.length) throw new Error(`${sample} has no connection choices`);
+  if (prefix === 'phone-ways' && !ways?.options.length) throw new Error(`${sample} has no connection choices`);
   const assets = path.join(__dirname, '../src/phone_page');
-  const html = readFileSync(path.join(assets, 'page.html'), 'utf8').replace('{lang}', 'en').replace('{words}', '');
   const browser = await chromium.launch({ channel: process.env.PHONE_PREVIEW_CHANNEL });
   try {
     for (const percent of scales.split(',').map(Number)) {
@@ -26,6 +24,12 @@ async function draw(out, sample, theme, scales, json) {
         }
       });
       await page.goto('http://phone.test/r/preview/');
+      if (prefix === 'phone-page') {
+        await page.locator('#places button').first().waitFor();
+        await page.screenshot({ fullPage: true, path: path.join(out, `${prefix}-${sample}.${theme}.${percent}.png`) });
+        await page.close();
+        continue;
+      }
       const choices = page.locator('#ways');
       for (const option of ways.options) {
         await choices.getByRole('button', { name: option.spoken, exact: true }).waitFor();

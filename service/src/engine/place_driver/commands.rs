@@ -70,6 +70,11 @@ impl PlaceDriver {
             canonical = Command::ChooseWay { speaker: speaker.clone(), way };
             &canonical
         } else { cmd };
+        if from == Surface::Phone {
+            if let Some(speaker) = crate::model::phone::busy_target(&self.core.situation(&obs.world, now), cmd) {
+                return Err(Refusal::OnlyFromWindow { speaker });
+            }
+        }
         let mut switched_to_realtime = false;
         if let Command::ChooseWay { speaker, way } = cmd {
             let available = obs.world.speakers.iter().any(|s| s.id == *speaker && s.ways.contains(way));

@@ -311,7 +311,7 @@ impl Core {
     fn tries_end(&mut self, w: &World, now: Clock, out: &mut Vec<Do>) {
         let Stream::Trying(t) = self.stream.clone() else { return };
         let Some(k) = self.place.clone() else { return };
-        if self.sent_to_speaker(now) {
+        if self.input_active(now) {
             // It ends the stream as it moves the sound: the try on its way
             // is no longer wanted, and the connection the tries were for is
             // let go.
@@ -389,7 +389,7 @@ impl Core {
             Cause::GroupedInto { with, .. } => self.rec(&k).grouped = Some((with.clone(), now.local)),
             _ => {}
         }
-        if self.sent_to_speaker(now) {
+        if self.input_active(now) {
             return self.switched_to_pc(k, cause, Some(now.local), true, w, now, out);
         }
         if self.stream_connected() {
@@ -519,7 +519,7 @@ impl Core {
                 if is_place {
                     match self.stream {
                         Stream::On { .. } => {
-                            if signal == SpeakerSignal::AirPlaySendFailed || self.sent_to_speaker(now) {
+                            if signal == SpeakerSignal::AirPlaySendFailed || self.input_active(now) {
                                 return self.start_tries(id, signal == SpeakerSignal::AirPlaySendFailed, w, now);
                             }
                             // Nothing plays: the speaker stays the place.
@@ -700,7 +700,7 @@ impl Core {
         let k = n.note.cause.speaker().clone();
         let rec = self.recs.get(&k).cloned().unwrap_or_default();
         let answered = rec.answered_ms.is_some_and(|t| t >= n.mono_ms);
-        let found = self.speaker_world(&k, w).is_some_and(|s| s.found);
+        let found = self.speaker_world(&k, w).is_some_and(SpeakerWorld::available);
         // What the app knows now, where it knows anything.
         let sign = match &n.note.cause {
             Cause::StoppedResponding { .. } | Cause::NetworkLost { .. } | Cause::NotRespondingAtStart { .. } => {

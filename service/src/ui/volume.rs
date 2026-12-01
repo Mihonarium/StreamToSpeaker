@@ -72,9 +72,17 @@ impl<'a> Slider<'a> {
     /// Draw it across the available width, 20 points tall; the new value
     /// while the person drags, clicks or uses the keys.
     pub fn show(self, ui: &mut Ui) -> Option<f32> {
+        self.show_with_focus(ui, false)
+    }
+
+    pub(crate) fn show_with_focus(self, ui: &mut Ui, focus: bool) -> Option<f32> {
         let t = Theme::of(ui.ctx());
         let sense = if self.flyout && !ui.is_enabled() { Sense::hover() } else { Sense::click_and_drag() };
         let (track, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), sense);
+        if focus {
+            resp.request_focus();
+            resp.scroll_to_me(Some(egui::Align::Center));
+        }
         resp.widget_info(|| WidgetInfo::slider(!self.flyout || ui.is_enabled(), self.value as f64, self.name));
         let (lo, hi) = (*self.range.start(), *self.range.end());
         let top = self.max_allowed.unwrap_or(hi).min(hi);

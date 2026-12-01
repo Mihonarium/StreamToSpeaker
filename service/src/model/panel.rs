@@ -300,15 +300,27 @@ pub(super) fn place_part(scene: &Scene) -> PlacePart {
             t!(lang, MutePlace, place = &name)
         },
     });
+    let mut state = state_line(scene);
+    if state.sign == Sign::Bars {
+        let quiet = level.and_then(|l| {
+            if l.muted { Some(t!(lang, VolumeMuted)) }
+            else if l.value == 0 { Some(t!(lang, PlayingAtZero)) }
+            else { None }
+        });
+        if let Some(quiet) = quiet {
+            state.sign = Sign::Still;
+            state.text = lang.join_parts(&[state.text, quiet]);
+        }
+    }
     PlacePart {
         name,
         output,
         volume,
-        state: state_line(scene, level),
+        state,
     }
 }
 
-fn state_line(scene: &Scene, level: Option<super::facts::Level>) -> StateLine {
+fn state_line(scene: &Scene) -> StateLine {
     let lang = scene.lang;
     let sit = &scene.situation;
     let line = |sign, text| StateLine {
@@ -321,7 +333,7 @@ fn state_line(scene: &Scene, level: Option<super::facts::Level>) -> StateLine {
             let ahead = sit
                 .note
                 .as_ref()
-                .filter(|n| n.ahead == Some(Ahead::InAFewSeconds));
+                .filter(|n| n.ahead == Some(Ahead::Connecting));
             let mut state = match ahead.map(|n| &n.cause) {
                 Some(Cause::NetworkLost { .. }) => {
                     line(Sign::SpinnerWarn, t!(lang, RetryNoNetwork))
@@ -417,9 +429,13 @@ fn state_line(scene: &Scene, level: Option<super::facts::Level>) -> StateLine {
             }
         }
     }
+    if let Some(output) = sit.standing.iter().find_map(|s| match s {
+        Standing::SoundOnOutput(id) => scene.output(Some(id)),
+        _ => None,
+    }) {
+        return line(Sign::Still, t!(lang, SoundOnOutput, output = &scene.output_label(output)));
+    }
     match sit.doing {
-        Doing::Playing if level.is_some_and(|l| l.muted) => line(Sign::Still, t!(lang, PlayingMuted)),
-        Doing::Playing if level.is_some_and(|l| l.value == 0) => line(Sign::Still, t!(lang, PlayingAtZero)),
         Doing::Playing => line(Sign::Bars, t!(lang, Playing)),
         Doing::NothingToPlayOn | Doing::OutputWontPlay if sit.place_speaker().is_none() => {
             let listed = sit.doing == Doing::OutputWontPlay && scene.output(sit.pc_output.as_ref()).is_some();
@@ -472,9 +488,9 @@ fn pc_row(scene: &Scene) -> PcRow {
         command: if marked {
             cancel_on_place(scene)
         } else {
-            Some(switch(Place::ThisPc))
+            scene.situation.can_switch_to_pc().then(|| switch(Place::ThisPc))
         },
-        tooltip: (!marked).then(|| t!(lang, SwitchToPc)),
+        tooltip: scene.situation.can_switch_to_pc().then(|| t!(lang, SwitchToPc)),
         outputs,
     }
 }
@@ -545,6 +561,7 @@ pub(crate) fn speaker_row(scene: &Scene, speaker: &SpeakerSeen) -> Row {
             Some(t!(lang, RowNotFoundShort)),
             t!(lang, SpokenNotFound, name = &name),
         ),
+        RowState::CantPlay => (Some(t!(lang, RowCantPlay)), t!(lang, SpeakerCantPlay, speaker = &name)),
         RowState::PlayingElse => (
             Some(t!(lang, RowPlayingElse)),
             t!(lang, SpokenPlayingElse, name = &name),
@@ -567,7 +584,7 @@ pub(crate) fn speaker_row(scene: &Scene, speaker: &SpeakerSeen) -> Row {
         RowState::NotResponding => Some(Mark::Warn),
         _ => None,
     };
-    let link = matches!(state, RowState::NotResponding | RowState::NotFound | RowState::PairWaiting { .. }).then(|| {
+    let link = matches!(state, RowState::NotResponding | RowState::NotFound | RowState::CantPlay | RowState::PairWaiting { .. }).then(|| {
         if id.is_music_assistant() {
             // Its own page says whether it is connected and what that takes.
             Act::open(t!(lang, Why), Open::MusicAssistantSettings).spoken(t!(lang, MaWhySpoken))
@@ -593,6 +610,7 @@ pub(crate) fn speaker_row(scene: &Scene, speaker: &SpeakerSeen) -> Row {
     };
     let tooltip = match state {
         RowState::NotFound if id.is_music_assistant() => Some(t!(lang, MaNotConnected)),
+        RowState::CantPlay => Some(t!(lang, SpeakerCantPlay, speaker = &name)),
         RowState::NotFound => Some(t!(lang, RowTipNotFound, speaker = &name)),
         RowState::PairWaiting { found, of } => Some(t!(lang, RowTipPairWaiting, speaker = &name, found = found, of = of)),
         RowState::RepairFirst => Some(t!(lang, RowTipRepairFirst, speaker = &name)),
@@ -659,7 +677,9 @@ pub(crate) fn listening_line(scene: &Scene, r: &super::facts::ListeningNotice) -
           other_links.push(action(allow, Allow { until_close: r.temporary }));
           other_links.push(action(t!(lang, ListeningAllowOthers), AllowAny));
           other_links.push(action(t!(lang, ListeningBlockOthers), BlockOthers));
-          (format!("{}\n{}", t!(lang, ListeningPlaying, device = &device, speaker = &speaker), t!(lang, ListeningChangeSettings)), action(stop, Stop))
+          let activity = if r.reading { t!(lang, ListeningPlaying, device = &device, speaker = &speaker) }
+              else { t!(lang, ListeningRequested, device = &device, speaker = &speaker) };
+          (format!("{activity}\n{}", t!(lang, ListeningChangeSettings)), action(stop, Stop))
         }
         Blocked => (t!(lang, ListeningBlocked, device = &device), action(t!(lang, ListeningUndo), UndoStop)),
         AllAllowed => (t!(lang, ListeningAllAllowed), action(t!(lang, ListeningUndo), UndoAny)),
@@ -796,7 +816,7 @@ fn problem_shows(scene: &Scene, place: &PlacePart, list: &ListPart, about: &Abou
         || scene.situation.confirm_in_panel.is_some()
         || scene.situation.popups.confirmation.is_some()
         || matches!(about, About::Question(_))
-        || list.rows.iter().any(|r| matches!(r.state, RowState::NotFound | RowState::NotResponding | RowState::RepairFirst | RowState::PairWaiting { .. }))
+        || list.rows.iter().any(|r| matches!(r.state, RowState::NotFound | RowState::CantPlay | RowState::NotResponding | RowState::RepairFirst | RowState::PairWaiting { .. }))
         || matches!(about, About::Search(s) if s.link.is_some())
         || list.search.as_ref().is_some_and(|s| s.link.is_some())
 }
@@ -813,10 +833,55 @@ pub(crate) fn search_line(scene: &Scene) -> Option<SearchLine> {
 pub(crate) fn none_found(lang: Lang) -> NoteView {
     NoteView {
         mark: Mark::Info,
-        title: t!(lang, NoSpeakersOnNetwork),
+        title: t!(lang, NoSpeakersListed),
         sentence: t!(lang, NoneFoundLine),
         button: Some(Act::new(t!(lang, SetSearchAgain), Command::SearchAgain)),
         close: None,
+    }
+}
+
+impl ListPart {
+    fn can_choose_speaker(&self) -> bool { self.rows.iter().any(|r| r.command.is_some()) }
+}
+
+/// Describe the choices that are actually on screen. Discovery can change
+/// while the pointer holds the visible list still. A held row can lose its action.
+pub(crate) fn welcome_directions(scene: &Scene, rows: &mut [Row]) -> Option<String> {
+    let lang = scene.lang;
+    let mut offers_chime = false;
+    let mut no_chime = Vec::new();
+    for row in rows.iter_mut().filter(|r| r.command.is_some()) {
+        let can_chime = row.place.speaker()
+            .and_then(|id| scene.situation.speaker(&id))
+            .is_some_and(|s| s.can_chime);
+        if can_chime {
+            offers_chime = true;
+            row.spoken = t!(lang, ChimeOnSpeaker, speaker = &row.name);
+            row.tooltip = Some(row.spoken.clone());
+        } else {
+            row.tooltip = Some(row.spoken.clone());
+            no_chime.push(row);
+        }
+    }
+    if !no_chime.is_empty() {
+        if offers_chime {
+            for row in no_chime {
+                let label = t!(lang, FirstNoTestChime);
+                row.spoken = lang.join_parts(&[row.spoken.clone(), label.clone()]);
+                row.tooltip = Some(row.spoken.clone());
+                row.text = Some(match row.text.take() {
+                    Some(status) => lang.join_parts(&[status, label]),
+                    None => label,
+                });
+            }
+        }
+        Some(t!(lang, FirstPickSpeaker))
+    } else if offers_chime {
+        Some(t!(lang, FirstPickChime))
+    } else if rows.iter().any(|r| matches!(r.state, RowState::PairWaiting { .. })) {
+        Some(t!(lang, FirstCheckPair))
+    } else {
+        None
     }
 }
 
@@ -824,9 +889,8 @@ pub(crate) fn first_run_search(scene: &Scene) -> Option<SearchLine> {
     if scene.notices.adapter_off.is_some() { return None; }
     let lang = scene.lang;
     let text = match scene.search.phase {
-        SearchPhase::Off if !scene.speakers.is_empty() => return None,
-        SearchPhase::NoneFound if scene.speakers.is_empty() => return None,
-        SearchPhase::NoneFound | SearchPhase::Off => t!(lang, NoSpeakersOnNetwork),
+        // The empty picker explains a completed or disabled search itself.
+        SearchPhase::NoneFound | SearchPhase::Off => return None,
         SearchPhase::Looking => t!(lang, Searching),
         SearchPhase::Found if scene.search.searching => t!(lang, LookingForMore),
         SearchPhase::Found => t!(lang, FirstLaterSpeakers),
@@ -845,7 +909,7 @@ fn about(scene: &Scene, list: &ListPart) -> About {
         return About::Note(notes::repair(scene));
     }
     if sit.standing.contains(&Standing::NoSpeakerChosen) {
-        return About::Note(notes::no_speaker_chosen(scene));
+        return About::Note(notes::no_speaker_chosen(scene, list.can_choose_speaker()));
     }
     if let Some(n) = &sit.note {
         if n.shows()
@@ -863,7 +927,7 @@ fn about(scene: &Scene, list: &ListPart) -> About {
         }
         let speaker = scene.speaker_name(&p.speaker);
         return About::Line {
-            text: if sit.only_some_apps { t!(lang, ConnectingToSpeaker, speaker = &speaker) } else { t!(
+            text: if sit.only_some_apps || matches!(sit.spot, Spot::ThisPc(None)) { t!(lang, ConnectingToSpeaker, speaker = &speaker) } else { t!(
                 lang,
                 ConnectingFromPlace,
                 speaker = &speaker,
@@ -884,7 +948,7 @@ fn about(scene: &Scene, list: &ListPart) -> About {
         }
         return delay_about(scene, id);
     }
-    if list.rows.iter().any(|row| row.command.is_some()) {
+    if list.can_choose_speaker() {
         About::Line {
             text: if sit.only_some_apps { t!(lang, ClickSpeakerApps) } else { t!(lang, ClickSpeaker) },
             link: None,
@@ -924,6 +988,9 @@ pub(crate) fn hundredths_seconds(lang: Lang, ms: u32) -> String {
 
 fn speaker_figure(lang: Lang, delay: SpeakerDelay, seconds: bool) -> String {
     if let super::facts::DelayFrom::Measured(ms) = delay.from {
+        if ms % 10 != 0 {
+            return format_delay(lang, ms.into(), false, true);
+        }
         let value = hundredths_seconds(lang, ms);
         t!(lang, FigureAbout, seconds = &value)
     } else {
@@ -952,7 +1019,7 @@ fn format_delay(lang: Lang, ms: i64, measured: bool, seconds: bool) -> String {
 }
 
 pub(crate) fn lower_limit(lang: Lang, speaker: &str, way: &WaySeen) -> String {
-    let (min, _) = way.bounds();
+    let (min, _) = way.shown_bounds();
     t!(lang, LowerDelayLimit, speaker = speaker, delay = &format_delay(lang, min.into(), true, way.way != WayChoice::Native))
 }
 
@@ -1025,7 +1092,7 @@ pub(crate) fn delay_about(scene: &Scene, id: &SpeakerId) -> About {
     let offer = (here && !dimmed && current.way == WayChoice::AirPlayShort && buffered && current.offer.is_some())
         .then(|| Act::new(t!(lang, SetTrySteady, speaker = &name), Command::UseBufferedOffer(id.clone())));
     let reset = (!dimmed && current.applies != Applies::Fixed && target != i64::from(current.delay.own_ms.max(current.adjustment_floor_ms)) && progress == Progress::Settled && offer.is_none())
-        .then(|| Act::new(t!(lang, SetDefaultDelay, ms = current.delay.own_ms.max(current.adjustment_floor_ms)), Command::UseDefaultDelay(id.clone())));
+        .then(|| Act::new(t!(lang, SetDefaultDelay, ms = current.delay.shown_setting(current.delay.own_ms.max(current.adjustment_floor_ms))), Command::UseDefaultDelay(id.clone())));
     let line = match progress {
         _ if offer.is_some() => Some(t!(lang, CuttingOut, speaker = &name)),
         _ if lower && current.applies != Applies::Fixed && current.way != WayChoice::Native =>

@@ -59,6 +59,9 @@ impl Core {
         if self.device_missing || self.recovery.repairing() {
             return Ok(Effect::Done);
         }
+        if self.speaker_world(&k, w).is_some_and(SpeakerWorld::unsupported) {
+            return Err(Refusal::ControlChanged);
+        }
         let way = self.way_for(&k, way, w);
         if by != SwitchBy::TryAgain && self.place.as_ref() == Some(&k) && way == self.place_way(w) {
             let welcome = matches!(&self.first_run, FirstRun::Two { speaker, .. } if speaker == &k)
@@ -249,12 +252,15 @@ impl Core {
     /// A person's switch to This PC (on `output`, or on This PC's output).
     /// The row of the place does nothing, but it stops a switch that is
     /// connecting or waiting.
-    pub(super) fn switch_to_pc(&mut self, output: Option<PcOutputId>, w: &World, now: Clock, out: &mut Vec<Do>) {
+    pub(super) fn switch_to_pc(&mut self, output: Option<PcOutputId>, w: &World, now: Clock, out: &mut Vec<Do>) -> Result<Effect, Refusal> {
+        if self.place.is_some() && output.is_none() && self.pc_target(w).is_none() {
+            return Err(Refusal::ControlChanged);
+        }
         self.cancel_switch(w, out);
         self.cancel_chime(out);
         self.confirm = None;
         if self.place.is_none() && (output.is_none() || output == self.pc_target(w)) {
-            return;
+            return Ok(Effect::Done);
         }
         if output.is_some() {
             self.pc_choice = output;
@@ -279,6 +285,7 @@ impl Core {
         self.place = None;
         self.place_changed(now);
         out.push(Do::Save);
+        Ok(Effect::Done)
     }
 
     /// A switch on its way stops (a newer switch took its place, or the

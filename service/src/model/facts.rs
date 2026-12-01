@@ -122,7 +122,7 @@ pub enum DelayFrom {
     /// What the speaker reported about itself: a latency of its own at or
     /// above what this PC asks for, or a Sendspin speaker's own buffer.
     Reported,
-    /// Listening estimate at the current adjustment. The control still edits the raw setting.
+    /// Listening estimate at the current adjustment.
     Measured(u32),
 }
 
@@ -138,7 +138,30 @@ impl SpeakerDelay {
         i64::from(crate::delay::Figure::adjusted(self.own_ms, self.floor_ms, self.change_ms))
     }
 
+    /// The number on the speaker page and in both exact editors.
+    pub(crate) fn shown_ms(self) -> u32 {
+        match self.from {
+            DelayFrom::Measured(ms) => ms,
+            _ => self.total_ms() as u32,
+        }
+    }
 
+    /// Distance from the adjustable setting to the listening estimate.
+    fn listening_offset(self) -> i64 {
+        match self.from {
+            DelayFrom::Measured(ms) => i64::from(ms) - i64::from(self.own_ms) - i64::from(self.change_ms),
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn shown_setting(self, setting: u32) -> u32 {
+        (i64::from(setting) + self.listening_offset()).clamp(0, u32::MAX.into()) as u32
+    }
+
+    pub(crate) fn exact_step(self, shown: u32) -> DelayStep {
+        let change = i64::from(shown) - self.listening_offset() - i64::from(self.own_ms);
+        DelayStep::SetTotal(change.clamp(i32::MIN.into(), i32::MAX.into()) as i32)
+    }
 }
 
 /// What the app offers on a way of playing to a speaker after the sound
@@ -157,8 +180,7 @@ pub enum Presence {
     Found,
     /// Remembered, not found right now.
     NotFound,
-    /// Found, but this app can't play to it (left out of the panel; its
-    /// page in Settings says why).
+    /// Announced, with no supported transport.
     CantPlay,
     /// A stereo pair with `found` of its `of` HomePods present: it can't
     /// play until they all are.
@@ -215,6 +237,8 @@ pub enum ListeningState { Playing, Refused, Allowed, AllowedWhilePlaying, Blocke
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListeningNotice {
+    /// The device has an open stream reader. Admission alone can also produce a notice.
+    pub reading: bool,
     pub part_of: bool,
     pub speaker: SpeakerId,
     pub session: u64,

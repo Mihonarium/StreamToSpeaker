@@ -299,7 +299,7 @@ pub trait ViewContent {
     fn page_input(&mut self, _ui: &egui::Ui) {}
     /// The bar's words.
     fn bar(&self, snap: &Snapshot) -> ViewBar;
-    fn has_back(&self) -> bool { true }
+    fn has_back(&self, _snap: &Snapshot) -> bool { true }
     /// The page is covered by another page or its window is closed.
     fn hidden(&mut self) {}
 

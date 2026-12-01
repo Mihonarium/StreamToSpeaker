@@ -718,6 +718,10 @@ fn sound_start_leaves_a_busy_speaker_alone() {
     r.settle();
     assert_eq!(r.default(), output(SPEAKERS));
     assert!(matches!(r.driver.situation().note.unwrap().cause, Cause::PlayingElse { speaker, .. } if speaker == id()));
+    // A stale tap was made before the phone learned of this source.
+    for command in [Command::Switch { place: Place::of_speaker(&id()), way: None }, Command::TryAgain(id()), Command::PlayOnSpeaker(id())] {
+        assert_eq!(r.driver.command(Surface::Phone, &command), Err(Refusal::OnlyFromWindow { speaker: id() }));
+    }
     assert_eq!(fake.soap_actions(), ["GetTransportInfo", "GetMediaInfo"]);
 }
 
@@ -1089,6 +1093,33 @@ fn a_sonos_and_its_twin_share_a_row_and_airplay_follows_the_delay_choice() {
     assert_eq!(result[2].1.ways, [AirPlayShort]);
 }
 
+#[test]
+fn reported_unplayable_receivers_never_offer_an_airplay_way() {
+    for kind in [SpeakerKind::AirPlay, SpeakerKind::AppleTv, SpeakerKind::HomePod, SpeakerKind::HomePodPair] {
+        let row = SpeakerFacts {
+            id: SpeakerId::new("receiver"), name: "Room".into(), own_name: "Room".into(), address: String::new(),
+            kind, presence: Presence::CantPlay, twin: None, used_here: false, hidden: false, last_used: None,
+            advertises_password: false,
+        };
+        for presence in [Presence::Found, Presence::CantPlay, Presence::WaitingForPair { found: 1, of: 2 }, Presence::NotFound] {
+            let receiver = SpeakerFacts { presence, ..row.clone() };
+            let rows = world::fold(&[receiver], |_| Some(crate::delay::DelayChoice::Short));
+            let s = &rows[0].1;
+            assert_eq!(s.found, presence != Presence::NotFound);
+            assert_eq!(s.unsupported(), presence == Presence::CantPlay);
+            assert_eq!(s.can_chime, presence == Presence::Found);
+            assert_eq!(!s.ways.is_empty(), presence == Presence::Found);
+        }
+        let native = SpeakerFacts { id: SpeakerId::new("native"), kind: SpeakerKind::Sonos, presence: Presence::Found,
+            twin: Some(row.id.clone()), ..row.clone() };
+        let receiver = SpeakerFacts { twin: Some(native.id.clone()), ..row };
+        let folded = world::fold(&[receiver, native], |_| None);
+        assert_eq!(folded.len(), 1);
+        assert_eq!(folded[0].1.ways, [WayChoice::Native]);
+        assert!(folded[0].1.available());
+    }
+}
+
 mod connections;
 mod scene;
 mod run;
@@ -1286,8 +1317,8 @@ fn the_playback_check_says_when_windows_treats_the_speakers_network_as_public() 
         r.driver.look();
         published += 1;
         port.publish(view(r.driver.scene(), None, false, published));
-        let c = settings.playback_check();
-        assert_eq!(c.taking, Some(Err(Taking::NotAsking { two_ways: false })));
+        let c = settings.playback_check(&port.snapshot().scene);
+        assert_eq!(c.taking, Some(Taking::NotAsking { two_ways: false }));
         c.public_network
     };
     let wired = || conn("wire", "ad-2", Some("Office"), ConnKind::Wired, Some(false));
@@ -1311,7 +1342,7 @@ fn the_playback_check_says_when_windows_treats_the_speakers_network_as_public() 
     assert_eq!(found(&mut r, vec![conn("home", "ad-1", Some("HomeNet"), ConnKind::WiFi, Some(false))]).as_deref(), Some("HomeNet"));
     r.app.set_listening_mode(ListeningMode::AlwaysBlock);
     assert!(r.app.check_stream_client("192.0.2.77".parse().unwrap()).is_err());
-    let c = settings.playback_check();
+    let c = settings.playback_check(&port.snapshot().scene);
     assert_eq!(c.turned_away.len(), 1);
     assert_eq!(c.public_network, None);
 }
@@ -1331,8 +1362,8 @@ fn a_device_allowed_from_the_playback_check_gets_the_sound_whenever_its_speaker_
     // What the step finds, and the devices it says were turned away, each
     // with whether it is allowed since.
     let found = || {
-        let c = settings.playback_check();
-        assert_eq!(c.taking, Some(Err(Taking::NotAsking { two_ways: false })));
+        let c = settings.playback_check(&port.snapshot().scene);
+        assert_eq!(c.taking, Some(Taking::NotAsking { two_ways: false }));
         c.turned_away.into_iter().map(|away| {
             assert_eq!(away.device, None, "the search doesn't know these devices");
             (away.address, away.allowed)
@@ -1441,7 +1472,7 @@ fn closing_a_playing_fixture_ends_its_event_subscriptions() {
 }
 
 #[test]
-fn a_listener_allowed_for_the_speaker_counts_in_both_playback_checks() {
+fn a_companion_keeps_its_stream_without_confirming_speaker_reception() {
     use crate::settings::{real::AppSettings, port::{SettingsPort, Taking}};
     use crate::model::{view::view, PortCore};
     let fake = FakeRenderer::start(answer);
@@ -1451,7 +1482,7 @@ fn a_listener_allowed_for_the_speaker_counts_in_both_playback_checks() {
     r.app.engine_port.set(Arc::downgrade(&port)).unwrap();
     let settings = AppSettings::new(r.app.clone());
     let _local = r.app.hub.subscribe_from("127.0.0.2".parse().unwrap());
-    assert!(matches!(settings.playback_check().taking, Some(Err(Taking::NotAsking { .. }))));
+    assert!(matches!(settings.playback_check(&port.snapshot().scene).taking, Some(Taking::NotAsking { .. })));
     let sub: std::net::IpAddr = "192.0.2.71".parse().unwrap();
     r.app.allow_for(DEN, sub, None);
     let _listener = r.app.hub.subscribe_from(sub);
@@ -1460,7 +1491,7 @@ fn a_listener_allowed_for_the_speaker_counts_in_both_playback_checks() {
     r.advance(20_000);
     r.driver.look();
     assert_eq!(r.app.session_number(), number);
-    assert!(matches!(settings.playback_check().taking, Some(Ok(Taking::Yes))));
+    assert_eq!(settings.playback_check(&port.snapshot().scene).taking, Some(Taking::OtherReader(sub.to_string())));
 }
 
 #[test]
@@ -1533,7 +1564,10 @@ fn playing_note_allows_closes_and_undoes_each_global_choice() {
     assert!(r.app.check_listening_peer(a, None).is_ok());
     r.driver.look();
     let popup = r.driver.situation().popups.popup.unwrap();
-    assert!(matches!(popup.what, Popup::OtherDevicePlaying { address, .. } if address == a));
+    assert!(matches!(popup.what, Popup::OtherDevicePlaying { address, reading: false, .. } if address == a));
+    assert!(note(&mut r).text.contains("asked to play the stream"));
+    let _reader = r.app.hub.subscribe_from(a.ip);
+    assert!(note(&mut r).text.contains("is playing the stream"));
     r.send(Command::ClosePopup);
     assert!(r.app.check_listening_peer(a, None).is_ok());
     r.driver.look();
@@ -1645,7 +1679,7 @@ fn a_refused_room_keeps_its_name_when_a_search_lists_it_in_the_group() {
     assert!(refused.part_of);
     assert_eq!(refused.name.as_deref(), Some("Bedroom"));
     assert_eq!(refused.group_of, Some((DEN.into(), "Den".into())));
-    let check = settings.playback_check();
+    let check = settings.playback_check(&port.snapshot().scene);
     assert_eq!(check.group_leader.as_deref(), Some("Den"));
     assert_eq!(check.turned_away[0].device.as_deref(), Some("Bedroom"));
 }

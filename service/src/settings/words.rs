@@ -112,6 +112,11 @@ pub fn about(lang: Lang, ms: u32) -> String {
     crate::model::panel::delay_figure(lang, crate::model::facts::SpeakerDelay::asked(ms))
 }
 
+/// A standalone result labels what the estimate measures.
+pub fn estimated_delay(lang: Lang, ms: u32) -> String {
+    w!(lang, SetEstimatedDelay, delay = &about(lang, ms))
+}
+
 pub(super) fn shortcut_name(keys: &[String]) -> String {
     keys.iter().map(|k| match k.as_str() {
         "," => "Comma", "." => "Period", ";" => "Semicolon", "/" => "Slash", "\\" => "Backslash",

@@ -197,11 +197,15 @@ test('a link that stops working is asked again slowly, works again by itself, an
 
 test('exact delay explains the floor and sends the corrected value only after confirmation', async () => {
   const p = phone();
-  const exact = { ms: 200, min_ms: 120, max_ms: 2000, range: 'Kitchen’s delay can be from 120 to 2000 ms.',
+  const exact = { open: 'Type an exact delay…', label: 'Delay', ms: 200, min_ms: 120, max_ms: 2000,
+    range: 'Kitchen’s delay can be from 120 to 2000 ms.',
     below: 'Kitchen can’t play with less delay than 0.12 s.', above: 'The nearest delay Kitchen can use is 2000 ms.' };
   await p.healthy('Kitchen', [], { connection: 'c', speaker_id: 'k', columns: [], exact });
   p.element('exact-open').fire('click');
   const input = p.element('exact-ms');
+  assert.equal(input.value, '200');
+  assert.equal(p.element('exact-label').textContent, 'Delay');
+  assert.equal(p.element('exact-range').textContent, exact.range);
   input.value = '80';
   input.fire('input');
   assert.equal(p.element('exact-set').disabled, true);
@@ -226,4 +230,18 @@ test('each phone choice shows its connection and announces the same name and del
   assert.deepEqual(buttons.map(b => b.children.map(span => span.textContent)), choices);
   assert.deepEqual(buttons.map(b => b.getAttribute('aria-label')), options.map(o => o.spoken));
   assert.deepEqual(buttons.map(b => b.getAttribute('aria-pressed')), ['false', 'true', 'false']);
+});
+
+test('a speaker that became busy before the tap keeps playing', async () => {
+  const p = phone();
+  const kitchen = { id: 'kitchen', name: 'Kitchen', spoken: 'Kitchen', can_switch: true };
+  await p.healthy('pc', [kitchen]);
+  const list = p.element('places');
+  const row = list.firstChild.firstChild;
+  assert.equal(row.disabled, false);
+  p.timer(1000);
+  await p.healthy('pc', [{ ...kitchen, state: 'Playing something else', can_switch: false }]);
+  assert.equal(row.disabled, true);
+  list.fire('click', { target: { closest: () => row } });
+  assert.deepEqual(p.posts, []);
 });

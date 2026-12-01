@@ -162,7 +162,7 @@ fn view(speaker: &'static str, ms: u32, change_ms: i32, note: Option<DelayNote>)
 /// control, its state, and what to force on it (`state:name`).
 struct Case {
     caption: String,
-    title: &'static str,
+    title: String,
     line2: &'static str,
     level: u8,
     view: DelayView<'static>,
@@ -171,12 +171,7 @@ struct Case {
 }
 
 fn case(caption: &str, view: DelayView<'static>, note_app: &'static str) -> Case {
-    let title = match view.speaker {
-        "Kitchen" => "Playing on Kitchen",
-        "Office" => "Playing on Office",
-        "Den TV" => "Playing on Den TV",
-        _ => "Playing on Desk Speaker",
-    };
+    let title = t!(Lang::English, PlayingTitle, speaker = view.speaker);
     let level = match view.speaker {
         "Kitchen" => 32,
         "Desk Speaker" => 40,
@@ -201,7 +196,7 @@ fn board(ui: &mut Ui, st: &mut Stage, per_row: usize, cases: Vec<Case>) {
                     ui.allocate_ui(Vec2::new(NOW_CARD_W, 0.0), |ui| {
                         ui.vertical(|ui| {
                             board_caption(ui, &c.caption);
-                            now_card(ui, c.title, c.line2, c.level, |ui| {
+                            now_card(ui, &c.title, c.line2, c.level, |ui| {
                                 let _ = DelayControl::new(&c.view, &mut c.state).show(ui);
                             });
                             if c.state.amount_is_open() {
@@ -669,7 +664,7 @@ fn menus(ui: &mut Ui, st: &mut Stage) {
                 let _ = MenuItem::new("Help").show(ui);
                 let _ = MenuItem::new("About").show(ui);
                 menu_separator(ui);
-                let _ = MenuItem::new("Quit (sound returns to this PC)").show(ui);
+                let _ = MenuItem::new(&t!(Lang::English, QuitAndPlayOnPc)).show(ui);
             });
         });
         ui.vertical(|ui| {
@@ -690,7 +685,7 @@ fn menus(ui: &mut Ui, st: &mut Stage) {
             frame.show(ui, |ui| {
                 ui.set_width(280.0);
                 ui.spacing_mut().item_spacing.y = 0.0;
-                menu_header(ui, "Playing on Kitchen");
+                menu_header(ui, &t!(Lang::English, PlayingTitle, speaker = "Kitchen"));
                 menu_separator(ui);
                 let _ = MenuItem::new("This PC").show(ui);
                 let _ = MenuItem::new("Kitchen").checked(true).show(ui);

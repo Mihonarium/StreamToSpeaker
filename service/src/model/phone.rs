@@ -173,8 +173,7 @@ pub struct Step {
     pub ms: u32,
 }
 
-/// *Type an exact delay…*: the delay itself, sent as `POST /api/delay`
-/// with `delay_ms`.
+/// The phone sends the displayed delay as `delay_ms` to `POST /phone/delay`.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Exact {
     /// *Type an exact delay…*
@@ -316,18 +315,18 @@ pub fn doable(cmd: &Command) -> bool {
 /// a phone, and not a switch to a speaker the app would ask about first
 /// (one that may be playing something else), which only its window makes.
 pub fn done_here(view: &View, cmd: &Command) -> bool {
-    let asks_first = |k: &super::state::SpeakerId| {
-        let list = &view.panel.list;
-        list.rows.iter().any(|row| {
-            row.place.speaker().as_ref() == Some(k) && matches!(row.state, RowState::PlayingElse | RowState::MayBeInUse)
-        })
+    doable(cmd) && busy_target(&view.scene.situation, cmd).is_none()
+}
+
+/// A busy speaker can be taken over from the PC. Check the same rule
+/// when offering a phone control and when the engine receives its command.
+pub(crate) fn busy_target(situation: &super::situation::Situation, cmd: &Command) -> Option<super::SpeakerId> {
+    let id = match cmd {
+        Command::Switch { place, .. } => place.speaker()?,
+        Command::PlayOnSpeaker(k) | Command::TryAgain(k) => k.clone(),
+        _ => return None,
     };
-    let switches_to = match cmd {
-        Command::Switch { place, .. } => place.speaker(),
-        Command::PlayOnSpeaker(k) | Command::TryAgain(k) => Some(k.clone()),
-        _ => None,
-    };
-    doable(cmd) && !switches_to.is_some_and(|k| asks_first(&k))
+    situation.speaker(&id).is_some_and(|s| matches!(s.state, RowState::PlayingElse | RowState::MayBeInUse)).then_some(id)
 }
 
 /// The name an act goes by: the same for the same command, so a page that
@@ -491,7 +490,7 @@ impl<'a> Page<'a> {
                 spoken: pc.tooltip.clone().unwrap_or_else(|| pc.name.clone()),
             }]
         };
-        places.extend(panel.list.rows.iter().map(entry));
+        places.extend(panel.list.rows.iter().map(|row| entry(view, row)));
         let search = match &panel.about {
             About::Search(s) => Some(s),
             _ => panel.list.search.as_ref(),
@@ -574,18 +573,18 @@ impl<'a> Page<'a> {
             Some(way) => {
                 let delay = way.delay;
                 let default = d.reset.as_ref().map(|a| self.button(a));
-                let (min_ms, max_ms) = way.bounds();
+                let (min_ms, max_ms) = way.shown_bounds();
                 let name = self.view.scene.speaker_name(&d.speaker);
                 Some(Exact {
                     min_ms, max_ms,
-                    range: t!(lang, SetDelayRange, speaker = &name, min = min_ms, max = max_ms),
+                    range: way.setting_range(lang, &name),
                     below: super::panel::lower_limit(lang, &name, way),
                     above: t!(lang, SetNearestDelay, speaker = &name, ms = max_ms),
                     open: t!(lang, SetExactDelay),
                     label: t!(lang, DelayLabel),
                     unit: t!(lang, MsUnit),
                     set: t!(lang, SetDelayValue),
-                    ms: u32::try_from(delay.total_ms()).unwrap_or(u32::MAX),
+                    ms: delay.shown_ms(),
                     default,
                 })
             }
@@ -609,17 +608,14 @@ fn tapped(lang: Lang, line: &str) -> String {
 
 /// A row as a phone gets it. Its *Why?* and its settings are help on the
 /// PC: on a phone the row says its state.
-fn entry(row: &Row) -> Entry {
-    // A switch the app would ask about first (a speaker playing something
-    // else) is offered as the panel offers it: the app refuses it from a
-    // phone, and its answer says where to make it.
+fn entry(view: &View, row: &Row) -> Entry {
     let id = row.place.speaker().map(|s| s.as_str().to_string()).unwrap_or_default();
     Entry {
         id,
         name: row.name.clone(),
         state: row.text.clone(),
         current: row.marked,
-        can_switch: !row.marked && !row.grey && matches!(row.command, Some(Command::Switch { .. })),
+        can_switch: !row.marked && !row.grey && row.command.as_ref().is_some_and(|cmd| matches!(cmd, Command::Switch { .. }) && done_here(view, cmd)),
         warn: row.mark == Some(Mark::Warn),
         busy: row.state == RowState::Connecting,
         spoken: row.spoken.clone(),
@@ -751,13 +747,16 @@ mod tests {
     }
 
     #[test]
-    fn a_speaker_the_app_would_ask_about_first_is_offered_as_the_panel_offers_it() {
-        // A tap asks the app, which refuses from a phone and says where to
-        // switch: a row that looked dead would say nothing.
-        let s = status_of("pc-kitchen-playing-something-else");
-        let kitchen = s.places.iter().find(|e| e.name == "Kitchen").unwrap();
-        assert!(kitchen.can_switch, "{kitchen:?}");
-        assert_eq!(kitchen.state.as_deref(), Some("Playing something else"));
+    fn reported_phone_rows_follow_the_same_action_rule_as_every_offer() {
+        for (name, view) in every_view() {
+            let status = status(&view);
+            for row in &view.panel.list.rows {
+                let id = row.place.speaker().unwrap();
+                let place = status.places.iter().find(|p| p.id == id.as_str()).unwrap();
+                let allowed = !row.marked && !row.grey && row.command.as_ref().is_some_and(|c| matches!(c, Command::Switch { .. }) && done_here(&view, c));
+                assert_eq!(place.can_switch, allowed, "{name}: {}", row.name);
+            }
+        }
     }
 
     #[test]

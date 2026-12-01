@@ -193,7 +193,7 @@ impl SettingsPort for ScriptedSettings {
     }
     fn finish_delay_check(&self, _run: &crate::delay::check::Check, _heard: crate::airplay::record::Heard) -> bool { true }
     fn chime_check(&self, _: &crate::model::SpeakerId) -> ChimeCheck { self.state.lock().unwrap().chime.clone() }
-    fn playback_check(&self) -> PlaybackCheck {
+    fn playback_check(&self, _: &crate::model::scene::Scene) -> PlaybackCheck {
         self.state.lock().unwrap().playback.clone()
     }
     fn driver_again(&self) -> DriverAgain {
@@ -469,7 +469,6 @@ fn row(id: &str, name: &str, kind: SpeakerKind, presence: Presence) -> SpeakerRo
         kind,
         presence,
         added_by_address: false,
-        cant_play: None,
     }
 }
 
@@ -646,7 +645,7 @@ pub fn example() -> State {
             playing: Some(Ok(None)),
             windows: Some(Ok(WindowsSends::ToUs)),
             connected: Some(Ok(())),
-            taking: Some(Ok(Taking::Yes)),
+            taking: Some(Taking::Yes),
             group_leader: None,
             turned_away: Vec::new(),
             public_network: None,

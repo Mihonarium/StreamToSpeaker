@@ -238,6 +238,8 @@ impl ViewContent for SettingsView {
             if offer {
                 use crate::model::text::Key;
                 let state = match super::music_assistant::state_key(&ma) {
+                    Key::SetMaStateFailed => Some(w!(lang, SetMaStateFailed)),
+                    Key::SetMaPairingPaused => Some(w!(lang, SetMaPairingPaused)),
                     Key::SetMaStateNotConnected => Some(w!(lang, SetMaNotConnectedNow)),
                     Key::SetMaStateSettingUp => Some(w!(lang, SetMaSetupUnfinished)),
                     _ => None,
@@ -328,7 +330,7 @@ impl ViewContent for SettingsView {
             if page_link(&w!(lang, SetNavAbout)).show(ui).clicked() { ask(Ask::View(Box::new(AboutView::new(self.port.clone())))); }
         });
         let some = g.what_plays.map_or(snap.scene.situation.only_some_apps, |mode| mode == WhatPlays::OnlySentApps);
-        let label = if some { w!(lang, QuitLeavingAppsSilent) } else if snap.scene.situation.place_speaker().is_some() { w!(lang, QuitAndPlayOnPc) } else { w!(lang, Quit) };
+        let label = crate::model::by_clock::quit_label(&snap.scene, some);
         if page_button(&label).show(ui).clicked() { ask(Ask::Command(crate::model::Command::Quit)); }
         thin(ui);
         self.advanced.show(ui, self.port.as_ref());

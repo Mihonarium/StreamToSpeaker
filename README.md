@@ -227,7 +227,7 @@ Music Assistant is a music server, often run with Home Assistant, that plays
 on many kinds of speakers; Sendspin is its way of streaming to them.
 
 **Sendspin speakers**, such as ESPHome speakers that play from Music
-Assistant: turn on **Search for Sendspin speakers** under **Speaker missing?**.
+Assistant: turn on **Use Sendspin speakers** under **Speaker missing?**.
 This PC then plays to them directly, without Music Assistant. A speaker that
 asks to be paired shows or says a code: type it when the app asks. The
 pairing is remembered.

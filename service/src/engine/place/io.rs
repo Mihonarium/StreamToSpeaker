@@ -125,6 +125,14 @@ pub struct SpeakerWorld {
 }
 
 impl SpeakerWorld {
+    pub(crate) fn unsupported(&self) -> bool {
+        self.found && self.ways.is_empty() && self.grouped_with.is_none() && self.pair_waiting.is_none()
+    }
+
+    pub(crate) fn available(&self) -> bool {
+        self.found && (!self.ways.is_empty() || self.grouped_with.is_some())
+    }
+
     /// A speaker that is found, by one way, and says what it is doing.
     pub fn found(id: &str) -> Self {
         SpeakerWorld {

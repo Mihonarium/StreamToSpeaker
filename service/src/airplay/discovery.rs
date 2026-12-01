@@ -66,7 +66,7 @@
 //! every member present.
 
 use anyhow::Result;
-use log::{debug, info, warn};
+use log::debug;
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo, TxtProperties};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
@@ -1278,42 +1278,15 @@ fn announced_firmware(airplay: Option<&Software>, raop: &Software) -> Option<Str
 pub fn spawn_airplay_discovery_on(
     state: Arc<AirPlayDiscoveryState>,
     daemon: ServiceDaemon,
-) -> Result<()> {
-    info!("AirPlay discovery: browsing {} + {}", RAOP_SERVICE, AIRPLAY_SERVICE);
-
-    for service in [RAOP_SERVICE, AIRPLAY_SERVICE] {
-        let receiver = daemon
-            .browse_with_txt(service, service == AIRPLAY_SERVICE)
-            .map_err(|e| anyhow::anyhow!("mdns browse {}: {}", service, e))?;
+) -> Result<Vec<crate::discovery_net::RefreshBrowse>> {
+    [RAOP_SERVICE, AIRPLAY_SERVICE].into_iter().map(|service| {
         let state = state.clone();
-        // Each consumer holds its own clone of the daemon handle so the
-        // background daemon thread stays alive as long as either consumer
-        // is running.
-        let daemon = daemon.clone();
-        thread::Builder::new()
-            .name(format!("stream-to-speaker-airplay-mdns:{}", service))
-            .spawn(move || {
-                let _daemon_keepalive = daemon;
-                loop {
-                    match receiver.recv_timeout(Duration::from_secs(60)) {
-                        Ok(ServiceEvent::ServiceResolved(info)) => {
-                            ingest_resolution(&state, service, &info);
-                        }
-                        Ok(ServiceEvent::ServiceRemoved(_, fullname)) => {
-                            ingest_removal(&state, service, &fullname);
-                        }
-                        Ok(_) => { /* SearchStarted / ServiceFound / etc. */ }
-                        Err(flume::RecvTimeoutError::Timeout) => {}
-                        Err(flume::RecvTimeoutError::Disconnected) => {
-                            warn!("AirPlay mDNS daemon disconnected ({}); discovery stops", service);
-                            return;
-                        }
-                    }
-                }
-            })?;
-    }
-
-    Ok(())
+        crate::discovery_net::browse_service(daemon.clone(), service, service == AIRPLAY_SERVICE, move |event| match event {
+            ServiceEvent::ServiceResolved(info) => ingest_resolution(&state, service, &info),
+            ServiceEvent::ServiceRemoved(_, fullname) => ingest_removal(&state, service, &fullname),
+            _ => {}
+        })
+    }).collect()
 }
 
 // -----------------------------------------------------------------------------

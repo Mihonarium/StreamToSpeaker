@@ -92,7 +92,7 @@ impl MainWindow {
             (Some((page, _)), Some(step)) if page.same_page(step) => page.step = step.clone(),
             (_, Some(step)) => {
                 self.home();
-                self.welcome = Some((FirstRunPage::new(step.clone()), ViewState::opened()));
+                self.welcome = Some((FirstRunPage::new(step.clone()), ViewState::default()));
             }
             (Some(_), None) => {
                 self.home();
@@ -556,13 +556,13 @@ mod tests {
     }
 
     #[test]
-    fn escape_cancels_in_the_welcome_picker_and_goes_back_on_the_chime_page() {
+    fn escape_cancels_the_connection_from_either_welcome_page() {
         use crate::model::{samples, situation::SwitchBy};
         use crate::ui::{preview, theme::Mode};
 
         for (step, expected) in [
             (FirstRunStep::One, Command::CancelSwitch),
-            (FirstRunStep::Two { speaker: SpeakerId::new("kitchen"), level: None, limit: 100 }, Command::FirstRunAction(FirstRunAction::ChooseAnother)),
+            (FirstRunStep::Two { speaker: SpeakerId::new("kitchen"), level: None, limit: 100 }, Command::CancelSwitch),
         ] {
             let port = ScriptedEngine::new("pc-plain");
             let mut scene = samples::named("pc-connecting-to-kitchen");

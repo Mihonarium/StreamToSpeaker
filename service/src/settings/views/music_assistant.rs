@@ -130,6 +130,8 @@ pub(super) fn state_key(v: &MaView) -> crate::model::text::Key {
     use crate::model::text::Key::*;
     match v.offer {
         None | Some(false) => SetMaStateOff,
+        Some(true) if v.failed.is_some() => SetMaStateFailed,
+        Some(true) if v.paused && !v.paired_connection && v.paired_with.is_empty() => SetMaPairingPaused,
         Some(true) if !v.paired_with.is_empty() && v.found_by.is_none() => SetMaStateNotConnected,
         Some(true) if v.paired_connection && v.played.is_some() => SetMaStateReady,
         Some(true) => SetMaStateSettingUp,
@@ -181,23 +183,24 @@ impl ViewContent for MusicAssistantView {
         if v.paused && marked(ui, Mark::Warning, Tone::Primary, &w!(lang, SetMaPausedBoth), &[&w!(lang, SetMaAllowAgain)]).is_some() {
             self.port.act(Act::AllowPairingAgain);
         }
-        thin(ui);
+        let pairing_paused = state_key(&v) == crate::model::text::Key::SetMaPairingPaused;
+        if !pairing_paused { thin(ui); }
         let pc = v.previous_name.as_deref().unwrap_or(&v.appears_as);
         let connected = v.found_by.is_some();
         let paired = !v.paired_with.is_empty();
         let played = v.paired_connection && v.played.is_some();
-        if paired && !connected {
+        if v.failed.is_some() {
+            sentence(ui, &w!(lang, SetMaRetryOffer));
+            self.paired_lines(ui, lang, &v);
+        } else if paired && !connected {
             // Set up earlier and not connected now. The steps would show a
             // later one done under an earlier one that isn't, so the view
-            // says what holds in plain lines. A failure to start is said
-            // above and is the reason then.
-            if v.failed.is_none() {
-                sentence(ui, &w!(lang, SetMaNotConnected));
-            }
+            // says what holds in plain lines.
+            sentence(ui, &w!(lang, SetMaNotConnected));
             public_network(ui, lang, &v, ask);
             self.elsewhere_part(ui, lang);
             self.paired_lines(ui, lang, &v);
-        } else {
+        } else if !pairing_paused {
             let mark = |done: bool, current: bool| {
                 if done {
                     StepMark::Done
@@ -217,10 +220,13 @@ impl ViewContent for MusicAssistantView {
             });
             step(ui, 2, mark(v.paired_connection, connected && !v.paired_connection), &w!(lang, SetMaStep2), |ui| {
                 if paired { self.paired_lines(ui, lang, &v); }
-                if !v.paired_connection {
-                    sentence(ui, &w!(lang, SetMaStep2Line, pc = pc));
+                if !v.paired_connection && !v.paused {
+                    let how = w!(lang, SetMaStep2Line, pc = pc);
                     if let Some((code, left)) = &v.code {
+                        sentence(ui, &format!("{how} {}", w!(lang, SetMaTypeCode)));
                         code_box(ui, lang, &mut self.st, code, *left);
+                    } else {
+                        sentence(ui, &how);
                     }
                 }
             });

@@ -103,7 +103,7 @@ pub fn show_view(
     // The bar: the title and its line, with the arrow and the button on
     // their middle.
     let bar = view.bar(snap);
-    let has_back = view.has_back();
+    let has_back = view.has_back(snap);
     let mut back = false;
     let mut pressed = false;
     let bar_used = {

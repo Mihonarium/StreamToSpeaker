@@ -97,6 +97,16 @@ pub enum RepairNow {
 }
 
 impl WaySeen {
+    pub(crate) fn setting_range(&self, lang: Lang, speaker: &str) -> String {
+        let (min, max) = self.shown_bounds();
+        t!(lang, SetDelayRange, speaker = speaker, min = min, max = max)
+    }
+
+    pub(crate) fn shown_bounds(&self) -> (u32, u32) {
+        let (min, max) = self.bounds();
+        (self.delay.shown_setting(min), self.delay.shown_setting(max))
+    }
+
     pub fn bounds(&self) -> (u32, u32) {
         let min = self.delay.own_ms.saturating_sub(self.range.max_removed_ms).max(self.adjustment_floor_ms);
         (min, self.delay.own_ms.saturating_add(self.range.max_added_ms).max(min))
@@ -157,7 +167,7 @@ impl SpeakerSeen {
 
 impl RowState {
     pub(crate) fn grey(self) -> bool {
-        matches!(self, Self::NotFound | Self::RepairFirst | Self::PairWaiting { .. })
+        matches!(self, Self::NotFound | Self::CantPlay | Self::RepairFirst | Self::PairWaiting { .. })
     }
 }
 
@@ -215,7 +225,7 @@ impl Scene {
         }
     }
 
-    pub(super) fn output(&self, id: Option<&PcOutputId>) -> Option<&PcOutput> {
+    pub(crate) fn output(&self, id: Option<&PcOutputId>) -> Option<&PcOutput> {
         id.and_then(|id| self.outputs.iter().find(|output| &output.id == id))
     }
 

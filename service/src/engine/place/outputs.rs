@@ -11,15 +11,20 @@ use super::io::OutputWorld;
 /// The PC's own output among `outputs` (connected now), given the outputs
 /// used last, most recent first. `None`: this PC has nothing to play on.
 pub fn pc_own_output(used_last: &[PcOutputId], outputs: &[OutputWorld]) -> Option<PcOutputId> {
-    let connected = |id: &PcOutputId| outputs.iter().any(|o| &o.id == id);
-    if let Some(id) = used_last.iter().find(|id| connected(id)) {
-        return Some(id.clone());
-    }
-    let of_kind = |kind: OutputKind| outputs.iter().find(|o| o.kind == kind).map(|o| o.id.clone());
-    of_kind(OutputKind::Speakers)
-        .or_else(|| of_kind(OutputKind::Headphones))
-        .or_else(|| of_kind(OutputKind::Display))
-        .or_else(|| of_kind(OutputKind::Other))
+    preferred_output(used_last, outputs.iter()).map(|o| o.id.clone())
+}
+
+pub(super) fn preferred_output<'a>(
+    used_last: &[PcOutputId],
+    outputs: impl Iterator<Item = &'a OutputWorld> + Clone,
+) -> Option<&'a OutputWorld> {
+    let recent = used_last.iter().find_map(|id| outputs.clone().find(|o| &o.id == id));
+    recent.or_else(|| outputs.min_by_key(|o| match o.kind {
+        OutputKind::Speakers => 0,
+        OutputKind::Headphones => 1,
+        OutputKind::Display => 2,
+        OutputKind::Other => 3,
+    }))
 }
 
 /// `id` becomes the most recently used output.

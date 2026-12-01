@@ -22,17 +22,23 @@ pub struct SpeakerOptions {
     pub(super) exact_delay: Option<(WayChoice, ExactDelay)>,
     st: PageState,
     saved_at: Option<f64>,
+    focus_volume_limit: bool,
     gone: bool,
     pub(super) check: super::delay_check::DelayCheck,
 }
 
 impl SpeakerOptions {
     pub fn new(port: Arc<dyn SettingsPort>, id: &str) -> Self {
-        Self { port, id: id.into(), exact_delay: None, st: PageState::default(), saved_at: None, gone: false, check: Default::default() }
+        Self { port, id: id.into(), exact_delay: None, st: PageState::default(), saved_at: None, focus_volume_limit: false, gone: false, check: Default::default() }
     }
 
     pub(super) fn open_exact_delay(&mut self, way: &crate::model::scene::WaySeen) {
         self.exact_delay = Some((way.way, ExactDelay::new(way.delay)));
+    }
+
+    pub(super) fn at_volume_limit(mut self) -> Self {
+        self.focus_volume_limit = true;
+        self
     }
 
     pub fn with_open(mut self, fold: &str) -> Self {
@@ -58,6 +64,7 @@ impl ViewContent for SpeakerOptions {
         let title = row.map(|r| r.name.clone()).or_else(|| v.as_ref().map(|v| v.row.name.clone())).unwrap_or_else(|| snap.scene.speaker_name(&SpeakerId::new(&self.id)));
         let line = if self.playing(snap) { Some(snap.panel.place.state.text.clone()) }
             else if let Some(row) = row { row.text.clone() }
+            else if v.as_ref().is_some_and(|v| v.row.presence == Presence::CantPlay) { Some(w!(lang, RowCantPlay)) }
             else if v.is_some_and(|v| matches!(v.row.presence, Presence::NotFound { .. })) { Some(w!(lang, RowNotFoundShort)) }
             else { None };
         ViewBar { title, line, button: None }
@@ -81,12 +88,17 @@ impl ViewContent for SpeakerOptions {
         // A pair waiting for one of its HomePods can't be switched to yet:
         // its page leads where that is explained.
         let waiting = row.is_some_and(|r| matches!(r.state, RowState::PairWaiting { .. }));
+        let unsupported = v.row.presence == Presence::CantPlay || row.is_some_and(|r| r.state == RowState::CantPlay);
         let here = snap.scene.situation.place_speaker() == Some(&id);
         let can_chime = snap.scene.situation.speaker(&id).is_some_and(|s| s.can_chime);
         let chime = w!(lang, PlayTestChime);
         buttons(ui, |ui| {
-            if missing || waiting {
-                if page_button(&w!(lang, SetSearchAgain)).show(ui).clicked() { self.port.act(Act::SearchAgain); }
+            if unsupported || missing || waiting {
+                if !unsupported {
+                    let searching = snap.scene.search.searching;
+                    let label = if searching { w!(lang, Searching) } else { w!(lang, SetSearchAgain) };
+                    if page_button(&label).enabled(!searching).show(ui).clicked() { self.port.act(Act::SearchAgain); }
+                }
                 // What keeps a speaker from being found: the link its row
                 // has in the panel.
                 if page_link(&w!(lang, Why)).accessible_name(w!(lang, MissingWhySpoken, speaker = name)).show(ui).clicked() {
@@ -113,7 +125,7 @@ impl ViewContent for SpeakerOptions {
             sentence(ui, &group_words(lang, g));
         }
 
-        if !missing && !waiting {
+        if !missing && !waiting && !unsupported {
             let reach = match v.row.kind {
                 SpeakerKind::Sonos | SpeakerKind::SonosPair | SpeakerKind::SonosGroup => w!(lang, SetSonosMoreRooms),
                 _ => w!(lang, SetOneAtATime),
@@ -202,7 +214,10 @@ impl ViewContent for SpeakerOptions {
             if d.rows.iter().any(|row| row.enabled) && self.port.general().shortcuts.is_some() {
                 if super::parts::wrapped_link(ui, &w!(lang, SetDelayKeysLink)).clicked() { ask(Ask::Open(Open::DelayShortcutSettings)); }
             }
-            if !self.playing(snap) { widgets::note(ui, &w!(lang, SetInactiveDelay, speaker = name)); }
+            if !self.playing(snap) {
+                let inactive = if way.is_some() { w!(lang, SetInactiveDelay, speaker = name) } else { w!(lang, SetInactiveSpeaker, speaker = name) };
+                widgets::note(ui, &inactive);
+            }
         } else {
             self.exact_delay = None;
         }
@@ -218,7 +233,8 @@ impl ViewContent for SpeakerOptions {
             let label = w!(lang, SetVolumeLimit);
             plain(ui, &label);
             let spoken = w!(lang, SetSpokenLevel, what = &label, level = limit);
-            if let Some(n) = slider_line(ui, "", &limit.to_string(), limit as f32, 0.0..=100.0, 1.0, &spoken) {
+            let slider = crate::ui::volume::Slider::new(limit as f32, 0.0..=100.0, &spoken);
+            if let Some(n) = super::parts::slider_row(ui, "", &limit.to_string(), slider, std::mem::take(&mut self.focus_volume_limit)) {
                 self.port.act(Act::VolumeLimit(self.id.clone(), n.round() as u8));
             }
             // A group's volume is its rooms' average: a room can be louder.
@@ -312,7 +328,7 @@ impl WindowContent for ConfirmSettings {
             let mut footer = crate::settings::dialogs::frame(ui, |ui| {
                 let text = if self.remove { w!(lang, SetRemoveQuestion, speaker = &self.name) } else { w!(lang, SetResetQuestion, speaker = &self.name) };
                 plain(ui, &text);
-                if self.remove && snap.scene.situation.place_speaker() == Some(&self.id) { plain(ui, &w!(lang, SetRemovalToPc)); }
+                if self.remove && snap.scene.situation.place_speaker() == Some(&self.id) { plain(ui, &if snap.scene.situation.pc_output.is_some() { w!(lang, SetRemovalToPc) } else { w!(lang, NothingToPlayOn) }); }
             });
             let label = if self.remove { w!(lang, SetRemove) } else { w!(lang, Reset) };
             if page_button(&label).show(&mut footer).clicked() {

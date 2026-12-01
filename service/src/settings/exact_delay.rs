@@ -13,7 +13,7 @@ pub(super) struct ExactDelay {
 
 impl ExactDelay {
     pub fn new(delay: SpeakerDelay) -> Self {
-        let initial_ms = delay.total_ms();
+        let initial_ms = i64::from(delay.shown_ms());
         Self { digits: initial_ms.to_string(), initial_ms, corrected: None, select_on_open: true }
     }
 
@@ -31,7 +31,7 @@ impl ExactDelay {
         if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             return (true, None);
         }
-        let (min, max) = way.bounds();
+        let (min, max) = way.shown_bounds();
         let result = ui.horizontal(|ui| {
             let label = w!(lang, DelayLabel);
             let theme = Theme::of(ui.ctx());
@@ -55,10 +55,7 @@ impl ExactDelay {
                 .enabled(allowed.is_some()).show(ui).clicked();
             let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             let close = IconButton::new(Icon::Close, &w!(lang, Close)).show(ui).clicked();
-            let step = allowed.filter(|_| set || enter).map(|ms| {
-                let change = ms.saturating_sub(i64::from(way.delay.own_ms)).clamp(i32::MIN.into(), i32::MAX.into());
-                DelayStep::SetTotal(change as i32)
-            });
+            let step = allowed.filter(|_| set || enter).map(|ms| way.delay.exact_step(ms as u32));
             if let Some(ms) = value.filter(|_| allowed.is_none() && field.lost_focus()) {
                 let nearest = ms.clamp(min.into(), max.into()) as u32;
                 self.show_nearest(nearest);
@@ -73,7 +70,7 @@ impl ExactDelay {
                 else { w!(lang, SetNearestDelay, speaker = speaker, ms = ms) };
             ui.label(egui::RichText::new(detail).color(theme.c.amber));
         }
-        ui.label(egui::RichText::new(w!(lang, SetDelayRange, speaker = speaker, min = min, max = max)).color(theme.c.text_secondary));
+        ui.label(egui::RichText::new(way.setting_range(lang, speaker)).color(theme.c.text_secondary));
         result
     }
 }

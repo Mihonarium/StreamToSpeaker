@@ -36,7 +36,7 @@ fn windows_name_follows_the_named_speaker_and_device_presence() {
 fn short_and_cli_status_use_the_visible_panel_words() {
     for (sample, status, cli) in [
         ("kitchen-playing", "Kitchen: Playing", "Kitchen: Playing · Sonos · about 0.15 s delay · volume 32"),
-        ("kitchen-muted", "Kitchen: Playing, muted", "Kitchen: Playing, muted · Sonos · about 0.15 s delay · muted"),
+        ("kitchen-muted", "Kitchen: Playing · Muted", "Kitchen: Playing · Muted · Sonos · about 0.15 s delay · muted"),
         ("airplay-upnp", "Kitchen: Playing", "Kitchen: Playing · AirPlay · Real time · about 0.3 s delay · volume 32"),
         ("office-playing", "Office: Playing", "Office: Playing · Office’s delay is about 150 ms. · volume 32"),
         ("pc-plain", "This PC · Speakers: Playing", "This PC · Speakers: Playing · volume 40"),
@@ -170,4 +170,83 @@ fn settings_file_notices_describe_what_the_app_can_recover() {
     assert!(line.contains("A speaker’s name, A speaker’s delay, A speaker’s tone, and 2 more."));
     assert!(line.contains("copy of the original settings"));
     assert!(SaveProblem::CopyNotKept { why: String::new() }.panel_text(lang).contains("start it again to retry"));
+}
+
+#[test]
+fn truth_every_playback_status_describes_the_signal_and_its_volume() {
+    use super::situation::Standing;
+    for (detail, playing) in [(None, "Playing"), (Some(Standing::RoomJoined { room: "Den".into() }), "Playing · now also in Den"),
+        (Some(Standing::AppElsewhere { app: "Chrome".into(), output: super::PcOutputId::new("Speakers") }), "Playing · Chrome on this PC"),
+        (Some(Standing::OnlySomeApps { none_playing: false, apps: vec![] }), "Playing · only selected apps")] {
+        for (volume, muted, suffix) in [(32, false, ""), (32, true, " · Muted"), (0, false, " · Volume 0")] {
+            let mut scene = samples::named("kitchen-playing");
+            scene.situation.standing.extend(detail.clone());
+            let level = scene.volume.place.as_mut().unwrap();
+            level.value = volume;
+            level.muted = muted;
+            let v = view(scene, None, false, 1);
+            let phone = super::phone::status(&v);
+            let expected = format!("{playing}{suffix}");
+            assert_eq!(v.panel.place.state.text, expected);
+            assert_eq!(phone.place.state, expected);
+            for line in [&v.tray.tooltip, &v.status, &v.cli_status] {
+                assert!(line.contains(&expected), "{expected} missing from {line}");
+            }
+        }
+    }
+}
+
+#[test]
+fn truth_recovery_and_quit_never_promise_unavailable_playback() {
+    use super::situation::{Ahead, Popup, Spot};
+    for sample in samples::all() {
+        for selected_apps in [false, true] {
+            let mut scene = sample.scene.clone();
+            scene.situation.only_some_apps = selected_apps;
+            scene.situation.pc_output = None;
+            scene.outputs.clear();
+            if scene.situation.place_speaker().is_none() { scene.situation.spot = Spot::ThisPc(None); }
+            let v = view(scene.clone(), None, false, 1);
+            assert!(!v.tray.menu.last().unwrap().label.contains("returns") && !v.window.quit.label.contains("returns"), "Quit on {}", sample.name);
+            if scene.situation.place_speaker().is_some() {
+                assert!(v.panel.list.this_pc.command.is_none() && !super::phone::status(&v).places[0].can_switch);
+                assert!(v.tray.menu.iter().filter(|e| e.label == "This PC").all(|e| !e.enabled));
+            }
+            if let Some(n) = &scene.situation.note {
+                let note = super::notes::note(&scene, n);
+                let popup = by_clock::popup_words(&scene, &Popup::Note(n.clone()));
+                if n.ahead.is_some() || scene.situation.place_speaker().is_none() {
+                    assert!(note.sentence.contains("nothing to play on"), "{}: {}", sample.name, note.sentence);
+                    assert_eq!(popup.sentence.as_ref(), Some(&note.sentence));
+                }
+                if n.ahead == Some(Ahead::Connecting) {
+                    let original = super::notes::note(&sample.scene, n);
+                    assert!(!original.sentence.contains("in a few seconds"), "{}", original.sentence);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn quit_names_the_return_only_when_the_sound_can_follow() {
+    let at_home = view(samples::named("pc-plain"), None, false, 1);
+    assert_eq!(at_home.tray.menu.last().unwrap().label, "Quit");
+    assert_eq!(at_home.window.quit.label, "Quit");
+    for output in [true, false] {
+        for apps in [None, Some(vec![]), Some(vec!["Music".into()])] {
+            for selected in [false, true] {
+                let mut scene = samples::named("kitchen-playing");
+                if !output { scene.outputs.clear(); scene.situation.pc_output = None; }
+                scene.situation.only_some_apps = selected;
+                scene.apps_on_ours = apps.clone();
+                let expected = if selected { "Quit, leaving selected apps silent" }
+                    else if output && apps.as_ref().is_none_or(Vec::is_empty) { "Quit (sound returns to this PC)" }
+                    else { "Quit" };
+                let v = view(scene, None, false, 1);
+                assert_eq!(v.tray.menu.last().unwrap().label, expected);
+                assert_eq!(v.window.quit.label, expected);
+            }
+        }
+    }
 }

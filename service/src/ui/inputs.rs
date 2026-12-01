@@ -250,6 +250,9 @@ fn mark_row(ui: &mut Ui, title: &str, description: Option<&str>, enabled: bool, 
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), sense);
     resp.widget_info(|| WidgetInfo::selected(typ, enabled, on, title));
+    if let Some(description) = description {
+        ui.ctx().accesskit_node_builder(resp.id, |node| node.set_description(description));
+    }
     let l = look_as(ui, &resp, title);
     let shift = rect.min - probe;
     for (pos, g, color) in galleys {

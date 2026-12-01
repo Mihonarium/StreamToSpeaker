@@ -106,8 +106,13 @@ impl ViewContent for MissingView {
             let name = snap.scene.speaker_name(id);
             let place = crate::model::Place::of_speaker(id);
             let row = snap.panel.list.rows.iter().find(|r| r.place == place);
-            match row.map(|r| r.state) {
+            let state = row.map(|r| r.state).or_else(|| v.speakers.iter().chain(&v.hidden)
+                .find(|r| r.id == id.as_str() && r.presence == Presence::CantPlay).map(|_| RowState::CantPlay));
+            match state {
                 Some(RowState::PairWaiting { found, of }) => pair_waiting(ui, lang, &name, found, of),
+                Some(RowState::CantPlay) => {
+                    check_line(ui, Mark2::Warning, &w!(lang, SpeakerCantPlay, speaker = &name), Some(&w!(lang, SetUnsupportedAirPlay)), |_| ());
+                }
                 None | Some(RowState::NotFound) => {
                     let details = self.port.speaker(id.as_str());
                     let last_seen = details.as_ref().and_then(|s| match s.row.presence {
@@ -171,14 +176,12 @@ impl ViewContent for MissingView {
                 }
             }
         }
-        let cant: Vec<&SpeakerRow> = v.speakers.iter().chain(v.hidden.iter()).filter(|r| r.cant_play.is_some()).collect();
+        let cant: Vec<&SpeakerRow> = v.speakers.iter().chain(v.hidden.iter()).filter(|r| r.presence == Presence::CantPlay && self.target.as_ref().is_none_or(|id| id.as_str() != r.id)).collect();
         if !cant.is_empty() {
             thin(ui);
             sentence(ui, &w!(lang, SetCantPlayHeading));
             for r in cant {
-                let why = match r.cant_play {
-                    Some(CantPlay::AirPlayOff) | None => w!(lang, SetCantPlayFixShort),
-                };
+                let why = w!(lang, SetUnsupportedAirPlay);
                 let line = w!(lang, SetKindStatus, kind = &words::kind_short(lang, &r.kind), status = &why);
                 control_line(ui, &r.name, Some(&line), |_| ());
             }
@@ -186,9 +189,10 @@ impl ViewContent for MissingView {
         thin(ui);
         plain(ui, &w!(lang, SetOtherKinds));
         sentence(ui, &w!(lang, KindsBluetooth));
+        super::parts::open_sound_settings(ui, lang, ask);
         sentence(ui, &w!(lang, KindsCast));
         if let Some(on) = v.sendspin {
-            let label = w!(lang, SetLookSendspin);
+            let label = w!(lang, SetUseSendspin);
             let under = format!("{} {}", w!(lang, SetExperimentalCap), w!(lang, SetSendspinLine));
             let switched = control_line(ui, &label, Some(&under), |ui| crate::ui::inputs::Switch::new(on, &label).without_words().show(ui));
             if let Some(on) = switched {
@@ -296,7 +300,7 @@ impl MissingView {
                 self.added = Some(first.name.clone());
                 self.port.act(Act::AddFound { way: first.way, name: first.name.clone() });
             }
-            let line = w!(lang, SetFoundLine, kind = &words::kind_short(lang, &first.kind), address = address, delay = &words::about(lang, first.delay_ms));
+            let line = w!(lang, SetFoundLine, kind = &words::kind_short(lang, &first.kind), address = address, delay = &words::estimated_delay(lang, first.delay_ms));
             marked(ui, Mark::Done, Tone::Secondary, &w!(lang, SetFoundNamed, speaker = &first.name), &[]);
             sentence(ui, &line);
             return;
@@ -305,10 +309,12 @@ impl MissingView {
         let way = self.way.unwrap_or(first.way);
         for f in ways {
             let label = match f.way {
-                Way::Upnp => w!(lang, SetWayRecommended, way = &f.kind.native_connection(lang)),
+                Way::Upnp if ways.iter().filter(|w| w.way != f.way).all(|w| f.delay_ms < w.delay_ms) =>
+                    w!(lang, SetWayLessDelay, way = &f.kind.native_connection(lang)),
+                Way::Upnp => f.kind.native_connection(lang),
                 Way::AirPlay => w!(lang, SetWayPlain, way = &w!(lang, KindAirPlay)),
             };
-            if Choice::new(f.way == way, &label).description(&words::about(lang, f.delay_ms)).show(ui) {
+            if Choice::new(f.way == way, &label).description(&words::estimated_delay(lang, f.delay_ms)).show(ui) {
                 self.way = Some(f.way);
             }
         }
@@ -444,15 +450,8 @@ impl MissingView {
         } else if snap.scene.search.searching {
             marked(ui, Mark::Busy, Tone::Secondary, &w!(lang, Searching), &[]);
         }
-        let names: Vec<_> = snap.panel.list.rows.iter().filter_map(|row| {
-            let crate::model::Place::Speaker(id) = &row.place else { return None };
-            if matches!(row.state, RowState::NotFound | RowState::PairWaiting { .. }) {
-                return None;
-            }
-            v.speakers.iter().any(|r| r.id == id.as_str() && r.cant_play.is_none()
-                && !matches!(r.presence, Presence::NotFound { .. })).then_some(row.name.as_str())
-        }).collect();
-        sentence(ui, &if names.is_empty() { w!(lang, SetInListNone) } else { w!(lang, SetInListNow, list = &names.join(", ")) });
+        let names: Vec<_> = snap.panel.list.rows.iter().map(|row| row.name.as_str()).collect();
+        sentence(ui, &if names.is_empty() { w!(lang, NoSpeakersListed) } else { w!(lang, SetInListNow, list = &names.join(", ")) });
         // The networks to look on.
         if let Some(n) = &v.networks {
             if n.pinned.is_none() {

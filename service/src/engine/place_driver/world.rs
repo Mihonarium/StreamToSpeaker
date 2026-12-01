@@ -51,7 +51,7 @@ pub(super) fn fold(list: &[SpeakerFacts], mut choice: impl FnMut(&str) -> Option
         if !airplay(s) {
             ways.push(WayChoice::Native);
         }
-        if let Some(t) = ap {
+        if let Some(t) = ap.filter(|t| t.presence == Presence::Found) {
             use WayChoice::{AirPlayShort, AirPlaySteady};
             match choice(t.id.as_str()) {
                 Some(DelayChoice::Short) => ways.extend([AirPlayShort, AirPlaySteady]),
@@ -66,7 +66,7 @@ pub(super) fn fold(list: &[SpeakerFacts], mut choice: impl FnMut(&str) -> Option
                 airplay: ap.map(|t| t.id.as_str().into()),
             },
             SpeakerWorld {
-                found: s.presence == Presence::Found || ap.is_some_and(|t| t.presence == Presence::Found),
+                found: s.presence != Presence::NotFound || ap.is_some_and(|t| t.presence != Presence::NotFound),
                 ways,
                 shows_doing: upnp(s),
                 can_chime: (upnp(s) && s.presence == Presence::Found) || ap.is_some_and(|t| t.presence == Presence::Found),

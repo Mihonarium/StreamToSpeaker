@@ -20,8 +20,8 @@ impl Remote for AppRemote {
         self.0.engine_view().map(|view| phone::status(&view))
     }
 
-    fn select(&self, id: &str) -> Result<(), Declined> {
-        self.0.switch_from_remote(id)
+    fn select(&self, id: &str, from_phone: bool) -> Result<(), Declined> {
+        self.0.switch_from_remote_surface(id, if from_phone { Surface::Phone } else { Surface::Api })
     }
 
     fn volume(&self, place: Option<&str>, level: Option<u8>, muted: Option<bool>) -> Result<(), Declined> {
@@ -43,7 +43,7 @@ impl Remote for AppRemote {
                 }
             },
         };
-        let cmd = delay_command(speaker.clone(), ask);
+        let cmd = delay_command(&view, speaker.clone(), ask)?;
         if let Some(target) = connection {
             if view.scene.situation.place_speaker() != Some(&speaker) || target != phone::delay_connection(&view.scene) {
                 return Err(Declined::Refused(phone::act_gone(view.lang)));
@@ -67,13 +67,18 @@ fn not_running() -> Declined {
     Declined::Failed(format!("{} isn't running.", crate::PRODUCT_NAME))
 }
 
-/// The panel's command for what `POST /api/delay` asked of `speaker`.
-fn delay_command(speaker: crate::model::SpeakerId, ask: DelayAsk) -> Command {
-    match ask {
+/// Translate a delay requested by the phone editor or the scripting API.
+fn delay_command(view: &crate::model::Snapshot, speaker: crate::model::SpeakerId, ask: DelayAsk) -> Result<Command, Declined> {
+    Ok(match ask {
         DelayAsk::Step(step) => Command::ChangeDelay { speaker, step },
         DelayAsk::To(ms) => Command::SetDelay { speaker, ms },
+        DelayAsk::Heard(ms) => {
+            let way = view.scene.speaker(&speaker).and_then(|s| s.ways.iter().find(|w| w.way == s.way))
+                .ok_or_else(|| Declined::Refused(phone::act_gone(view.lang)))?;
+            Command::ChangeDelay { speaker, step: way.delay.exact_step(ms) }
+        }
         DelayAsk::Default => Command::UseDefaultDelay(speaker),
-    }
+    })
 }
 
 /// The commands that set the place's volume as asked, for `place` (the
@@ -176,10 +181,10 @@ mod tests {
     fn the_delay_typed_in_and_the_default_are_the_panels_commands() {
         let k = samples::kitchen();
         assert_eq!(
-            delay_command(k.clone(), DelayAsk::Step(DelayStep::Remove(25))),
+            delay_command(&snapshot("kitchen-playing"), k.clone(), DelayAsk::Step(DelayStep::Remove(25))).unwrap(),
             Command::ChangeDelay { speaker: k.clone(), step: DelayStep::Remove(25) }
         );
-        assert_eq!(delay_command(k.clone(), DelayAsk::To(180)), Command::SetDelay { speaker: k.clone(), ms: 180 });
-        assert_eq!(delay_command(k.clone(), DelayAsk::Default), Command::UseDefaultDelay(k));
+        assert_eq!(delay_command(&snapshot("kitchen-playing"), k.clone(), DelayAsk::To(180)).unwrap(), Command::SetDelay { speaker: k.clone(), ms: 180 });
+        assert_eq!(delay_command(&snapshot("kitchen-playing"), k.clone(), DelayAsk::Default).unwrap(), Command::UseDefaultDelay(k));
     }
 }

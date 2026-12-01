@@ -54,7 +54,7 @@ pub trait SettingsPort: Send + Sync {
     fn start_delay_check(&self, connection: u64, way: crate::model::situation::WayChoice, shown_ms: u32) -> Option<crate::delay::check::Check>;
     fn finish_delay_check(&self, run: &crate::delay::check::Check, heard: crate::airplay::record::Heard) -> bool;
     fn chime_check(&self, speaker: &crate::model::SpeakerId) -> ChimeCheck;
-    fn playback_check(&self) -> PlaybackCheck;
+    fn playback_check(&self, scene: &crate::model::scene::Scene) -> PlaybackCheck;
     /// Installing the sound driver again, offered at the end of *Can't hear
     /// it?*; [`DriverAgain::Off`] where this copy can't.
     fn driver_again(&self) -> DriverAgain {
@@ -146,8 +146,6 @@ pub struct SpeakerRow {
     pub kind: SpeakerKind,
     pub presence: Presence,
     pub added_by_address: bool,
-    /// Why this app can't play to it, when it can't.
-    pub cant_play: Option<CantPlay>,
 }
 
 /// Where a speaker is, as its page header says it.
@@ -161,6 +159,8 @@ pub enum Presence {
     Connecting,
     /// Found, not the current place.
     Available,
+    /// The speaker was found but advertises no supported connection.
+    CantPlay,
     /// Not found right now; when it was last seen, if known.
     NotFound { last_seen: Option<Seen> },
 }
@@ -178,13 +178,6 @@ pub struct Date {
     pub day: u8,
     /// 1–12.
     pub month: u8,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CantPlay {
-    /// An Apple TV with AirPlay turned off for this PC (or that only takes
-    /// encrypted audio this app can't send).
-    AirPlayOff,
 }
 
 // -------------------------------------------------------------------------
@@ -575,7 +568,7 @@ pub struct PlaybackCheck {
     pub playing: Link<Option<String>>,
     pub windows: Link<WindowsSends>,
     pub connected: Link<()>,
-    pub taking: Link<Taking>,
+    pub taking: Option<Taking>,
     /// The room whose allowances apply when a device asked beside a Sonos group.
     pub group_leader: Option<String>,
     /// While a speaker that fetches the sound itself (Sonos and other UPnP
@@ -656,12 +649,8 @@ pub enum DriverAgain {
 #[derive(Clone, Debug, PartialEq)]
 pub enum WindowsSends {
     ToUs,
-    /// An app still plays on another output. Found while the rest goes to
-    /// the speaker, it doesn't end the check.
-    AppElsewhere {
-        app: String,
-        output: String,
-    },
+    /// Named apps heard on other outputs, with the Windows name of each output.
+    AppsElsewhere(Vec<(String, String)>),
     /// The app can't read the sound Windows sends it and is trying again.
     InputLost,
 }
@@ -669,6 +658,10 @@ pub enum WindowsSends {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Taking {
     Yes,
+    /// The renderer itself requested the stream (a group's coordinator).
+    Renderer(String),
+    /// A separate reader is confirmed. Reception at the speaker is unknown.
+    OtherReader(String),
     /// Accepted the connection but doesn't ask for the sound.
     NotAsking {
         two_ways: bool,

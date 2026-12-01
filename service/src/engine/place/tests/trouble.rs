@@ -359,7 +359,7 @@ fn a_failed_start_can_leave_the_speaker_the_place() {
     assert!(asks_no_player(&dos));
     r.wait(500);
     let s = r.sit();
-    assert_eq!((s.spot.clone(), s.doing, s.away), (Spot::Speaker(id(K)), Doing::Playing, Some(Away::NotResponding)));
+    assert_eq!((s.spot.clone(), s.doing, s.away), (Spot::Speaker(id(K)), Doing::NothingPlaying, Some(Away::NotResponding)));
     assert!(matches!(cause(&r), Some(Cause::NotRespondingAtStart { .. })));
     assert!(matches!(popup(&r), Some(Popup::Note(_))));
     // Someone else playing there, or a code it asks for, moves the sound

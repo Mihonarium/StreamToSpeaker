@@ -182,7 +182,7 @@ fn the_two_closing_buttons() {
             },
             then: |r, dos| {
                 assert!(!dos.contains(&Do::Save));
-                assert_eq!(note(r).and_then(|n| n.ahead), Some(Ahead::InAFewSeconds));
+                assert_eq!(note(r).and_then(|n| n.ahead), Some(Ahead::Connecting));
                 assert_eq!(r.core.kept().closed_note, None);
                 // The move comes, and its note with it.
                 r.wait(8_250);

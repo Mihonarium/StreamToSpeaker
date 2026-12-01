@@ -125,13 +125,12 @@ pub(super) struct Keyboard {
     /// Scroll the list to the place's row.
     pub(super) reveal: bool,
     prefix: String,
-    typed_at: f64,
     /// How far the rows under This PC were scrolled in the last frame.
     offset: f32,
 }
 impl Default for Keyboard {
     fn default() -> Self {
-        Self { last: None, focus_place: false, reveal: true, prefix: String::new(), typed_at: 0.0, offset: 0.0 }
+        Self { last: None, focus_place: false, reveal: true, prefix: String::new(), offset: 0.0 }
     }
 }
 
@@ -161,7 +160,6 @@ impl Keyboard {
         if std::mem::take(&mut self.focus_place) {
             self.last = Some(marked);
             ui.memory_mut(|m| m.request_focus(marked));
-            return marked;
         }
         let focused = ui.memory(|m| m.focused());
         let Some(i) = entries.iter().position(|r| Some(r.id(list)) == focused) else {
@@ -180,6 +178,11 @@ impl Keyboard {
                     egui::Event::Key { key: Key::Space, pressed: true, .. } if !space_text => " ",
                     egui::Event::Text(text) => text.as_str(),
                     egui::Event::Key { key, pressed: true, .. } => {
+                        // A pause is still part of the same name. Only an explicit
+                        // navigation or activation starts a fresh prefix.
+                        if matches!(key, Key::ArrowUp | Key::ArrowDown | Key::Home | Key::End | Key::Enter | Key::Tab | Key::Escape) {
+                            self.prefix.clear();
+                        }
                         match key {
                             Key::ArrowUp => to = to.saturating_sub(1),
                             Key::ArrowDown => to = (to + 1).min(entries.len() - 1),
@@ -192,7 +195,6 @@ impl Keyboard {
                     _ => continue,
                 };
                 for ch in text.chars().filter(|ch| !ch.is_control()) {
-                    if input.time - self.typed_at >= 1.0 { self.prefix.clear(); }
                     if ch == ' ' {
                         if self.prefix.is_empty() { continue; }
                         consume_space = true;
@@ -201,7 +203,6 @@ impl Keyboard {
                     if self.prefix == letter { self.prefix.clear(); }
                     let start = to + usize::from(self.prefix.is_empty());
                     self.prefix.push_str(&letter);
-                    self.typed_at = input.time;
                     if let Some(j) = (start..start + entries.len()).map(|j| j % entries.len())
                         .find(|&j| entries[j].name().to_lowercase().starts_with(&self.prefix)) {
                         to = j;
@@ -351,7 +352,7 @@ impl<'a> From<&'a PcRow> for PlaceRow<'a> {
                 command: r.command.as_ref(),
             },
             kind: RowIcon::Pc,
-            grey: false,
+            grey: !r.marked && r.command.is_none(),
             text: (!r.marked || r.outputs.is_empty()).then_some(&r.output),
             mark: None,
             link: None,
@@ -581,35 +582,27 @@ pub(crate) struct ChimePicker {
 }
 
 impl ChimePicker {
+    pub(crate) fn is_empty(&self) -> bool { self.held.is_empty() }
+
     pub(crate) fn show(
         &mut self,
         ui: &mut Ui,
         snap: &crate::model::Snapshot,
-        intro: impl FnOnce(&mut Ui, bool),
+        intro: impl FnOnce(&mut Ui, Option<&str>),
         mut question: impl FnMut(&mut Ui, &crate::model::SpeakerId) -> Option<Command>,
     ) -> Vec<Command> {
-        use crate::model::{command::FirstRunAction, panel::speaker_row, text::t};
+        use crate::model::command::FirstRunAction;
         let scene = &snap.scene;
         let theme = Theme::of(ui.ctx());
-        let speakers = scene.ordered_speakers();
-        let mut rows: Vec<_> = speakers.iter().map(|s| {
-            let mut row = speaker_row(scene, s);
-            // A click on a speaker without a chime asks whether to switch.
-            if !row.grey {
-                row.spoken = if scene.situation.speaker(&s.id).is_some_and(|r| r.can_chime) {
-                    t!(snap.lang, ChimeOnSpeaker, speaker = &row.name)
-                } else {
-                    row.name.clone()
-                };
-                row.tooltip = Some(row.spoken.clone());
-            }
-            if scene.situation.picking.as_ref().is_some_and(|p| p.can_cancel && p.speaker == s.id) {
+        let mut rows = snap.panel.list.rows.clone();
+        for row in &mut rows {
+            let id = row.place.speaker().expect("speaker list row");
+            row.marked = false;
+            row.command = (!row.grey).then(|| Command::FirstRunAction(FirstRunAction::Chime(id.clone())));
+            if scene.situation.picking.as_ref().is_some_and(|p| p.can_cancel && p.speaker == id) {
                 row.link = Some(crate::model::panel::cancel_connecting(snap.lang, &row.name));
             }
-            row.marked = false;
-            row.command = (!row.grey).then(|| Command::FirstRunAction(FirstRunAction::Chime(s.id.clone())));
-            row
-        }).collect();
+        }
         let aimed = self.area.is_some_and(|r| ui.input(|i| i.pointer.hover_pos().is_some_and(|p| r.contains(p)) ||
             (i.pointer.any_down() || i.pointer.any_released()) && i.pointer.press_origin().is_some_and(|p| r.contains(p))));
         let hold = self.aim.frame(ui, aimed);
@@ -625,13 +618,23 @@ impl ChimePicker {
                 })).collect();
         }
         self.held.clone_from(&rows);
-        intro(ui, !rows.is_empty());
+        let instruction = crate::model::panel::welcome_directions(scene, &mut rows);
+        intro(ui, instruction.as_deref());
         let top = ui.cursor().min;
         let entries: Vec<_> = rows.iter().map(Entry::Speaker).collect();
         let mut out = Drawn { cancel_link_visible: false, commands: Vec::new(), controls: Vec::new(), parts: [Rect::NOTHING; 5], natural_height: 0.0 };
         if let Some(failure) = scene.situation.pick_failed.as_ref().filter(|p|
             p.by == crate::model::situation::SwitchBy::FirstRun && scene.speaker(&p.speaker).is_none()) {
             out.commands.extend(question(ui, &failure.speaker));
+        }
+        // Discovery can populate an empty picker after the person has already
+        // tabbed to a link. Leave that deliberate focus where it is.
+        if scene.situation.confirm_in_panel.is_none() && self.keyboard.last.is_none()
+            && (self.area.is_none() || ui.memory(|m| m.focused().is_none())) {
+            if let Some(first) = rows.iter().position(|r| r.command.is_some()) {
+                ui.memory_mut(|m| m.request_focus(entries[first].id(ui.id())));
+                crate::ui::look::set_focus_visible(ui.ctx(), true);
+            }
         }
         let tab = (!rows.is_empty()).then(|| self.keyboard.tab_row(ui, &entries));
 

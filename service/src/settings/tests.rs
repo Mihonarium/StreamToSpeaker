@@ -932,7 +932,8 @@ fn music_assistants_code_says_how_long_it_stays() {
     }
     // An attempt that is over has nothing left.
     app.set_sendspin_source_code(code(Instant::now()));
-    assert_eq!(port.music_assistant().code, Some(("482917".to_string(), Some(0))));
+    assert_eq!(port.music_assistant().code, None);
+    assert!(!matches!(port.wanted_dialog(), Some(Wanted::MaCode(_))));
     app.set_sendspin_source_code(None);
     assert_eq!(port.music_assistant().code, None);
     app.set_sendspin_source_enabled(false).unwrap();
@@ -1231,9 +1232,9 @@ fn the_playback_check_names_the_place_before_its_session_starts() {
     let port = Arc::new(PortCore::new(view(samples::named("kitchen-nothing-playing"), None, false, 1)));
     app.engine_port.set(Arc::downgrade(&port)).unwrap();
     assert!(!app.is_speaker_bound());
-    assert_eq!(settings.playback_check().speaker.as_deref(), Some("Kitchen"));
+    assert_eq!(settings.playback_check(&port.snapshot().scene).speaker.as_deref(), Some("Kitchen"));
     port.publish(view(samples::named("pc-plain"), None, false, 2));
-    assert_eq!(settings.playback_check().speaker, None);
+    assert_eq!(settings.playback_check(&port.snapshot().scene).speaker, None);
 }
 
 #[test]
@@ -1243,13 +1244,13 @@ fn the_playback_check_reads_its_first_steps_from_what_the_panel_shows() {
     let port = Arc::new(PortCore::new(view(samples::named("kitchen-nothing-playing"), None, false, 1)));
     app.engine_port.set(Arc::downgrade(&port)).unwrap();
     // Nothing plays: the check stops at its first step, as the panel says.
-    let c = settings.playback_check();
+    let c = settings.playback_check(&port.snapshot().scene);
     assert_eq!((c.playing, c.windows, c.connected), (Some(Err(None)), None, None));
     // Sound goes to the place: Windows sends it here, and the connection
     // is looked at next.
     port.publish(view(samples::named("kitchen-playing"), None, false, 2));
     assert!(!app.is_speaker_bound());
-    let c = settings.playback_check();
+    let c = settings.playback_check(&port.snapshot().scene);
     assert_eq!((c.playing, c.windows, c.connected), (Some(Ok(None)), Some(Ok(WindowsSends::ToUs)), Some(Err(()))));
     // An app stayed on another output while the rest goes to the place:
     // it is named, and the links after it are still looked at, since the
@@ -1258,26 +1259,27 @@ fn the_playback_check_reads_its_first_steps_from_what_the_panel_shows() {
     let except = || samples::named("kitchen-except-an-app");
     assert!(except().outputs.iter().any(|o| o.name == "Speakers" && o.friendly == "Speakers (Realtek Audio)"));
     port.publish(view(except(), None, false, 3));
-    let c = settings.playback_check();
+    let c = settings.playback_check(&port.snapshot().scene);
     assert_eq!(c.playing, Some(Ok(None)));
-    assert!(matches!(&c.windows, Some(Ok(WindowsSends::AppElsewhere { app, output })) if app == "Chrome" && output == "Speakers"), "{:?}", c.windows);
+    assert!(matches!(&c.windows, Some(Ok(WindowsSends::AppsElsewhere(apps))) if apps == &[("Chrome".to_string(), "Speakers".to_string())]), "{:?}", c.windows);
     assert_eq!(c.connected, Some(Err(())));
     // Nothing else plays: the app is what plays, and the check ends there.
     let mut scene = except();
     scene.situation.doing = crate::model::situation::Doing::NothingPlaying;
+    scene.situation.input_active = false;
     port.publish(view(scene, None, false, 4));
-    let c = settings.playback_check();
+    let c = settings.playback_check(&port.snapshot().scene);
     assert_eq!(c.playing, Some(Ok(Some("Chrome".into()))));
-    assert!(matches!(&c.windows, Some(Err(WindowsSends::AppElsewhere { app, output })) if app == "Chrome" && output == "Speakers"), "{:?}", c.windows);
+    assert!(matches!(&c.windows, Some(Err(WindowsSends::AppsElsewhere(apps))) if apps == &[("Chrome".to_string(), "Speakers".to_string())]), "{:?}", c.windows);
     assert_eq!((c.connected, c.taking, c.volume), (None, None, None));
     // The app can't read the sound Windows sends it: the check ends there
     // whatever plays, and goes on once the sound is read again.
     port.publish(view(samples::named("kitchen-playing"), None, false, 5));
     app.note_sound_input_lost("the device went away");
-    let c = settings.playback_check();
+    let c = settings.playback_check(&port.snapshot().scene);
     assert_eq!((c.playing, c.windows, c.connected), (Some(Ok(None)), Some(Err(WindowsSends::InputLost)), None));
     app.note_sound_input_back();
-    let c = settings.playback_check();
+    let c = settings.playback_check(&port.snapshot().scene);
     assert_eq!((c.windows, c.connected), (Some(Ok(WindowsSends::ToUs)), Some(Err(()))));
 }
 
@@ -1287,13 +1289,13 @@ fn the_playback_check_says_what_the_speaker_page_knows_about_the_place() {
     let (app, settings, _) = real();
     let port = Arc::new(PortCore::new(view(samples::named("kitchen-playing"), None, false, 1)));
     app.engine_port.set(Arc::downgrade(&port)).unwrap();
-    assert!(!settings.playback_check().apple_tv);
+    assert!(!settings.playback_check(&port.snapshot().scene).apple_tv);
     // An Apple TV may not pass the sound on to its HomePods: the check's
     // last lines say so.
     let mut scene = samples::named("kitchen-playing");
     scene.speakers.iter_mut().find(|s| s.id == samples::kitchen()).unwrap().kind = SpeakerKind::AppleTv;
     port.publish(view(scene, None, false, 2));
-    assert!(settings.playback_check().apple_tv);
+    assert!(settings.playback_check(&port.snapshot().scene).apple_tv);
 }
 
 #[test]
@@ -1308,26 +1310,26 @@ fn the_playback_check_follows_music_assistants_server() {
     let port = Arc::new(PortCore::new(view(samples::named("music-assistant-playing"), None, false, 1)));
     app.engine_port.set(Arc::downgrade(&port)).unwrap();
     // No server is connected: the check says so and ends there.
-    let c = settings.playback_check();
+    let c = settings.playback_check(&port.snapshot().scene);
     assert!(c.server_away);
     assert_eq!((c.connected, c.taking, c.volume), (Some(Err(())), None, None));
     // A server that only asks to pair isn't one that plays.
     app.set_sendspin_source_state(SourceState::NeedsPairing { server: "Server".into() });
-    let c = settings.playback_check();
+    let c = settings.playback_check(&port.snapshot().scene);
     assert!(c.server_away && c.connected == Some(Err(())));
     // Connected, and it hasn't started this PC's sound: the panel's note.
     app.set_sendspin_source_state(SourceState::Connected { server: "Server".into(), streaming: false });
     let mut scene = samples::named("music-assistant-playing");
     scene.situation.standing.push(Standing::MusicAssistantNotStarted);
     port.publish(view(scene, None, false, 2));
-    let c = settings.playback_check();
+    let c = settings.playback_check(&port.snapshot().scene);
     assert!(!c.server_away);
-    assert_eq!((c.connected, c.taking, c.volume), (Some(Ok(())), Some(Err(Taking::NotAsking { two_ways: false })), None));
+    assert_eq!((c.connected, c.taking, c.volume), (Some(Ok(())), Some(Taking::NotAsking { two_ways: false }), None));
     // It plays this PC's sound.
     app.set_sendspin_source_state(SourceState::Connected { server: "Server".into(), streaming: true });
     port.publish(view(samples::named("music-assistant-playing"), None, false, 3));
-    let c = settings.playback_check();
-    assert_eq!((c.connected, c.taking), (Some(Ok(())), Some(Ok(Taking::Yes))));
+    let c = settings.playback_check(&port.snapshot().scene);
+    assert_eq!((c.connected, c.taking), (Some(Ok(())), Some(Taking::Yes)));
     assert!(matches!(c.volume, Some(Ok(_))), "{:?}", c.volume);
     // A pause pressed on the speaker that left sound going: the check
     // reads it from the panel's state, whatever the speaker is, and ends
@@ -1336,8 +1338,8 @@ fn the_playback_check_follows_music_assistants_server() {
     let speaker = scene.situation.place_speaker().cloned().unwrap();
     scene.situation.standing.push(Standing::PausedAtSpeaker { speaker });
     port.publish(view(scene, None, false, 4));
-    let c = settings.playback_check();
-    assert_eq!((c.connected, c.taking, c.volume), (Some(Ok(())), Some(Err(Taking::Paused)), None));
+    let c = settings.playback_check(&port.snapshot().scene);
+    assert_eq!((c.connected, c.taking, c.volume), (Some(Ok(())), Some(Taking::Paused), None));
     app.set_sendspin_source_enabled(false).unwrap();
 }
 
@@ -1359,8 +1361,8 @@ fn the_playback_check_says_not_reached_only_where_it_means_something() {
     // With nothing playing to a speaker, the app has no session to ask.
     let (app, port, _) = real();
     assert_eq!(app.speaker_reached_this_pc(), None);
-    assert!(!port.playback_check().not_reached);
-    assert_eq!(port.playback_check().airplay, None);
+    assert!(!port.playback_check(&crate::model::samples::named("kitchen-playing")).not_reached);
+    assert_eq!(port.playback_check(&crate::model::samples::named("kitchen-playing")).airplay, None);
 }
 
 #[test]
@@ -1378,14 +1380,14 @@ fn the_playback_check_reads_the_level_and_mute_the_panel_shows() {
     scene.volume.place = Some(Level::at(32));
     let port = Arc::new(PortCore::new(view(scene.clone(), None, false, 1)));
     app.engine_port.set(Arc::downgrade(&port)).unwrap();
-    assert_eq!(settings.playback_check().volume, Some(Ok(Volume::Level(32))));
+    assert_eq!(settings.playback_check(&port.snapshot().scene).volume, Some(Ok(Volume::Level(32))));
     // A muted place is silent at any level.
     scene.volume.place.as_mut().unwrap().muted = true;
     port.publish(view(scene.clone(), None, false, 2));
-    assert_eq!(settings.playback_check().volume, Some(Err(Volume::Muted)));
+    assert_eq!(settings.playback_check(&port.snapshot().scene).volume, Some(Err(Volume::Muted)));
     scene.volume.place = Some(Level::at(0));
     port.publish(view(scene, None, false, 3));
-    assert_eq!(settings.playback_check().volume, Some(Err(Volume::Zero)));
+    assert_eq!(settings.playback_check(&port.snapshot().scene).volume, Some(Err(Volume::Zero)));
     app.set_sendspin_source_enabled(false).unwrap();
 }
 

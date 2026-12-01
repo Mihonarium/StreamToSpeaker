@@ -672,7 +672,7 @@ impl Core {
             return;
         }
         if self.place.as_ref() == Some(&k) {
-            let busy = self.sent_to_speaker(now) || matches!(self.stream, Stream::Trying(_) | Stream::Connecting { .. });
+            let busy = self.input_active(now) || matches!(self.stream, Stream::Trying(_) | Stream::Connecting { .. });
             if !busy {
                 self.other_net = None;
                 self.switched_to_pc(k.clone(), Cause::OtherNetwork { speaker: k }, None, false, w, now, out);

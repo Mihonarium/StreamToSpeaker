@@ -790,10 +790,7 @@ impl Core {
             Command::PlayWhenListed { speaker, .. } => self.switch_request(speaker.clone(), None, SwitchBy::Switch, who, false, w, now, out),
             Command::Switch { place, way } => match place.speaker() {
                 Some(k) => self.switch_request(k, *way, SwitchBy::Switch, who, false, w, now, out),
-                None => {
-                    self.switch_to_pc(None, w, now, out);
-                    Ok(Effect::Done)
-                }
+                None => self.switch_to_pc(None, w, now, out),
             },
             Command::RepairOutput => {
                 if w.can_repair && !w.our_device && !w.output_turned_off && !self.recovery.repairing() {
@@ -815,17 +812,13 @@ impl Core {
                 }
                 Ok(Effect::Done)
             }
-            Command::StayOnThisPc => {
-                self.switch_to_pc(None, w, now, out);
-                Ok(Effect::Done)
-            }
+            Command::StayOnThisPc => self.switch_to_pc(None, w, now, out),
             Command::PlayTakingOver(k) => self.switch_request(k.clone(), None, SwitchBy::Switch, who, true, w, now, out),
             Command::SwitchOutput(o) => {
                 if !w.outputs.iter().any(|output| &output.id == o) {
                     return Err(Refusal::ControlChanged);
                 }
-                self.switch_to_pc(Some(o.clone()), w, now, out);
-                Ok(Effect::Done)
+                self.switch_to_pc(Some(o.clone()), w, now, out)
             }
             Command::PlayOnSpeaker(k) => {
                 if !self.paused_at_speaker || self.place.as_ref() != Some(k) { return Err(Refusal::ControlChanged); }
@@ -836,7 +829,9 @@ impl Core {
                 if self.cancel_while_connecting {
                     self.cancel_chime(out);
                     if self.switch.is_none() && matches!(self.stream, Stream::Connecting { .. } | Stream::Trying(_) | Stream::WaitNet { .. }) {
-                        self.switch_to_pc(None, w, now, out);
+                        // A stale Cancel during an automatic retry can no longer
+                        // return to this PC if its last output has disconnected.
+                        if self.pc_target(w).is_some() { self.switch_to_pc(None, w, now, out)?; }
                     } else {
                         self.cancel_switch(w, out);
                     }
@@ -1016,7 +1011,7 @@ impl Core {
                 }
             }
             Stream::Released if self.switch.is_none() => self.connect_place(w, now, out),
-            Stream::OnPc if !self.sent_to_speaker(now) => self.stream = Stream::Off,
+            Stream::OnPc if !self.input_active(now) => self.stream = Stream::Off,
             Stream::WaitNet { until_ms, .. } if t >= until_ms => self.connect_place(w, now, out),
             Stream::Connecting { gen, until_ms, .. } if t >= until_ms => {
                 out.push(Do::Supersede(gen));
@@ -1144,8 +1139,8 @@ impl Core {
 
     /// Sound is arriving at the app's device, for the place's speaker: real
     /// sound, or sound that has only just begun.
-    fn sent_to_speaker(&self, now: Clock) -> bool {
-        self.detector.real_on(&OutputRef::Ours, now.mono_ms) || self.detector.audible_on(&OutputRef::Ours)
+    fn input_active(&self, now: Clock) -> bool {
+        self.detector.active_on(&OutputRef::Ours, now.mono_ms)
     }
 
     fn rec(&mut self, id: &SpeakerId) -> &mut Rec {

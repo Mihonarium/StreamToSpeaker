@@ -110,7 +110,7 @@ fn sound_starts_and_the_speaker_has_to_be_connected_first() {
         cause: Cause::NotRespondingAtStart { speaker: id(K), why: Away::NotResponding },
         at: None,
         available_again: false,
-        ahead: Some(Ahead::InAFewSeconds),
+        ahead: Some(Ahead::Connecting),
     };
     assert_eq!((s.spot.clone(), s.doing, s.amber), (Spot::Speaker(id(K)), Doing::Connecting, true));
     assert_eq!(s.note, Some(want.clone()));
@@ -149,7 +149,7 @@ fn sound_starts_and_the_speaker_has_to_be_connected_first() {
         cause: Cause::NotRespondingAtStart { speaker: id(K), why: Away::NoNetwork },
         at: None,
         available_again: false,
-        ahead: Some(Ahead::InAFewSeconds),
+        ahead: Some(Ahead::Connecting),
     };
     assert_eq!((rig.sit().note, rig.sit().amber, row(&rig, K)), (Some(want), true, RowState::Connecting));
     assert_eq!(button(&rig), Some(NoteButton::SwitchToThisPc));
@@ -232,7 +232,7 @@ fn the_speaker_stops_responding_during_play() {
         cause: Cause::StoppedResponding { speaker: id(K), vpn: None },
         at: Some(at),
         available_again: false,
-        ahead: Some(Ahead::InAFewSeconds),
+        ahead: Some(Ahead::Connecting),
     };
     assert_eq!(s.note, Some(want.clone()));
     assert_eq!(button(&rig), Some(NoteButton::SwitchToThisPc));

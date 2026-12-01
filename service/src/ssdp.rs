@@ -384,12 +384,16 @@ impl DiscoveryState {
 }
 
 impl Renderer {
+    /// Addresses advertised for this renderer itself, excluding other rooms.
+    pub fn own_addresses(&self) -> impl Iterator<Item = IpAddr> + '_ {
+        std::iter::once(self.ip).chain(self.host_addrs.iter().copied())
+    }
+
     /// Every address this renderer is known to use, for the privacy
     /// gate: the control-plane IP and all addresses its LOCATION host
     /// resolves to.
     pub fn stream_peers(&self) -> Vec<IpAddr> {
-        let mut v = vec![self.ip];
-        v.extend(self.host_addrs.iter().copied());
+        let mut v: Vec<_> = self.own_addresses().collect();
         v.extend(self.group_member_addrs.iter().copied());
         v.sort();
         v.dedup();

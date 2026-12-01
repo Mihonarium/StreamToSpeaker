@@ -641,10 +641,12 @@ fn unknown_maker_way_rows_fit_on_the_speaker_page() {
 }
 
 #[test]
-fn airplay_speaker_pages_fit_at_windows_scales() {
+fn airplay_and_discovery_pages_fit_at_windows_scales() {
     let fonts = fonts();
     let pages = stream_to_speaker::settings::scenes();
-    for page in pages.iter().filter(|s| s.name.starts_with("view-speaker-airplay-") || s.name == "view-help-airplay-realtime") {
+    for page in pages.iter().filter(|s| s.name.starts_with("view-speaker-airplay-") || matches!(s.name, "view-help-airplay-realtime" | "view-help-realtime-not-reached"
+        | "view-missing-two-ways" | "view-missing-nothing" | "view-missing-unsupported" | "view-speaker-unsupported" | "view-help-unsupported"
+        | "view-music-assistant-failed" | "view-settings-music-assistant-failed")) {
         for scale in [1.0, 1.25, 2.0, 2.25, 3.0] {
             let image = preview::render(page, &fonts, preview::Settings { mode: Mode::Light, scale, time: 0.25 })
                 .unwrap_or_else(|e| panic!("{} at {scale}: {e}", page.name));
@@ -757,4 +759,50 @@ fn pairing_boxes_follow_the_keyboard_and_accept_digits_on_the_opening_frame() {
     let (rings, carets) = frame(true, 0.07, vec![click(false)]);
     assert_eq!(rings, [first]);
     assert_eq!(carets, [first]);
+}
+
+#[test]
+fn enter_uses_each_welcome_steps_initial_control() {
+    use stream_to_speaker::{
+        model::{command::FirstRunAction as A, samples, view::view, Command, SpeakerId},
+        shell::{main_window::MainWindow, Ask},
+    };
+    for (sample, typed, label, expected) in [
+        ("pc-welcome-chime", "", "I heard it", Command::FirstRunAction(A::Heard)),
+        ("apps-first-switch-no-chime", "", "Switch to Desk", Command::FirstRunAction(A::UseWithoutChecking)),
+        ("kitchen-welcome-done", "", "Done", Command::FirstRunAction(A::Done)),
+        ("pc-welcome-pick", "", "Bedroom", Command::FirstRunAction(A::Chime(SpeakerId::new("bedroom")))),
+        ("pc-welcome-pick", "off", "Office", Command::FirstRunAction(A::Chime(SpeakerId::new("office")))),
+        ("pc-welcome-connecting", "", "Cancel", Command::CancelSwitch),
+        ("pc-welcome-confirm-switch", "", "Cancel", Command::Confirm { yes: false }),
+        ("pc-welcome-busy", "", "Cancel", Command::Confirm { yes: false }),
+    ] {
+        let snap = view(samples::named(sample), None, false, 1);
+        let mut window = MainWindow::new(None, None);
+        let ctx = preview::context(fonts(), Mode::Light);
+        let mut commands = Vec::new();
+        for frame in 0..4 {
+            let mut input = preview::input(Vec2::new(384.0, 700.0), 1.25, frame as f64 * 0.1);
+            if frame == 0 && !typed.is_empty() { input.events.push(Event::Text(typed.into())); }
+            if frame == 3 {
+                input.events.push(Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() });
+            }
+            let out = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
+                    for ask in window.draw(ui, &snap, true, 700.0).asks {
+                        if let Ask::Command(c) = ask { commands.push(c); }
+                    }
+                });
+            });
+            if frame == 2 {
+                let focused = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).expect("initial focus");
+                let ink = Theme::of(&ctx).c.focus_outer;
+                assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r) if
+                    r.stroke.color == ink && r.rect.center().distance(focused.rect.center()) < 1.0 && s.clip_rect.contains(r.rect.center()))), "{sample}: visible ring");
+                assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t) if
+                    t.galley.text() == label && focused.rect.contains(t.pos + t.galley.size() / 2.0))), "{sample}: {label}");
+            }
+        }
+        assert_eq!(commands, [expected], "{sample} {typed}");
+    }
 }

@@ -166,7 +166,7 @@ pub fn card(ui: &mut Ui, content: Contents<'_>, lang: crate::model::Lang) -> (f3
         if let Some(link) = content.link {
             ui.add_space(10.0);
             crate::ui::look::follow_input(ui.ctx());
-            if Button::link(&link.label).text_size(14.0).show(ui).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            if Button::link(&link.label).text_size(14.0).accessible_name(link.spoken.as_ref().unwrap_or(&link.label)).show(ui).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 clicked = Some(link.command.clone());
             }
         }
@@ -280,7 +280,7 @@ mod tests {
         use crate::ui::{preview, theme::Mode};
         for (sample, expected) in [
             ("kitchen-playing", "Quit (sound returns to this PC)"),
-            ("pc-plain", "Quit the app"),
+            ("pc-plain", "Quit"),
             ("apps-panel-playing", "Quit, leaving selected apps silent"),
         ] {
             let port = ScriptedEngine::new(sample);
