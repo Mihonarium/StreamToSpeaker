@@ -358,10 +358,10 @@ pub struct Job {
     /// Look first whether it is playing something else (it ends
     /// [`Ended::Busy`] then, without sending anything).
     pub look_first: bool,
-    /// A person asked for it in the app's own windows: only then may a code
-    /// or password be asked, and only then may a receiver that announces
-    /// another speaker's identity be played to.
+    /// Only an explicit window pick may play to a receiver claiming another identity.
     pub in_window: bool,
+    /// A window or system tray pick can bring up a credential dialog.
+    pub ask_for_secret: bool,
 }
 
 /// Why a connection is made.

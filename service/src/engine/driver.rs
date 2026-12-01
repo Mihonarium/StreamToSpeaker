@@ -146,12 +146,22 @@ impl Engine {
     pub fn quit_from(&self, from: Surface) {
         let until = self.platform.ending.begin();
         let ticket = self.send(from, Command::Quit);
-        if ticket.wait(until.saturating_duration_since(std::time::Instant::now())).is_none() {
-            self.platform.ending.finish(|| self.platform.handback.hand_back_now());
+        let missed = ticket.wait(until.saturating_duration_since(std::time::Instant::now())).is_none();
+        let platform = self.platform.clone();
+        let name = crate::model::view::device_name_not_running(self.port.snapshot().lang);
+        // Handback can be behind an in-flight Windows output change, even
+        // after the engine ticket timed out. Keep that wait off the quit caller.
+        let (done, finished) = crossbeam_channel::bounded(1);
+        let worker = std::thread::Builder::new().name("stream-to-speaker-handback".into()).spawn(move || {
+            if missed { platform.ending.finish(|| platform.handback.hand_back_now()); }
+            let _ = platform.device.rename(&name);
+            platform.device.settle(Duration::from_secs(1));
+            let _ = done.send(());
+        });
+        match worker {
+            Ok(_) => { let _ = finished.recv_deadline(until + Duration::from_secs(1)); }
+            Err(e) => log::warn!("couldn't start final Windows handback: {e}"),
         }
-        let lang = self.port.snapshot().lang;
-        let _ = self.platform.device.rename(&crate::model::view::device_name_not_running(lang));
-        self.platform.device.settle(Duration::from_secs(1));
     }
 }
 
@@ -359,6 +369,30 @@ mod tests {
         assert_eq!(windows.handbacks(), 1);
         assert_eq!(windows.default_output(), pc);
         assert_eq!(windows.calls_output(), pc);
+    }
+
+    #[test]
+    fn quit_returns_even_while_windows_is_still_returning_the_outputs() {
+        use crate::model::{samples, view::view};
+        let platform = FakePlatform::new().platform();
+        let changing = platform.ending.clone();
+        let (entered, waiting) = crossbeam_channel::bounded(1);
+        let (release, resume) = crossbeam_channel::bounded(1);
+        let handback = std::thread::spawn(move || changing.finish(|| {
+            entered.send(()).unwrap();
+            let _ = resume.recv_timeout(Duration::from_secs(8));
+        }));
+        waiting.recv_timeout(Duration::from_secs(1)).unwrap();
+        // A stuck Windows call also holds the driver, so its ticket won't answer.
+        let (tx, _unread) = crossbeam_channel::unbounded();
+        let engine = Engine { tx, platform, opener: Default::default(),
+            port: Arc::new(PortCore::new(view(samples::scene(), None, false, 1))) };
+        let start = std::time::Instant::now();
+        engine.quit_from(Surface::Tray);
+        let elapsed = start.elapsed();
+        let _ = release.send(());
+        handback.join().unwrap();
+        assert!(elapsed < Duration::from_secs(4), "quit waited {elapsed:?} for Windows");
     }
 
     #[test]

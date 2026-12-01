@@ -42,6 +42,7 @@ pub(crate) enum PlaceInput {
     Command(Surface, Command, Option<run::Answer>),
     /// The first reply to this job. Its speaker keeps the same id whichever way it was reached.
     Answered(u64),
+    Pairing { gen: u64, asking: bool },
     Event(place::Event),
     WindowsNotTaken { decision: u64, at_ms: u64 },
     /// A connect's work let this speaker's session go.
@@ -279,6 +280,10 @@ impl PlaceDriver {
                 }
                 let result = self.command(from, &cmd);
                 return reply.map(|answer| (answer, result));
+            }
+            PlaceInput::Pairing { gen, asking } => {
+                self.core.pairing(gen, asking, self.clock());
+                return None;
             }
             PlaceInput::Answered(gen) => {
                 let job = self.jobs.get(&gen)?;

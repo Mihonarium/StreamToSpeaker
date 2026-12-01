@@ -106,6 +106,13 @@ pub const START_TRY_MS: u64 = TRIES_DURING_PLAY_MS;
 /// Allow the full follower lock interval plus setup time for the follower and its serving fallback.
 pub const FOLLOW_CONNECT_MS: u64 = crate::airplay::ap2_ptp::FOLLOW_SETUP_TIMEOUT.as_millis() as u64 + 2 * 30_000;
 
+/// Upper bound for a pick, including discovery, setup and releasing the old session.
+pub const PICK_NATIVE_MS: u64 = 60_000;
+/// AirPlay may try both transports or follow a HomePod's clock.
+pub const PICK_AIRPLAY_MS: u64 = FOLLOW_CONNECT_MS;
+/// Includes asking the TV to show its two-minute code and checking the answer.
+pub const PICK_CODE_MS: u64 = 150_000;
+
 /// Sound started and the place's speaker has to be connected first: once
 /// it was asked this long ago and hasn't answered anything, its row and
 /// the note say that it isn't responding, and the note offers This PC at

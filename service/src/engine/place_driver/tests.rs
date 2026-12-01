@@ -1054,6 +1054,7 @@ fn a_stopped_group_that_stays_together_pauses_the_player_once() {
 #[test]
 fn a_sonos_and_its_twin_share_a_row_and_airplay_follows_the_delay_choice() {
     let row = |id: &str, kind, twin: Option<&str>| SpeakerFacts {
+        advertises_password: false,
         id: SpeakerId::new(id),
         name: id.into(),
         own_name: id.into(),

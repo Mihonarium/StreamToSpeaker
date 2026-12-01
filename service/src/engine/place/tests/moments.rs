@@ -549,15 +549,19 @@ fn the_person_cancels_while_the_clicked_speaker_connects() {
     rig.cmd(Command::CancelSwitch).unwrap();
     assert_eq!((rig.sit().note, rig.sit().picking, rig.sit().spot), (Some(note), None, this_pc()));
 
-    // With nothing connecting it does nothing; the place's own connecting
-    // and the tries are not a person's switch.
+    // During ordinary playback Cancel is inert. Once a retry starts it
+    // becomes available and releases that attempt.
     let mut rig = Rig::playing_on_kitchen();
-    rig.speaker(K, SpeakerSignal::NotResponding);
-    rig.wait(500);
     rig.take();
     rig.cmd(Command::CancelSwitch).unwrap();
     assert!(rig.take().iter().all(|d| !matches!(d, Do::Supersede(_) | Do::Windows(_))));
-    assert_eq!((rig.sit().spot, rig.sit().doing), (Spot::Speaker(id(K)), Doing::Trying));
+    assert_eq!(rig.sit().spot, Spot::Speaker(id(K)));
+    rig.speaker(K, SpeakerSignal::NotResponding);
+    rig.wait(500);
+    assert_eq!(rig.sit().doing, Doing::Trying);
+    rig.cmd(Command::CancelSwitch).unwrap();
+    assert!(rig.jobs.is_empty());
+    assert_eq!(rig.sit().spot, this_pc());
 }
 
 #[test]

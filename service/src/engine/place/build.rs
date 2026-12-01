@@ -251,7 +251,7 @@ impl Core {
         let is_place = self.place.as_ref() == Some(id);
         let connecting = self.switch.as_ref().is_some_and(|x| &x.speaker == id)
             || (is_place && matches!(self.stream, Stream::Connecting { .. } | Stream::WaitNet { .. }));
-        if self.chime.as_ref().is_some_and(|(job, by, _)| *by == SwitchBy::FirstRun && &job.speaker == id) {
+        if self.chime.as_ref().is_some_and(|c| c.by == SwitchBy::FirstRun && &c.job.speaker == id) {
             return RowState::Connecting;
         }
         if connecting {

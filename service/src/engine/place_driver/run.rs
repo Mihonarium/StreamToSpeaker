@@ -24,7 +24,8 @@ impl PlaceDriver {
         loop {
             // Only callers own senders to rx. Windows and the driver's
             // workers can report events without keeping the loop alive.
-            let received = crossbeam_channel::select_biased! {
+            // A burst of platform events must also leave turns for commands.
+            let received = crossbeam_channel::select! {
                 recv(self.events) -> msg => Some(msg.unwrap_or(PlaceInput::Stop)),
                 recv(rx) -> msg => Some(msg.unwrap_or(PlaceInput::Stop)),
                 default(self.next_wake()) => None,

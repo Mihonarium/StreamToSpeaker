@@ -658,9 +658,6 @@ fn run_speaker_control(
     }
 }
 
-/// How long quitting waits for a connect still in flight to finish (it then
-/// tears down what it set up).
-const QUIT_CONNECT_WAIT: Duration = Duration::from_secs(5);
 /// How long quitting waits for the speaker to answer its Stop or TEARDOWN.
 const QUIT_TEARDOWN_WAIT: Duration = Duration::from_secs(2);
 /// How long an AirPlay speaker has to reach this PC before the app says it
@@ -1393,10 +1390,17 @@ struct PinCeremonyState {
     /// Friendly name, for the modal + toasts.
     name: String,
     stage: PinStage,
+    job: Option<Arc<crate::engine::cancel::Binding>>,
     /// The person cancelled the dialog.
     cancelled: Arc<AtomicBool>,
     /// What the last code, or the last ask for a new one, came to.
     code_try: Option<CodeTry>,
+}
+
+impl PinCeremonyState {
+    fn ended(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire) || self.job.as_ref().is_some_and(|j| j.cancelled.load(Ordering::Acquire))
+    }
 }
 
 /// What became of the last code typed for a pairing, or of the last ask
@@ -1429,7 +1433,7 @@ enum PinStage {
 
 /// Result of one AirPlay bring-up attempt (one entry from
 /// `airplay_attempts`). `NeedsPin` is distinguished from a generic failure
-/// so `start_airplay` can surface the PIN requirement only after every
+/// so `start_airplay_from` can surface the PIN requirement only after every
 /// path — including the fallback legacy RAOP that most Apple TVs also
 /// expose — has failed.
 #[derive(Debug)]
@@ -1474,7 +1478,7 @@ fn clip_chars(s: &str, max: usize) -> String {
 /// side effects: whatever the receiver answered, the stored pairing stays.
 fn ap2_attempt_error(e: Ap2StartError, addr: IpAddr) -> AttemptError {
     match e {
-        // 470 with no stored keys: typed, so start_airplay surfaces the
+        // 470 with no stored keys: typed, so the select surfaces the
         // PIN requirement only after the RAOP fallback has also failed.
         Ap2StartError::NeedsPin => AttemptError::NeedsPin(PinReason::Required),
         Ap2StartError::PairingNotProven(e) => AttemptError::NeedsPin(PinReason::NotProven {
@@ -1548,7 +1552,7 @@ fn forget_pairing_hint(name: &str, has_pairing: bool) -> String {
     )
 }
 
-/// Failure of a whole [`App::start_airplay`] select: either "this device
+/// Failure of a whole [`App::start_airplay_from`] select: either "this device
 /// needs a one-time PIN ceremony" (typed, so the caller decides per its
 /// interactivity whether to launch one) or a plain message. Flows through
 /// the return path — no side-channel state — so every caller, including
@@ -1587,6 +1591,14 @@ fn chime_airplay<T>(
         SelectFailure::Msg(m) => m,
         SelectFailure::NeedsPin { name, .. } => format!("{name} needs its code"),
     })
+}
+
+/// Addresses checked on the connecting worker before it takes the session
+/// lock. Revocations are checked again when the session actually binds.
+struct SessionListeners {
+    ways: Vec<String>,
+    peers: Vec<IpAddr>,
+    allowed: Vec<Peer>,
 }
 
 #[derive(Default)]
@@ -3245,6 +3257,16 @@ impl App {
 
     /// Friendly name of an in-flight background connect, if any.
     pub fn connecting_to(&self) -> Option<String> {
+        if let Some(view) = self.engine_view() {
+            // A cancelled worker can still be unwinding a socket. Settings
+            // and the web page follow the same attempt as the tray.
+            let state = &view.scene.situation;
+            let speaker = state.picking.as_ref().map(|pick| &pick.speaker).or_else(|| {
+                matches!(state.doing, crate::model::situation::Doing::Connecting | crate::model::situation::Doing::Trying)
+                    .then(|| state.place_speaker()).flatten()
+            });
+            return speaker.map(|id| view.scene.speaker_name(id));
+        }
         self.connecting.lock().unwrap().clone()
     }
 
@@ -3273,7 +3295,9 @@ impl App {
 
     /// Record that the user picked a speaker (see `user_picks`).
     pub(crate) fn note_user_pick(&self) -> u64 {
-        self.user_picks.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
+        let picks = self.user_picks.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        self.dismiss_sendspin_prompt_before(picks);
+        picks
     }
 
     /// How many times the person chose where the sound plays.
@@ -3563,7 +3587,7 @@ impl App {
     /// The engine's connect `gen` to `id` ended.
     pub(crate) fn engine_connect_ended(&self, id: &str, gen: u64, result: Result<(), String>) {
         let mut connects = self.engine_connects.lock().unwrap();
-        if connects.by_id.get(id).is_some_and(|(g, _)| *g == gen) {
+        if connects.by_id.get(id).is_some_and(|(g, result)| *g == gen && result.is_none()) {
             connects.by_id.insert(id.to_string(), (gen, Some(result)));
             self.engine_connect_ended.notify_all();
         }
@@ -3694,16 +3718,23 @@ impl App {
         // active-row highlighting track reality.
         let manual = self.find_manual_speaker(id);
         let asking = crate::engine::cancel::asking_speaker();
+        // Verify remembered listeners before bringing up a push sender. A
+        // slow OS lookup must neither hold the session lock nor start audio
+        // that a later choice cannot yet stop.
+        let mut listeners = None;
+        let mut prepare = |key: &str| listeners = Some(self.session_listeners(key, Vec::new()));
         let started = if id == crate::sendspin_app::MA_OUTPUT_ID {
+            prepare(id);
             let device = self.wait_for_release(id, None)?;
             (self.start_ma_output()?, device)
         } else if crate::sendspin_app::is_sendspin_id(id) {
+            prepare(id);
             let device = self.wait_for_release(id, None)?;
             (self.start_sendspin_player(id, interactive)?, device)
         } else if let Some(m) = manual.as_ref().filter(|m| m.kind == ManualKind::Upnp) {
             self.start_upnp_manual(m)?
         } else if id.starts_with("airplay:") {
-            match self.start_airplay(id, manual.as_ref()) {
+            match self.start_airplay_from(id, manual.as_ref(), &self.hub, prepare) {
                 Ok(s) => s,
                 Err(SelectFailure::Msg(m)) => return Err(m),
                 Err(SelectFailure::NeedsPin { id: pid, name, reason, details }) => {
@@ -3722,7 +3753,7 @@ impl App {
                     // don't make the receiver display one — the message
                     // says where to do it instead.
                     if interactive {
-                        if crate::engine::cancel::binding().is_some() && pid == id {
+                        if crate::engine::cancel::binding().is_some() {
                             self.pair_for_job(pid, name)?;
                             return self.select_speaker_opts(id, false, user_choice);
                         }
@@ -3735,12 +3766,16 @@ impl App {
             self.start_upnp(id)?
         };
         drop(asking);
-        self.bind_selected_session(started)
+        self.bind_selected_session(started, listeners)
     }
 
-    fn bind_selected_session(self: &Arc<Self>, (new_session, _device): (ActiveSession, DeviceUse)) -> Result<(), String> {
+    fn bind_selected_session(self: &Arc<Self>, (new_session, _device): (ActiveSession, DeviceUse), mut listeners: Option<SessionListeners>) -> Result<(), String> {
         let actual_id = new_session.stable_id();
         let is_newcomer = new_session.is_newcomer();
+        if let Some(grant) = &mut listeners {
+            let ip = new_session.ip();
+            if !ip.is_unspecified() { grant.peers.push(ip); }
+        }
 
         let mut guard = self.session.lock().unwrap();
         // A newer choice superseded this connect while it ran: what it set
@@ -3778,7 +3813,7 @@ impl App {
         }
         // Checked under the session lock: Disable flips the flag before it
         // takes the session, so either it sees ours or we see its flag.
-        if !self.streaming_enabled.load(Ordering::Acquire) {
+        if self.is_shutting_down() || !self.streaming_enabled.load(Ordering::Acquire) {
             drop(guard);
             info!("streaming was disabled while connecting to {}; not binding", actual_id);
             new_session.stop();
@@ -3810,7 +3845,7 @@ impl App {
         if let ActiveSession::Sendspin(s) = &new_session {
             s.inherit_local_mute(self.vsync.is_muted());
         }
-        let session_number = self.bind_session(&mut guard, new_session);
+        let session_number = self.bind_session(&mut guard, new_session, listeners);
         // CRITICAL: drop the session-mutex guard before calling any
         // method that re-locks it. std::sync::Mutex is NOT re-entrant
         // — methods further down also call `self.session.lock()`, and
@@ -3896,13 +3931,10 @@ impl App {
     /// dropped rather than sent to this one, and nothing sent to the old
     /// one is taken for an echo from this one. Returns the new session's
     /// number (see [`SpeakerControl`]).
-    fn bind_session(&self, guard: &mut std::sync::MutexGuard<'_, Option<ActiveSession>>, session: ActiveSession) -> u64 {
-        let push = !matches!(session, ActiveSession::Upnp(_));
-        *self.push_grant.lock().unwrap() = push.then(|| {
-            let ip = session.ip();
-            let peers = if ip.is_unspecified() { Vec::new() } else { vec![ip] };
-            self.allow_again(ip.into());
-            self.grant_session(&session.stable_id(), peers)
+    fn bind_session(&self, guard: &mut std::sync::MutexGuard<'_, Option<ActiveSession>>, session: ActiveSession, listeners: Option<SessionListeners>) -> u64 {
+        *self.push_grant.lock().unwrap() = listeners.map(|l| {
+            self.allow_again(session.ip().into());
+            self.issue_session_grant(l)
         });
         let evidence = session.evidence_probe().map(|probe| {
             let id = session.stable_id();
@@ -4127,20 +4159,14 @@ impl App {
 
     /// AirPlay session to a discovered receiver (`manual` None) or to one
     /// added by address, which is resolved and probed first.
-    fn start_airplay(
-        &self,
-        id: &str,
-        manual: Option<&ManualSpeaker>,
-    ) -> Result<(ActiveSession, DeviceUse), SelectFailure> {
-        self.start_airplay_from(id, manual, &self.hub)
-    }
-
-    /// [`Self::start_airplay`], the session taking its sound from `hub`.
+    /// Prepare the grant for the identity of the path actually tried,
+    /// including a sibling record. A test chime has no listeners to grant.
     fn start_airplay_from(
         &self,
         id: &str,
         manual: Option<&ManualSpeaker>,
         hub: &crate::http_server::StreamHub,
+        mut prepare: impl FnMut(&str),
     ) -> Result<(ActiveSession, DeviceUse), SelectFailure> {
         let (renderer, discovery) = match manual {
             Some(m) => (self.resolve_manual_airplay(m).map_err(SelectFailure::Msg)?, None),
@@ -4217,6 +4243,7 @@ impl App {
             info!("AirPlay: attempting {} to {}", label, r.friendly_name);
             let name = r.friendly_name.clone();
             let id = r.stable_id();
+            prepare(&id);
             let device = self.wait_for_release(&id, None).map_err(SelectFailure::Msg)?;
             match self.start_airplay_one(transport, r, local_ip, hub) {
                 Ok(session) => return Ok((session, device)),
@@ -4510,11 +4537,22 @@ impl App {
     fn pair_for_job(self: &Arc<Self>, id: String, name: String) -> Result<(), String> {
         check_job()?;
         let (paired, result) = std::sync::mpsc::channel();
-        self.begin_pin_pairing(id, name, Some(paired));
+        let job = crate::engine::cancel::binding();
+        let phase = job.as_ref().and_then(|j| j.pairing.as_ref());
+        if let Some(report) = phase { report(true); }
+        let end = Instant::now() + Duration::from_millis(crate::engine::place::numbers::PICK_CODE_MS);
+        let cancelled = self.begin_pin_pairing(id, name, Some(paired)).ok_or(CODE_WINDOW_CLOSED)?;
         loop {
             check_job()?;
+            if cancelled.load(Ordering::Acquire) || self.is_shutting_down() || Instant::now() >= end {
+                cancelled.store(true, Ordering::Release);
+                return Err(CODE_WINDOW_CLOSED.into());
+            }
             match result.recv_timeout(Duration::from_millis(100)) {
-                Ok(()) => return check_job(),
+                Ok(()) => {
+                    if let Some(report) = phase { report(false); }
+                    return check_job();
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(CODE_WINDOW_CLOSED.into()),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             }
@@ -4535,22 +4573,23 @@ impl App {
     /// been reaped by the receiver. On success the credentials are stored
     /// and we reconnect, which pair-verifies and streams.
     ///
-    /// A switch or test chime from the window can ask the person for the PIN.
+    /// A local speaker pick or a test chime from the window can ask for the PIN.
     ///
     /// [`submit_pin`]: App::submit_pin
-    fn begin_pin_pairing(self: &Arc<Self>, id: String, name: String, paired: Option<std::sync::mpsc::Sender<()>>) {
+    fn begin_pin_pairing(self: &Arc<Self>, id: String, name: String, paired: Option<std::sync::mpsc::Sender<()>>) -> Option<Arc<AtomicBool>> {
         let picks_seen = self.user_pick_count();
         let cancelled = Arc::new(AtomicBool::new(false));
         // Reserve the single ceremony slot; holding it also blocks
         // re-selects of this device (see select_speaker_opts).
         {
             let mut slot = self.pin_ceremony.lock().unwrap();
-            if crate::engine::cancel::cancelled() { return; }
+            if crate::engine::cancel::cancelled() { return None; }
             if let Some(existing) = slot.as_ref() {
-                if existing.id == id { return; }
+                if existing.id == id && !existing.ended() { return None; }
                 existing.cancelled.store(true, Ordering::Release);
             }
             *slot = Some(PinCeremonyState {
+                job: crate::engine::cancel::binding(),
                 id: id.clone(),
                 name: name.clone(),
                 stage: PinStage::Starting,
@@ -4562,16 +4601,17 @@ impl App {
 
         let Some(renderer) = self.find_airplay_renderer(&id) else {
             self.record_error(format!("Can't pair {} — it's no longer discovered.", name));
-            return;
+            return None;
         };
         let local_ip = match self.local_ip_toward(renderer.ip) {
             Ok(ip) => ip,
             Err(e) => {
                 self.record_error(format!("Can't pair {}: {}", name, e));
-                return;
+                return None;
             }
         };
 
+        let cancellation = cancelled.clone();
         let job = crate::engine::cancel::binding();
         let app = self.clone();
         std::thread::Builder::new()
@@ -4718,7 +4758,7 @@ impl App {
                     }
                 }
             })
-            .ok();
+            .ok().map(|_| cancellation)
     }
 
     pub(crate) fn play_after_pairing(self: &Arc<Self>, id: &str, picks_seen: u64) {
@@ -4852,6 +4892,7 @@ impl App {
             .lock()
             .unwrap()
             .as_ref()
+            .filter(|s| !s.ended())
             .map(|s| (s.id.clone(), s.name.clone()))
     }
 
@@ -4862,7 +4903,7 @@ impl App {
     pub fn pending_pin_pairing(&self) -> Option<(String, String)> {
         let guard = self.pin_ceremony.lock().unwrap();
         match guard.as_ref() {
-            Some(s) if matches!(s.stage, PinStage::AwaitingPin { .. }) => {
+            Some(s) if !s.ended() && matches!(s.stage, PinStage::AwaitingPin { .. }) => {
                 Some((s.id.clone(), s.name.clone()))
             }
             _ => None,
@@ -4873,7 +4914,7 @@ impl App {
         use crate::settings::port::{CodeAsk, CodeStage};
         let slot = self.pin_ceremony.lock().unwrap();
         let state = slot.as_ref()?;
-        if state.cancelled.load(Ordering::Acquire) { return None; }
+        if state.ended() { return None; }
         let (stage, seconds_left) = match &state.stage {
             PinStage::Starting => (CodeStage::Starting, None),
             PinStage::Pairing => (CodeStage::Checking, None),
@@ -4904,7 +4945,7 @@ impl App {
     /// Give the pairing waiting for its code `answer`.
     fn answer_pin(&self, id: &str, answer: PinAnswer) -> bool {
         let mut guard = self.pin_ceremony.lock().unwrap();
-        let Some(state) = guard.as_mut().filter(|s| s.id == id && !s.cancelled.load(Ordering::Acquire)) else {
+        let Some(state) = guard.as_mut().filter(|s| s.id == id && !s.ended()) else {
             return false;
         };
         let next = match answer {
@@ -6205,15 +6246,14 @@ impl App {
     /// for the speaker. Called once the window or the headless loop has
     /// ended, after [`App::request_shutdown`].
     pub fn shut_down(self: &Arc<Self>) {
-        self.shut_down_within(QUIT_CONNECT_WAIT, QUIT_TEARDOWN_WAIT);
+        self.shut_down_within(QUIT_TEARDOWN_WAIT);
     }
 
-    /// [`App::shut_down`] waiting at most `connect_wait` for a connect in
-    /// flight and `teardown_wait` for the speaker to answer; a second
-    /// Ctrl+C ([`App::quit_without_waiting`]) ends both waits.
-    pub(crate) fn shut_down_within(self: &Arc<Self>, connect_wait: Duration, teardown_wait: Duration) {
-        self.shut_down_with(connect_wait, teardown_wait, |app, done_tx| {
+    /// Give a bound speaker at most `teardown_wait` to stop.
+    pub(crate) fn shut_down_within(self: &Arc<Self>, teardown_wait: Duration) {
+        self.shut_down_with(teardown_wait, |app, done_tx| {
             std::thread::Builder::new().name("stream-to-speaker-quit".into()).spawn(move || {
+                app.save_airplay_loss();
                 app.stop_sendspin();
                 let s = app.session.lock().unwrap().take().map(|s| app.releasing(s, None));
                 if let Some(s) = s { s.stop(); }
@@ -6224,7 +6264,6 @@ impl App {
 
     fn shut_down_with(
         self: &Arc<Self>,
-        connect_wait: Duration,
         teardown_wait: Duration,
         spawn: impl FnOnce(Arc<Self>, crossbeam_channel::Sender<()>) -> std::io::Result<std::thread::JoinHandle<()>>,
     ) {
@@ -6233,10 +6272,6 @@ impl App {
         // it set up instead of leaving the speaker with an abandoned
         // session. Not saved: the next start streams as usual.
         self.streaming_enabled.store(false, Ordering::Release);
-        let end = Instant::now() + connect_wait;
-        while self.connecting_to().is_some() && Instant::now() < end && !self.quitting_now() {
-            std::thread::sleep(Duration::from_millis(20));
-        }
         info!("shutdown: tearing down active session");
         let (done_tx, done) = crossbeam_channel::bounded::<()>(1);
         let spawned = spawn(self.clone(), done_tx);
@@ -6342,7 +6377,7 @@ impl App {
 
     pub fn request_shutdown_from(&self, from: crate::model::Surface) {
         if self.update_install.begin_quit(&self.shutdown) {
-            self.save_airplay_loss();
+            self.streaming_enabled.store(false, Ordering::Release);
             if let Some(hook) = self.on_quit.get() {
                 hook(from);
             }
@@ -6394,13 +6429,14 @@ impl App {
     }
 
     /// Connect to `id` and make it what plays, for the engine, on the
-    /// calling thread. A pick in the app's own window may ask for a secret.
-    pub(crate) fn engine_connect(self: &Arc<Self>, id: &str, window: bool) -> Result<(), String> {
+    /// calling thread. A local pick may ask for a secret. Only a window
+    /// pick may use a receiver with a conflicting identity.
+    pub(crate) fn engine_connect(self: &Arc<Self>, id: &str, interactive: bool, window: bool) -> Result<(), String> {
         *self.connecting.lock().unwrap() = Some(self.speaker_name(id).unwrap_or_else(|| id.to_string()));
         // A connect that was left behind can end after the next one's
         // password was typed: that one is not this connect's to forget.
         let typed = self.typed_passwords.load(Ordering::Acquire);
-        let result = self.select_speaker_opts(id, window, window);
+        let result = self.select_speaker_opts(id, interactive, window);
         self.forget_typed_password_before(id, typed);
         *self.connecting.lock().unwrap() = None;
         self.clear_connecting_notice();
@@ -6631,7 +6667,7 @@ impl App {
                         stream_given_at: old.stream_given_at,
                         played_at: old.played_at,
                     };
-                    self.bind_session(&mut guard, ActiveSession::Upnp(session));
+                    self.bind_session(&mut guard, ActiveSession::Upnp(session), None);
                     // Its rooms are now covered by the replacement grant.
                     drop(old.stream_grant.take());
                     old
@@ -7287,7 +7323,7 @@ impl App {
         }
         let hub = crate::http_server::StreamHub::new();
         let realtime_choice = self.delay_status_of(id).choice != Some(crate::delay::DelayChoice::Steady);
-        let (session, _device) = chime_airplay(in_window, || self.start_airplay_from(id, manual.as_ref(), &hub),
+        let (session, _device) = chime_airplay(in_window, || self.start_airplay_from(id, manual.as_ref(), &hub, |_| {}),
             |id, name| self.pair_for_job(id, name))?;
         if let Err(e) = check_job() {
             session.silence();
@@ -7618,6 +7654,18 @@ impl App {
     /// reaching it that Settings lists with it (its UPnP and its AirPlay
     /// entry), a remembered one only once it is seen again at its address.
     fn grant_session(&self, speaker: &str, peers: Vec<IpAddr>) -> Grant {
+        self.issue_session_grant(self.session_listeners(speaker, peers))
+    }
+
+    #[cfg(test)]
+    fn push_listeners(&self, session: &ActiveSession) -> Option<SessionListeners> {
+        if matches!(session, ActiveSession::Upnp(_)) { return None; }
+        let ip = session.ip();
+        let peers = if ip.is_unspecified() { Vec::new() } else { vec![ip] };
+        Some(self.session_listeners(&session.stable_id(), peers))
+    }
+
+    fn session_listeners(&self, speaker: &str, peers: Vec<IpAddr>) -> SessionListeners {
         let ways = crate::engine::facts::ways_of(self, speaker);
         let (saved, temporary): (Vec<_>, Vec<_>) = {
             let uc = self.user_config.lock().unwrap();
@@ -7629,6 +7677,11 @@ impl App {
         // Who is at an address is asked without the settings locked.
         let saved = saved.into_iter().filter(|d| d.identity.confirmed_by(&self.device_identity(d.address)));
         let allowed: Vec<Peer> = saved.chain(temporary).map(|d| d.address).collect();
+        SessionListeners { ways, peers, allowed }
+    }
+
+    fn issue_session_grant(&self, listeners: SessionListeners) -> Grant {
+        let SessionListeners { ways, peers, allowed } = listeners;
         // Taken back meanwhile: not let in.
         let uc = self.user_config.lock().unwrap();
         let still = |a: &Peer| ways.iter().any(|w| {
@@ -7636,7 +7689,7 @@ impl App {
         });
         let allowed: Vec<Peer> = allowed.into_iter().filter(still).collect();
         let cancelled = crate::engine::cancel::binding().map(|job| job.cancelled.clone());
-        self.stream_gate.issue_for(Some(speaker.to_owned()), ways[1..].to_vec(), peers, allowed, cancelled)
+        self.stream_gate.issue_for(Some(ways[0].clone()), ways[1..].to_vec(), peers, allowed, cancelled)
     }
 
     pub fn allow_device(&self, address: IpAddr) { self.allow_for("", address, self.speaker_name_at(address)); }
@@ -8653,6 +8706,46 @@ mod tests {
     }
 
     #[test]
+    fn a_tray_or_panel_pick_can_open_and_leave_while_the_tv_shows_a_code() {
+        use crate::airplay::{discovery::AIRPLAY_SERVICE, fake_raop::{Answer, FakeRaop, Reply}};
+        use crate::model::{command::Open, Command, Place, Port, SpeakerId, Surface};
+        use crate::settings::{port::CodeStage, real::AppSettings, Act, SettingsPort};
+
+        for from in [Surface::Tray, Surface::Panel] {
+            let receiver = FakeRaop::start(|_| Answer::Reply(Reply::ok()));
+            let lan = crate::discovery_net::LanTargets::from_networks([("192.168.1.10".parse().unwrap(), 24)]);
+            let (app, discovery) = airplay_test_app_with(Arc::new(AirPlayDiscoveryState::with_lan(lan.with_fakes_on_loopback())));
+            let txt = &[("deviceid", "B8:E9:37:35:AC:11"), ("model", "AppleTV6,2"), ("features", "0x445F8A00,0x1C340")][..];
+            discovery.ingest_for_tests(AIRPLAY_SERVICE, &mdns_sd::ServiceInfo::new(
+                AIRPLAY_SERVICE, "TV", "tv.local.", "127.0.0.1", receiver.port(), txt).unwrap());
+            // A pairing that needs replacing goes through the same PIN ceremony as
+            // a first pairing. The scripted receiver answers /pair-pin-start.
+            let mut old = some_pairing("tv");
+            old.controller_seed_hex = "invalid".into();
+            app.user_config.lock().unwrap().airplay_pairings.insert(KITCHEN.into(), old);
+            let engine = crate::engine::Engine::start(app.clone(), crate::platform::fake::FakePlatform::new().platform()).unwrap();
+            let port = AppSettings::new(app.clone());
+            let (opened, pages) = crossbeam_channel::unbounded();
+            engine.on_open(Box::new(move |page| { opened.send(page).unwrap(); }));
+            for leave in [Command::CancelSwitch, Command::StayOnThisPc, Command::Quit] {
+                engine.send(from, Command::Switch { place: Place::Speaker(SpeakerId::new(KITCHEN)), way: None });
+                assert!(eventually(|| app.pairing_code_ask().is_some_and(|ask| ask.stage == CodeStage::Showing)),
+                    "{from:?} did not show the TV's code: {:?}", engine.snapshot().scene.situation.pick_failed);
+                assert!(receiver.requests().iter().any(|q| q.uri == "/pair-pin-start"));
+                engine.send(from, Command::Open(Open::Panel));
+                assert_eq!(pages.recv_timeout(Duration::from_secs(1)), Ok(Open::Panel));
+                if leave == Command::CancelSwitch {
+                    port.act(Act::CancelPairing(KITCHEN.into()));
+                } else {
+                    engine.send(from, leave).wait(Duration::from_secs(1)).unwrap().result.unwrap();
+                }
+                assert!(eventually(|| engine.snapshot().scene.situation.picking.is_none() && app.pairing_code_ask().is_none()));
+                assert!(!app.is_speaker_bound());
+            }
+        }
+    }
+
+    #[test]
     fn asking_after_a_code_expires_shows_another_code_for_the_same_request() {
         use crate::airplay::discovery::AIRPLAY_SERVICE;
         use crate::airplay::fake_raop::{Answer, FakeRaop, Reply};
@@ -8749,6 +8842,7 @@ mod tests {
         let app = test_app();
         let (answers, rx) = crossbeam_channel::bounded(1);
         *app.pin_ceremony.lock().unwrap() = Some(PinCeremonyState {
+            job: None,
             id: "kitchen".into(), name: "Kitchen".into(), code_try: None,
             cancelled: Arc::new(AtomicBool::new(false)),
             stage: PinStage::AwaitingPin { answers, expires: Instant::now() + Duration::from_secs(90) },
@@ -9053,8 +9147,9 @@ mod tests {
 
     /// Bind `session` the way selecting a speaker does.
     fn bind(app: &App, session: ActiveSession) {
+        let listeners = app.push_listeners(&session);
         let mut guard = app.session.lock().unwrap();
-        app.bind_session(&mut guard, session);
+        app.bind_session(&mut guard, session, listeners);
     }
 
     fn upnp_session(control_url: &str) -> ActiveSession {
@@ -10121,7 +10216,7 @@ mod tests {
         app.vsync.driver_changed(50);
         let number = {
             let mut guard = app.session.lock().unwrap();
-            app.bind_session(&mut guard, upnp_session(&url))
+            app.bind_session(&mut guard, upnp_session(&url), None)
         };
         app.speaker_level_on_connect(number, 20);
         assert_eq!(app.current_volume(), Some(20));
@@ -10137,9 +10232,10 @@ mod tests {
     /// and show the level it reports as it starts, if any.
     fn connect_with_level(app: &App, session: ActiveSession) {
         let level = session.level_on_connect();
+        let listeners = app.push_listeners(&session);
         let number = {
             let mut guard = app.session.lock().unwrap();
-            app.bind_session(&mut guard, session)
+            app.bind_session(&mut guard, session, listeners)
         };
         if let Some(level) = level {
             app.speaker_level_on_connect(number, level);
@@ -10347,6 +10443,55 @@ mod tests {
         let _grant = restarted.grant_session("kitchen", vec![]);
         assert!(restarted.check_stream_client(sub.ip).is_err());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn opening_and_cancelling_during_a_speakers_neighbour_lookup() {
+        use crate::airplay::{discovery::RAOP_SERVICE, fake_raop::{Answer, FakeRaop}};
+        use crate::model::{command::Open, Command, Place, Port, SpeakerId, Surface};
+        use crate::user_config::{AllowedDevice, DeviceIdentity};
+
+        // Hold the same OS call used to identify a remembered listener on Windows.
+        // The original bind path did this after RECORD. A cancelled lookup
+        // must let the UI act and must leave the receiver silent.
+        static LOOKUP: std::sync::OnceLock<(crossbeam_channel::Sender<()>, crossbeam_channel::Receiver<()>)> = std::sync::OnceLock::new();
+        let (at_lookup, reached) = crossbeam_channel::unbounded();
+        let (resume, wait) = crossbeam_channel::unbounded();
+        LOOKUP.set((at_lookup, wait)).unwrap();
+        for from in [Surface::Tray, Surface::Panel] {
+            let speaker = FakeRaop::start(|_| Answer::Normal);
+            let lan = crate::discovery_net::LanTargets::from_networks([("192.168.1.10".parse().unwrap(), 24)]);
+            let discovery = Arc::new(AirPlayDiscoveryState::with_lan(lan.with_fakes_on_loopback()));
+            let txt = &[("et", "0,1"), ("cn", "0,1")][..];
+            discovery.ingest_for_tests(RAOP_SERVICE, &mdns_sd::ServiceInfo::new(
+                RAOP_SERVICE, "B8E93735AC11@Kitchen", "k.local.", "127.0.0.1", speaker.port(), txt).unwrap());
+            let mut settings = UserConfig::in_memory();
+            settings.allowed_devices.insert(KITCHEN.into(), vec![AllowedDevice { address: ip("192.0.2.77").into(),
+                name: None, identity: DeviceIdentity { hardware: Some("020000000077".into()), ..Default::default() } }]);
+            let app = App::with_neighbour(AppConfig { advertise_ip: None, ..App::test_config() }, settings, None, Some(discovery), |_| {
+                let (at, wait) = LOOKUP.get().unwrap();
+                at.send(()).unwrap();
+                let _ = wait.recv_timeout(Duration::from_secs(8));
+                Some("020000000077".into())
+            });
+            let engine = crate::engine::Engine::start(app.clone(), crate::platform::fake::FakePlatform::new().platform()).unwrap();
+            let (opened, pages) = crossbeam_channel::unbounded();
+            engine.on_open(Box::new(move |page| { opened.send(page).unwrap(); }));
+            let pick = Command::Switch { place: Place::Speaker(SpeakerId::new(KITCHEN)), way: None };
+            engine.send(from, pick);
+            reached.recv_timeout(Duration::from_secs(8)).expect("connection reached listener verification");
+            engine.send(from, Command::Open(Open::Panel));
+            let open = pages.recv_timeout(Duration::from_secs(1));
+            let cancel = engine.send(from, Command::CancelSwitch).wait(Duration::from_secs(1));
+            let connecting = app.connecting_to();
+            resume.send(()).unwrap();
+            assert_eq!(open, Ok(Open::Panel), "{from:?}: Open waited for the neighbour lookup");
+            assert!(cancel.unwrap().snapshot.scene.situation.picking.is_none());
+            assert_eq!(connecting, None, "Settings still shows the cancelled worker");
+            engine.quit();
+            assert!(!app.is_speaker_bound());
+            assert!(speaker.requests().iter().all(|r| r.method != "RECORD"));
+        }
     }
 
     #[test]
@@ -11063,7 +11208,7 @@ mod tests {
         let (session, got) = unanswering_upnp_session();
         bind(&app, session);
         let started = Instant::now();
-        app.shut_down_within(Duration::from_millis(100), Duration::from_millis(200));
+        app.shut_down_within(Duration::from_millis(200));
         assert!(started.elapsed() < Duration::from_secs(2), "quit took {:?}", started.elapsed());
         let stop = got.recv_timeout(Duration::from_secs(5)).expect("the speaker was never told");
         assert!(stop.contains("#Stop"), "{stop}");
@@ -11079,7 +11224,7 @@ mod tests {
         let (session, _got) = unanswering_upnp_session();
         bind(&app, session);
         let started = Instant::now();
-        app.shut_down_with(Duration::ZERO, Duration::from_millis(100), |_, _| Err(std::io::Error::other("thread refused")));
+        app.shut_down_with(Duration::from_millis(100), |_, _| Err(std::io::Error::other("thread refused")));
         assert!(started.elapsed() < Duration::from_secs(1));
         assert!(!app.is_streaming_enabled());
     }
@@ -11088,7 +11233,7 @@ mod tests {
     fn a_pick_from_the_web_while_quitting_is_refused() {
         let app = test_app();
         app.request_shutdown();
-        app.shut_down_within(Duration::from_millis(10), Duration::from_millis(10));
+        app.shut_down_within(Duration::from_millis(10));
         let refused = app.select_speaker_from_remote("uuid:kitchen").unwrap_err();
         assert!(refused.contains("quitting"), "{refused}");
         // And it didn't turn streaming back on for a session to bind.
@@ -11138,27 +11283,14 @@ mod tests {
     }
 
     #[test]
-    fn quitting_waits_a_moment_for_a_connect_in_flight() {
+    fn quit_finishes_while_the_connection_is_still_in_flight() {
         let app = test_app();
         *app.connecting.lock().unwrap() = Some("Kitchen".into());
-        let finishing = {
-            let app = app.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(50));
-                *app.connecting.lock().unwrap() = None;
-            })
-        };
         let started = Instant::now();
-        app.shut_down_within(Duration::from_secs(30), Duration::from_secs(30));
-        let took = started.elapsed();
-        finishing.join().unwrap();
-        assert!(took >= Duration::from_millis(50), "didn't wait for the connect ({took:?})");
-        assert!(took < Duration::from_secs(5), "waited {took:?}");
-        // One that doesn't finish is waited for only so long.
-        *app.connecting.lock().unwrap() = Some("Kitchen".into());
-        let started = Instant::now();
-        app.shut_down_within(Duration::from_millis(100), Duration::from_secs(30));
-        assert!(started.elapsed() < Duration::from_secs(2), "waited {:?}", started.elapsed());
+        app.shut_down();
+        assert!(started.elapsed() < Duration::from_secs(2), "quit waited for the connection");
+        assert!(app.connecting_to().is_some());
+        assert!(!app.is_streaming_enabled());
     }
 
     #[test]

@@ -85,6 +85,8 @@ enum Stream {
 
 #[derive(Clone, Debug, PartialEq)]
 struct Tries {
+    /// Deadline for the whole retry sequence, including any unanswered attempt.
+    until_ms: u64,
     /// AirPlay media loss has its own waits, measured from each failed attempt.
     send_backoff: Option<&'static [u64]>,
     since_ms: u64,
@@ -108,10 +110,25 @@ impl Tries {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct PickDeadline {
+    until_ms: u64,
+    awaiting_code: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Chiming {
+    job: Job,
+    by: SwitchBy,
+    from: SwitchFrom,
+    deadline: PickDeadline,
+}
+
 /// A person's switch on its way.
 #[derive(Clone, Debug, PartialEq)]
 struct Switching {
     gen: u64,
+    deadline: PickDeadline,
     resuming: bool,
     welcome_level: Option<u8>,
     speaker: SpeakerId,
@@ -147,15 +164,16 @@ struct Confirming {
 struct Asker {
     from: SwitchFrom,
     in_window: bool,
+    tray_pick: bool,
 }
 
 impl Asker {
     fn of(surface: Surface) -> Asker {
-        Asker { from: switch_from(surface), in_window: in_app_window(surface) }
+        Asker { from: switch_from(surface), in_window: in_app_window(surface), tray_pick: surface == Surface::Tray }
     }
 
     /// The app's device chosen in Windows' list.
-    const WINDOWS_LIST: Asker = Asker { from: SwitchFrom::WindowsList, in_window: false };
+    const WINDOWS_LIST: Asker = Asker { from: SwitchFrom::WindowsList, in_window: false, tray_pick: false };
 }
 
 /// The note, with when it arose.
@@ -319,7 +337,7 @@ pub struct Core {
     window_close_explained: bool,
     /// A chime on its way: its job, its speaker, and whether the app's own
     /// windows asked for it.
-    chime: Option<(Job, SwitchBy, SwitchFrom)>,
+    chime: Option<Chiming>,
     gen: u64,
     panel_open: bool,
     device_missing: bool,
@@ -605,6 +623,8 @@ impl Core {
     /// something to do (it may be called more often).
     pub fn next_due(&self) -> Option<u64> {
         let mut due: Vec<u64> = Vec::new();
+        due.extend(self.switch.as_ref().map(|s| s.deadline.until_ms));
+        due.extend(self.chime.as_ref().map(|c| c.deadline.until_ms));
         match &self.stream {
             Stream::ShortWait { since_ms } | Stream::ShortOnPc { since_ms } => due.push(since_ms + SHORT_SOUND_MS),
             Stream::WaitNet { since_ms: from_ms, until_ms } | Stream::Connecting { asked_ms: from_ms, until_ms, .. } => {
@@ -613,6 +633,7 @@ impl Core {
                 due.push(from_ms + SLOW_CONNECT_NOTE_MS);
             }
             Stream::Trying(t) => {
+                due.push(t.until_ms);
                 due.extend(t.next_due());
             }
             Stream::On { since_wall } => {
@@ -659,6 +680,7 @@ impl Core {
     /// Before handling a call: the time, the panel, the app's device.
     fn begin(&mut self, w: &World, panel_open: bool, now: Clock, out: &mut Vec<Do>) {
         self.now = now;
+        self.expire_picks(w, now, out);
         if matches!(self.repair_playback, RepairPlayback::Helper { until, .. } if now.mono_ms >= until) {
             self.repair_playback = RepairPlayback::WhenFinished;
         }
@@ -811,9 +833,13 @@ impl Core {
             }
             Command::TryAgain(k) => self.switch_request(k.clone(), None, SwitchBy::TryAgain, who, false, w, now, out),
             Command::CancelSwitch => {
-                // The attempt is dropped; nothing else changes.
                 if self.cancel_while_connecting {
-                    self.cancel_switch(w, out);
+                    self.cancel_chime(out);
+                    if self.switch.is_none() && matches!(self.stream, Stream::Connecting { .. } | Stream::Trying(_) | Stream::WaitNet { .. }) {
+                        self.switch_to_pc(None, w, now, out);
+                    } else {
+                        self.cancel_switch(w, out);
+                    }
                 }
                 Ok(Effect::Done)
             }

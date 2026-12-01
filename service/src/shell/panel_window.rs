@@ -165,11 +165,10 @@ pub struct FrameOutput {
 }
 
 impl FrameOutput {
-    /// Dispatch once all egui passes have finished. Scripted menus open locally.
-    pub fn send_panel(&mut self, port: &dyn crate::model::Port, mut after: impl FnMut(&Command)) {
+    /// Route commands once, after all egui passes for this frame.
+    pub fn route_panel(&mut self, mut route: impl FnMut(crate::model::Surface, Command)) {
         for command in self.passes.commands.drain(..) {
-            port.send(crate::model::Surface::Panel, command.clone());
-            after(&command);
+            route(crate::model::Surface::Panel, command);
         }
     }
 }
@@ -629,7 +628,7 @@ mod tests {
                     });
                 });
             }
-            frame.send_panel(&port, |_| {});
+            frame.route_panel(|from, cmd| { port.send(from, cmd); });
         }
         assert_eq!(port.received(), [(Surface::Panel, samples::to_pc())]);
     }
@@ -665,7 +664,7 @@ mod tests {
                             frame.passes.end(ctx, false, body.commands, body.asks);
                         }
                     });
-                    frame.send_panel(&port, |_| {});
+                    frame.route_panel(|from, command| { port.send(from, command); });
                     let should_close = n == 3 && flyout && sample == "kitchen-playing";
                     assert_eq!(frame.passes.ends_the_window(), should_close);
                     assert_eq!(frame.step == Step::Close, should_close);

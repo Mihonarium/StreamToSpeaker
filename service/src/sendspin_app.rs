@@ -904,7 +904,7 @@ impl App {
     fn put_up_pair_prompt(&self, view: PairPromptView, picks_seen: u64, tx: Option<Sender<Option<String>>>) -> Option<u64> {
         static ATTEMPTS: AtomicU64 = AtomicU64::new(1);
         let mut slot = self.sendspin.prompt.lock().unwrap();
-        if slot.as_ref().is_some_and(|p| p.picks_seen > picks_seen) {
+        if picks_seen < self.user_pick_count() || slot.as_ref().is_some_and(|p| p.picks_seen > picks_seen) {
             return None;
         }
         let attempt = ATTEMPTS.fetch_add(1, Ordering::Relaxed);
@@ -945,6 +945,7 @@ impl App {
             .spawn(move || {
                 // Wait out the connect that discovered the need to pair.
                 for _ in 0..100 {
+                    if app.is_shutting_down() || picks_seen < app.user_pick_count() { return; }
                     if app.connecting.lock().unwrap().is_none() {
                         break;
                     }
@@ -966,6 +967,10 @@ impl App {
                 }
             })
             .ok();
+    }
+
+    pub(crate) fn dismiss_sendspin_prompt_before(&self, picks: u64) {
+        self.sendspin.prompt.lock().unwrap().take_if(|p| p.picks_seen < picks);
     }
 
     /// GUI: the pending Sendspin pairing prompt, if any.
@@ -1113,6 +1118,7 @@ mod tests {
                     }))).unwrap();
                     if attempt == 0 {
                         assert!(matches!(events.recv_timeout(wait).unwrap(), pump::Event::Closed(_)));
+                        if picked { return None; }
                         continue;
                     }
                     let pump::Event::Json { value, .. } = events.recv_timeout(wait).unwrap() else { panic!() };
@@ -1131,7 +1137,7 @@ mod tests {
                     let pairing::PairOutcome::Finalized { long_term_psk } = result else { panic!("{result:?}") };
                     // The next frame must close the connection. Playback and audio never started.
                     assert!(matches!(events.recv_timeout(wait).unwrap(), pump::Event::Closed(_)));
-                    return (b64url(&noise::x25519_public(&key)), b64url(&long_term_psk));
+                    return Some((b64url(&noise::x25519_public(&key)), b64url(&long_term_psk)));
                 }
                 unreachable!()
             });
@@ -1148,6 +1154,13 @@ mod tests {
             assert!(app.start_sendspin_player(&id, true).is_err());
             if picked { app.release_job(&binding); }
             drop(checking);
+            if picked {
+                assert_eq!(peer.join().unwrap(), None);
+                assert_eq!(code.recv_timeout(wait), Err(crossbeam_channel::RecvTimeoutError::Disconnected));
+                assert!(app.pending_sendspin_pairing().is_none());
+                assert!(commands.try_recv().is_err());
+                continue;
+            }
             let digits = code.recv_timeout(wait).unwrap();
             assert!(server::test_player::eventually(|| app.pending_sendspin_pairing().is_some_and(|p| p.id == id)));
             // The prompt says until when the code can be typed: shortly
@@ -1162,15 +1175,13 @@ mod tests {
             assert_eq!(app.pending_sendspin_pairing().unwrap().id, id);
             port.act(Act::SubmitSendspin { id: id.clone(), code: digits });
             drop(port);
-            let (client, psk) = peer.join().unwrap();
+            let (client, psk) = peer.join().unwrap().unwrap();
             assert_eq!(app.sendspin_store().snapshot().player_pairings[&client].psk, psk);
             assert!(!app.is_speaker_bound());
             drop(app);
-            if !picked {
-                assert_eq!(commands.recv_timeout(wait).unwrap(), (Surface::Panel, Command::PlayAfterPairing {
-                    speaker: SpeakerId::new(&id), picks_seen,
-                }));
-            }
+            assert_eq!(commands.recv_timeout(wait).unwrap(), (Surface::Panel, Command::PlayAfterPairing {
+                speaker: SpeakerId::new(&id), picks_seen,
+            }));
             assert_eq!(commands.recv_timeout(wait), Err(crossbeam_channel::RecvTimeoutError::Disconnected));
         }
     }

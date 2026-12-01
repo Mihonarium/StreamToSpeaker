@@ -924,7 +924,7 @@ fn status_lines_follow_precedence_and_link_to_the_right_page() {
             });
             let l = view(&s).place.state;
             assert_eq!((l.sign, l.text.as_str()), (Sign::SpinnerWarn, text));
-            assert!(l.link.is_none());
+            assert_button(l.link.as_ref(), Some(("Cancel", Command::CancelSwitch)));
         }
     }
 }

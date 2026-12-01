@@ -241,6 +241,38 @@ fn the_level_and_last_played_follow_the_speaker_that_became_the_place() {
 }
 
 #[test]
+fn a_silent_renderer_does_not_hold_open_cancel_or_quit() {
+    use crate::model::Port;
+    for from in [Surface::Tray, Surface::Panel] {
+        for leave in [Command::CancelSwitch, Command::Quit] {
+            let (fake, reached, resume) = held_renderer("Play");
+            let host = TestApp::with_speaker(&fake, UserConfig::in_memory());
+            let engine = crate::engine::Engine::start(host.app.clone(), FakePlatform::new().platform()).unwrap();
+            let (opened, pages) = unbounded();
+            engine.on_open(Box::new(move |page| { opened.send(page).unwrap(); }));
+            let pick = Command::Switch { place: Place::Speaker(id()), way: None };
+            engine.send(from, pick.clone());
+            reached.recv_timeout(WAIT).unwrap();
+            engine.send(from, Command::Open(Open::Panel));
+            assert_eq!(pages.recv_timeout(Duration::from_secs(1)), Ok(Open::Panel));
+            let outcome = engine.send(from, leave.clone()).wait(Duration::from_secs(1)).expect("waiting for Play held the command queue");
+            outcome.result.unwrap();
+            assert!(outcome.snapshot.scene.situation.picking.is_none());
+            resume.send(()).unwrap();
+            if leave == Command::CancelSwitch {
+                engine.send(from, pick);
+                let until = Instant::now() + WAIT;
+                while engine.snapshot().scene.situation.place_speaker() != Some(&id()) {
+                    assert!(Instant::now() < until, "the next pick did not play");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                engine.quit();
+            }
+        }
+    }
+}
+
+#[test]
 fn a_second_pick_answers_with_the_connection_it_joined() {
     for from in [Surface::CommandLine, Surface::Api] {
         let (fake, reached, go) = held_renderer("Play");

@@ -978,3 +978,44 @@ fn upnp_playing_ends_the_pause_reported_by_the_speaker() {
     assert!(!r.sit().standing.contains(&paused));
     assert_eq!(r.sit().doing, Doing::Playing);
 }
+
+#[test]
+fn a_pick_interrupts_clock_handoff_and_media_retries() {
+    for from in [Surface::Tray, Surface::Panel] {
+        for follow in [true, false] {
+            let bedroom = Command::Switch { place: Place::Speaker(id(B)), way: None };
+            for command in [Command::CancelSwitch, Command::Switch { place: Place::ThisPc, way: None }, Command::Quit, bedroom.clone()] {
+                let mut r = Rig::playing_on_kitchen();
+                let job = if follow {
+                    r.speaker(K, SpeakerSignal::FollowAirPlayClock);
+                    r.job(Purpose::SoundStarted)
+                } else {
+                    r.speaker(K, SpeakerSignal::AirPlaySendFailed);
+                    r.wait(1000);
+                    r.job(Purpose::Retry)
+                };
+                r.cmd_from(from, command.clone()).unwrap();
+                assert!(r.out.contains(&Do::Supersede(job.gen)));
+                r.event(Event::Connected { gen: job.gen, ended: Ended::Ready });
+                if command == bedroom {
+                    r.end(Purpose::Switch, Ended::Ready);
+                    assert_eq!(r.sit().spot, Spot::Speaker(id(B)));
+                } else {
+                    assert_eq!(r.sit().spot, this_pc());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_media_retry_without_a_reply_ends_at_the_deadline() {
+    let mut r = Rig::playing_on_kitchen();
+    r.speaker(K, SpeakerSignal::AirPlaySendFailed);
+    r.wait_long(numbers::FOLLOW_CONNECT_MS - 1);
+    let job = r.job(Purpose::Retry);
+    r.wait(1);
+    assert_eq!(r.sit().spot, this_pc());
+    assert!(r.out.contains(&Do::Supersede(job.gen)));
+    assert!(r.sit().note.is_some());
+}

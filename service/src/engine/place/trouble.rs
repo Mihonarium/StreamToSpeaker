@@ -168,7 +168,7 @@ impl Core {
         }
         let gen = self.next_gen();
         let way = self.place_way(w);
-        out.push(Do::Connect(Job { gen, speaker: k, way, welcome_level: None, purpose: Purpose::SoundStarted, look_first, in_window: false }));
+        out.push(Do::Connect(Job { gen, speaker: k, way, welcome_level: None, purpose: Purpose::SoundStarted, look_first, in_window: false, ask_for_secret: false }));
         self.stream = Stream::Connecting { gen, asked_ms: now.mono_ms, until_ms: now.mono_ms + budget_ms, restoring: self.stream == Stream::Released };
     }
 
@@ -265,7 +265,8 @@ impl Core {
         }
         let cause = self.cause_for_drop(&k, w, now);
         let send_backoff = if send_failed { crate::airplay::ap2_health::SEND_RECONNECT_BACKOFF_MS } else { None };
-        self.stream = Stream::Trying(Tries { send_backoff, since_ms: now.mono_ms, started: 0, job: None, cause, at: now.local });
+        let until_ms = now.mono_ms + if send_backoff.is_some() { FOLLOW_CONNECT_MS } else { TRIES_DURING_PLAY_MS };
+        self.stream = Stream::Trying(Tries { until_ms, send_backoff, since_ms: now.mono_ms, started: 0, job: None, cause, at: now.local });
     }
 
     /// Why the stream to `k` broke: this PC's own network, or the speaker.
@@ -287,8 +288,7 @@ impl Core {
     pub(super) fn tries_due(&mut self, w: &World, now: Clock, out: &mut Vec<Do>) {
         let Stream::Trying(mut t) = self.stream.clone() else { return };
         let Some(k) = self.place.clone() else { return };
-        let elapsed = now.mono_ms.saturating_sub(t.since_ms);
-        if t.send_backoff.is_none() && elapsed >= TRIES_DURING_PLAY_MS {
+        if now.mono_ms >= t.until_ms {
             return self.tries_end(w, now, out);
         }
         if t.next_due().is_some_and(|at| now.mono_ms >= at) {
@@ -298,7 +298,7 @@ impl Core {
             }
             let gen = self.next_gen();
             let way = self.place_way(w);
-            out.push(Do::Connect(Job { gen, speaker: k, way, welcome_level: None, purpose: Purpose::Retry, look_first: false, in_window: false }));
+            out.push(Do::Connect(Job { gen, speaker: k, way, welcome_level: None, purpose: Purpose::Retry, look_first: false, in_window: false, ask_for_secret: false }));
             t.started += 1;
             t.job = Some(gen);
             self.stream = Stream::Trying(t);

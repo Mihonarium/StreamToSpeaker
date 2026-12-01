@@ -51,10 +51,11 @@ pub struct SpeakerSeen {
     pub way: WayChoice,
     /// Last AirPlay choice when the speaker offers both.
     pub airplay: Option<WayChoice>,
-    /// The identity the speaker uses for its AirPlay password.
     pub realtime: RealtimeSeen,
     pub carried_delay: bool,
+    /// The identity the speaker uses for its AirPlay password.
     pub airplay_id: Option<SpeakerId>,
+    pub needs_airplay_password: bool,
     /// Played on from this PC before.
     pub used_here: bool,
     pub last_used: Option<u64>,

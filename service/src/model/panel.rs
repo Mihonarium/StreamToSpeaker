@@ -322,7 +322,7 @@ fn state_line(scene: &Scene, level: Option<super::facts::Level>) -> StateLine {
                 .note
                 .as_ref()
                 .filter(|n| n.ahead == Some(Ahead::InAFewSeconds));
-            return match ahead.map(|n| &n.cause) {
+            let mut state = match ahead.map(|n| &n.cause) {
                 Some(Cause::NetworkLost { .. }) => {
                     line(Sign::SpinnerWarn, t!(lang, RetryNoNetwork))
                 }
@@ -333,6 +333,8 @@ fn state_line(scene: &Scene, level: Option<super::facts::Level>) -> StateLine {
                 None if sit.doing == Doing::Connecting => line(Sign::Spinner, t!(lang, Connecting)),
                 _ => line(Sign::SpinnerWarn, t!(lang, RetryNotResponding)),
             };
+            state.link = sit.can_cancel_connection().then(|| cancel_connecting(lang, &scene.speaker_name(id)));
+            return state;
         }
         if sit
             .standing
@@ -433,12 +435,7 @@ pub(super) fn switch(place: Place) -> Command {
 }
 
 fn cancel_on_place(scene: &Scene) -> Option<Command> {
-    scene
-        .situation
-        .picking
-        .as_ref()
-        .filter(|p| p.can_cancel)
-        .map(|_| Command::CancelSwitch)
+    scene.situation.can_cancel_connection().then_some(Command::CancelSwitch)
 }
 
 fn pc_row(scene: &Scene) -> PcRow {

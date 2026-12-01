@@ -30,6 +30,7 @@ pub(crate) struct Binding {
     pub number: AtomicU64,
     /// The transport ids and numbers of the sessions this connect let go.
     pub released: Mutex<Vec<(String, u64)>>,
+    pub pairing: Option<Box<dyn Fn(bool) + Send + Sync>>,
     first_answer: Once,
     on_answer: Box<dyn Fn() + Send + Sync>,
 }
@@ -50,6 +51,7 @@ impl Binding {
             welcome_level,
             password_rejected: OnceLock::new(),
             delay_failure: OnceLock::new(),
+            pairing: None,
             first_answer: Once::new(),
             on_answer: Box::new(on_answer),
         }

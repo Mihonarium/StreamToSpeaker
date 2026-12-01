@@ -65,9 +65,6 @@ pub struct SettingsContents {
     pub port: Arc<dyn SettingsPort>,
     /// Opens a page of Windows' settings.
     pub open_windows_page: fn(WindowsPage),
-    /// Whether a speaker must be given its password before it can play
-    /// (it has one and none is kept, or it refused the one it was given).
-    pub needs_password: Box<dyn Fn(&str) -> bool>,
 }
 
 impl SettingsContents {
@@ -89,6 +86,53 @@ fn password_to_connect(snap: &Snapshot, id: &SpeakerId) -> PasswordDialog {
     let mut dialog = PasswordDialog::to_connect(target.as_str(), &name_of(snap, id));
     dialog.wrong = snap.scene.situation.secret_failure(id) == Some(crate::model::situation::PickWhy::WrongSecret(Secret::Password));
     dialog
+}
+
+/// The checked place also cancels a local password prompt, which precedes
+/// any engine attempt. Keep both sets of rows in agreement for this frame.
+#[cfg(any(windows, test))]
+pub(super) fn with_connection_prompt(snap: &mut Arc<Snapshot>) {
+    use crate::model::Command;
+    let snap = Arc::make_mut(snap);
+    let list = &mut snap.panel.list;
+    if list.this_pc.marked {
+        list.this_pc.command = Some(Command::CancelSwitch);
+    }
+    for row in list.rows.iter_mut().filter(|r| r.marked) {
+        row.command = Some(Command::CancelSwitch);
+    }
+    snap.tray = crate::model::by_clock::tray_for_pick(&snap.scene, true);
+}
+
+/// Navigation to the app itself and credential prompts run on the shell;
+/// neither needs a reply from the engine.
+#[cfg(any(windows, test))]
+pub(super) enum ShellAction {
+    Window,
+    Quit,
+    Password(Box<dyn WindowContent>),
+    Dispatch(crate::model::Command),
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn shell_action(contents: &dyn Contents, from: crate::model::Surface, command: crate::model::Command, snap: &Snapshot) -> ShellAction {
+    use crate::model::{Command, Place, Surface};
+    let (speaker, way) = match &command {
+        Command::Open(Open::Panel) => return ShellAction::Window,
+        Command::Quit => return ShellAction::Quit,
+        Command::Switch { place: Place::Speaker(id), way } => (id, *way),
+        Command::PlayTakingOver(id) | Command::TryAgain(id) => (id, None),
+        _ => return ShellAction::Dispatch(command),
+    };
+    // An instance that announces another speaker's identity still needs an
+    // explicit pick in the window. The engine owns that refusal.
+    if matches!(from, Surface::Panel | Surface::Settings) ||
+        (from == Surface::Tray && !crate::airplay::discovery::is_instance_id(password_id(snap, speaker).as_str())) {
+        if let Some(dialog) = contents.before_play(speaker, way, snap) {
+            return ShellAction::Password(dialog);
+        }
+    }
+    ShellAction::Dispatch(command)
 }
 
 impl Contents for SettingsContents {
@@ -156,11 +200,12 @@ impl Contents for SettingsContents {
         }
     }
 
-    fn before_play(&self, speaker: &SpeakerId, snap: &Snapshot) -> Option<Box<dyn WindowContent>> {
+    fn before_play(&self, speaker: &SpeakerId, way: Option<crate::model::situation::WayChoice>, snap: &Snapshot) -> Option<Box<dyn WindowContent>> {
         // A click plays by the row's way: its AirPlay identity only when that way is AirPlay.
-        let by_airplay = snap.scene.speaker(speaker).is_some_and(|s| s.way != crate::model::situation::WayChoice::Native);
-        let asked = if by_airplay { password_id(snap, speaker) } else { speaker };
-        if !(self.needs_password)(asked.as_str()) {
+        let row = snap.scene.speaker(speaker)?;
+        let native_twin = way.unwrap_or(row.way) == crate::model::situation::WayChoice::Native &&
+            row.airplay_id.as_ref().is_some_and(|airplay| airplay != speaker);
+        if native_twin || !row.needs_airplay_password {
             return None;
         }
         let dialog = Dialog::Password(password_to_connect(snap, speaker));
@@ -206,6 +251,18 @@ impl WindowContent for DialogWindow {
         !self.dialog.show(ctx, self.port.as_ref())
     }
 
+    fn connection_prompt(&self) -> bool {
+        match &self.dialog {
+            Dialog::Code(_) | Dialog::Sendspin(_) => true,
+            Dialog::Password(p) => !matches!(p.after, crate::settings::port::AfterPassword::Save),
+            _ => false,
+        }
+    }
+
+    fn credential(&self) -> bool {
+        self.connection_prompt() || matches!(self.dialog, Dialog::MaCode(_))
+    }
+
     fn closed(&mut self) {
         self.dialog.cancel(self.port.as_ref());
     }
@@ -237,6 +294,19 @@ impl WantedGate {
         }
     }
 
+    /// A connection waiting for a code takes precedence over an unrelated
+    /// dialog, including a Music Assistant server code.
+    #[cfg(any(windows, test))]
+    pub(super) fn blocks_request(&self, key: &str, current: &dyn WindowContent, next: &dyn WindowContent) -> bool {
+        if next.connection_prompt() {
+            return current.connection_prompt() && self.open.as_deref() == Some(key);
+        }
+        current.credential() || !next.credential()
+    }
+
+    /// An explicit open can recover even a previously dismissed request.
+    pub fn reopen(&mut self) { self.declined = None; }
+
     /// The open dialog closed; `still_wanted` is the app's request now.
     pub fn closed(&mut self, still_wanted: Option<&str>) {
         if let Some(k) = self.open.take() {
@@ -264,7 +334,7 @@ mod tests {
 
     fn contents() -> (SettingsContents, Arc<ScriptedSettings>) {
         let s = Arc::new(ScriptedSettings::new());
-        (SettingsContents { port: s.clone(), open_windows_page: record, needs_password: Box::new(|id| id == "office") }, s)
+        (SettingsContents { port: s.clone(), open_windows_page: record }, s)
     }
 
     fn snap(s: &str) -> Arc<Snapshot> {
@@ -328,14 +398,13 @@ mod tests {
         // A click on the row plays by Sonos: no AirPlay password is asked first.
         row.way = crate::model::situation::WayChoice::Native;
         engine.publish(scene.clone());
-        let (mut c, _) = contents();
-        c.needs_password = Box::new(|id| id == "airplay:office");
-        assert!(c.before_play(&id, &engine.snapshot()).is_none());
+        let (c, _) = contents();
+        assert!(c.before_play(&id, None, &engine.snapshot()).is_none());
         // By AirPlay, the password of its AirPlay identity is asked first.
         scene.speakers.iter_mut().find(|s| s.id == id).unwrap().way = crate::model::situation::WayChoice::AirPlaySteady;
         engine.publish(scene);
         let snap = engine.snapshot();
-        assert!(c.before_play(&id, &snap).is_some());
+        assert!(c.before_play(&id, None, &snap).is_some());
         assert!(wants_password(&snap, &id));
         assert_eq!(password_to_connect(&snap, &id).id, "airplay:office");
         assert!(password_to_connect(&snap, &id).wrong);
@@ -389,11 +458,77 @@ mod tests {
     #[test]
     fn a_speaker_with_a_password_and_none_kept_asks_for_it_before_it_plays() {
         let (c, s) = contents();
-        let playing = snap("kitchen-playing");
-        assert!(c.before_play(&SpeakerId::new("kitchen"), &playing).is_none());
-        let d = c.before_play(&SpeakerId::new("office"), &playing).expect("the password dialog");
+        let playing = snap("pc-office-needs-password");
+        assert!(c.before_play(&SpeakerId::new("kitchen"), None, &playing).is_none());
+        let d = c.before_play(&SpeakerId::new("office"), None, &playing).expect("the password dialog");
         assert_eq!(d.title(&playing), Dialog::window_title(s.lang()));
         assert!(s.take_acts().is_empty(), "nothing is started before it is typed");
+    }
+
+    #[test]
+    fn both_speaker_lists_open_the_same_password_dialog_and_leave_navigation_available() {
+        use crate::model::{Command, Place, Surface};
+        let (c, settings) = contents();
+        let mut snap = snap("pc-office-needs-password");
+        let office = Place::Speaker(SpeakerId::new("office"));
+        let panel_pick = snap.panel.list.rows.iter().find(|r| r.place == office).unwrap().command.clone().unwrap();
+        let tray_pick = snap.tray.menu.iter().find(|r| r.command == Some(panel_pick.clone())).unwrap().command.clone().unwrap();
+        for (from, pick) in [(Surface::Tray, tray_pick), (Surface::Panel, panel_pick)] {
+            let ShellAction::Password(dialog) = shell_action(&c, from, pick, &snap) else { panic!("password preflight on {from:?}") };
+            assert!(dialog.connection_prompt());
+            assert_eq!(dialog.title(&snap), Dialog::window_title(settings.lang()));
+            assert!(matches!(shell_action(&c, from, Command::Open(Open::Panel), &snap), ShellAction::Window));
+            assert!(matches!(shell_action(&c, from, Command::Quit, &snap), ShellAction::Quit));
+        }
+        let pc = Command::Switch { place: Place::ThisPc, way: None };
+        assert!(matches!(shell_action(&c, Surface::Tray, pc.clone(), &snap), ShellAction::Dispatch(command) if command == pc));
+        assert!(settings.take_acts().is_empty());
+        with_connection_prompt(&mut snap);
+        assert_eq!(snap.panel.list.this_pc.command, Some(Command::CancelSwitch));
+        assert!(snap.tray.menu.iter().any(|r| r.checked && r.command == Some(Command::CancelSwitch)));
+    }
+
+    #[test]
+    fn escape_closes_a_local_password_and_cancels_a_wanted_tv_code() {
+        use crate::model::{Command, Place, Surface};
+        let (contents, settings) = contents();
+        let snap = snap("pc-office-needs-password");
+        for from in [Surface::Tray, Surface::Panel] {
+            let pick = Command::Switch { place: Place::Speaker(SpeakerId::new("office")), way: None };
+            let ShellAction::Password(password) = shell_action(&contents, from, pick, &snap) else { panic!("expected a password") };
+            settings.set(|s| s.wanted = Some(Wanted::PairingCode(CodeAsk {
+                id: "tv".into(), name: "TV".into(), stage: CodeStage::Showing, seconds_left: Some(90),
+            })));
+            let (_, code) = contents.wanted().unwrap();
+            for mut dialog in [password, code] {
+                let ctx = crate::ui::preview::context(crate::fonts::definitions(&[], &mut |_| None).0, crate::ui::theme::Mode::Light);
+                let mut input = crate::ui::preview::input(dialog.sizes().0, 1.0, 0.0);
+                input.events.push(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true,
+                    repeat: false, modifiers: egui::Modifiers::NONE });
+                let mut passes = crate::shell::passes::Passes::default();
+                let _ = ctx.run(input, |ctx| crate::shell::passes::dialog_pass(ctx, &mut passes, dialog.as_mut(), &snap));
+                assert!(passes.ends_the_window());
+            }
+            assert_eq!(settings.take_acts(), [Act::CancelPairing("tv".into())]);
+        }
+    }
+
+    #[test]
+    fn the_current_tv_code_replaces_a_different_credential_window() {
+        let (contents, settings) = contents();
+        let mut gate = WantedGate::default();
+        let show = |id: &str| {
+            settings.set(|s| s.wanted = Some(Wanted::PairingCode(CodeAsk {
+                id: id.into(), name: id.into(), stage: CodeStage::Showing, seconds_left: Some(90),
+            })));
+            contents.wanted().unwrap()
+        };
+        let (old_key, old) = show("office");
+        assert!(gate.admit(Some(&old_key), false));
+        let (key, next) = show("den");
+        assert!(!gate.blocks_request(&key, old.as_ref(), next.as_ref()));
+        assert!(gate.admit(Some(&key), false));
+        assert!(gate.blocks_request(&key, next.as_ref(), next.as_ref()));
     }
 
     #[test]
@@ -413,6 +548,11 @@ mod tests {
         // Closed by hand while still wanted: not again for the same request.
         g.closed(Some(&key));
         assert!(!g.admit(Some(&key), false));
+        // Open from the icon, the menu or a second launch can recover a
+        // still-wanted dialog that is no longer visible.
+        g.reopen();
+        assert!(g.admit(Some(&key), false));
+        g.closed(Some(&key));
         // Once the app stops asking, the next request opens.
         assert!(!g.admit(None, false));
         assert!(g.admit(Some(&key), false));

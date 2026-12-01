@@ -32,6 +32,7 @@ pub(crate) fn speaker_list(app: &App) -> Vec<SpeakerFacts> {
         SpeakerFacts {
             used_here: s.is_some() || last.as_deref() == Some(id.as_str()),
             hidden: s.is_some_and(|s| s.hidden),
+            advertises_password: false,
             id: SpeakerId::new(&id),
             name: shown,
             own_name: name,
@@ -91,6 +92,7 @@ pub(crate) fn speaker_list(app: &App) -> Vec<SpeakerFacts> {
             let waiting = matches!(presence, Presence::WaitingForPair { .. });
             let presence = if usable || waiting { presence } else { Presence::CantPlay };
             let mut entry = row(r.stable_id(), r.friendly_name.clone(), kind, r.ip.to_string(), presence);
+            entry.advertises_password = r.password_protected;
             if let Some(t) = twin {
                 let airplay = entry.id.clone();
                 if let Some(upnp) = out.iter_mut().find(|s| s.id == t) {

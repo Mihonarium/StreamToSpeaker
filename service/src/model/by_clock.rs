@@ -76,7 +76,12 @@ pub(super) fn popup_words(scene: &Scene, what: &Popup) -> PopupView {
         ),
         Popup::DidntGetReady { speaker, why } => {
             let (title, sentence) = notes::didnt_get_ready(scene, speaker, *why);
-            (title, Some(sentence), notes::buffered_after_failure(scene, speaker, Some(*why)))
+            let button = notes::buffered_after_failure(scene, speaker, Some(*why)).or_else(|| {
+                use super::situation::PickWhy;
+                matches!(why, PickWhy::NotResponding | PickWhy::NeedsSecret(_) | PickWhy::WrongSecret(_))
+                    .then(|| Act::open(t!(lang, OpenShort), Open::Panel))
+            });
+            (title, Some(sentence), button)
         }
         Popup::NoSpeakerChosen => (
             t!(lang, NoSpeakerChosen),
@@ -150,9 +155,14 @@ impl MenuEntry {
 }
 
 pub fn tray(scene: &Scene) -> Tray {
+    tray_for_pick(scene, scene.situation.can_cancel_connection())
+}
+
+pub(crate) fn tray_for_pick(scene: &Scene, can_cancel: bool) -> Tray {
     let lang = scene.lang;
     let place = place_part(scene);
     let accent = scene.situation.place_speaker().is_some();
+    let cancel = can_cancel.then_some(Command::CancelSwitch);
     let mut menu = vec![
         MenuEntry::new(t!(lang, AppName), None),
         MenuEntry::new(t!(lang, OpenShort), Some(Command::Open(Open::Panel))),
@@ -168,17 +178,19 @@ pub fn tray(scene: &Scene) -> Tray {
                 status: None,
                 label: t!(lang, PcOutputEntry, output = &scene.output_label(output)),
                 checked,
-                command: (!checked).then(|| Command::SwitchOutput(output.id.clone())),
+                command: if checked { cancel.clone() } else { Some(Command::SwitchOutput(output.id.clone())) },
             }
         }));
     } else {
-        menu.push(MenuEntry::place(t!(lang, ThisPc), Place::ThisPc, !accent));
+        let mut pc = MenuEntry::place(t!(lang, ThisPc), Place::ThisPc, !accent);
+        if pc.checked { pc.command = cancel.clone(); }
+        menu.push(pc);
     }
     menu.extend(scene.ordered_speakers().into_iter().map(|s| {
         let row = super::panel::speaker_row(scene, s);
         MenuEntry {
             group_start: false, enabled: !row.grey, label: row.name, status: row.text, checked: row.marked,
-            command: row.command.filter(|_| !row.marked),
+            command: if row.marked { cancel.clone() } else { row.command },
         }
     }));
     menu[2].group_start = true;

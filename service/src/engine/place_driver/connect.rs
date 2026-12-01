@@ -26,6 +26,7 @@ impl PlaceDriver {
     pub(super) fn cancel_job(&mut self, gen: u64) -> Option<SpeakerId> {
         let job = self.jobs.remove(&gen)?;
         let (released, thread) = self.app.release_job(&job.binding);
+        self.app.engine_connect_ended(job.speaker.as_str(), gen, Err(SUPERSEDED.into()));
         self.threads.extend(thread);
         if let Some(number) = job.mixed_chime.lock().unwrap().take() {
             self.app.stop_test_sound_on(number);
@@ -73,9 +74,12 @@ impl PlaceDriver {
         let chime_here = own.as_ref().filter(|_| self.core.connected_speaker() == Some(&job.speaker)).map(|(_, n)| *n);
         let parked = self.parked.clone().filter(|p| p.speaker == job.speaker && job.purpose != Purpose::Chime);
         let answers = tx.clone();
-        let binding = Arc::new(cancel::Binding::new(job.speaker.clone(), job.welcome_level, app.user_pick_count(), move || {
+        let mut binding = cancel::Binding::new(job.speaker.clone(), job.welcome_level, app.user_pick_count(), move || {
             let _ = answers.send(PlaceInput::Answered(gen));
-        }));
+        });
+        let pairing = tx.clone();
+        binding.pairing = Some(Box::new(move |asking| { let _ = pairing.send(PlaceInput::Pairing { gen, asking }); }));
+        let binding = Arc::new(binding);
         let switching = matches!(job.purpose, Purpose::Way | Purpose::Switch | Purpose::TryAgain | Purpose::Resume);
         let attempt = Arc::new(Attempt { realtime_start: job.way == WayChoice::AirPlayShort && job.purpose != Purpose::Chime, binding, speaker: job.speaker.clone(), resumes: parked.is_some(), switching, mixed_chime: Mutex::new(None) });
         self.jobs.insert(gen, attempt.clone());
@@ -281,7 +285,7 @@ impl Worker {
                 return Ok(Ended::Ready);
             }
         }
-        app.engine_connect(target, job.in_window)?;
+        app.engine_connect(target, job.ask_for_secret, job.in_window)?;
         Ok(if self.attempt.binding.number.load(Ordering::Acquire) != 0 { Ended::Ready } else { Ended::NotResponding })
     }
 }

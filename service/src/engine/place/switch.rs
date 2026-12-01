@@ -11,6 +11,18 @@
 use super::*;
 use crate::model::command::FirstRunAction;
 use crate::model::situation::PickWhy;
+use crate::model::state::Secret;
+
+impl PickDeadline {
+    fn new(way: WayChoice, now: Clock) -> Self {
+        let budget = if way == WayChoice::Native { PICK_NATIVE_MS } else { PICK_AIRPLAY_MS };
+        Self { until_ms: now.mono_ms + budget, awaiting_code: false }
+    }
+
+    fn expired_as(&self) -> Ended {
+        if self.awaiting_code { Ended::NeedsSecret(Secret::Code) } else { Ended::NotResponding }
+    }
+}
 
 impl Core {
     /// A switch to speaker `k`. `take_over` when the person already
@@ -180,9 +192,8 @@ impl Core {
         w: &World,
         out: &mut Vec<Do>,
     ) {
-        if matches!(self.stream, Stream::Connecting { restoring: true, .. })
-            || (self.place.as_ref() == Some(&k) && matches!(self.stream, Stream::Connecting { .. } | Stream::Trying(_)))
-        {
+        self.cancel_chime(out);
+        if matches!(self.stream, Stream::WaitNet { .. } | Stream::Connecting { .. } | Stream::Trying(_)) {
             self.stream_off(out);
             self.stream = Stream::Released;
         }
@@ -204,8 +215,35 @@ impl Core {
             welcome_level,
             look_first: !take_over,
             in_window: who.in_window,
+            ask_for_secret: who.in_window || who.tray_pick,
         }));
-        self.switch = Some(Switching { gen, resuming: purpose == Purpose::Resume, welcome_level, speaker: k, way, by, who, windows_prev });
+        self.switch = Some(Switching {
+            gen, deadline: PickDeadline::new(way, self.now), resuming: purpose == Purpose::Resume,
+            welcome_level, speaker: k, way, by, who, windows_prev,
+        });
+    }
+
+    /// Ignore late or duplicate pairing reports, including ones for an earlier pick.
+    pub(crate) fn pairing(&mut self, gen: u64, asking: bool, now: Clock) {
+        let deadline = self.switch.as_mut().filter(|s| s.gen == gen).map(|s| &mut s.deadline)
+            .or_else(|| self.chime.as_mut().filter(|c| c.job.gen == gen).map(|c| &mut c.deadline));
+        if let Some(d) = deadline.filter(|d| now.mono_ms < d.until_ms && d.awaiting_code != asking) {
+            d.awaiting_code = asking;
+            d.until_ms = now.mono_ms + if asking { PICK_CODE_MS } else { PICK_AIRPLAY_MS };
+        }
+    }
+
+    pub(super) fn expire_picks(&mut self, w: &World, now: Clock, out: &mut Vec<Do>) {
+        if let Some(s) = self.switch.take_if(|s| now.mono_ms >= s.deadline.until_ms) {
+            out.push(Do::Supersede(s.gen));
+            let ended = s.deadline.expired_as();
+            self.switch_ended(s, ended, w, now, out);
+        }
+        if let Some(c) = self.chime.take_if(|c| now.mono_ms >= c.deadline.until_ms) {
+            out.push(Do::Supersede(c.job.gen));
+            let ended = c.deadline.expired_as();
+            self.chime_ended(c, ended, w, now, out);
+        }
     }
 
     /// A person's switch to This PC (on `output`, or on This PC's output).
@@ -213,6 +251,7 @@ impl Core {
     /// connecting or waiting.
     pub(super) fn switch_to_pc(&mut self, output: Option<PcOutputId>, w: &World, now: Clock, out: &mut Vec<Do>) {
         self.cancel_switch(w, out);
+        self.cancel_chime(out);
         self.confirm = None;
         if self.place.is_none() && (output.is_none() || output == self.pc_target(w)) {
             return;
@@ -328,9 +367,9 @@ impl Core {
         Ok(Effect::Done)
     }
 
-    fn cancel_chime(&mut self, out: &mut Vec<Do>) {
-        if let Some((job, _, _)) = self.chime.take() {
-            out.push(Do::Supersede(job.gen));
+    pub(super) fn cancel_chime(&mut self, out: &mut Vec<Do>) {
+        if let Some(chime) = self.chime.take() {
+            out.push(Do::Supersede(chime.job.gen));
         }
     }
 
@@ -338,9 +377,9 @@ impl Core {
         self.cancel_chime(out);
         let welcome_level = if by == SwitchBy::FirstRun { self.welcome_level(&k, w) } else { None };
         let way = self.way_for(&k, None, w);
-        let job = Job { gen: self.next_gen(), speaker: k, way, purpose: Purpose::Chime, welcome_level, look_first: !take_over, in_window: who.in_window };
+        let job = Job { gen: self.next_gen(), speaker: k, way, purpose: Purpose::Chime, welcome_level, look_first: !take_over, in_window: who.in_window, ask_for_secret: who.in_window };
         out.push(Do::Connect(job.clone()));
-        self.chime = Some((job, by, who.from));
+        self.chime = Some(Chiming { job, by, from: who.from, deadline: PickDeadline::new(way, self.now) });
     }
 
     /// The level a switch to `k` starts at after first run's chime on it:
@@ -382,7 +421,7 @@ impl Core {
         if self.pick_failed.as_ref().is_some_and(|(p, _)| self.first_run_failure(p)) {
             self.pick_failed = None;
         }
-        if matches!(self.chime, Some((_, SwitchBy::FirstRun, _))) {
+        if self.chime.as_ref().is_some_and(|c| c.by == SwitchBy::FirstRun) {
             self.cancel_chime(out);
         }
         if self.confirm.as_ref().is_some_and(|c| c.by == SwitchBy::FirstRun) {
@@ -468,7 +507,7 @@ impl Core {
             self.place_connect_ended(ended, w, now, out);
         } else if matches!(&self.stream, Stream::Trying(t) if t.job == Some(gen)) {
             self.try_ended(ended, w, now, out);
-        } else if self.chime.as_ref().is_some_and(|(job, _, _)| job.gen == gen) {
+        } else if self.chime.as_ref().is_some_and(|c| c.job.gen == gen) {
             let chime = self.chime.take().expect("checked");
             self.chime_ended(chime, ended, w, now, out);
         }
@@ -530,7 +569,9 @@ impl Core {
                 self.win(WinTarget::Output(prev), w, out);
             }
         }
-        self.pick_failed = Some((PickFailed { speaker: s.speaker, why, by: s.by, from: s.who.from }, self.panel_open));
+        let password_request = ((s.who.in_window || s.who.tray_pick) &&
+            matches!(why, PickWhy::NeedsSecret(Secret::Password) | PickWhy::WrongSecret(Secret::Password))).then_some(s.gen);
+        self.pick_failed = Some((PickFailed { password_request, speaker: s.speaker, why, by: s.by, from: s.who.from }, self.panel_open));
     }
 
     /// The switch takes effect: the speaker is the place.
@@ -603,7 +644,7 @@ impl Core {
         out.push(Do::Save);
     }
 
-    fn chime_ended(&mut self, (job, by, from): (Job, SwitchBy, SwitchFrom), ended: Ended, w: &World, now: Clock, out: &mut Vec<Do>) {
+    fn chime_ended(&mut self, Chiming { job, by, from, .. }: Chiming, ended: Ended, w: &World, now: Clock, out: &mut Vec<Do>) {
         let k = job.speaker;
         let in_window = job.in_window;
         let why = match ended {
@@ -620,7 +661,7 @@ impl Core {
                 if by == SwitchBy::FirstRun && matches!(&self.first_run, FirstRun::Two { speaker, .. } if *speaker == k) {
                     self.first_run = FirstRun::One;
                 }
-                let asker = Asker { from, in_window };
+                let asker = Asker { from, in_window, tray_pick: false };
                 if asker.from != SwitchFrom::Remote {
                     self.ask(Confirm::ChimeBusy { speaker: k, who }, by, asker, None, w, now, out);
                 }
@@ -640,7 +681,7 @@ impl Core {
             self.first_run = FirstRun::One;
         }
         self.pick_failed = Some((
-            PickFailed { speaker: k, why, by, from },
+            PickFailed { password_request: None, speaker: k, why, by, from },
             self.panel_open,
         ));
     }

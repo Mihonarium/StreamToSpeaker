@@ -281,9 +281,14 @@ impl PlaceDriver {
             realtime.back_to_buffered = self.realtime_until.get(id).is_some_and(|until| self.clock().mono_ms < *until);
             carried_delay = self.app.delay_carried_over(&ap.id, ap.kind);
         }
+        let airplay_id = ids.and_then(|s| s.airplay.as_deref());
+        let needs_airplay_password = airplay_id.is_some_and(|key| {
+            self.app.asked_for_password(key) || (self.list.iter().any(|s| s.id.as_str() == key && s.advertises_password)
+                && !self.app.user_config.lock().unwrap().airplay_passwords.contains_key(key))
+        });
         Some(SpeakerSeen {
-            realtime, carried_delay,
-            airplay_id: ids.and_then(|s| s.airplay.as_deref()).map(SpeakerId::new),
+            realtime, carried_delay, needs_airplay_password,
+            airplay_id: airplay_id.map(SpeakerId::new),
             id: id.clone(),
             way: state.way,
             ways,

@@ -171,6 +171,7 @@ impl MainWindow {
                 body.asks.push(Ask::Back);
             }
         } else {
+            let editing = ui.memory(|m| m.focused()).is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some());
             let strip = strip.filter(|_| body.natural <= height + 0.5);
             let strip_h = strip.as_ref().map_or(0.0, Strip::height);
             let whole = minimum > height + 0.5;
@@ -200,6 +201,12 @@ impl MainWindow {
                 page.show(ui, draw);
             } else {
                 draw(ui);
+            }
+            let can_cancel = snap.scene.situation.can_cancel_connection() ||
+                snap.panel.list.this_pc.command == Some(Command::CancelSwitch) ||
+                snap.panel.list.rows.iter().any(|row| row.command == Some(Command::CancelSwitch));
+            if can_cancel && !editing && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                body.commands.push(Command::CancelSwitch);
             }
             if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
                 body.commands.push(Command::Open(Open::Settings));
@@ -396,6 +403,27 @@ mod tests {
     use super::*;
     use crate::model::{fake::ScriptedEngine, Port, SpeakerId, Surface};
     use crate::shell::{Desktop, FakeDesktop, ShellOptions, Views};
+
+    #[test]
+    fn escape_in_the_ordinary_panel_cancels_a_pick_or_a_reconnection() {
+        for (sample, expected) in [
+            ("pc-connecting-to-kitchen", true), ("kitchen-connecting", true), ("kitchen-playing", false),
+        ] {
+            let snap = ScriptedEngine::new(sample).snapshot();
+            let mut window = MainWindow::new(None, None);
+            let ctx = crate::ui::preview::context(crate::fonts::definitions(&[], &mut |_| None).0, crate::ui::theme::Mode::Light);
+            let mut input = crate::ui::preview::input(vec2(WIDTH, 900.0), 1.0, 0.0);
+            input.events.push(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true,
+                repeat: false, modifiers: egui::Modifiers::NONE });
+            let mut cancelled = false;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    cancelled |= window.draw(ui, &snap, true, 900.0).commands.contains(&Command::CancelSwitch);
+                });
+            });
+            assert_eq!(cancelled, expected, "{sample}");
+        }
+    }
 
     #[test]
     fn a_short_window_keeps_the_chosen_room_visible_through_its_sizing_passes() {

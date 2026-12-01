@@ -81,6 +81,14 @@ pub fn launch(lock: MachineLock, at_sign_in: bool) -> Launch {
 /// A second launch asked to be shown and the GUI hasn't acted on it yet.
 static PENDING: AtomicBool = AtomicBool::new(false);
 
+#[cfg(windows)]
+static WAKE_SHELL: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+pub(crate) fn wake_on_activation(wake: impl Fn() + Send + Sync + 'static) {
+    let _ = WAKE_SHELL.set(Box::new(wake));
+}
+
 /// GUI: whether a hand-off is waiting, without consuming it.
 pub fn activation_pending() -> bool {
     PENDING.load(Ordering::Acquire)
@@ -94,6 +102,8 @@ pub fn take_activation() -> bool {
 #[cfg_attr(not(windows), allow(dead_code))]
 fn on_activation() {
     PENDING.store(true, Ordering::Release);
+    #[cfg(windows)]
+    if let Some(wake) = WAKE_SHELL.get() { wake(); }
 }
 
 /// Outcome of [`claim`].

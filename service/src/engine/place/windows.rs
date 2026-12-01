@@ -587,6 +587,9 @@ impl Core {
     /// A note that already stands (This PC being the place) stays for the
     /// next start.
     pub(super) fn quit(&mut self, w: &World, now: Clock, out: &mut Vec<Do>) {
+        self.cancel_switch(w, out);
+        self.cancel_chime(out);
+        self.confirm = None;
         self.give_windows_back(w, out);
         if self.place.take().is_some() {
             self.place_changed(now);

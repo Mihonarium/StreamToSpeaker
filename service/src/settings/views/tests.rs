@@ -2784,7 +2784,7 @@ fn a_first_run_failure_outlives_its_row_and_shows_once_above_the_list() {
     use crate::model::situation::{PickFailed, PickWhy, SwitchBy, SwitchFrom};
     let mut scene = snap("pc-welcome-pick").scene.clone();
     let speaker = sid("kitchen");
-    scene.situation.pick_failed = Some(PickFailed { speaker: speaker.clone(), why: PickWhy::NotResponding, by: SwitchBy::FirstRun, from: SwitchFrom::Window });
+    scene.situation.pick_failed = Some(PickFailed { password_request: None, speaker: speaker.clone(), why: PickWhy::NotResponding, by: SwitchBy::FirstRun, from: SwitchFrom::Window });
     scene.speakers.retain(|s| s.id != speaker);
     let (title, sentence) = crate::model::notes::didnt_get_ready(&scene, &speaker, PickWhy::NotResponding);
     let mut h = welcome_page(Arc::new(crate::model::view::view(scene.clone(), None, false, 1)));
@@ -2804,7 +2804,7 @@ fn first_run_failure_under_its_speaker_offers_the_secret_it_needs() {
     for why in [PickWhy::Refused, PickWhy::CouldntStart, PickWhy::NoNetwork, PickWhy::NotResponding,
         PickWhy::NotFound, PickWhy::WrongSecret(crate::model::state::Secret::Code), PickWhy::NeedsSecret(crate::model::state::Secret::Code),
         PickWhy::WrongSecret(crate::model::state::Secret::Password), PickWhy::NeedsSecret(crate::model::state::Secret::Password)] {
-        scene.situation.pick_failed = Some(PickFailed { speaker: sid("kitchen"), why, by: SwitchBy::FirstRun, from: SwitchFrom::Window });
+        scene.situation.pick_failed = Some(PickFailed { password_request: None, speaker: sid("kitchen"), why, by: SwitchBy::FirstRun, from: SwitchFrom::Window });
         let (title, sentence) = crate::model::notes::didnt_get_ready(&scene, &sid("kitchen"), why);
         let h = welcome_page(Arc::new(crate::model::view::view(scene.clone(), None, false, 1)));
         let mut h = h;
@@ -2896,7 +2896,7 @@ fn step_two_shows_only_its_speakers_failure_title() {
         if let Some(FirstRunStep::Two { level, .. }) = &mut scene.situation.first_run { *level = chimed.then_some(25); }
         for speaker in [sid("kitchen"), sid("office")] {
             let why = PickWhy::Refused;
-            scene.situation.pick_failed = Some(PickFailed { speaker: speaker.clone(), why, by: SwitchBy::Switch, from: SwitchFrom::Tray });
+            scene.situation.pick_failed = Some(PickFailed { password_request: None, speaker: speaker.clone(), why, by: SwitchBy::Switch, from: SwitchFrom::Tray });
             let (title, sentence) = crate::model::notes::didnt_get_ready(&scene, &speaker, why);
             let h = welcome_page(Arc::new(crate::model::view::view(scene.clone(), None, false, 1)));
             assert_eq!(h.has(&title), speaker == sid("kitchen"));

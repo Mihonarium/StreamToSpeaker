@@ -31,6 +31,7 @@ pub fn seen(id: SpeakerId, name: &str) -> SpeakerSeen {
         realtime: Default::default(),
         carried_delay: false,
         airplay_id: None,
+        needs_airplay_password: false,
         id,
         name: name.into(),
         kind: SpeakerKind::Sonos,
@@ -257,7 +258,7 @@ pub fn named(name: &str) -> Scene {
         "pc-welcome-code" => {
             s = named("pc-den-needs-code");
             s.situation.first_run = Some(FirstRunStep::One);
-            s.situation.pick_failed = Some(PickFailed { speaker: id("den"), why: PickWhy::NeedsSecret(super::state::Secret::Code),
+            s.situation.pick_failed = Some(PickFailed { password_request: None, speaker: id("den"), why: PickWhy::NeedsSecret(super::state::Secret::Code),
                 by: SwitchBy::FirstRun, from: SwitchFrom::Window });
         }
         "pc-welcome-password" => {
@@ -286,7 +287,7 @@ pub fn named(name: &str) -> Scene {
             if name.ends_with("busy") {
                 s.situation.confirm_in_panel = Some(Confirm::ChimeBusy { speaker: k, who: None });
             } else {
-                s.situation.pick_failed = Some(PickFailed { speaker: k, why: PickWhy::NotResponding, by: SwitchBy::FirstRun, from: SwitchFrom::Window });
+                s.situation.pick_failed = Some(PickFailed { password_request: None, speaker: k, why: PickWhy::NotResponding, by: SwitchBy::FirstRun, from: SwitchFrom::Window });
             }
         }
         "pc-welcome-chime" => s.situation.first_run = Some(FirstRunStep::Two { speaker: k, level: Some(25), limit: 100 }),
@@ -300,7 +301,8 @@ pub fn named(name: &str) -> Scene {
             s.situation.note = Some(note(Cause::NeedsSecret { speaker: den, secret: super::state::Secret::Code }));
         }
         "pc-office-needs-password" => {
-            s.situation.pick_failed = Some(PickFailed { speaker: id("office"), why: PickWhy::WrongSecret(super::state::Secret::Password), by: SwitchBy::Switch, from: SwitchFrom::Window });
+            speaker_mut(&mut s, &id("office")).needs_airplay_password = true;
+            s.situation.pick_failed = Some(PickFailed { password_request: None, speaker: id("office"), why: PickWhy::WrongSecret(super::state::Secret::Password), by: SwitchBy::Switch, from: SwitchFrom::Window });
         }
         "kitchen-nothing-playing" => s.situation.doing = Doing::NothingPlaying,
         "kitchen-not-responding-trying" => {

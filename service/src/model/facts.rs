@@ -69,6 +69,7 @@ pub struct SpeakerFacts {
     /// Played on from this PC before.
     pub used_here: bool,
     pub hidden: bool,
+    pub advertises_password: bool,
     /// The same speaker reached another way (a Sonos speaker by its own
     /// protocol and by AirPlay): the two are listed next to each other.
     pub twin: Option<SpeakerId>,

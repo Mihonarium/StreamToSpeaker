@@ -350,6 +350,11 @@ pub trait WindowContent {
     fn show(&mut self, ctx: &egui::Context, snap: &Snapshot, ask: &mut dyn FnMut(Ask)) -> bool;
     /// The window's × was clicked: undo what an open dialog started.
     fn closed(&mut self) {}
+    /// A later output choice dismisses this connection prompt.
+    fn connection_prompt(&self) -> bool { false }
+    /// Credential windows stay above the ordinary window, including the
+    /// independent Music Assistant server pairing.
+    fn credential(&self) -> bool { self.connection_prompt() }
 }
 
 /// What the app's windows hold, and what opening something does.
@@ -369,8 +374,8 @@ pub trait Contents {
     /// `speaker` was picked in the app's windows: the dialog to fill in
     /// before it can play (its password), if one is needed. The pick is
     /// then made by the dialog.
-    fn before_play(&self, speaker: &crate::model::state::SpeakerId, snap: &Snapshot) -> Option<Box<dyn WindowContent>> {
-        let _ = (speaker, snap);
+    fn before_play(&self, speaker: &crate::model::state::SpeakerId, way: Option<crate::model::situation::WayChoice>, snap: &Snapshot) -> Option<Box<dyn WindowContent>> {
+        let _ = (speaker, way, snap);
         None
     }
 }
@@ -414,6 +419,31 @@ pub(crate) fn fit_content<R>(ui: &mut egui::Ui, minimum: Vec2, draw: impl FnOnce
             if minimum.y > 0.0 { ui.set_height(minimum.y.max(available.y)); }
             draw(ui)
         }).inner
+}
+
+/// The root handles external events even when an immediate child viewport
+/// was the last one drawn.
+#[cfg(any(windows, test))]
+fn wake_shell(ctx: &egui::Context) {
+    ctx.request_repaint_of(egui::ViewportId::ROOT);
+}
+
+#[cfg(any(windows, test))]
+fn dialog_viewport(monitor: Option<Monitor>, zoom: f32, wanted: Vec2, minimum: Vec2, credential: bool) -> ViewportBuilder {
+    let mut builder = ViewportBuilder::default();
+    let size = if let Some(m) = monitor {
+        let (size, position) = dialog_geometry(&m, zoom, m.scale * zoom, wanted);
+        builder = builder.with_position(position);
+        size
+    } else { wanted };
+    builder
+        .with_inner_size(size)
+        .with_min_inner_size(minimum.min(size))
+        .with_visible(true)
+        .with_window_level(if credential { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal })
+        .with_resizable(false)
+        .with_minimize_button(false)
+        .with_maximize_button(false)
 }
 
 /// Size in UI points and outer origin at the dialog’s current scale.
@@ -909,6 +939,38 @@ mod tests {
             }
         }
         assert_eq!(port.acts(), [crate::settings::Act::SubmitCode { id: "tv".into(), code: "1234".into() }]);
+    }
+
+    #[test]
+    fn a_credential_dialog_is_visible_on_the_asking_display_from_its_first_frame() {
+        let monitor = Monitor { bounds: PxRect::new(-1920, 0, 0, 1080), work: PxRect::new(-1920, 0, 0, 1032),
+            scale: 2.0, primary: false };
+        let size = Vec2::new(720.0, 400.0);
+        let viewport = dialog_viewport(Some(monitor), 1.0, size, size, true);
+        assert_eq!(viewport.visible, Some(true));
+        assert_eq!(viewport.window_level, Some(WindowLevel::AlwaysOnTop));
+        let pos = viewport.position.unwrap() * monitor.scale;
+        assert!(pos.x >= -1920.0 && pos.x + size.x * monitor.scale <= 0.0);
+        assert!(pos.y >= 0.0 && pos.y + (size.y + 32.0) * monitor.scale <= 1032.0);
+    }
+
+    #[test]
+    fn an_external_open_wakes_the_root_while_a_dialog_is_drawing() {
+        use egui::{Context, RawInput, ViewportId, ViewportInfo};
+        let ctx = Context::default();
+        let child = ViewportId::from_hash_of("dialog");
+        // Let the initial repaints of the root finish before asking again.
+        for _ in 0..3 { let _ = ctx.run(RawInput::default(), |_| {}); }
+        let (tx, wakes) = std::sync::mpsc::channel();
+        ctx.set_request_repaint_callback(move |r| { tx.send(r.viewport_id).unwrap(); });
+        let mut input = RawInput { viewport_id: child, ..Default::default() };
+        input.viewports.insert(child, ViewportInfo { parent: Some(ViewportId::ROOT), ..Default::default() });
+        let _ = ctx.run(input, |ctx| {
+            assert_eq!(ctx.viewport_id(), child);
+            let _ = wakes.try_iter().count();
+            wake_shell(ctx);
+            assert!(wakes.try_iter().any(|id| id == ViewportId::ROOT));
+        });
     }
 
     #[test]

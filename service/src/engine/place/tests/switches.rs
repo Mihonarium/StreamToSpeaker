@@ -983,3 +983,109 @@ fn the_place_follows_the_sound_to_the_room_that_leads_the_group_now() {
     assert_eq!(r.sit().spot, Spot::Speaker(id(B)));
     assert!(r.take().is_empty());
 }
+
+#[test]
+fn a_pick_with_no_completion_leaves_connecting_and_ignores_a_late_success() {
+    for from in [Surface::Tray, Surface::Panel] {
+        let mut r = Rig::new();
+        r.cmd_from(from, Command::Switch { place: Place::Speaker(id(K)), way: None }).unwrap();
+        let gen = r.job(Purpose::Switch).gen;
+        r.wait_long(300_000);
+        assert!(r.core.switch_generation().is_none(), "{from:?} still connecting after five minutes");
+        assert!(r.sit().pick_failed.is_some());
+        assert!(r.out.contains(&Do::Supersede(gen)));
+        r.event(Event::Connected { gen, ended: Ended::Ready });
+        assert!(matches!(r.sit().spot, Spot::ThisPc(_)));
+    }
+}
+
+#[test]
+fn picks_and_pairing_have_deadlines_on_both_surfaces() {
+    for from in [Surface::Tray, Surface::Panel] {
+        for (speaker, budget) in [(K, numbers::PICK_NATIVE_MS), (OFFICE, numbers::PICK_AIRPLAY_MS)] {
+            let mut r = Rig::new();
+            r.cmd_from(from, Command::Switch { place: Place::Speaker(id(speaker)), way: None }).unwrap();
+            r.wait_long(budget - 1);
+            assert!(r.sit().picking.is_some());
+            r.wait(1);
+            assert_eq!(r.sit().pick_failed.unwrap().why, PickWhy::NotResponding);
+            assert!(r.jobs.is_empty());
+        }
+        for entered in [false, true] {
+            let mut r = Rig::new();
+            r.cmd_from(from, Command::Switch { place: Place::Speaker(id(OFFICE)), way: None }).unwrap();
+            let job = r.job(Purpose::Switch);
+            assert!(job.ask_for_secret);
+            assert_eq!(job.in_window, from == Surface::Panel);
+            r.wait_long(numbers::PICK_AIRPLAY_MS - 1);
+            r.core.pairing(job.gen, true, r.now);
+            r.wait_long(numbers::PICK_CODE_MS - 1);
+            assert!(r.sit().picking.is_some());
+            if entered {
+                r.core.pairing(job.gen, false, r.now);
+                r.wait_long(numbers::PICK_AIRPLAY_MS - 1);
+                r.end(Purpose::Switch, Ended::Ready);
+                assert_eq!(r.sit().spot, Spot::Speaker(id(OFFICE)));
+                assert!(r.sit().pick_failed.is_none());
+            } else {
+                // A duplicate phase notification cannot extend the code window.
+                r.core.pairing(job.gen, true, r.now);
+                r.wait(1);
+                assert_eq!(r.sit().pick_failed.unwrap().why, PickWhy::NeedsSecret(Secret::Code));
+            }
+            assert!(r.sit().picking.is_none());
+        }
+    }
+}
+
+#[test]
+fn leaving_a_pick_immediately_rejects_its_late_code_and_connection() {
+    for from in [Surface::Tray, Surface::Panel] {
+        for asking in [false, true] {
+            let newer = Command::Switch { place: Place::Speaker(id(B)), way: None };
+            let pc = Command::Switch { place: Place::ThisPc, way: None };
+            for leave in [Command::CancelSwitch, pc, Command::Quit, newer.clone()] {
+                let mut r = Rig::new();
+                r.cmd_from(from, Command::Switch { place: Place::Speaker(id(OFFICE)), way: None }).unwrap();
+                let old = r.job(Purpose::Switch);
+                r.core.pairing(old.gen, asking, r.now);
+                r.take();
+                r.cmd_from(from, leave.clone()).unwrap();
+                assert!(r.take().contains(&Do::Supersede(old.gen)));
+                r.core.pairing(old.gen, !asking, r.now);
+                r.event(Event::Connected { gen: old.gen, ended: Ended::Ready });
+                if leave == newer {
+                    assert_eq!(r.job(Purpose::Switch).speaker, id(B));
+                    r.end(Purpose::Switch, Ended::Ready);
+                    assert_eq!(r.sit().spot, Spot::Speaker(id(B)));
+                } else {
+                    assert!(matches!(r.sit().spot, Spot::ThisPc(_)));
+                }
+                assert!(r.sit().picking.is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_test_chime_with_no_answer_expires_and_a_later_pick_ends_it() {
+    for asking in [false, true] {
+        let mut r = Rig::new();
+        let chime = Command::PlayChime { speaker: id(OFFICE), confirmed: true };
+        r.cmd_from(Surface::Panel, chime.clone()).unwrap();
+        let gen = r.job(Purpose::Chime).gen;
+        r.core.pairing(gen, asking, r.now);
+        r.wait_long(if asking { numbers::PICK_CODE_MS } else { numbers::PICK_AIRPLAY_MS });
+        assert!(r.out.contains(&Do::Supersede(gen)));
+        assert_eq!(r.sit().pick_failed.unwrap().why,
+            if asking { PickWhy::NeedsSecret(Secret::Code) } else { PickWhy::NotResponding });
+
+        r.cmd_from(Surface::Panel, chime).unwrap();
+        let gen = r.job(Purpose::Chime).gen;
+        r.cmd_from(Surface::Tray, Command::Switch { place: Place::Speaker(id(K)), way: None }).unwrap();
+        assert!(r.out.contains(&Do::Supersede(gen)));
+        r.event(Event::Connected { gen, ended: Ended::Ready });
+        r.end(Purpose::Switch, Ended::Ready);
+        assert_eq!(r.sit().spot, Spot::Speaker(id(K)));
+    }
+}

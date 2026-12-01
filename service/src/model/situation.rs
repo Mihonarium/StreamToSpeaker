@@ -405,6 +405,8 @@ pub enum PickWhy {
 /// and first run say it in their own places.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PickFailed {
+    /// The local connection to resume in a password dialog, once per attempt.
+    pub password_request: Option<u64>,
     pub speaker: SpeakerId,
     pub why: PickWhy,
     /// The act that started it.
@@ -521,7 +523,8 @@ impl Popup {
         match self {
             Popup::Note(note) => note.button().is_some(),
             Popup::WindowClosed | Popup::PlayingOn { .. } | Popup::CallOn { .. } => true,
-            Popup::OtherDevicePlaying { .. } | Popup::AlsoPlayingIn { .. } | Popup::DidntGetReady { .. } | Popup::NoSpeakerChosen => false,
+            Popup::DidntGetReady { why, .. } => matches!(why, PickWhy::NotResponding | PickWhy::NeedsSecret(_) | PickWhy::WrongSecret(_) | PickWhy::RealtimeFailed),
+            Popup::OtherDevicePlaying { .. } | Popup::AlsoPlayingIn { .. } | Popup::NoSpeakerChosen => false,
         }
     }
 
@@ -654,6 +657,10 @@ pub struct Situation {
 }
 
 impl Situation {
+    pub(crate) fn can_cancel_connection(&self) -> bool {
+        self.picking.as_ref().map_or_else(|| matches!(self.doing, Doing::Connecting | Doing::Trying), |p| p.can_cancel)
+    }
+
     /// The password or code the speaker asked for after a pick or a move to this PC.
     pub(crate) fn secret_failure(&self, id: &SpeakerId) -> Option<PickWhy> {
         if let Some(PickFailed { speaker, why: why @ (PickWhy::WrongSecret(_) | PickWhy::NeedsSecret(_)), .. }) = &self.pick_failed {

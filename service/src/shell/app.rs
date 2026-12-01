@@ -21,9 +21,8 @@ use super::views::ViewMemory;
 use super::tray::{Tray, TrayEvent};
 use super::placement::PxRect;
 use super::win::{self, WindowsDesktop};
-use super::{app_icon, dialog_geometry, root_builder, Ask, Desktop, RootMode, ShellOptions, ViewContent, Views, WindowContent, Wiring, ROOT_TITLE};
+use super::{app_icon, root_builder, Ask, Desktop, RootMode, ShellOptions, ViewContent, Views, WindowContent, Wiring, ROOT_TITLE};
 use crate::model::command::{Command, Open, Surface};
-use crate::model::state::Place;
 use crate::model::port::{Port, Watch};
 use crate::model::fake::ScriptedEngine;
 use crate::model::Snapshot;
@@ -83,7 +82,6 @@ pub fn run_scripted(opts: ShellOptions, scenario: &str) -> anyhow::Result<()> {
             contents: Box::new(super::content::SettingsContents {
                 port: scripted_settings,
                 open_windows_page: win::open_windows_page,
-                needs_password: Box::new(|_| false),
             }),
             route_opens: None,
             quit: Box::new(move |from| { engine.send(from, Command::Quit); }),
@@ -132,10 +130,6 @@ pub fn run_app(app: Arc<crate::app::App>, engine: Arc<crate::engine::Engine>, op
             contents: Box::new(super::content::SettingsContents {
                 port: settings,
                 open_windows_page: win::open_windows_page,
-                needs_password: {
-                    let app = app.clone();
-                    Box::new(move |id| app.is_password_protected(id) && (app.airplay_password(id).is_none() || app.asked_for_password(id)))
-                },
             }),
             route_opens: Some(Box::new(move |opener| route.on_open_from(opener))),
             quit: Box::new(move |from| quit.request_shutdown_from(from)),
@@ -172,14 +166,16 @@ pub fn run(opts: ShellOptions, wiring: Wiring) -> anyhow::Result<()> {
             let desktop = WindowsDesktop::default();
             super::zoom::Zoom::install(&cc.egui_ctx, zoom, desktop.text_size());
             let ctx = cc.egui_ctx.clone();
-            let watch = port.watch(Arc::new(move || ctx.request_repaint()));
+            let activation = ctx.clone();
+            crate::single_instance::wake_on_activation(move || super::wake_shell(&activation));
+            let watch = port.watch(Arc::new(move || super::wake_shell(&ctx)));
             let (open_tx, open_rx) = channel::<(Surface, Open)>();
             let local_opens = route_opens.is_none();
             if let Some(route) = route_opens {
                 let ctx = cc.egui_ctx.clone();
                 route(Box::new(move |from, o| {
                     let _ = open_tx.send((from, o));
-                    ctx.request_repaint();
+                    super::wake_shell(&ctx);
                 }));
             }
             let root = {
@@ -223,6 +219,8 @@ pub fn run(opts: ShellOptions, wiring: Wiring) -> anyhow::Result<()> {
                 dialog_monitor: None,
                 dialog_frames: 0,
                 dialog_zoom: 1.0,
+                raise_dialog: false,
+                password_failure: None,
                 waiting: VecDeque::new(),
                 wanted: WantedGate::default(),
                 tray: None,
@@ -332,6 +330,8 @@ struct Shell {
     dialog_monitor: Option<super::placement::Monitor>,
     dialog_frames: u8,
     dialog_zoom: f32,
+    raise_dialog: bool,
+    password_failure: Option<u64>,
     /// Dialogs asked for while one was open.
     waiting: VecDeque<Box<dyn WindowContent>>,
     wanted: WantedGate,
@@ -422,7 +422,7 @@ impl Shell {
             Some(tray) => tray.sync(&snap.tray, stalled, self.taskbar_mode),
             None => {
                 let wake = ctx.clone();
-                match Tray::new(&snap.tray, stalled, self.taskbar_mode, self.tray_tx.clone(), move || wake.request_repaint()) {
+                match Tray::new(&snap.tray, stalled, self.taskbar_mode, self.tray_tx.clone(), move || super::wake_shell(&wake)) {
                     Ok(t) => { t.location(&self.monitors).set(ctx); self.tray = Some(t); }
                     Err(e) => {
                         // Nothing to open the panel from: it becomes a
@@ -442,6 +442,7 @@ impl Shell {
             self.open_window(ctx, true);
             return;
         }
+        self.reveal_dialog();
         match &self.windows.flyout {
             Some(p) if p.shown() => {
                 log::info!("panel: focusing it ({why})");
@@ -463,6 +464,7 @@ impl Shell {
     }
 
     fn open_window(&mut self, ctx: &egui::Context, home: bool) {
+        self.reveal_dialog();
         let already_open = self.windows.main.is_some();
         if !already_open {
             self.window_scroll = ScrollState::default();
@@ -531,11 +533,37 @@ impl Shell {
         }
     }
 
+    fn reveal_dialog(&mut self) {
+        self.wanted.reopen();
+        self.raise_dialog = true;
+        self.dialog_monitor = None;
+    }
+
     fn open_dialog(&mut self, content: Box<dyn WindowContent>) {
-        if self.dialog.is_some() {
+        if content.credential() {
+            if let Some(other) = self.dialog.take() {
+                if !other.connection_prompt() { self.waiting.push_front(other); }
+            }
+        } else if self.dialog.is_some() {
             self.waiting.push_back(content);
-        } else {
-            self.dialog = Some(content);
+            return;
+        }
+        self.dialog = Some(content);
+        self.dialog_scroll = ScrollState::default();
+        self.dialog_frames = 0;
+        self.dialog_monitor = None;
+        self.raise_dialog = true;
+    }
+
+    fn dismiss_connection_prompt(&mut self) {
+        if self.dialog.as_ref().is_some_and(|d| d.connection_prompt()) {
+            if let Some(mut old) = self.dialog.take() { old.closed(); }
+            let still = self.contents.wanted().map(|(key, _)| key);
+            self.wanted.closed(still.as_deref());
+            self.dialog = self.waiting.pop_front();
+            self.dialog_frames = 0;
+            self.dialog_monitor = None;
+            self.dialog_scroll = ScrollState::default();
         }
     }
 
@@ -562,14 +590,22 @@ impl Shell {
     /// Do what a command asks of the windows; send the rest to the engine.
     fn route(&mut self, ctx: &egui::Context, from: Surface, command: Command, snap: &Snapshot) {
         let window = matches!(from, Surface::Panel | Surface::Settings);
-        // A speaker picked in the panel that needs its password first: the
-        // dialog, which connects once it is typed.
-        if let (true, Command::Switch { place: Place::Speaker(id), .. } | Command::PlayTakingOver(id)) = (window, &command) {
-            if let Some(dialog) = self.contents.before_play(id, snap) {
+        if matches!(command, Command::Switch { .. } | Command::SwitchOutput(_) | Command::PlayTakingOver(_)
+            | Command::TryAgain(_) | Command::StayOnThisPc | Command::CancelSwitch) {
+            self.password_failure = snap.scene.situation.pick_failed.as_ref().and_then(|f| f.password_request);
+            self.dismiss_connection_prompt();
+        }
+        use super::content::ShellAction;
+        let command = match super::content::shell_action(&*self.contents, from, command, snap) {
+            ShellAction::Window => return self.open_window(ctx, true),
+            ShellAction::Quit => return self.quit_now(from),
+            ShellAction::Password(dialog) => {
+                self.port.send(from, Command::CancelSwitch);
                 self.open_dialog(dialog);
                 return;
             }
-        }
+            ShellAction::Dispatch(command) => command,
+        };
         match command {
             Command::Open(open) => {
                 self.port.send(from, Command::Open(open.clone()));
@@ -579,7 +615,6 @@ impl Shell {
                 self.port.send(from, command);
                 if snap.scene.situation.first_run.is_some() { self.open_window(ctx, true); }
             }
-            Command::Quit => self.quit_now(from),
             command => {
                 let pick = matches!(command, Command::Switch { .. } | Command::PlayTakingOver(_));
                 let ticket = self.port.send(from, command);
@@ -594,20 +629,13 @@ impl Shell {
         let (wanted, minimum) = content.sizes();
         if self.dialog_monitor.is_none() {
             let screens = self.desktop.monitors();
-            let anchor = self.windows.flyout.as_ref().and_then(|w| w.rect()).or_else(|| self.tray.as_ref().and_then(|t| t.rect()));
-            self.dialog_monitor = self.windows.main.as_ref().and_then(|w| w.geometry.current_monitor)
-                .or_else(|| super::placement::monitor_for(&screens, anchor).copied());
+            if let std::task::Poll::Ready(m) = self.desktop.opening_monitor(&screens) {
+                self.dialog_monitor = m;
+            }
         }
-        let size = self.dialog_monitor.map_or(wanted, |m| dialog_geometry(&m, zoom, 1.0, wanted).0);
-        ViewportBuilder::default()
+        super::dialog_viewport(self.dialog_monitor, zoom, wanted, minimum, content.credential())
             .with_title(content.title(snap))
-            .with_inner_size(size)
-            .with_min_inner_size(minimum.min(size))
-            .with_visible(self.dialog_monitor.is_none() || self.dialog_frames >= 3)
             .with_icon(app_icon())
-            .with_resizable(false)
-            .with_minimize_button(false)
-            .with_maximize_button(false)
     }
 
     /// Draw the flyout and send its panel actions once per frame.
@@ -638,7 +666,12 @@ impl Shell {
                 }
             }
             Step::Close if frame.passes.asked_to_close => self.close_panel("its window was asked to close"),
-            Step::Close => self.close_panel("Esc"),
+            Step::Close => {
+                if snap.scene.situation.can_cancel_connection() || self.dialog.as_ref().is_some_and(|d| d.connection_prompt()) {
+                    frame.passes.commands.push(Command::CancelSwitch);
+                }
+                self.close_panel("Esc");
+            }
             Step::Wait => {}
         }
         self.send_panel(ctx, snap, &mut frame);
@@ -646,12 +679,7 @@ impl Shell {
     }
 
     fn send_panel(&mut self, ctx: &egui::Context, snap: &Snapshot, frame: &mut FrameOutput) {
-        let port = self.port.clone();
-        frame.send_panel(port.as_ref(), |command| {
-            if self.local_opens {
-                if let Command::Open(open) = command { self.open(ctx, open, snap, true, false); }
-            }
-        });
+        frame.route_panel(|from, command| self.route(ctx, from, command, snap));
     }
 
     fn window_frame(&mut self, ctx: &egui::Context, snap: &Snapshot, escape: &mut DialogEscape) -> Vec<Ask> {
@@ -758,6 +786,12 @@ impl Shell {
         let builder = self.dialog_builder(ctx.zoom_factor(), content.as_ref(), snap);
         let mut passes = Passes::default();
         ctx.show_viewport_immediate(dialog_id(), builder, |ctx, _class| {
+            if self.raise_dialog {
+                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                for cmd in super::main_window::foreground_commands() { ctx.send_viewport_cmd(cmd); }
+                self.raise_dialog = false;
+                self.dialog_frames = 0;
+            }
             super::position_dialog(ctx, self.dialog_monitor.as_ref(), content.sizes().0, &mut self.dialog_frames, &mut self.dialog_zoom);
             escape.deliver(ctx);
             self.dialog_scroll.apply(ctx);
@@ -810,7 +844,10 @@ impl eframe::App for Shell {
         (self.tick)();
         self.keep_root_away();
         self.follow_settings(ctx, now);
-        let snap = self.port.snapshot();
+        let mut snap = self.port.snapshot();
+        if snap.scene.situation.picking.is_none() && self.dialog.as_ref().is_some_and(|d| d.connection_prompt()) {
+            super::content::with_connection_prompt(&mut snap);
+        }
         let first_run = snap.scene.situation.first_run.is_some();
         if self.first_run == Some(false) && first_run {
             self.open_window(ctx, true);
@@ -834,6 +871,7 @@ impl eframe::App for Shell {
                     log::info!("tray: left button up on the icon ({rect}): {click:?}");
                     match click {
                         TrayClick::Open => self.open_panel(ctx, Some(rect), "a click on the tray icon"),
+                        TrayClick::Close if self.dialog.is_some() => self.open_panel(ctx, Some(rect), "a dialog is open"),
                         TrayClick::Close => self.close_panel("a click on the tray icon"),
                         TrayClick::Nothing => {}
                         TrayClick::Keep => {
@@ -855,6 +893,13 @@ impl eframe::App for Shell {
                     }
                 }
             }
+        }
+        for (from, c) in sent.drain(..) {
+            self.route(ctx, from, c, &snap);
+        }
+        if self.closing {
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
+            return;
         }
         self.sync_tray(ctx, &snap, stalled.is_some());
         // From other surfaces, through the engine.
@@ -882,11 +927,23 @@ impl eframe::App for Shell {
         self.started = true;
         // The dialog the app needs now (a TV's code), by itself.
         if let Some((key, content)) = self.contents.wanted() {
-            if self.wanted.admit(Some(&key), self.dialog.is_some()) {
-                self.dialog = Some(content);
+            let occupied = self.dialog.as_ref().is_some_and(|d| self.wanted.blocks_request(&key, d.as_ref(), content.as_ref()));
+            if self.wanted.admit(Some(&key), occupied) {
+                self.open_dialog(content);
             }
         } else {
             self.wanted.admit(None, self.dialog.is_some());
+        }
+
+        // Some receivers first disclose their password in the handshake.
+        // Offer the dialog once for this failed local pick.
+        if let Some(failure) = &snap.scene.situation.pick_failed {
+            if failure.password_request.is_some() && failure.password_request != self.password_failure {
+                self.password_failure = failure.password_request;
+                if let Some(dialog) = self.contents.open(&Open::Pair(failure.speaker.clone()), &snap, true) {
+                    self.open_dialog(dialog);
+                }
+            }
         }
 
         self.popup_frames(ctx, &snap);
