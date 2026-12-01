@@ -1419,7 +1419,8 @@ fn saving_a_report_reports_the_file_and_folder_results() {
     std::fs::create_dir_all(&dir).unwrap();
     assert_eq!(settings.save_report("report").recv().unwrap(), ReportSave::Cancelled);
     *desk.destination.lock().unwrap() = Some(dir.clone());
-    assert_eq!(settings.save_report("report").recv().unwrap(), ReportSave::Failed);
+    assert_eq!(settings.save_report("report").recv().unwrap(), ReportSave::Failed,
+        "saving onto a folder (still a folder afterwards: {})", dir.is_dir());
     let file = dir.join("my report.txt");
     *desk.destination.lock().unwrap() = Some(file.clone());
     assert_eq!(settings.save_report("report").recv().unwrap(), ReportSave::Saved(file.display().to_string()));

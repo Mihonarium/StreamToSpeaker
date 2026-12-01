@@ -1225,7 +1225,10 @@ impl SettingsPort for AppSettings {
         let _ = std::thread::Builder::new().name("report-save".into()).spawn(move || {
             let saved = match desktop.report_destination(owner, &title, &suggested) {
                 Ok(None) => ReportSave::Cancelled,
-                Ok(Some(path)) if crate::settings_file::replace_file(&crate::settings_file::Disk, &path, text.as_bytes()).is_ok() =>
+                // A folder is never replaced by the report, whatever the
+                // file system would allow.
+                Ok(Some(path)) if !path.is_dir()
+                    && crate::settings_file::replace_file(&crate::settings_file::Disk, &path, text.as_bytes()).is_ok() =>
                     ReportSave::Saved(path.display().to_string()),
                 _ => ReportSave::Failed,
             };

@@ -307,13 +307,13 @@ Test 'the healthy driver check reads each inventory once and keeps the playing o
         @($out | ForEach-Object { "$_" } | Where-Object { $_ -match '^the driver is|^installing the driver:' }) 'status'
 }
 
-Test 'a kept driver with broken output settings announces and repairs them' {
+Test 'a kept driver with broken output settings repairs them without the installing status' {
     New-World -Devices @(Fake-Device) -BoundFolder 'OLD' -BoundHashes $NewHashes -Packages @('oem5.inf') `
         -Endpoints @(Fake-Endpoint -Enable 0)
     $out = @(Install 6>&1)
     Assert-Equal 'ok' $out[-1].Result 'result'
     Assert-Equal 'SetEndpoint:EnableByDefault' (Calls) 'only the broken setting written'
-    Assert-Equal 'installing the driver: repairing the sound output settings' `
+    Assert-Equal 'the driver is the one already installed: left alone' `
         @($out | ForEach-Object { "$_" } | Where-Object { $_ -match '^the driver is|^installing the driver:' }) 'status'
 }
 

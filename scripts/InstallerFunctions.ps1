@@ -2306,7 +2306,9 @@ function Invoke-DriverInstallSteps {
         $changes = @(Get-EndpointChanges -Endpoint $ep -MakeVisible ($plan.Action -ne 'Keep') -KeepComposedName:$deviceKept)
         Write-Step "Sound output $($ep.Guid) ($(Format-EndpointName $ep.FriendlyName)): $(if ($changes.Count) { 'setting ' + ($changes -join ', ') } else { 'nothing to change' })"
         if ($changes.Count) {
-            Start-DriverChange $Progress 'repairing the sound output settings'
+            # Writing an output's settings changes neither the driver nor the
+            # device and stops no sound, so it is not announced as installing
+            # the driver. It is in the log (the line above and one per setting).
             $outputChanged = $true
             $null = & $Tools.SetEndpoint $ep $changes $StsProductName
         }
