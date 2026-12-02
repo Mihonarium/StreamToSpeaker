@@ -3,6 +3,7 @@
 //! The delay scenes put the control in a stand-in for the panel's Now card,
 //! at the panel's width, so they show it at the size it has in the panel.
 
+use crate::model::text::{t, Lang};
 use egui::{Rect, Response, Sense, Ui, Vec2};
 
 use super::button::{Button, IconButton};
@@ -160,8 +161,8 @@ fn view(speaker: &'static str, ms: u32, change_ms: i32, note: Option<DelayNote>)
 /// One card of a board: its caption, the Now card's words and level, the
 /// control, its state, and what to force on it (`state:name`).
 struct Case {
-    caption: &'static str,
-    title: &'static str,
+    caption: String,
+    title: String,
     line2: &'static str,
     level: u8,
     view: DelayView<'static>,
@@ -169,19 +170,14 @@ struct Case {
     force: Option<(&'static str, &'static str)>,
 }
 
-fn case(caption: &'static str, view: DelayView<'static>, note_app: &'static str) -> Case {
-    let title = match view.speaker {
-        "Kitchen" => "Playing on Kitchen",
-        "Office" => "Playing on Office",
-        "Den TV" => "Playing on Den TV",
-        _ => "Playing on Desk Speaker",
-    };
+fn case(caption: &str, view: DelayView<'static>, note_app: &'static str) -> Case {
+    let title = t!(Lang::English, PlayingTitle, speaker = view.speaker);
     let level = match view.speaker {
         "Kitchen" => 32,
         "Desk Speaker" => 40,
         _ => 30,
     };
-    Case { caption, title, line2: note_app, level, view, state: DelayState::default(), force: None }
+    Case { caption: caption.into(), title, line2: note_app, level, view, state: DelayState::default(), force: None }
 }
 
 /// Cards in rows of `per_row`, each under an upper-case caption.
@@ -199,8 +195,8 @@ fn board(ui: &mut Ui, st: &mut Stage, per_row: usize, cases: Vec<Case>) {
                 ui.push_id(n, |ui| {
                     ui.allocate_ui(Vec2::new(NOW_CARD_W, 0.0), |ui| {
                         ui.vertical(|ui| {
-                            board_caption(ui, c.caption);
-                            now_card(ui, c.title, c.line2, c.level, |ui| {
+                            board_caption(ui, &c.caption);
+                            now_card(ui, &c.title, c.line2, c.level, |ui| {
                                 let _ = DelayControl::new(&c.view, &mut c.state).show(ui);
                             });
                             if c.state.amount_is_open() {
@@ -239,12 +235,12 @@ fn delay_states(ui: &mut Ui, st: &mut Stage) {
             case("At the limit: Remove 100 ms stops at 200 removed", view("Kitchen", 0, -200, Some(DelayNote::MostRemoved)), spotify),
             case("Sound breaking up: after Add 100 ms", view("Kitchen", 300, 100, Some(DelayNote::Adding { to_go_ms: 50 })), spotify),
             case("Back to Kitchen's own delay (↺)", view("Kitchen", 200, 0, Some(DelayNote::Adding { to_go_ms: 125 })), spotify),
-            case("AirPlay on Short delay: a change reconnects", office(250, -50, Some(DelayNote::WillReconnect)), edge),
+            case(&t!(Lang::English, GalleryApply), office(250, -50, Some(DelayNote::WillReconnect)), edge),
             case("During the reconnect", office(250, -50, Some(DelayNote::Reconnecting)), "Reconnecting to remove 50 ms: a few seconds of silence."),
             case("If Office doesn't accept the change", steady(1800, -200, Some(DelayNote::NotAccepted { asked_ms: -300, now_ms: -200 })), edge),
-            case("AirPlay on Steady: the first Remove press", steady(1900, -100, Some(DelayNote::SteadyOffer { steady_ms: 2000, short_ms: 300 })), edge),
-            case("Just switched to Short delay", office(300, 0, Some(DelayNote::ChoiceSwitched { to_short: true, now_ms: 0, other_ms: -300 })), edge),
-            case("AirPlay 2 on Steady: nothing can be removed yet", DelayView { fixed_with_short_ms: Some(300), ..view("Den TV", 2000, 0, None) }, edge),
+            case(&t!(Lang::English, GalleryRemove), steady(1900, -100, Some(DelayNote::SteadyOffer { steady_ms: 2000, short_ms: 300 })), edge),
+            case(&t!(Lang::English, GalleryChoose), office(300, 0, Some(DelayNote::ChoiceSwitched { to_short: true, now_ms: 0, other_ms: -300 })), edge),
+            case(&t!(Lang::English, GalleryFixed), DelayView { fixed_with_short_ms: Some(300), ..view("Den TV", 2000, 0, None) }, edge),
             case(
                 "A Sendspin speaker: add only",
                 DelayView { limits: Limits { max_removed_ms: 0, max_added_ms: 800 }, ..view("Desk Speaker", 500, 0, Some(DelayNote::AsLittleAsItCan)) },
@@ -473,7 +469,9 @@ fn delay_line(ui: &mut Ui, st: &mut Stage) {
     ui.add_space(16.0);
     let office = |ms, change, note| DelayView { limits: Limits { max_removed_ms: 280, max_added_ms: 699 }, ..view("Office", ms, change, note) };
     let steady = |ms, change, note| DelayView { limits: Limits { max_removed_ms: 1000, max_added_ms: 1000 }, ..view("Office", ms, change, note) };
-    type Case = (&'static str, DelayView<'static>, bool, Option<(&'static str, &'static str)>);
+    let removed = t!(Lang::English, GalleryRemove);
+    let fixed = t!(Lang::English, GalleryFixed);
+    type Case<'a> = (&'a str, DelayView<'static>, bool, Option<(&'static str, &'static str)>);
     let cases: Vec<Case> = vec![
         ("Closed: how the panel opens", view("Kitchen", 150, -50, None), false, None),
         ("Open: 50 ms removed · Reset", view("Kitchen", 150, -50, None), true, None),
@@ -482,8 +480,8 @@ fn delay_line(ui: &mut Ui, st: &mut Stage) {
         ("At the limit", view("Kitchen", 0, -200, Some(DelayNote::MostRemoved)), true, None),
         ("Closed while Office reconnects to apply", DelayView { reconnecting: Some(Reconnect::Remove(100)), ..office(150, -150, Some(DelayNote::Reconnecting)) }, false, None),
         ("Open while Office reconnects", office(150, -150, Some(DelayNote::Reconnecting)), true, None),
-        ("Steady, after a Remove press", steady(1900, -100, Some(DelayNote::SteadyOffer { steady_ms: 2000, short_ms: 300 })), true, None),
-        ("AirPlay 2 on Steady: nothing to remove yet", DelayView { fixed_with_short_ms: Some(300), ..view("Den TV", 2000, 0, None) }, true, None),
+        (&removed, steady(1900, -100, Some(DelayNote::SteadyOffer { steady_ms: 2000, short_ms: 300 })), true, None),
+        (&fixed, DelayView { fixed_with_short_ms: Some(300), ..view("Den TV", 2000, 0, None) }, true, None),
         ("Pointer on the closed line", view("Kitchen", 150, -50, None), false, Some(("hover", "Delay on Kitchen"))),
         ("Keyboard focus: ←/→ change it closed", view("Kitchen", 150, -50, None), false, Some(("focus", "Delay on Kitchen"))),
         ("Keyboard focus on Reset", view("Kitchen", 150, -50, None), true, Some(("focus", "Reset"))),
@@ -529,12 +527,6 @@ fn notices(ui: &mut Ui, st: &mut Stage) {
                 board_caption(ui, "Bars at the top of a page or dialog");
                 ui.spacing_mut().item_spacing.y = 10.0;
                 let bars = [
-                    InfoBar {
-                        kind: BarKind::Warning,
-                        title: Some("Settings for testing speakers that aren't fully supported yet."),
-                        text: "They can stop a speaker from playing. While any of them differs from its default, the panel says “Lab settings are on”.",
-                        action: Some("Reset everything in Lab"),
-                    },
                     InfoBar { kind: BarKind::Error, title: None, text: "That password didn't work. You can check it in the speaker's own settings.", action: None },
                     InfoBar {
                         kind: BarKind::Warning,
@@ -576,7 +568,7 @@ fn inputs(ui: &mut Ui, st: &mut Stage) {
                 for i in 0..STATES.len() {
                     ui.push_id((chosen, i), |ui| {
                         ui.set_max_width(150.0);
-                        let _ = Choice::new(chosen, "Steady").description("about 2 s").enabled(i != 4).show(ui);
+                        let _ = Choice::new(chosen, &t!(Lang::English, Buffered)).description("about 2 s").enabled(i != 4).show(ui);
                     });
                 }
                 ui.end_row();
@@ -615,7 +607,7 @@ fn inputs(ui: &mut Ui, st: &mut Stage) {
         // States of the inner parts, by their names, column by column.
         let grid = ui.min_rect();
         let col = |i: usize| Rect::from_min_max(egui::pos2(grid.left() + 120.0 + 22.0 + (i as f32) * 172.0 - 4.0, grid.top()), egui::pos2(grid.left() + 120.0 + 22.0 + (i as f32 + 1.0) * 172.0 - 8.0, grid.bottom()));
-        for name in ["Start at sign-in", "Steady", "The log file", "Look for speakers on"] {
+        for name in ["Start at sign-in", &t!(Lang::English, Buffered), "The log file", "Look for speakers on"] {
             st.hover_named(col(1), name);
             st.press_named(col(2), name);
             st.focus_named(col(3), name);
@@ -634,7 +626,7 @@ fn cards(ui: &mut Ui, st: &mut Stage) {
         section_heading(ui, "Your speakers");
         let _ = SettingRow::new("Kitchen").icon(Icon::Speaker).description("Sonos · Playing now · 50 ms removed").opens_page().show(ui, |_| ());
         let a = ui.cursor().min;
-        let _ = SettingRow::new("Office").icon(Icon::Speaker).description("AirPlay speaker · Steady · 300 ms removed").opens_page().show(ui, |_| ());
+        let _ = SettingRow::new("Office").icon(Icon::Speaker).description(&t!(Lang::English, GalleryOffice)).opens_page().show(ui, |_| ());
         st.hover_named(Rect::from_min_max(a, ui.cursor().min + Vec2::new(640.0, 0.0)), "Office");
         let _ = SettingRow::new("Neighbour's TV").icon(Icon::Tv).description("Apple TV · hidden from the panel").show(ui, |ui| Button::standard("Show").show(ui));
         section_heading(ui, "Start-up");
@@ -643,7 +635,7 @@ fn cards(ui: &mut Ui, st: &mut Stage) {
             .description("It waits by the clock without opening anything.")
             .show(ui, |ui| Switch::new(true, "Start Stream To Speaker when I sign in").show(ui));
         let _ = SettingRow::new("Sendspin speakers (experimental)")
-            .icon(Icon::Flask)
+            .icon(Icon::Speaker)
             .description("ESPHome and other speakers that play from Music Assistant. This PC plays to them directly. Music Assistant has its own page.")
             .show(ui, |ui| Switch::new(false, "Sendspin speakers (experimental)").show(ui));
         section_heading(ui, "What plays on your speaker");
@@ -672,7 +664,7 @@ fn menus(ui: &mut Ui, st: &mut Stage) {
                 let _ = MenuItem::new("Help").show(ui);
                 let _ = MenuItem::new("About").show(ui);
                 menu_separator(ui);
-                let _ = MenuItem::new("Quit (sound returns to this PC)").show(ui);
+                let _ = MenuItem::new(&t!(Lang::English, QuitAndPlayOnPc)).show(ui);
             });
         });
         ui.vertical(|ui| {
@@ -693,7 +685,7 @@ fn menus(ui: &mut Ui, st: &mut Stage) {
             frame.show(ui, |ui| {
                 ui.set_width(280.0);
                 ui.spacing_mut().item_spacing.y = 0.0;
-                menu_header(ui, "Playing on Kitchen");
+                menu_header(ui, &t!(Lang::English, PlayingTitle, speaker = "Kitchen"));
                 menu_separator(ui);
                 let _ = MenuItem::new("This PC").show(ui);
                 let _ = MenuItem::new("Kitchen").checked(true).show(ui);
@@ -718,7 +710,7 @@ fn icons(ui: &mut Ui, st: &mut Stage) {
             Icon::Mute, Icon::Check, Icon::Warning, Icon::Error, Icon::ErrorCross, Icon::Info, Icon::Close, Icon::Back,
             Icon::Search, Icon::Copy, Icon::Refresh, Icon::Reset, Icon::Wifi, Icon::Bell, Icon::Phone, Icon::Lock,
             Icon::Shield, Icon::Play, Icon::Music, Icon::Clock, Icon::Timer, Icon::List, Icon::Wrench, Icon::User,
-            Icon::Plus, Icon::Sliders, Icon::Flask, Icon::Help, Icon::External, Icon::Keyboard,
+            Icon::Plus, Icon::Sliders, Icon::Help, Icon::External, Icon::Keyboard,
         ];
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);

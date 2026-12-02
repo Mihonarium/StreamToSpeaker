@@ -1,6 +1,6 @@
 'use strict';
-// The phone page: what /api/status says, drawn as text and kept current
-// in place; taps go to the same API that scripts use.
+// The phone page: what /phone/status says, drawn as text and kept current
+// in place; taps go to the controls enabled by the phone link.
 (function () {
   const key = location.pathname.split('/')[2] || '';
   const words = document.body.dataset;
@@ -8,7 +8,7 @@
   const level = $('level');
 
   let status = null;
-  let lastUpdate = new Date();
+  let lastUpdate = null;
   let failures = 0;
   let gone = false;
   let timer = 0;
@@ -52,12 +52,14 @@
   }
 
   // A 401 or 404 means the link was replaced or phone control is off.
+  // Either can end (phone control turned on again; this page from before
+  // an update, which a reload replaces): the page keeps asking, slowly.
   function isGone(r) {
     return r.status === 401 || r.status === 404;
   }
+  const GONE_RETRY_MS = 30000;
 
   async function poll() {
-    if (gone) return;
     if (polling) {
       pollAgain = true;
       return;
@@ -65,29 +67,35 @@
     polling = true;
     clearTimeout(timer);
     try {
-      const r = await call('GET', '/api/status', undefined, 5000);
+      const r = await call('GET', '/phone/status', undefined, 5000);
       if (isGone(r)) {
         showGone();
+      } else if (r.status === 503) {
+        leaveGone();
+        failures = 0;
+        setOffline(false);
+        $('controls').disabled = true;
+        $('connecting').hidden = false;
       } else if (!r.ok) {
         throw new Error('status ' + r.status);
       } else {
         const s = await r.json();
+        leaveGone();
         failures = 0;
+        render(s);
         lastUpdate = new Date();
         setOffline(false);
-        render(s);
       }
     } catch (e) {
       failures += 1;
-      if (failures >= 2) setOffline(true);
+      if (!gone && (!lastUpdate || failures >= 2)) setOffline(true);
     }
     polling = false;
-    if (gone) return;
     if (pollAgain) {
       pollAgain = false;
       poll();
     } else if (!document.hidden) {
-      timer = setTimeout(poll, failures >= 2 ? 3000 : 1000);
+      timer = gone ? setTimeout(poll, GONE_RETRY_MS) : setTimeout(poll, failures >= 2 ? 3000 : 1000);
     }
   }
 
@@ -97,6 +105,7 @@
     let done = false;
     try {
       const r = await call('POST', path, body, timeoutMs);
+      if (gone) return false;
       if (isGone(r)) {
         showGone();
         return false;
@@ -105,17 +114,18 @@
         done = true;
         hideError();
       } else {
-        let text = '';
-        try {
-          text = (await r.json()).error || '';
-        } catch (e) {
-          text = '';
+        let text = words.actionFailed;
+        if (r.status === 409 || r.status === 500) {
+          try {
+            const message = (await r.json()).error;
+            if (typeof message === 'string' && message.trim()) text = message;
+          } catch (e) { /* The reply had no usable explanation. */ }
         }
-        if (text) showError(text);
+        showError(text);
       }
     } catch (e) {
-      // No answer: the status asked next says whether the PC can be
-      // reached, and one more failure is enough to say it can't.
+      if (gone) return false;
+      showError(words.noAnswer);
       failures = Math.max(failures, 1);
     }
     poll();
@@ -124,13 +134,15 @@
 
   function setOffline(on) {
     document.body.classList.toggle('offline', on);
+    $('connecting').hidden = true;
     $('controls').disabled = on;
     $('offline').hidden = !on;
-    if (on) setText($('offline-text'), words.cantReach.replace('{time}', clock(lastUpdate)));
+    if (on) setText($('offline-text'), lastUpdate ? words.cantReach.replace('{time}', clock(lastUpdate)) : words.cantReachYet);
   }
 
   function showGone() {
     gone = true;
+    $('connecting').hidden = true;
     clearTimeout(timer);
     closeExact();
     $('app').hidden = true;
@@ -138,6 +150,13 @@
     hideError();
     setText($('gone-text'), words.linkGone);
     $('gone').hidden = false;
+  }
+
+  // The link works again: the page as it was, from the next status.
+  function leaveGone() {
+    if (!gone) return;
+    gone = false;
+    $('gone').hidden = true;
   }
 
   function showError(text) {
@@ -255,8 +274,9 @@
       // This PC's output goes under its name, as in the panel.
       b.classList.toggle('stacked', e.id === 'this-pc');
       setText(b.children[0], e.name);
-      setText(b.children[1], e.state || '');
-      b.setAttribute('aria-label', e.spoken);
+      const waiting = pendingRow === e.id;
+      setText(b.children[1], waiting ? words.waiting : e.state || '');
+      b.setAttribute('aria-label', waiting ? e.spoken + '. ' + words.waiting : e.spoken);
       b.disabled = !e.can_switch && !e.current;
       if (e.current) {
         b.setAttribute('aria-current', 'true');
@@ -312,6 +332,19 @@
         b.dataset.change = step.change;
         b.dataset.ms = String(step.ms);
         b.disabled = !c.enabled;
+      }
+    }
+    for (const [id, button, prefix] of [
+      ['recovery', d.recovery && d.recovery[1], d.recovery && d.recovery[0]],
+      ['delay-offer', d.offer, ''],
+    ]) {
+      const box = $(id);
+      box.hidden = !button;
+      const shape = JSON.stringify([button, prefix]);
+      if (box.dataset.shape !== shape) {
+        box.dataset.shape = shape;
+        box.textContent = prefix ? prefix + ' ' : '';
+        if (button) box.append(actButton(button, id === 'recovery' ? 'link' : ''));
       }
     }
     setText($('delay-line'), d.line || '');
@@ -388,6 +421,7 @@
     setText($('exact-label'), e.label);
     setText($('exact-unit'), e.unit);
     setText($('exact-set'), e.set);
+    if (exactFor) validateExact(false);
   }
 
   function openExact() {
@@ -396,7 +430,8 @@
     exactFor = { speaker: d.speaker_id, connection: d.connection };
     const input = $('exact-ms');
     input.value = String(d.exact.ms);
-    $('exact-set').disabled = false;
+    $('exact-help').hidden = false;
+    validateExact(false);
     $('exact-open').hidden = true;
     $('exact-form').hidden = false;
     input.focus();
@@ -405,19 +440,35 @@
 
   function closeExact() {
     exactFor = null;
+    $('exact-help').hidden = true;
     $('exact-form').hidden = true;
     $('exact-open').hidden = false;
   }
 
   function typedMs() {
     const text = $('exact-ms').value.trim();
-    return /^[0-9]{1,5}$/.test(text) && Number(text) <= 60000 ? Number(text) : null;
+    return /^-?[0-9]+$/.test(text) && Number.isSafeInteger(Number(text)) ? Number(text) : null;
+  }
+
+  function validateExact(correct) {
+    const e = status && status.delay && status.delay.exact;
+    if (!e || !exactFor) return false;
+    const value = typedMs();
+    const outside = value !== null && (value < e.min_ms || value > e.max_ms);
+    if (outside) {
+      exactFor.detail = value < e.min_ms ? e.below : e.above;
+      if (correct) $('exact-ms').value = String(Math.max(e.min_ms, Math.min(e.max_ms, value)));
+    }
+    setText($('exact-range'), e.range || '');
+    setText($('exact-bound'), exactFor.detail || '');
+    $('exact-set').disabled = value === null || (outside && !correct);
+    return value !== null && !outside;
   }
 
   async function setExact() {
     const ms = typedMs();
-    if (ms === null || exactFor === null) return;
-    if (await act('/api/delay', Object.assign({ delay_ms: ms }, exactFor), 10000)) closeExact();
+    if (!validateExact(true)) return;
+    if (await act('/phone/delay', { delay_ms: ms, speaker: exactFor.speaker, connection: exactFor.connection }, 10000)) closeExact();
   }
 
   function sendVolume(change) {
@@ -430,7 +481,7 @@
     volumeNext = null;
     if (!body) return;
     volumeSending = true;
-    await act('/api/volume', body, 5000);
+    await act('/phone/volume', body, 5000);
     volumeSending = false;
     if (volumeNext) sendNextVolume();
   }
@@ -469,7 +520,7 @@
   $('mute').addEventListener('pointercancel', () => { mutePress = null; });
   $('mute').addEventListener('click', (event) => {
     if (!status || !status.place.volume) return;
-    act('/api/volume', (event.detail && mutePress) || muteTarget(), 5000);
+    act('/phone/volume', (event.detail && mutePress) || muteTarget(), 5000);
     mutePress = null;
   });
 
@@ -491,12 +542,14 @@
   $('places').addEventListener('click', (ev) => {
     const b = ev.target.closest('button.row');
     if (!b || b.disabled || b.getAttribute('aria-current') === 'true') return;
-    pendingRow = b.dataset.id;
-    b.classList.add('busy');
+    const id = b.dataset.id;
+    pendingRow = id;
+    renderPlaces(status.places);
     // A switch answers once the speaker plays, or once the app has given
     // up on it, which can take more than a minute.
-    act('/api/select', { id: b.dataset.id }, 75000).finally(() => {
-      pendingRow = null;
+    act('/phone/select', { id }, 75000).finally(() => {
+      if (pendingRow === id) pendingRow = null;
+      if (status) renderPlaces(status.places);
     });
   });
 
@@ -510,14 +563,14 @@
     const body = (ev.detail && delayPress) || delayTarget();
     delayPress = null;
     body[b.dataset.change + '_ms'] = Number(b.dataset.ms);
-    act('/api/delay', body, 10000);
+    act('/phone/delay', body, 10000);
   });
 
   // Every other button is one the app offered by name.
   document.addEventListener('click', (ev) => {
     const b = ev.target.closest('button[data-act]');
     if (!b || b.disabled) return;
-    act('/api/act', { act: b.dataset.act }, 15000);
+    act('/phone/act', { act: b.dataset.act }, 15000);
   });
 
   $('exact-open').addEventListener('click', openExact);
@@ -525,8 +578,10 @@
   $('exact-close').setAttribute('aria-label', words.close);
   $('exact-set').addEventListener('click', setExact);
   $('exact-ms').addEventListener('input', () => {
-    $('exact-set').disabled = typedMs() === null;
+    if (exactFor) exactFor.detail = '';
+    validateExact(false);
   });
+  $('exact-ms').addEventListener('blur', () => validateExact(true));
   $('exact-ms').addEventListener('keydown', (ev) => {
     if (ev.key === 'Enter') {
       ev.preventDefault();
@@ -536,6 +591,9 @@
     }
   });
 
+  // A link to this page: it loads the page again, with the script the app
+  // serves now.
+  $('reload').textContent = words.reload;
   $('retry').textContent = words.tryAgain;
   $('retry').addEventListener('click', () => {
     failures = 1;

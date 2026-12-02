@@ -17,6 +17,7 @@ use super::view::View;
 /// The id that names This PC wherever the API names a place
 /// (`POST /api/select` with `{"id": "this-pc"}`).
 pub const THIS_PC_ID: &str = "this-pc";
+pub(crate) const OUTPUT_PREFIX: &str = "pc-output:";
 
 /// Where the sound plays and what can be done about it, now: the controls
 /// of what plays first, then the list.
@@ -75,7 +76,7 @@ pub struct Volume {
 /// One row of the list.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Entry {
-    /// [`THIS_PC_ID`] or the speaker's id, for `POST /api/select`.
+    /// A speaker ID, [`THIS_PC_ID`], or `pc-output:<id>` for a specific PC output.
     pub id: String,
     pub name: String,
     /// The row's state (*Not found*, *Connecting…*) or This PC's output.
@@ -127,6 +128,9 @@ pub struct DelayPart {
     pub columns: Vec<Column>,
     /// *Removing… 75 ms to go*, a limit, what a change costs.
     pub line: Option<String>,
+    /// The way back while the listener is trying Real time.
+    pub recovery: Option<(String, Button)>,
+    pub offer: Option<Button>,
     /// The delay typed in, while it can be changed.
     pub exact: Option<Exact>,
 }
@@ -142,7 +146,7 @@ pub struct Ways {
 pub struct WayOption {
     /// *Sonos*, *AirPlay*
     pub name: String,
-    /// *about 150 ms behind the picture*, or *Connecting…*
+    /// *about 0.15 s delay*, or *Connecting…*
     pub gives: String,
     pub chosen: bool,
     pub spoken: String,
@@ -169,8 +173,7 @@ pub struct Step {
     pub ms: u32,
 }
 
-/// *Type an exact delay…*: the delay itself, sent as `POST /api/delay`
-/// with `delay_ms`.
+/// The phone sends the displayed delay as `delay_ms` to `POST /phone/delay`.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Exact {
     /// *Type an exact delay…*
@@ -181,6 +184,11 @@ pub struct Exact {
     pub unit: String,
     /// *Set*
     pub set: String,
+    pub min_ms: u32,
+    pub max_ms: u32,
+    pub range: String,
+    pub below: String,
+    pub above: String,
     /// The delay in use, which the field opens with.
     pub ms: u32,
     /// *Use the default: 150 ms*, while the delay isn't the speaker's own.
@@ -211,9 +219,16 @@ pub struct PageWords {
     /// *Can't reach DESKTOP-7Q. Last update {time}.*: the page fills in
     /// the time of its last update.
     pub cant_reach: String,
+    pub connecting: String,
+    pub cant_reach_yet: String,
+    pub no_answer: String,
+    pub action_failed: String,
+    pub waiting: String,
     /// *Try DESKTOP-7Q again*
     pub try_again: String,
     pub link_gone: String,
+    /// The button under it that loads the page again.
+    pub reload: String,
     /// The name of the × that closes a message or the delay's field.
     pub close: String,
 }
@@ -228,10 +243,21 @@ pub fn page_words(lang: Lang, pc: &str) -> PageWords {
         },
         title: t!(lang, AppName),
         cant_reach: t!(lang, PhoneCantReach, pc = pc, time = "{time}"),
+        connecting: t!(lang, PhoneConnecting, pc = pc),
+        cant_reach_yet: t!(lang, PhoneCantReachYet, pc = pc),
+        no_answer: t!(lang, PhoneNoAnswer, pc = pc),
+        action_failed: t!(lang, PhoneActionFailed),
+        waiting: t!(lang, PhoneWaiting, pc = pc),
         try_again: t!(lang, TrySpeakerAgain, speaker = pc),
-        link_gone: t!(lang, PhoneLinkGone),
+        link_gone: format!("{} {}", t!(lang, PhoneLinkGone), t!(lang, PhoneGetLink)),
+        reload: t!(lang, PhoneReload),
         close: t!(lang, Close),
     }
+}
+
+/// Guidance for scripts refused by the API.
+pub(crate) fn scripts_access_error(lang: Lang, enabled: bool) -> String {
+    if enabled { t!(lang, ApiKeyNeeded) } else { t!(lang, ApiOff) }
 }
 
 /// The id of the place line 1 names.
@@ -268,10 +294,13 @@ pub fn doable(cmd: &Command) -> bool {
     matches!(
         cmd,
         Command::Switch { .. }
+            | Command::PlayOnSpeaker(_)
             | Command::TryAgain(_)
             | Command::CancelSwitch
             | Command::StayOnThisPc
             | Command::SwitchOutput(_)
+            | Command::UseBufferedOffer(_)
+            | Command::BackToBuffered(_)
             | Command::ChooseWay { .. }
             | Command::ChangeDelay { .. }
             | Command::SetDelay { .. }
@@ -286,18 +315,18 @@ pub fn doable(cmd: &Command) -> bool {
 /// a phone, and not a switch to a speaker the app would ask about first
 /// (one that may be playing something else), which only its window makes.
 pub fn done_here(view: &View, cmd: &Command) -> bool {
-    let asks_first = |k: &super::state::SpeakerId| {
-        let list = &view.panel.list;
-        list.rows.iter().any(|row| {
-            row.place.speaker().as_ref() == Some(k) && matches!(row.state, RowState::PlayingElse | RowState::MayBeInUse)
-        })
+    doable(cmd) && busy_target(&view.scene.situation, cmd).is_none()
+}
+
+/// A busy speaker can be taken over from the PC. Check the same rule
+/// when offering a phone control and when the engine receives its command.
+pub(crate) fn busy_target(situation: &super::situation::Situation, cmd: &Command) -> Option<super::SpeakerId> {
+    let id = match cmd {
+        Command::Switch { place, .. } => place.speaker()?,
+        Command::PlayOnSpeaker(k) | Command::TryAgain(k) => k.clone(),
+        _ => return None,
     };
-    let switches_to = match cmd {
-        Command::Switch { place, .. } => place.speaker(),
-        Command::TryAgain(k) => Some(k.clone()),
-        _ => None,
-    };
-    doable(cmd) && !switches_to.is_some_and(|k| asks_first(&k))
+    situation.speaker(&id).is_some_and(|s| matches!(s.state, RowState::PlayingElse | RowState::MayBeInUse)).then_some(id)
 }
 
 /// The name an act goes by: the same for the same command, so a page that
@@ -318,7 +347,7 @@ fn hash_text(text: &str) -> String {
 
 pub(crate) fn volume_owner(scene: &super::scene::Scene) -> String {
     match &scene.situation.spot {
-        Spot::ThisPc(Some(id)) => format!("pc-output:{}", id.as_str()),
+        Spot::ThisPc(Some(id)) => format!("{OUTPUT_PREFIX}{}", id.as_str()),
         Spot::ThisPc(None) => THIS_PC_ID.to_owned(),
         Spot::Speaker(id) => id.as_str().to_owned(),
     }
@@ -334,7 +363,7 @@ pub(crate) fn control_target(scene: &super::scene::Scene, cmd: &Command) -> Opti
     match cmd {
         Command::CancelSwitch => Some(hash_text(&format!("{:?}/{:?}", scene.situation.picking, scene.attempt))),
         Command::SetVolume { .. } | Command::SetMuted { .. } => Some(volume_owner(scene)),
-        Command::ChangeDelay { .. } | Command::SetDelay { .. } | Command::UseDefaultDelay(_) => Some(delay_connection(scene)),
+        Command::ChangeDelay { .. } | Command::SetDelay { .. } | Command::UseDefaultDelay(_) | Command::BackToBuffered(_) | Command::UseBufferedOffer(_) => Some(delay_connection(scene)),
         _ => None,
     }
 }
@@ -431,21 +460,42 @@ impl<'a> Page<'a> {
                 let offers = self.offers(link.iter());
                 (None, Some(Message { title: None, text: tapped(self.lang, text), warn: false, offers }))
             }
-            About::Empty => (None, None),
+            About::Empty | About::Search(_) => (None, None),
         };
         let pc = &panel.list.this_pc;
-        let mut places = vec![Entry {
-            id: THIS_PC_ID.to_string(),
-            name: pc.name.clone(),
-            state: Some(pc.output.clone()),
-            current: pc.marked,
-            can_switch: !pc.marked && pc.command.is_some(),
-            warn: false,
-            busy: false,
-            spoken: pc.tooltip.clone().unwrap_or_else(|| pc.name.clone()),
-        }];
-        places.extend(panel.list.rows.iter().map(entry));
-        let search = match &panel.list.search {
+        let mut places = if view.scene.outputs.len() > 1 {
+            view.scene.outputs.iter().map(|output| {
+                let name = t!(self.lang, PcOutputEntry, output = &view.scene.output_label(output));
+                let current = view.scene.situation.plays_on_output(&output.id);
+                Entry {
+                    id: format!("{OUTPUT_PREFIX}{}", output.id.as_str()),
+                    spoken: name.clone(),
+                    name,
+                    state: None,
+                    current,
+                    can_switch: !current,
+                    warn: false,
+                    busy: false,
+                }
+            }).collect()
+        } else {
+            vec![Entry {
+                id: THIS_PC_ID.to_string(),
+                name: pc.name.clone(),
+                state: Some(pc.output.clone()),
+                current: pc.marked,
+                can_switch: !pc.marked && pc.command.is_some(),
+                warn: false,
+                busy: false,
+                spoken: pc.tooltip.clone().unwrap_or_else(|| pc.name.clone()),
+            }]
+        };
+        places.extend(panel.list.rows.iter().map(|row| entry(view, row)));
+        let search = match &panel.about {
+            About::Search(s) => Some(s),
+            _ => panel.list.search.as_ref(),
+        };
+        let search = match search {
             Some(s) => Some(Search { text: s.text.clone(), offers: self.offers(s.link.iter()) }),
             None => None,
         };
@@ -483,7 +533,7 @@ impl<'a> Page<'a> {
                     let cancel = l.connecting.as_ref().map(|a| self.button(a));
                     options.push(WayOption {
                         name: l.name.clone(),
-                        gives: [l.gives.before.as_str(), &l.gives.figure, &l.gives.after].concat().trim().to_string(),
+                        gives: lang.join_parts(&std::iter::once([l.gives.before.as_str(), &l.gives.figure, &l.gives.after].concat().trim().to_string()).chain(l.history.iter().cloned()).collect::<Vec<_>>()),
                         chosen: l.chosen,
                         spoken: l.spoken.clone(),
                         act,
@@ -518,29 +568,29 @@ impl<'a> Page<'a> {
             .scene
             .speaker(&d.speaker)
             .and_then(|s| s.ways.iter().find(|w| w.way == s.way))
-            .map(|w| w.delay)
             .filter(|_| columns.iter().any(|c| c.enabled));
         let exact = match in_use {
-            Some(delay) => {
-                let default = (delay.change_ms != 0).then(|| {
-                    let use_it = Act::new(
-                        t!(lang, SetDefaultDelay, ms = delay.own_ms),
-                        Command::UseDefaultDelay(d.speaker.clone()),
-                    );
-                    self.button(&use_it)
-                });
+            Some(way) => {
+                let delay = way.delay;
+                let default = d.reset.as_ref().map(|a| self.button(a));
+                let (min_ms, max_ms) = way.shown_bounds();
+                let name = self.view.scene.speaker_name(&d.speaker);
                 Some(Exact {
+                    min_ms, max_ms,
+                    range: way.setting_range(lang, &name),
+                    below: super::panel::lower_limit(lang, &name, way),
+                    above: t!(lang, SetNearestDelay, speaker = &name, ms = max_ms),
                     open: t!(lang, SetExactDelay),
                     label: t!(lang, DelayLabel),
                     unit: t!(lang, MsUnit),
                     set: t!(lang, SetDelayValue),
-                    ms: u32::try_from(delay.total_ms()).unwrap_or(u32::MAX),
+                    ms: delay.shown_ms(),
                     default,
                 })
             }
             None => None,
         };
-        DelayPart { connection: delay_connection(&self.view.scene), speaker_id: d.speaker.as_str().to_string(), text, ways, columns, line: d.line.clone(), exact }
+        DelayPart { connection: delay_connection(&self.view.scene), speaker_id: d.speaker.as_str().to_string(), text, ways, columns, line: d.line.clone(), recovery: d.recovery.as_ref().map(|(s, a)| (s.clone(), self.button(a))), offer: d.offer.as_ref().map(|a| self.button(a)), exact }
     }
 }
 
@@ -558,17 +608,14 @@ fn tapped(lang: Lang, line: &str) -> String {
 
 /// A row as a phone gets it. Its *Why?* and its settings are help on the
 /// PC: on a phone the row says its state.
-fn entry(row: &Row) -> Entry {
-    // A switch the app would ask about first (a speaker playing something
-    // else) is offered as the panel offers it: the app refuses it from a
-    // phone, and its answer says where to make it.
+fn entry(view: &View, row: &Row) -> Entry {
     let id = row.place.speaker().map(|s| s.as_str().to_string()).unwrap_or_default();
     Entry {
         id,
         name: row.name.clone(),
         state: row.text.clone(),
         current: row.marked,
-        can_switch: !row.marked && !row.grey && matches!(row.command, Some(Command::Switch { .. })),
+        can_switch: !row.marked && !row.grey && row.command.as_ref().is_some_and(|cmd| matches!(cmd, Command::Switch { .. }) && done_here(view, cmd)),
         warn: row.mark == Some(Mark::Warn),
         busy: row.state == RowState::Connecting,
         spoken: row.spoken.clone(),
@@ -604,9 +651,18 @@ mod tests {
                 names.extend(o.act.clone());
                 names.extend(o.cancel.as_ref().map(|b| b.act.clone()));
             }
+            names.extend(d.offer.iter().map(|b| b.act.clone()));
+            names.extend(d.recovery.iter().map(|(_, b)| b.act.clone()));
             names.extend(d.exact.as_ref().and_then(|e| e.default.as_ref()).map(|b| b.act.clone()));
         }
         names
+    }
+
+    #[test]
+    fn playing_on_either_airplay_way_has_the_same_status() {
+        for sample in ["airplay-recovery", "airplay-silence"] {
+            assert_eq!(status_of(sample).place.state, "Playing", "{sample}");
+        }
     }
 
     #[test]
@@ -625,8 +681,8 @@ mod tests {
         assert_eq!(
             words,
             [
-                ("Sound behind the picture?", vec!["Remove 100 ms", "Remove 25 ms"]),
-                ("Sound breaking up?", vec!["Add 100 ms", "Add 25 ms"]),
+                ("Sound lags the video?", vec!["100 ms less delay", "25 ms less delay"]),
+                ("Sound cutting out?", vec!["100 ms more delay", "25 ms more delay"]),
             ]
         );
         assert_eq!((d.columns[0].buttons[1].change, d.columns[0].buttons[1].ms), ("remove", 25));
@@ -637,7 +693,9 @@ mod tests {
     fn this_pc_is_in_the_list_and_can_be_switched_back_to() {
         let s = status_of("kitchen-playing");
         let pc = &s.places[0];
-        assert_eq!((pc.id.as_str(), pc.name.as_str()), (THIS_PC_ID, "This PC"));
+        assert_eq!((pc.id.as_str(), pc.name.as_str()), ("pc-output:Speakers", "This PC: Speakers"));
+        assert_eq!(s.places[1].name, "This PC: Headphones");
+        assert!(s.places[1].can_switch && !s.places[1].current);
         assert!(pc.can_switch && !pc.current);
         let kitchen = s.places.iter().find(|e| e.name == "Kitchen").unwrap();
         assert!(kitchen.current && !kitchen.can_switch);
@@ -647,16 +705,58 @@ mod tests {
         assert!(s.places[0].current && !s.places[0].can_switch);
         assert!(s.places.iter().any(|e| e.name == "Kitchen" && e.can_switch));
         assert!(s.delay.is_none());
+        let headphones = status_of("pc-headphones-connected");
+        assert!(!headphones.places[0].current && headphones.places[0].can_switch);
+        assert!(headphones.places[1].current && !headphones.places[1].can_switch);
+
+        let single = status(&view(samples::scene(), None, false, 1));
+        assert_eq!(single.places[0].id, THIS_PC_ID);
+        assert!(single.places[0].can_switch);
     }
 
     #[test]
-    fn a_speaker_the_app_would_ask_about_first_is_offered_as_the_panel_offers_it() {
-        // A tap asks the app, which refuses from a phone and says where to
-        // switch: a row that looked dead would say nothing.
-        let s = status_of("pc-kitchen-playing-something-else");
-        let kitchen = s.places.iter().find(|e| e.name == "Kitchen").unwrap();
-        assert!(kitchen.can_switch, "{kitchen:?}");
-        assert_eq!(kitchen.state.as_deref(), Some("Playing something else"));
+    fn outputs_with_the_same_short_name_match_the_panel_and_tray() {
+        let mut scene = samples::named("kitchen-playing");
+        let usb_id = scene.outputs[1].id.clone();
+        scene.outputs[1].name = "Speakers".into();
+        scene.outputs[1].friendly = "Speakers (USB Audio)".into();
+        scene.situation.pc_output = Some(usb_id);
+
+        for on_pc in [false, true] {
+            if on_pc { samples::on_pc(&mut scene); }
+            let v = view(scene.clone(), None, false, 1);
+            let phone = status(&v);
+            for (i, label) in ["Speakers (Realtek Audio)", "Speakers (USB Audio)"].iter().enumerate() {
+                let panel = &v.panel.list.this_pc.outputs[i];
+                let tray = &v.tray.menu[2 + i];
+                let entry = &phone.places[i];
+                assert_eq!(panel.name, *label);
+                assert_eq!(panel.spoken, format!("This PC: {label}"));
+                assert_eq!(tray.label, panel.spoken);
+                assert_eq!(entry.name, tray.label);
+                assert_eq!(entry.spoken, entry.name);
+                let id = &scene.outputs[i].id;
+                assert_eq!(entry.id, format!("{OUTPUT_PREFIX}{}", id.as_str()));
+                assert_eq!(panel.command, Command::SwitchOutput(id.clone()));
+                assert_eq!(panel.marked, on_pc && i == 1);
+                assert_eq!(tray.checked, panel.marked);
+                assert_eq!(entry.current, panel.marked);
+                assert_eq!(entry.can_switch, !entry.current);
+            }
+        }
+    }
+
+    #[test]
+    fn reported_phone_rows_follow_the_same_action_rule_as_every_offer() {
+        for (name, view) in every_view() {
+            let status = status(&view);
+            for row in &view.panel.list.rows {
+                let id = row.place.speaker().unwrap();
+                let place = status.places.iter().find(|p| p.id == id.as_str()).unwrap();
+                let allowed = !row.marked && !row.grey && row.command.as_ref().is_some_and(|c| matches!(c, Command::Switch { .. }) && done_here(&view, c));
+                assert_eq!(place.can_switch, allowed, "{name}: {}", row.name);
+            }
+        }
     }
 
     #[test]
@@ -685,7 +785,7 @@ mod tests {
             let s = status(&v);
             // More speakers than a short list holds, and each is there.
             assert!(v.panel.list.rows.len() >= 12, "{sample}: {}", v.panel.list.rows.len());
-            assert_eq!(s.places.len(), 1 + v.panel.list.rows.len(), "{sample}");
+            assert_eq!(s.places.len(), v.scene.outputs.len().max(1) + v.panel.list.rows.len(), "{sample}");
         }
     }
 
@@ -693,7 +793,7 @@ mod tests {
     fn the_phone_lists_the_group_and_both_pairs_as_the_panel_does() {
         let v = view_of("kitchen-pairs");
         let s = status(&v);
-        let names = s.places.iter().skip(1).map(|r| &r.name).collect::<Vec<_>>();
+        let names = s.places.iter().skip(v.scene.outputs.len().max(1)).map(|r| &r.name).collect::<Vec<_>>();
         assert_eq!(names, v.panel.list.rows.iter().map(|r| &r.name).collect::<Vec<_>>());
         let row = |id: &str| s.places.iter().find(|r| r.id == id).unwrap();
         assert_eq!(row("living").name, "Living Room + Dining Room");
@@ -796,7 +896,7 @@ mod tests {
     fn the_way_in_use_can_be_changed_and_the_delay_typed_in() {
         let v = view_of("kitchen-playing");
         let d = status(&v).delay.unwrap();
-        assert!(d.text.contains("behind"), "{}", d.text);
+        assert!(d.text.contains("about 0.15 s delay"), "{}", d.text);
         let ways = d.ways.as_ref().expect("Kitchen's ways");
         assert_eq!(ways.label, "How this PC sends sound to Kitchen");
         let chosen: Vec<_> = ways.options.iter().filter(|o| o.chosen).collect();
@@ -853,6 +953,8 @@ mod tests {
         let k = samples::kitchen();
         for command in [
             Command::Open(Open::Settings),
+            Command::Open(Open::SettingsFolder),
+            Command::Open(Open::ShowSettingsCopy),
             Command::Open(Open::Pair(k.clone())),
             Command::Confirm { yes: true },
             Command::CloseNote,
@@ -875,7 +977,7 @@ mod tests {
         let w = page_words(Lang::English, "DESKTOP-7Q");
         assert_eq!(w.cant_reach, "Can’t reach DESKTOP-7Q. Last update {time}.");
         assert_eq!(w.try_again, "Try DESKTOP-7Q again");
-        assert!(w.link_gone.contains("Control from your phone"), "{}", w.link_gone);
+        assert_eq!(w.link_gone, "This link no longer works. In Settings on the PC, make sure “Control from your phone” is on. Choose “Copy link”, or scan the code. If the code is hidden, choose “Show the code and link”.");
     }
 
     #[test]

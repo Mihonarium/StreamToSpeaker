@@ -85,8 +85,8 @@ pub enum Spot {
 /// Line 2: what the sound is doing in line 1's place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Doing {
-    /// Sound is playing in line 1's place. It follows the sound at once, a
-    /// short sound too.
+    /// The selected PC output has signal, or the connected speaker has signal
+    /// at the app’s input. Neither observation establishes audibility.
     Playing,
     NothingPlaying,
     /// The place's speaker connects because sound started (or waits for
@@ -258,9 +258,9 @@ pub struct Note {
 /// that can't play and is still the place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Ahead {
-    /// The app is trying the speaker: unless it answers, the sound moves in
-    /// a few seconds.
-    InAFewSeconds,
+    /// The attempt is still in progress.
+    #[serde(rename = "InAFewSeconds")]
+    Connecting,
     /// Nothing plays: sound that starts now plays on this PC.
     WhenSoundStarts,
 }
@@ -277,7 +277,7 @@ pub enum NoteButton {
     /// A switch to the speaker that first asks for its code or password.
     EnterSecret(SpeakerId, Secret),
     /// A switch to This PC, while the app hasn't moved the sound yet. Where
-    /// the move is seconds away ([`Ahead::InAFewSeconds`]) the button only
+    /// the move is seconds away ([`Ahead::Connecting`]) the button only
     /// does at once what the app is about to do, and its words say *now*.
     SwitchToThisPc,
 }
@@ -331,7 +331,7 @@ impl Note {
     /// none: closing it could be taken for stopping the move, and it goes
     /// by itself when the speaker answers or the sound has moved.
     pub fn can_close(&self) -> bool {
-        self.ahead != Some(Ahead::InAFewSeconds)
+        self.ahead != Some(Ahead::Connecting)
     }
 }
 
@@ -346,7 +346,7 @@ pub enum SwitchBy {
     TryAgain,
     /// Another way of the place's own speaker (*Connecting by AirPlay…*).
     Way,
-    /// First run's *I heard it* or *Use … without checking*.
+    /// First run's *I heard it* or *Use … anyway*.
     FirstRun,
 }
 
@@ -383,6 +383,7 @@ pub struct Picking {
 /// Why a switch didn't get ready.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PickWhy {
+    RealtimeFailed,
     NotResponding,
     NotFound,
     /// This PC has no network connection.
@@ -404,6 +405,8 @@ pub enum PickWhy {
 /// and first run say it in their own places.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PickFailed {
+    /// The local connection to resume in a password dialog, once per attempt.
+    pub password_request: Option<u64>,
     pub speaker: SpeakerId,
     pub why: PickWhy,
     /// The act that started it.
@@ -418,12 +421,14 @@ pub enum Standing {
     /// The app's sound output was chosen in Windows while no speaker was
     /// chosen: the sound stays on this PC.
     NoSpeakerChosen,
+    /// Windows has an active meter on another local output.
+    SoundOnOutput(PcOutputId),
     /// An app plays on another output of this PC while a speaker is the
     /// place.
     AppElsewhere { app: String, output: PcOutputId },
-    /// *Only send some apps to the speaker* is on and a speaker is the
+    /// *Send only selected apps to the speaker* is on and a speaker is the
     /// place; `none_playing` while no app is playing there.
-    OnlySomeApps { none_playing: bool },
+    OnlySomeApps { none_playing: bool, apps: Vec<String> },
     /// The app's sound output is missing from Windows: the sound stays on
     /// this PC and every speaker's row reads *Repair first*.
     OutputMissing,
@@ -444,6 +449,7 @@ pub enum Standing {
     /// The speaker was paused or stopped with its own controls while sound
     /// that no player's pause stops goes on: it is sent and not heard.
     PausedAtSpeaker { speaker: SpeakerId },
+    PausedPlayer { speaker: SpeakerId, app: String },
     /// The app can't read this PC's sound while it is sent to `speaker`:
     /// the speaker is silent until the app can read it again.
     CantReadSound { speaker: SpeakerId },
@@ -461,6 +467,8 @@ pub enum RowState {
     NotResponding,
     /// Grey: not on this network.
     NotFound,
+    /// Announced, with no connection the app can use.
+    CantPlay,
     PlayingElse,
     /// A speaker that can't show what it is doing, from its disconnecting
     /// this PC until a person switches to it.
@@ -498,6 +506,7 @@ pub enum Popup {
     PlayingOn { speaker: SpeakerId },
     /// A room joined the group that is playing.
     AlsoPlayingIn { room: String },
+    OtherDevicePlaying { reading: bool, speaker: SpeakerId, name: Option<String>, address: crate::stream_gate::Peer },
     /// A switch made outside the app's own window didn't get ready; the
     /// sound is still in line 1's place.
     DidntGetReady { speaker: SpeakerId, why: PickWhy },
@@ -509,12 +518,17 @@ pub enum Popup {
 }
 
 impl Popup {
+    pub fn failure(&self) -> bool {
+        matches!(self, Self::Note(n) if n.failure()) || matches!(self, Self::DidntGetReady { .. } | Self::NoSpeakerChosen)
+    }
+
     /// Whether the pop-up carries a button (it then stays longer).
     pub fn has_button(&self) -> bool {
         match self {
             Popup::Note(note) => note.button().is_some(),
             Popup::WindowClosed | Popup::PlayingOn { .. } | Popup::CallOn { .. } => true,
-            Popup::AlsoPlayingIn { .. } | Popup::DidntGetReady { .. } | Popup::NoSpeakerChosen => false,
+            Popup::DidntGetReady { why, .. } => matches!(why, PickWhy::NotResponding | PickWhy::NeedsSecret(_) | PickWhy::WrongSecret(_) | PickWhy::RealtimeFailed),
+            Popup::OtherDevicePlaying { .. } | Popup::AlsoPlayingIn { .. } | Popup::NoSpeakerChosen => false,
         }
     }
 
@@ -524,7 +538,7 @@ impl Popup {
     pub fn governed_by_switch(&self) -> bool {
         match self {
             Popup::Note(note) => !note.failure(),
-            Popup::PlayingOn { .. } | Popup::AlsoPlayingIn { .. } | Popup::CallOn { .. } => true,
+            Popup::PlayingOn { .. } | Popup::OtherDevicePlaying { .. } | Popup::AlsoPlayingIn { .. } | Popup::CallOn { .. } => true,
             Popup::WindowClosed | Popup::DidntGetReady { .. } | Popup::NoSpeakerChosen => false,
         }
     }
@@ -579,8 +593,18 @@ pub struct Shown<T> {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Popups {
     pub popup: Option<Shown<Popup>>,
+    /// The latest pop-up Windows held, kept for the panel until dismissed.
+    pub missed: Option<MissedPopup>,
     /// A confirmation for a switch from the tray menu or Windows' list.
     pub confirmation: Option<Shown<Confirm>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MissedPopup {
+    pub what: Popup,
+    pub at: LocalTime,
+    pub place: Option<SpeakerId>,
+    pub only_some_apps: bool,
 }
 
 /// The step of first run the window shows.
@@ -599,6 +623,8 @@ pub enum FirstRunStep {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Situation {
     pub only_some_apps: bool,
+    /// The output that took over from a speaker would hand back to PC speakers.
+    pub disconnect_to_speakers: bool,
     /// Line 1.
     pub spot: Spot,
     /// This PC's output now: the one a switch to This PC plays on (This
@@ -608,6 +634,8 @@ pub struct Situation {
     /// place, and sound that starts now plays on this PC.
     pub away: Option<Away>,
     pub doing: Doing,
+    /// Sound at the Stream To Speaker output device, regardless of connection state.
+    pub input_active: bool,
     /// The amber badge on the icon by the clock: sound isn't heard where
     /// it should be (the tries, or a start of sound that waits long enough
     /// for the note to say so), or the app moved the sound off a speaker
@@ -632,10 +660,15 @@ pub struct Situation {
     /// The routing setting also shows this question.
     pub confirm_under_routing: Option<RoutingQuestion>,
     pub popups: Popups,
+    pub window_close_explained: bool,
     pub first_run: Option<FirstRunStep>,
 }
 
 impl Situation {
+    pub(crate) fn can_cancel_connection(&self) -> bool {
+        self.picking.as_ref().map_or_else(|| self.can_switch_to_pc() && matches!(self.doing, Doing::Connecting | Doing::Trying), |p| p.can_cancel)
+    }
+
     /// The password or code the speaker asked for after a pick or a move to this PC.
     pub(crate) fn secret_failure(&self, id: &SpeakerId) -> Option<PickWhy> {
         if let Some(PickFailed { speaker, why: why @ (PickWhy::WrongSecret(_) | PickWhy::NeedsSecret(_)), .. }) = &self.pick_failed {
@@ -656,11 +689,19 @@ impl Situation {
         }
     }
 
+    pub fn can_switch_to_pc(&self) -> bool {
+        self.place_speaker().is_some() && self.pc_output.is_some()
+    }
+
     pub fn place_speaker(&self) -> Option<&SpeakerId> {
         match &self.spot {
             Spot::Speaker(id) => Some(id),
             _ => None,
         }
+    }
+
+    pub(super) fn plays_on_output(&self, output: &PcOutputId) -> bool {
+        matches!(&self.spot, Spot::ThisPc(Some(id)) if id == output)
     }
 
     /// The row of `id`, if the speaker is known.
@@ -792,7 +833,7 @@ mod tests {
             Cause::GroupedInto { speaker: k.clone(), with: "Living Room".into() },
         ];
         for cause in causes {
-            for ahead in [Ahead::InAFewSeconds, Ahead::WhenSoundStarts] {
+            for ahead in [Ahead::Connecting, Ahead::WhenSoundStarts] {
                 let note = Note { cause: cause.clone(), at: None, available_again: false, ahead: Some(ahead) };
                 assert_eq!(note.button(), Some(NoteButton::SwitchToThisPc), "{note:?}");
                 assert!(note.failure() && note.shows(), "{note:?}");

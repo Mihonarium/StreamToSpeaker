@@ -4,7 +4,7 @@ use super::command::{Command, Open};
 use super::notes;
 use super::panel::{place_part, switch, Act, QuestionView};
 use super::scene::Scene;
-use super::situation::{Cause, Confirm, Popup, Shown};
+use super::situation::{Cause, Confirm, Popup, Shown, Spot};
 use super::state::Place;
 use super::text::t;
 
@@ -19,10 +19,14 @@ pub struct PopupView {
 }
 
 pub fn popup(scene: &Scene) -> Option<Shown<PopupView>> {
-    let lang = scene.lang;
     let shown = scene.situation.popups.popup.as_ref()?;
+    Some(Shown { seq: shown.seq, since_ms: shown.since_ms, what: popup_words(scene, &shown.what) })
+}
+
+pub(super) fn popup_words(scene: &Scene, what: &Popup) -> PopupView {
+    let lang = scene.lang;
     let mut link = None;
-    let (title, sentence, button) = match &shown.what {
+    let (title, sentence, button) = match what {
         Popup::WindowClosed => {
             let words = window_words(scene);
             link = Some(words.quit);
@@ -30,32 +34,25 @@ pub fn popup(scene: &Scene) -> Option<Shown<PopupView>> {
         }
         Popup::Note(n) => {
             let v = notes::note(scene, n);
-            let own_sentence = n.available_again
-                || matches!(
-                    n.cause,
-                    Cause::HeadphonesGone { .. }
-                        | Cause::HeadphonesConnected { .. }
-                        | Cause::PlayingAtStart { .. }
-                        | Cause::SwitchedAfterQuiet { .. }
-                        | Cause::DidntGetReady { .. }
-                );
-            (
-                v.title,
-                Some(if own_sentence {
-                    v.sentence
-                } else if scene.situation.only_some_apps {
-                    t!(lang, ChosenAppsNowOn, place = &scene.place_name())
-                } else {
-                    t!(lang, SoundIsOnPc)
-                }),
-                v.button,
-            )
+            let completed = n.ahead.is_none() && !n.available_again
+                && matches!(scene.situation.spot, Spot::ThisPc(Some(_)))
+                && !matches!(n.cause, Cause::HeadphonesGone { .. } | Cause::HeadphonesConnected { .. }
+                    | Cause::PlayingAtStart { .. } | Cause::SwitchedAfterQuiet { .. }
+                    | Cause::DidntGetReady { .. } | Cause::OtherNetwork { .. });
+            let sentence = if !completed { v.sentence }
+                else if scene.situation.only_some_apps { t!(lang, ChosenAppsNowOn, place = &scene.place_name()) }
+                else { t!(lang, SoundIsOnPc) };
+            (v.title, Some(sentence), v.button)
         }
         Popup::PlayingOn { speaker } => (
             t!(lang, PlayingTitle, speaker = &scene.speaker_name(speaker)),
             None,
-            Some(notes::switch_to_pc(lang)),
+            scene.situation.can_switch_to_pc().then(|| notes::switch_to_pc(lang)),
         ),
+        Popup::OtherDevicePlaying { speaker, name, address, reading } => {
+            let device = name.clone().unwrap_or_else(|| t!(lang, ListeningUnnamed, address = &address.to_string()));
+            (if *reading { t!(lang, ListeningPopupTitle, device = &device) } else { t!(lang, ListeningRequestTitle, device = &device) }, Some(t!(lang, ListeningPopupBody, speaker = &scene.speaker_name(speaker))), None)
+        }
         Popup::AlsoPlayingIn { room } => (
             t!(lang, NowAlsoPlaying, room = room),
             Some(t!(
@@ -68,11 +65,16 @@ pub fn popup(scene: &Scene) -> Option<Shown<PopupView>> {
         ),
         Popup::DidntGetReady { speaker, why } => {
             let (title, sentence) = notes::didnt_get_ready(scene, speaker, *why);
-            (title, Some(sentence), None)
+            let button = notes::buffered_after_failure(scene, speaker, Some(*why)).or_else(|| {
+                use super::situation::PickWhy;
+                matches!(why, PickWhy::NotResponding | PickWhy::NeedsSecret(_) | PickWhy::WrongSecret(_))
+                    .then(|| Act::open(t!(lang, OpenShort), Open::Panel))
+            });
+            (title, Some(sentence), button)
         }
         Popup::NoSpeakerChosen => (
             t!(lang, NoSpeakerChosen),
-            Some(t!(lang, ChooseByClock, place = &scene.place_name())),
+            Some(if matches!(scene.situation.spot, Spot::ThisPc(None)) { t!(lang, ChooseByClockOnly) } else { t!(lang, ChooseByClock, place = &scene.place_name()) }),
             None,
         ),
         Popup::CallOn { speaker } => {
@@ -80,23 +82,13 @@ pub fn popup(scene: &Scene) -> Option<Shown<PopupView>> {
             (v.title, Some(v.sentence), v.button)
         }
     };
-    Some(Shown {
-        seq: shown.seq,
-        since_ms: shown.since_ms,
-        what: PopupView {
-            title,
-            sentence,
-            button,
-            link,
-            close: Act::new(t!(lang, Close), Command::ClosePopup),
-        },
-    })
+    PopupView { title, sentence, button, link, close: Act::new(t!(lang, Close), Command::ClosePopup) }
 }
 
 pub fn confirmation(scene: &Scene) -> Option<Shown<QuestionView>> {
     let shown = scene.situation.popups.confirmation.as_ref()?;
     let mut question = notes::question(scene, &shown.what);
-    if !scene.situation.only_some_apps && !matches!(shown.what, Confirm::ChimeBusy { .. }) {
+    if !scene.situation.only_some_apps && !matches!(scene.situation.spot, Spot::ThisPc(None)) && !matches!(shown.what, Confirm::ChimeBusy { .. }) {
         question.sentence = t!(
             scene.lang,
             UntilYouSwitch,
@@ -120,6 +112,9 @@ pub struct Tray {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MenuEntry {
+    pub group_start: bool,
+    pub enabled: bool,
+    pub status: Option<String>,
     pub label: String,
     pub checked: bool,
     pub command: Option<Command>,
@@ -128,6 +123,9 @@ pub struct MenuEntry {
 impl MenuEntry {
     fn new(label: String, command: Option<Command>) -> Self {
         Self {
+            group_start: false,
+            enabled: command.is_some(),
+            status: None,
             label,
             checked: false,
             command,
@@ -135,6 +133,9 @@ impl MenuEntry {
     }
     fn place(label: String, place: Place, checked: bool) -> Self {
         Self {
+            group_start: false,
+            enabled: true,
+            status: None,
             label,
             checked,
             command: (!checked).then(|| switch(place)),
@@ -143,9 +144,14 @@ impl MenuEntry {
 }
 
 pub fn tray(scene: &Scene) -> Tray {
+    tray_for_pick(scene, scene.situation.can_cancel_connection())
+}
+
+pub(crate) fn tray_for_pick(scene: &Scene, can_cancel: bool) -> Tray {
     let lang = scene.lang;
     let place = place_part(scene);
     let accent = scene.situation.place_speaker().is_some();
+    let cancel = can_cancel.then_some(Command::CancelSwitch);
     let mut menu = vec![
         MenuEntry::new(t!(lang, AppName), None),
         MenuEntry::new(t!(lang, OpenShort), Some(Command::Open(Open::Panel))),
@@ -154,33 +160,50 @@ pub fn tray(scene: &Scene) -> Tray {
     // (each says it is this PC's, so none reads as a speaker on the network).
     if scene.outputs.len() > 1 {
         menu.extend(scene.outputs.iter().map(|output| {
-            let checked = !accent && scene.situation.pc_output.as_ref() == Some(&output.id);
+            let checked = scene.situation.plays_on_output(&output.id);
             MenuEntry {
+                group_start: false,
+                enabled: true,
+                status: None,
                 label: t!(lang, PcOutputEntry, output = &scene.output_label(output)),
                 checked,
-                command: (!checked).then(|| Command::SwitchOutput(output.id.clone())),
+                command: if checked { cancel.clone() } else { Some(Command::SwitchOutput(output.id.clone())) },
             }
         }));
     } else {
-        menu.push(MenuEntry::place(t!(lang, ThisPc), Place::ThisPc, !accent));
+        let mut pc = MenuEntry::place(t!(lang, ThisPc), Place::ThisPc, !accent);
+        if pc.checked { pc.command = cancel.clone(); }
+        if accent && !scene.situation.can_switch_to_pc() { pc.enabled = false; pc.command = None; }
+        menu.push(pc);
     }
-    menu.extend(scene.ordered_speakers().into_iter().filter(|s| !s.row_state(scene).grey()).map(|s| {
-        MenuEntry::place(
-            s.row_name(scene),
-            Place::of_speaker(&s.id),
-            scene.situation.place_speaker() == Some(&s.id),
-        )
+    menu.extend(scene.ordered_speakers().into_iter().map(|s| {
+        let row = super::panel::speaker_row(scene, s);
+        MenuEntry {
+            group_start: false, enabled: !row.grey, label: row.name, status: row.text, checked: row.marked,
+            command: if row.marked { cancel.clone() } else { row.command },
+        }
     }));
+    menu[2].group_start = true;
+    if let Some(id) = scene.situation.place_speaker().filter(|id| scene.speaker(id).is_some_and(|s| s.way != super::situation::WayChoice::Native)) {
+        if let super::panel::About::Delay(d) = super::panel::delay_about(scene, id) {
+            if let super::panel::DelayHead::Ways { lines, .. } = d.head {
+                for (i, line) in lines.into_iter().enumerate() {
+                    let mut entry = MenuEntry::new(line.spoken, line.command);
+                    entry.group_start = i == 0;
+                    entry.checked = line.chosen;
+                    menu.push(entry);
+                }
+            }
+        }
+    }
+    let settings = menu.len();
     menu.push(MenuEntry::new(
         t!(lang, Settings),
         Some(Command::Open(Open::Settings)),
     ));
+    menu[settings].group_start = true;
     menu.push(MenuEntry::new(
-        if accent && !scene.situation.only_some_apps {
-            t!(lang, QuitAndPlayOnPc)
-        } else {
-            t!(lang, Quit)
-        },
+        quit_label(scene, scene.situation.only_some_apps),
         Some(Command::Quit),
     ));
     // An amber icon over "This PC" doesn't say what happened: the title
@@ -205,23 +228,30 @@ pub fn tray(scene: &Scene) -> Tray {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowWords {
-    pub strip: String,
+    pub strip: Option<String>,
     pub title: String,
     pub sentence: String,
     pub quit: Act,
 }
 
+pub(crate) fn quit_label(scene: &Scene, selected_apps: bool) -> String {
+    let lang = scene.lang;
+    if selected_apps { t!(lang, QuitLeavingAppsSilent) }
+    else if scene.situation.can_switch_to_pc() && scene.apps_on_ours.as_ref().is_none_or(Vec::is_empty) { t!(lang, QuitAndPlayOnPc) }
+    else { t!(lang, Quit) }
+}
+
 pub fn window_words(scene: &Scene) -> WindowWords {
     let lang = scene.lang;
-    let quit = if scene.situation.place_speaker().is_some() && !scene.situation.only_some_apps {
-        t!(lang, QuitAndPlayOnPc)
-    } else {
-        t!(lang, QuitTheApp)
-    };
     WindowWords {
-        strip: t!(lang, WindowStrip),
+        strip: (!scene.situation.window_close_explained).then(|| t!(lang, WindowStrip)),
         title: t!(lang, AppStillRunning),
         sentence: t!(lang, IconByClock),
-        quit: Act::new(quit, Command::Quit),
+        quit: {
+            let label = quit_label(scene, scene.situation.only_some_apps);
+            let plain = label == t!(lang, Quit);
+            let quit = Act::new(label, Command::Quit);
+            if plain { quit.spoken(t!(lang, QuitTheApp)) } else { quit }
+        },
     }
 }

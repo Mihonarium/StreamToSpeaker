@@ -103,6 +103,15 @@ pub const CANCEL_WHILE_CONNECTING: bool = true;
 /// takes longer than that to wake (a TV, a receiver, a speaker on slow
 /// Wi-Fi) not responding each time sound starts after a rest.
 pub const START_TRY_MS: u64 = TRIES_DURING_PLAY_MS;
+/// Allow the full follower lock interval plus setup time for the follower and its serving fallback.
+pub const FOLLOW_CONNECT_MS: u64 = crate::airplay::ap2_ptp::FOLLOW_SETUP_TIMEOUT.as_millis() as u64 + 2 * 30_000;
+
+/// Upper bound for a pick, including discovery, setup and releasing the old session.
+pub const PICK_NATIVE_MS: u64 = 60_000;
+/// AirPlay may try both transports or follow a HomePod's clock.
+pub const PICK_AIRPLAY_MS: u64 = FOLLOW_CONNECT_MS;
+/// Includes asking the TV to show its two-minute code and checking the answer.
+pub const PICK_CODE_MS: u64 = 150_000;
 
 /// Sound started and the place's speaker has to be connected first: once
 /// it was asked this long ago and hasn't answered anything, its row and
@@ -206,7 +215,7 @@ pub const LISTEN_FAST_EVERY_MS: u64 = 15_000;
 pub const LISTEN_FAST_FOR_MS: u64 = 2 * 60_000;
 /// …then this often…
 pub const LISTEN_SLOW_EVERY_MS: u64 = 60_000;
-/// …until this long after the move (announcements are heard throughout).
+/// …until this long after the move. While it is still the selected speaker and away, keep asking.
 pub const LISTEN_FOR_MS: u64 = 30 * 60_000;
 
 /// A connection this PC made within this before a speaker stopped

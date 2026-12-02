@@ -52,8 +52,8 @@ fn changes(old: &Observation, obs: &Observation, at_ms: u64) -> Vec<Event> {
         events.push(Event::Network);
     }
     for (from, to, signal) in [(before, now, SpeakerSignal::Announced), (now, before, SpeakerSignal::Unannounced)] {
-        for s in to.speakers.iter().filter(|s| s.found) {
-            if !from.speakers.iter().any(|p| p.id == s.id && p.found) {
+        for s in to.speakers.iter().filter(|s| s.available()) {
+            if !from.speakers.iter().any(|p| p.id == s.id && p.available()) {
                 events.push(Event::Speaker { id: s.id.clone(), signal: signal.clone() });
             }
         }
@@ -175,6 +175,18 @@ impl PlaceDriver {
         let obs = self.observe(now, true);
         let w = &obs.world;
         if let Some(before) = &self.seen {
+            if before.world.connections != w.connections && self.app.current_discovery_scope() == crate::discovery_net::Resolved::All {
+                self.app.discovery_network_changed();
+            } else if before.networks != obs.networks {
+                if let Some(choice) = self.app.user_config.lock().unwrap().discovery_adapter.as_ref() {
+                    let on_adapter = |n: &&crate::model::facts::NetworkSeen| n.adapter.as_deref().is_some_and(|id|
+                        id.trim_matches(['{', '}']).eq_ignore_ascii_case(choice.key.trim_matches(['{', '}'])));
+                    if before.networks.iter().filter(on_adapter).map(|n| &n.name)
+                        .ne(obs.networks.iter().filter(on_adapter).map(|n| &n.name)) {
+                        self.app.discovery_network_changed();
+                    }
+                }
+            }
             for e in changes(before, &obs, now.mono_ms) {
                 self.event(e, w, now);
             }
@@ -206,8 +218,18 @@ impl PlaceDriver {
         if let Some(p) = power {
             self.event(Event::Power(p), w, now);
         }
+        if !w.playback_on_pc() || obs.ours.is_none() {
+            self.apps_on_ours = None;
+        }
         if system.is_none() {
             let sessions = self.platform.sessions.sessions();
+            if let Some(ours) = obs.ours.as_ref().filter(|_| w.playback_on_pc()) {
+                let mut names: Vec<_> = sessions.iter().filter(|s| !s.system_sounds && s.output == *ours)
+                    .map(|s| s.app.clone()).collect();
+                names.sort();
+                names.dedup();
+                self.apps_on_ours = Some(names);
+            }
             *self.app.sounding_apps.lock().unwrap() = sessions.iter()
                 .filter(|s| !s.system_sounds && Some(&s.output) == obs.ours.as_ref()
                     && s.peak > place::numbers::LEVEL_THRESHOLD)
@@ -239,6 +261,23 @@ impl PlaceDriver {
         }
         for e in self.session_events(now) {
             self.event(e, w, now);
+        }
+        if self.app.listening_mode() == crate::user_config::ListeningMode::TellMe {
+            if let Some((key, session)) = self.app.listening_connection() {
+                let speaker = self.speaker_of(&key);
+                if self.core.place_speaker() == Some(&speaker) {
+                    for row in self.app.listening_requests().into_iter().filter(|r| r.session == session && r.playing && !r.hidden && !r.stopped) {
+                        if !self.app.stream_gate.grants_peer(row.address) && self.notified_devices.insert(row.address) {
+                            let popup = crate::model::situation::Popup::OtherDevicePlaying {
+                                reading: self.app.hub.listeners().contains(&row.address),
+                                speaker: speaker.clone(), name: (row.name != row.address.to_string()).then_some(row.name), address: row.address,
+                            };
+                            self.core.raise_popup(popup, w, now);
+                            break;
+                        }
+                    }
+                }
+            }
         }
         Buttons::follow(&self.app, &mut self.buttons);
         self.remember_playback(w, now);
@@ -315,9 +354,14 @@ impl PlaceDriver {
 
     fn session_events(&mut self, now: Clock) -> Vec<Event> {
         let app = &self.app;
+        // An event on another session's subscription (the speaker played
+        // before a switch) is that session's, not the bound one's.
+        let of = |bound: Option<&String>, change: Option<(Option<String>, crate::gena::TransportChange)>| {
+            change.filter(|(sid, _)| sid.as_ref().is_none_or(|sid| Some(sid) == bound)).map(|(_, c)| c)
+        };
         let change = app.take_transport_change();
         let groups = app.take_topology();
-        if change.as_ref().and_then(|c| c.state.as_deref()).is_some_and(|s| s.eq_ignore_ascii_case("TRANSITIONING")) {
+        if of(app.bound_transport_sid().as_ref(), change.clone()).as_ref().and_then(|c| c.state.as_deref()).is_some_and(|s| s.eq_ignore_ascii_case("TRANSITIONING")) {
             app.delay.catch_up().speaker_rebuffered();
         }
         let mut events = Vec::new();
@@ -336,7 +380,7 @@ impl PlaceDriver {
             }
         }
         let app = &self.app;
-        let (id, number, dead, ended, fault, busy, upnp) = {
+        let (id, number, dead, send_failed, ended, fault, busy, upnp, transport) = {
             let guard = app.session.lock().unwrap();
             let Some(s) = guard.as_ref() else { return events };
             let id = s.stable_id();
@@ -358,8 +402,24 @@ impl PlaceDriver {
                 )),
                 _ => None,
             };
-            (id, number, s.is_dead(), s.ended_by_speaker(), s.final_fault(), s.reports_busy(), upnp)
+            let transport = match s {
+                ActiveSession::Upnp(r) => r.transport.as_ref().and_then(|t| t.sid()),
+                _ => None,
+            };
+            let dead = s.is_dead();
+            let fault = match s { ActiveSession::AirPlay2(a) => a.fault(), _ => None };
+            let send_failed = dead && match s {
+                ActiveSession::AirPlay(s) => s.send_failed(),
+                _ => fault.as_ref().is_some_and(|f| f.code == "media_send_timeout"),
+            };
+            (id, number, dead, send_failed, s.ended_by_speaker(), fault, s.reports_busy(), upnp, transport)
         };
+        let change = of(transport.as_ref(), change);
+        // What an AirPlay session showed of its way of sending goes into
+        // the speaker's record first: the reconnect after a refused anchor
+        // then goes straight to the realtime stream.
+        app.learn_from_airplay_session();
+        app.watch_airplay_loss(number, &id, std::time::Instant::now());
         if self.session.number != number {
             self.session = SessionWatch { number, ..Default::default() };
         }
@@ -367,8 +427,11 @@ impl PlaceDriver {
         let mut say = |signal| events.push(Event::Speaker { id: place.clone(), signal });
         if dead && !self.session.dead && !reconnecting {
             self.session.dead = true;
-            let signal = ended_signal(ended.as_deref(), fault.as_ref());
-            if matches!(signal, SpeakerSignal::NotResponding | SpeakerSignal::EndedStream { reachable: false }) {
+            // A pair's first sounding slot could arrive before the next
+            // player poll. Its retired media session needs a new connection
+            // even if the engine still believes all players are quiet.
+            let (signal, cut_out) = ended_signal(ended.as_deref(), fault.as_ref(), send_failed);
+            if cut_out {
                 app.note_cut_out(&id);
             }
             say(signal);
@@ -469,7 +532,7 @@ impl PlaceDriver {
                 u.members = g.members.iter().filter(|m| m.uuid != unit && !m.invisible).map(|m| m.uuid.clone()).collect();
             }
         }
-        if app.speaker_is_fetching(&id) {
+        if app.session_has_reader(&id) {
             u.seen_ms = Some(now.mono_ms);
             u.reported = false;
         } else if !u.reported
@@ -508,14 +571,21 @@ impl PlaceDriver {
     }
 }
 
-fn ended_signal(ended: Option<&str>, fault: Option<&crate::airplay::ap2_health::Ap2Fault>) -> SpeakerSignal {
+/// The engine transition and whether this interruption counts toward a delay offer.
+fn ended_signal(ended: Option<&str>, fault: Option<&crate::airplay::ap2_health::Ap2Fault>, send_failed: bool) -> (SpeakerSignal, bool) {
+    use crate::airplay::ap2_realtime::{PAIR_IDLE_RESUME, PTP_FOLLOW_RECEIVER};
     match ended {
-        Some(crate::app::ENDED_WHILE_REACHABLE) => SpeakerSignal::EndedStream { reachable: true },
-        Some("another_server") => SpeakerSignal::PlayingElse { who: None },
-        Some("user_request") => SpeakerSignal::StoppedAtSpeaker,
-        Some(_) => SpeakerSignal::EndedStream { reachable: false },
-        None if fault.is_some_and(|f| f.code == "authentication_failed") => SpeakerSignal::AsksSecret(Secret::Code),
-        None => SpeakerSignal::NotResponding,
+        Some(crate::app::ENDED_WHILE_REACHABLE) => (SpeakerSignal::EndedStream { reachable: true }, false),
+        Some("another_server") => (SpeakerSignal::PlayingElse { who: None }, false),
+        Some("user_request") => (SpeakerSignal::StoppedAtSpeaker, false),
+        Some(_) => (SpeakerSignal::EndedStream { reachable: false }, true),
+        None => match fault.map(|f| f.code) {
+            Some("authentication_failed") if fault.is_some_and(|f| !f.retryable) => (SpeakerSignal::AsksSecret(Secret::Code), false),
+            Some(PTP_FOLLOW_RECEIVER) => (SpeakerSignal::FollowAirPlayClock, false),
+            Some(PAIR_IDLE_RESUME) => (SpeakerSignal::AirPlaySendFailed, false),
+            _ if send_failed => (SpeakerSignal::AirPlaySendFailed, true),
+            _ => (SpeakerSignal::NotResponding, true),
+        }
     }
 }
 
@@ -525,13 +595,26 @@ mod tests {
     use crate::airplay::ap2_health::{Ap2Fault, FaultChannel};
 
     #[test]
+    fn retired_pair_media_uses_the_reconnect_schedule_even_while_players_seem_quiet() {
+        let fault = Ap2Fault::new(crate::airplay::ap2_realtime::PAIR_IDLE_RESUME, FaultChannel::Media, true, "resumed");
+        assert_eq!(ended_signal(None, Some(&fault), false), (SpeakerSignal::AirPlaySendFailed, false));
+        assert_eq!(ended_signal(None, None, true), (SpeakerSignal::AirPlaySendFailed, true));
+    }
+
+    #[test]
+    fn following_the_receiver_is_a_connection_change_without_a_cut_out() {
+        let fault = Ap2Fault::new(crate::airplay::ap2_realtime::PTP_FOLLOW_RECEIVER, FaultChannel::Control, true, "PTP grandmaster changed");
+        assert_eq!(ended_signal(None, Some(&fault), false), (SpeakerSignal::FollowAirPlayClock, false));
+    }
+
+    #[test]
     fn only_refused_authentication_asks_for_a_code() {
         for (code, channel, signal) in [
             ("authentication_failed", FaultChannel::Feedback, SpeakerSignal::AsksSecret(Secret::Code)),
             ("anchor_failed", FaultChannel::Media, SpeakerSignal::NotResponding),
         ] {
             let fault = Ap2Fault::new(code, channel, false, "session ended");
-            assert_eq!(ended_signal(None, Some(&fault)), signal);
+            assert_eq!(ended_signal(None, Some(&fault), false).0, signal);
         }
     }
 }

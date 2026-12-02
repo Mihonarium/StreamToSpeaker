@@ -42,6 +42,7 @@ pub(crate) enum PlaceInput {
     Command(Surface, Command, Option<run::Answer>),
     /// The first reply to this job. Its speaker keeps the same id whichever way it was reached.
     Answered(u64),
+    Pairing { gen: u64, asking: bool },
     Event(place::Event),
     WindowsNotTaken { decision: u64, at_ms: u64 },
     /// A connect's work let this speaker's session go.
@@ -73,6 +74,7 @@ pub(crate) struct PlaceDriver {
     started: Instant,
     #[cfg(test)]
     offset: u64,
+    realtime_until: HashMap<SpeakerId, u64>,
     panel_open: bool,
     donation_showing: bool,
     list: Vec<SpeakerFacts>,
@@ -105,6 +107,8 @@ pub(crate) struct PlaceDriver {
     /// The name Windows shows for each app heard so far, by the name of
     /// its program's file, which is what the rules know it by.
     app_names: HashMap<String, String>,
+    notified_devices: std::collections::HashSet<crate::stream_gate::Peer>,
+    apps_on_ours: Option<Vec<String>>,
     pass: Option<pass::Worker>,
     /// A `--player` request waits while a change of Windows' output is told
     /// apart: a person who is choosing an output goes first.
@@ -140,8 +144,16 @@ impl PlaceDriver {
                         .find(|(ids, _)| ids.has(id))
                         .map_or_else(|| SpeakerId::new(id), |(ids, _)| ids.id.clone())
                 });
+                // The earlier versions' rule at launch: the speaker used last,
+                // unless its own setting is *Never connect without a click*
+                // (under this id, or another way to the same speaker). It
+                // stays the speaker the app remembers.
+                let never = cfg.last_speaker_id.as_deref().is_some_and(|last| {
+                    let same = |key: &str| key == last || rows.iter().any(|(ids, _)| ids.has(key) && ids.has(last));
+                    cfg.speaker_settings.iter().any(|(key, s)| s.auto_connect == crate::user_config::AutoConnect::Never && same(key))
+                });
                 let mut kept = Kept {
-                    place: named.clone().filter(|_| !cfg.chose_this_pc),
+                    place: named.clone().filter(|_| !cfg.chose_this_pc && cfg.auto_reconnect_on_launch && !never),
                     first_run_done: cfg.onboarding_dismissed || named.is_some(),
                     pc_output: cfg.pc_output.as_deref().map(PcOutputId::new),
                     named,
@@ -198,6 +210,7 @@ impl PlaceDriver {
             bound_as: None,
             recent_bindings: VecDeque::new(),
             seen: None,
+            realtime_until: HashMap::new(),
             panel_open: false,
             donation_showing: false,
             session: Default::default(),
@@ -213,6 +226,8 @@ impl PlaceDriver {
             ma_before_mute: None,
             ma_connected: None,
             app_names: HashMap::new(),
+            notified_devices: Default::default(),
+            apps_on_ours: None,
             pass,
             held: VecDeque::new(),
             held_answers: Vec::new(),
@@ -266,6 +281,10 @@ impl PlaceDriver {
                 let result = self.command(from, &cmd);
                 return reply.map(|answer| (answer, result));
             }
+            PlaceInput::Pairing { gen, asking } => {
+                self.core.pairing(gen, asking, self.clock());
+                return None;
+            }
             PlaceInput::Answered(gen) => {
                 let job = self.jobs.get(&gen)?;
                 Event::Speaker { id: job.speaker.clone(), signal: SpeakerSignal::Responding }
@@ -277,6 +296,15 @@ impl PlaceDriver {
             PlaceInput::Event(e) => {
                 if let Event::Connected { gen, ended } = &e {
                     let job = self.jobs.get(gen)?;
+                    if job.realtime_start && matches!(ended, Ended::RealtimeFailed | Ended::Ready) {
+                        let id = self.app_id(&job.speaker, WayChoice::AirPlayShort);
+                        let failed = *ended != Ended::Ready;
+                        let mut cfg = self.app.user_config.lock().unwrap();
+                        if cfg.speaker_settings.get(&id).is_some_and(|s| s.realtime_start_failed) != failed {
+                            cfg.speaker_settings.entry(id).or_default().realtime_start_failed = failed;
+                            cfg.save();
+                        }
+                    }
                     let number = job.binding.number.load(Ordering::Acquire);
                     if *ended == Ended::Ready && number != 0 {
                         self.recent_bindings.push_front((number, job.speaker.clone()));
@@ -369,6 +397,6 @@ impl PlaceDriver {
 
 impl Do {
     fn starts_pick(&self) -> bool {
-        matches!(self, Do::Connect(Job { purpose: Purpose::Switch | Purpose::Way | Purpose::TryAgain, .. }))
+        matches!(self, Do::Connect(Job { purpose: Purpose::Switch | Purpose::Way | Purpose::TryAgain | Purpose::Resume, .. }))
     }
 }

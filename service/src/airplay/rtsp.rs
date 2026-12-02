@@ -214,6 +214,7 @@ pub struct RtspClient {
     abandoned: Arc<AtomicBool>,
     /// How long one reply may take (the socket's read and write timeout).
     reply_limit: Duration,
+    pub(super) opener_volume: Option<f64>,
     /// See [`TEARDOWN_LIMIT`].
     teardown_limit: Duration,
     cseq: u32,
@@ -306,6 +307,7 @@ impl RtspClient {
             link: Link::InStep,
             abandoned: Arc::new(AtomicBool::new(false)),
             reply_limit: timeout,
+            opener_volume: None,
             teardown_limit: TEARDOWN_LIMIT,
             cseq: 0,
             receiver_ip,
@@ -428,6 +430,7 @@ impl RtspClient {
             resp.headers.get("public").map(|s| s.as_str()).unwrap_or(""),
             resp.headers.contains_key("apple-response"),
         );
+        if resp.status_code == 200 { self.opener_volume = super::ap2_rtsp::parse_initial_volume(&resp.body); }
         Ok(OptionsReply::of(&resp))
     }
 
@@ -439,6 +442,7 @@ impl RtspClient {
             "RTSP OPTIONS: Public='{}'",
             resp.headers.get("public").map(|s| s.as_str()).unwrap_or("")
         );
+        if resp.status_code == 200 { self.opener_volume = super::ap2_rtsp::parse_initial_volume(&resp.body); }
         Ok(OptionsReply::of(&resp))
     }
 

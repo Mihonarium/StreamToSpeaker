@@ -19,6 +19,15 @@
 //!   after the update plays as the earlier settings would have played it.
 //!   The first change made here stores the choice and change as the
 //!   speaker's own (see [`super::store`]).
+//! - While the earlier settings for a speaker's route are as they come
+//!   (the every-speaker buffer at 2000 ms, or for a HomePod's profile the
+//!   HomePod delay at 200 ms) and it has no buffer of its own, it gets its
+//!   receiver family's default choice with nothing removed or added
+//!   ([`super::default_choice`]). That is what those settings gave every
+//!   family but one: a RAOP-only shairport-sync receiver starts on
+//!   Short delay, where they gave Steady. A HomePod's short delay is never
+//!   below its floor (see [`super::homepod_floor_ms`]): a lower earlier
+//!   value stays in the file and is raised to the floor when used.
 //! - Sendspin: the extra delay becomes what is added on every Sendspin
 //!   speaker this PC has paired with ([`UserConfig::upgrade_delays`]).
 //!   Speakers paired later start at their own delay.
@@ -27,7 +36,10 @@
 //! earlier version reading the file plays every speaker as before (without
 //! the delays changed here since).
 
-use super::{DelayChoice, Earlier, Kind, HOMEPOD_BASE_MS, SENDSPIN_ADD_MAX_MS, SHORT_BASE_MS, STEADY_BASE_MS, STEADY_MIN_MS};
+use super::{
+    default_choice, DelayChoice, Earlier, Kind, HOMEPOD_BASE_MS, SENDSPIN_ADD_MAX_MS, SHORT_BASE_MS, STEADY_BASE_MS,
+    STEADY_MIN_MS,
+};
 use crate::user_config::{
     UserConfig, AIRPLAY_LATENCY_MS_MAX, AIRPLAY_LATENCY_MS_MIN, HOMEPOD_LATENCY_MS_MAX, HOMEPOD_LATENCY_MS_MIN,
 };
@@ -61,15 +73,27 @@ pub fn from_buffer(ms: u32, route: EarlierRoute, pair: bool) -> (Option<DelayCho
 }
 
 /// The choice and change the earlier settings give an AirPlay speaker of
-/// `kind` with its own earlier buffer `own` (if it had one).
+/// `kind` with its own earlier buffer `own` (if it had one). With no buffer
+/// of its own and the earlier settings for its route as they come, its
+/// receiver family's default with nothing removed or added.
 pub fn from_earlier(kind: Kind, own: Option<u32>, earlier: &Earlier) -> (Option<DelayChoice>, i32) {
-    let pair = kind == Kind::HomePodPair;
+    let pair = matches!(kind, Kind::HomePodPair { .. });
     let route = match kind {
-        Kind::HomePodPair => EarlierRoute::HomePodProfile,
+        Kind::HomePodPair { .. } => EarlierRoute::HomePodProfile,
         Kind::HomePod { .. } if !earlier.homepod_buffered => EarlierRoute::HomePodProfile,
         Kind::HomePod { .. } => EarlierRoute::HomePodGeneral,
         _ => EarlierRoute::Plain,
     };
+    // Single HomePods set to the buffered stream were set so by a person.
+    let as_they_come = own.is_none()
+        && match route {
+            EarlierRoute::Plain => earlier.buffer_ms == STEADY_BASE_MS,
+            EarlierRoute::HomePodProfile => earlier.homepod_ms == HOMEPOD_BASE_MS,
+            EarlierRoute::HomePodGeneral => false,
+        };
+    if let Some(choice) = default_choice(kind).filter(|_| as_they_come) {
+        return (Some(choice), 0);
+    }
     let ms = match route {
         EarlierRoute::HomePodProfile => own.unwrap_or(earlier.homepod_ms).clamp(HOMEPOD_LATENCY_MS_MIN, HOMEPOD_LATENCY_MS_MAX),
         _ => own.unwrap_or(earlier.buffer_ms).clamp(AIRPLAY_LATENCY_MS_MIN, AIRPLAY_LATENCY_MS_MAX),
@@ -117,7 +141,7 @@ impl UserConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::delay::{setting, Live};
+    use crate::delay::{setting, Family, Live, HOMEPOD_OTHER_FLOOR_MS};
     use crate::user_config::{SpeakerSettings, AIRPLAY_LATENCY_MS_DEFAULT, HOMEPOD_LATENCY_MS_DEFAULT};
 
     /// The speakers of these tests: a plain AirPlay speaker, a single HomePod
@@ -126,11 +150,24 @@ mod tests {
     const HOMEPOD: &str = "airplay:AA0000000002";
     const PAIR: &str = "airplay:pair:BB";
 
+    /// Every receiver family a plain AirPlay speaker can be of.
+    const FAMILIES: [Family; 7] =
+        [Family::Unknown, Family::AirPlay1Only, Family::AirPlay2, Family::AppleTv, Family::OtherApple, Family::Shairport { airplay2: false }, Family::Sonos];
+
+    /// The floor of the HomePods of these tests: HomePods that aren't
+    /// minis and haven't reported what they need.
+    const FLOOR: u32 = HOMEPOD_OTHER_FLOOR_MS;
+
     fn kind_of(id: &str) -> Kind {
+        kind_in(id, Family::Unknown)
+    }
+
+    /// `id`'s kind, a plain AirPlay speaker being of `family`.
+    fn kind_in(id: &str, family: Family) -> Kind {
         match id {
-            PAIR => Kind::HomePodPair,
-            HOMEPOD => Kind::HomePod { buffered_on_steady: false },
-            _ => Kind::AirPlay { buffered_on_steady: false },
+            PAIR => Kind::HomePodPair { floor_ms: FLOOR },
+            HOMEPOD => Kind::HomePod { buffered_on_steady: false, floor_ms: FLOOR },
+            _ => Kind::AirPlay { buffered_on_steady: false, family },
         }
     }
 
@@ -147,20 +184,35 @@ mod tests {
 
     /// The buffer this version asks `id` for.
     fn buffer_now(c: &UserConfig, id: &str) -> u32 {
+        buffer_in(c, id, Family::Unknown)
+    }
+
+    /// The buffer this version asks `id` for, a plain AirPlay speaker being
+    /// of `family`: on the HomePod profile what it asks for, floor
+    /// included.
+    fn buffer_in(c: &UserConfig, id: &str, family: Family) -> u32 {
         let stored = c.speaker_settings.get(id).cloned().unwrap_or_default();
-        setting(kind_of(id), &stored, &c.earlier_delays(), &Live::default()).buffer_ms()
+        let s = setting(kind_in(id, family), &stored, &c.earlier_delays(), &Live::default());
+        if id == PLAIN { s.buffer_ms() } else { s.delay_ms() }
     }
 
     /// Every combination of an earlier version's AirPlay settings, for each
-    /// kind of speaker: this version asks the speaker for the same buffer.
+    /// kind of speaker and each receiver family: this version asks the
+    /// speaker for the same buffer, but for two changes made on purpose. A
+    /// HomePod on its short profile is never asked for less than its floor
+    /// (earlier versions went down to 20 ms). Another maker's AirPlay 1
+    /// receiver with no buffer of its own, while the every-speaker buffer is
+    /// as it comes, starts on Short delay (earlier versions gave it Steady's
+    /// 2 s).
     #[test]
     fn every_earlier_airplay_setting_keeps_its_delay() {
         let mut cases = 0;
+        let mut changed = 0;
         for every_buffer in [2000, 2500, 1000, 999, 500, 20, 3000, 0, 9999] {
             for every_homepod in [200, 150, 20, 900, 2000, 0] {
                 for own in [None, Some(1500), Some(250), Some(2800), Some(999), Some(20), Some(5)] {
                     for homepod_buffered in [false, true] {
-                        for id in [PLAIN, HOMEPOD, PAIR] {
+                        for (id, family) in FAMILIES.iter().map(|f| (PLAIN, *f)).chain([(HOMEPOD, Family::Unknown), (PAIR, Family::Unknown)]) {
                             let mut c = UserConfig::default();
                             c.airplay_latency_ms = every_buffer;
                             c.airplay_homepod_latency_ms = every_homepod;
@@ -170,16 +222,100 @@ mod tests {
                                     .insert(id.into(), SpeakerSettings { airplay_latency_ms: own, ..Default::default() });
                             }
                             let case = format!(
-                                "{id} buffer {every_buffer} homepod {every_homepod} own {own:?} homepod buffered {homepod_buffered}"
+                                "{id} {family:?} buffer {every_buffer} homepod {every_homepod} own {own:?} homepod buffered {homepod_buffered}"
                             );
-                            assert_eq!(buffer_now(&c, id), earlier_buffer(&c, id), "{case}");
+                            let before = earlier_buffer(&c, id);
+                            // The earlier rules: a single HomePod set to the
+                            // buffered stream took it from 1000 ms up.
+                            let on_profile = id == PAIR || (id == HOMEPOD && (!homepod_buffered || before < STEADY_MIN_MS));
+                            let as_they_come = own.is_none() && every_buffer == AIRPLAY_LATENCY_MS_DEFAULT;
+                            let expected = if on_profile {
+                                before.max(FLOOR)
+                            } else if family == Family::Sonos {
+                                before.max(super::super::SONOS_RAOP_FLOOR_MS)
+                            } else if matches!(family, Family::Shairport { airplay2: false }) && as_they_come {
+                                SHORT_BASE_MS
+                            } else {
+                                before
+                            };
+                            changed += usize::from(expected != before);
+                            assert_eq!(buffer_in(&c, id, family), expected, "{case}");
                             cases += 1;
                         }
                     }
                 }
             }
         }
-        assert_eq!(cases, 9 * 6 * 7 * 2 * 3);
+        assert_eq!(cases, 9 * 6 * 7 * 2 * (FAMILIES.len() + 2));
+        // shairport-sync starts short, and HomePod and Sonos floors still apply.
+        assert!(changed > 0 && changed < cases / 4, "{changed} of {cases}");
+    }
+
+    /// A delay choice stored for a speaker gives exactly what it gave
+    /// before, whatever the earlier settings and the receiver family; a
+    /// HomePod's short delay is raised to its floor where it was below it.
+    #[test]
+    fn a_stored_choice_keeps_its_delay() {
+        let earlier_settings = [Earlier::default(), Earlier { buffer_ms: 500, homepod_ms: 20, homepod_buffered: true }];
+        for earlier in earlier_settings {
+            for (short_change, steady_change) in [(0, 0), (-280, -1000), (150, 400), (-50, -300)] {
+                for choice in [DelayChoice::Short, DelayChoice::Steady] {
+                    let stored = SpeakerSettings {
+                        delay_choice: Some(choice),
+                        delay_change_ms: short_change,
+                        steady_delay_change_ms: steady_change,
+                        // An earlier buffer of its own is dropped once a
+                        // choice is stored; one left over changes nothing.
+                        airplay_latency_ms: Some(700),
+                        ..Default::default()
+                    };
+                    let case = format!("{earlier:?} {choice:?} {short_change} {steady_change}");
+                    let (base, change) = match choice {
+                        DelayChoice::Short => (SHORT_BASE_MS, short_change),
+                        DelayChoice::Steady => (STEADY_BASE_MS, steady_change),
+                    };
+                    for family in FAMILIES {
+                        let s = setting(kind_in(PLAIN, family), &stored, &earlier, &Live::default());
+                        let change = if family == Family::Sonos {
+                            change.max(super::super::SONOS_RAOP_FLOOR_MS as i32 - base as i32)
+                        } else { change };
+                        assert_eq!((s.choice, s.change_ms), (Some(choice), change), "{case} {family:?}");
+                        assert_eq!(s.buffer_ms(), (base as i32 + change) as u32, "{case} {family:?}");
+                    }
+                    let s = setting(kind_of(HOMEPOD), &stored, &earlier, &Live::default());
+                    let homepod = match choice {
+                        DelayChoice::Short => (HOMEPOD_BASE_MS as i32 + short_change).max(FLOOR as i32) as u32,
+                        DelayChoice::Steady => (STEADY_BASE_MS as i32 + steady_change) as u32,
+                    };
+                    assert_eq!((s.choice, s.delay_ms()), (Some(choice), homepod), "{case} HomePod");
+                }
+            }
+        }
+    }
+
+    /// A third-party RAOP receiver starts on Steady while
+    /// nothing says otherwise: a buffer of its own, an every-speaker buffer
+    /// that was changed, or a stored choice give what they gave before.
+    #[test]
+    fn the_airplay_1_default_gives_way_to_what_was_set() {
+        let kind = kind_in(PLAIN, Family::AirPlay1Only);
+        let earlier = |buffer_ms| Earlier { buffer_ms, ..Earlier::default() };
+        let mine = |ms| SpeakerSettings { airplay_latency_ms: Some(ms), ..Default::default() };
+        let nothing = SpeakerSettings::default();
+        let given = |stored: &SpeakerSettings, earlier: Earlier| super::super::choice_and_change(kind, stored, &earlier);
+        assert_eq!(given(&nothing, Earlier::default()), (Some(DelayChoice::Steady), 0));
+        // The HomePod settings don't bear on it.
+        assert_eq!(given(&nothing, Earlier { homepod_ms: 150, homepod_buffered: true, ..Earlier::default() }), (Some(DelayChoice::Steady), 0));
+        assert_eq!(given(&mine(2000), Earlier::default()), (Some(DelayChoice::Steady), 0));
+        assert_eq!(given(&mine(400), Earlier::default()), (Some(DelayChoice::Short), 100));
+        assert_eq!(given(&nothing, earlier(2500)), (Some(DelayChoice::Steady), 500));
+        assert_eq!(given(&nothing, earlier(500)), (Some(DelayChoice::Short), 200));
+        let steady = SpeakerSettings { delay_choice: Some(DelayChoice::Steady), ..Default::default() };
+        assert_eq!(given(&steady, Earlier::default()), (Some(DelayChoice::Steady), 0));
+        // The other families keep Steady.
+        for family in [Family::AirPlay2, Family::AppleTv, Family::OtherApple, Family::Unknown] {
+            assert_eq!(super::super::choice_and_change(kind_in(PLAIN, family), &nothing, &Earlier::default()), (Some(DelayChoice::Steady), 0));
+        }
     }
 
     /// Buffers, and the choice and change each becomes.

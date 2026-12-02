@@ -16,7 +16,7 @@ use log::{info, warn};
 
 use super::catch_up::{CatchUp, CutOut};
 use super::reconnect::Schedule;
-use super::{setting, Applies, DelayChoice, Earlier, Kind, Limits, Live, Request, Setting, Unchangeable};
+use super::{setting, Applies, DelayChoice, Family, Figure, Kind, Limits, Live, Request, Setting, Unchangeable};
 use crate::airplay::AirPlayRenderer;
 use crate::app::{ActiveSession, App};
 
@@ -29,11 +29,18 @@ pub struct DelayStatus {
     pub kind: Kind,
     /// Short delay or Steady, for an AirPlay speaker or a single HomePod.
     pub choice: Option<DelayChoice>,
-    /// The speaker's delay as far as the app knows it, ms, change
-    /// included.
+    /// The delay its session runs at, ms, change and floor included
+    /// ([`Setting::delay_ms`]).
     pub delay_ms: u32,
-    /// Its own delay, with nothing removed or added, ms.
+    /// Its own delay, with nothing removed or added, ms: what the change
+    /// is counted from.
     pub own_delay_ms: u32,
+    /// Its delay as it is shown: what it plays at, its receiver's own
+    /// addition and floor included, and what that rests on
+    /// ([`Setting::figure`]). With the change: [`Figure::with_change`].
+    pub figure: Figure,
+    /// Receiver floor for the next change. A running first pin can still have a higher figure.
+    pub adjustment_floor_ms: u32,
     /// What was removed (negative) or added (positive), ms.
     pub change_ms: i32,
     /// How far it can be changed; `None` where it can't be.
@@ -47,6 +54,13 @@ pub struct DelayStatus {
     /// What the app offers after the speaker's sound cut out while delay
     /// was removed, until it is used, closed or the delay is changed.
     pub offer: Option<DelayOffer>,
+    /// The effective negotiated lead on the bound RTP session, including
+    /// any provisional floor used for its first pin.
+    pub active_lead_ms: Option<u32>,
+    /// Cumulative RTP observations for the bound realtime session.
+    pub loss: Option<crate::airplay::loss::LossCounts>,
+    /// The last lead at which this speaker sustained calm transport.
+    pub calm_lead_ms: Option<u32>,
 }
 
 /// The app's offer after a speaker's sound cut out, or it stopped
@@ -61,8 +75,8 @@ pub struct DelayOffer {
 /// What [`DelayOffer`] offers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Offered {
-    /// Add this much (at most [`OFFER_ADD_MS`], never past the speaker's
-    /// own delay).
+    /// Add this much within the adjustment range. Transport evidence may
+    /// suggest returning to a previously calm lead in a single adjustment.
     Add(u32),
     /// An AirPlay speaker on its short delay: its steady one.
     UseSteady,
@@ -116,6 +130,7 @@ pub struct ChangeOutcome {
 /// What an AirPlay session asks the receiver for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AirPlayDelay {
+    pub legacy_sync_depth: bool,
     /// The delay asked for on the usual path, ms (at least 1000 offers the
     /// AirPlay 2 buffered stream).
     pub latency_ms: u32,
@@ -126,6 +141,7 @@ pub struct AirPlayDelay {
 
 /// The engine: one per app.
 pub struct DelayEngine {
+    pub(crate) loss_history: crate::airplay::loss::LossHistory,
     shared: Arc<Shared>,
 }
 
@@ -134,6 +150,12 @@ struct Shared {
     wake: Condvar,
     catch_up: Arc<CatchUp>,
     worker: AtomicBool,
+    /// What each HomePod, or stereo pair by its id, reported it needs
+    /// between a packet's arrival and its playing, ms, the last time it
+    /// played in this run: its floor on the connects after that (see
+    /// [`super::homepod_floor_ms`]). Locked on its own, never with `state`.
+    needs: Mutex<std::collections::HashMap<String, u32>>,
+    raop_minima: Mutex<std::collections::HashMap<String, u32>>,
 }
 
 #[derive(Default)]
@@ -141,6 +163,7 @@ struct State {
     /// The speaker whose newest session began, and the change it began
     /// with (what that speaker has, while that session lasts).
     started: Option<(String, i32)>,
+    network: Option<super::network::Observation>,
     /// The UPnP speaker the stream's catch-up is for.
     upnp: Option<String>,
     /// The speaker a reconnect waits or runs for, and its schedule.
@@ -165,15 +188,36 @@ struct State {
 
 impl DelayEngine {
     /// The engine; `step` is the catch-up's frames per packet.
-    pub fn new(step: Arc<AtomicU32>) -> Self {
+    pub fn new(step: Arc<AtomicU32>, config: &crate::user_config::UserConfig) -> Self {
         Self {
+            loss_history: crate::airplay::loss::LossHistory::restored(config),
             shared: Arc::new(Shared {
                 state: Mutex::new(State::default()),
                 wake: Condvar::new(),
                 catch_up: CatchUp::new(step),
                 worker: AtomicBool::new(false),
+                needs: Mutex::default(),
+                raop_minima: Mutex::default(),
             }),
         }
+    }
+
+    /// Note what HomePod (or stereo pair) `id` reported it needs between a
+    /// packet's arrival and its playing, ms: its floor from its next
+    /// connect on.
+    pub(crate) fn note_need(&self, id: &str, need_ms: u32) {
+        self.shared.needs.lock().unwrap().insert(id.to_string(), need_ms);
+    }
+
+    /// What HomePod (or stereo pair) `id` last reported it needs, ms, if it
+    /// has in this run.
+    pub(crate) fn need(&self, id: &str) -> Option<u32> {
+        self.shared.needs.lock().unwrap().get(id).copied()
+    }
+
+    pub(crate) fn note_raop_minimum(&self, id: &str, minimum: Option<u32>) {
+        let mut minima = self.shared.raop_minima.lock().unwrap();
+        if let Some(ms) = minimum { minima.insert(id.to_owned(), ms); } else { minima.remove(id); }
     }
 
     /// The UPnP stream's catch-up, which the stream server applies to the
@@ -222,43 +266,94 @@ struct Bound {
 }
 
 /// The kind of an AirPlay receiver, and whether on Steady it would take
-/// the AirPlay 2 buffered stream: it is reached over AirPlay 2 first (it
-/// needs it, or has no AirPlay 1 path) and takes that stream there.
-pub fn airplay_kind(r: &AirPlayRenderer, prefer_realtime: bool) -> Kind {
-    if r.pair.is_some() {
-        return Kind::HomePodPair;
+/// the AirPlay 2 buffered stream: it is reached over AirPlay 2 first (see
+/// `App::airplay_route`, or it has no AirPlay 1 path) and is offered that
+/// stream there (neither `prefer_realtime_airplay` nor its record keeps it
+/// on realtime). A HomePod's, or a stereo pair's, floor follows its model
+/// and the need it reported (`route.homepod_need_ms`); another receiver's
+/// family follows who makes it and what it announces (see
+/// [`airplay_family`]).
+pub(crate) fn airplay_kind(r: &AirPlayRenderer, route: &crate::app::AirPlayRoute) -> Kind {
+    if let Some(p) = &r.pair {
+        let minis = !p.members.is_empty() && p.members.iter().all(AirPlayRenderer::is_homepod_mini);
+        return Kind::HomePodPair { floor_ms: super::homepod_floor_ms(minis, route.homepod_need_ms) };
     }
-    let over_ap2 = r.supports_airplay2() && (r.requires_airplay2() || !r.supports_legacy_raop());
-    let buffered_on_steady = over_ap2 && r.expects_ptp() && r.supports_buffered_audio() && !prefer_realtime;
+    let over_ap2 = r.supports_airplay2() && (route.airplay2_first || !r.supports_legacy_raop());
+    let buffered_on_steady = over_ap2
+        && r.expects_ptp()
+        && r.offers_buffered_stream()
+        && !route.prefer_realtime
+        && !route.buffered_refused;
     if r.is_homepod() {
-        Kind::HomePod { buffered_on_steady }
+        Kind::HomePod { buffered_on_steady, floor_ms: super::homepod_floor_ms(r.is_homepod_mini(), route.homepod_need_ms) }
     } else {
-        Kind::AirPlay { buffered_on_steady }
+        Kind::AirPlay { buffered_on_steady, family: route.family }
+    }
+}
+
+/// Keep previously stored Steady choices eligible for their original stream.
+/// Fresh Apple TVs use the realtime stream even at the two-second lead.
+pub(crate) fn default_realtime(r: &AirPlayRenderer, config: &crate::user_config::UserConfig) -> bool {
+    if !super::APPLE_TV_DEFAULT_REALTIME || !r.is_apple_tv() { return false; }
+    let kind = Kind::AirPlay { buffered_on_steady: true, family: Family::AppleTv };
+    let stored = config.speaker_settings.get(&r.stable_id()).cloned().unwrap_or_default();
+    !super::legacy_sync_depth(kind, &stored, &config.earlier_delays())
+}
+
+/// The family of an AirPlay receiver that isn't a HomePod: Apple's by its
+/// model, another maker's by whether it announces AirPlay 2. A receiver
+/// that announced nothing over AirPlay 1 either (one added by its address)
+/// is of no known family, as it is while the search doesn't list it.
+pub(crate) fn airplay_family(r: &AirPlayRenderer) -> Family {
+    let models = r.model.as_deref().into_iter().chain(r.raop.txt.iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("am")).map(|(_, v)| v.as_str()));
+    let makers = r.raop.airplay_manufacturer.as_deref().into_iter().chain(r.raop.txt.iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("manufacturer")).map(|(_, v)| v.as_str()));
+    let sonos = |s: &str| s.trim().to_ascii_lowercase().starts_with("sonos");
+    let shairport = |s: &str| s.trim().to_ascii_lowercase().starts_with("shairport");
+    if makers.clone().any(sonos) || models.clone().any(|s| {
+        let model = s.trim().to_ascii_lowercase();
+        sonos(s) || model.starts_with("symfonisk") || model == "picture frame" ||
+            matches!(model.split_whitespace().next(), Some("one" | "beam" | "arc" | "five" | "move" | "roam" | "era"))
+    }) {
+        Family::Sonos
+    } else if makers.clone().any(shairport) || models.clone().any(shairport) {
+        Family::Shairport { airplay2: r.announces_airplay2() }
+    } else if r.is_apple_tv() {
+        Family::AppleTv
+    } else if r.is_apple() || makers.clone().any(|s| ["Apple", "Apple Inc."].iter().any(|m| s.trim().eq_ignore_ascii_case(m))) {
+        Family::OtherApple
+    } else if r.announces_airplay2() {
+        Family::AirPlay2
+    } else if r.raop.instance.is_some() {
+        Family::AirPlay1Only
+    } else {
+        Family::Unknown
     }
 }
 
 impl App {
-    /// The app-wide AirPlay settings earlier versions used for every
-    /// speaker, which still give an AirPlay speaker without a delay of its
-    /// own its delay.
-    fn delay_earlier(&self) -> Earlier {
-        self.user_config.lock().unwrap().earlier_delays()
-    }
-
     /// The speaker that plays, and what its session tells.
     fn bound_for_delay(&self) -> Option<Bound> {
-        let prefer_realtime = self.user_config.lock().unwrap().prefer_realtime_airplay;
+        let renderer = match self.session.lock().unwrap().as_ref()? {
+            ActiveSession::AirPlay(a) => Some(a.renderer.clone()),
+            ActiveSession::AirPlay2(a) => Some(a.renderer.clone()),
+            _ => None,
+        };
+        // Read before the session lock is taken again: the route reads the
+        // settings, which other paths take before the session.
+        let route = renderer.map(|r| self.airplay_route(&r)).unwrap_or_default();
         let guard = self.session.lock().unwrap();
         let s = guard.as_ref()?;
         let (kind, live) = match s {
             ActiveSession::Upnp(_) => (Kind::Upnp, Live::default()),
             ActiveSession::AirPlay(a) => (
-                airplay_kind(&a.renderer, prefer_realtime),
-                Live { receiver_min_ms: a.receiver_min_ms(), buffered: Some(false), ..Default::default() },
+                airplay_kind(&a.renderer, &route),
+                Live { offset_ms: Some(a.offset_ms()), receiver_min_ms: a.receiver_min_ms(), buffered: Some(false), ..Default::default() },
             ),
             ActiveSession::AirPlay2(a) => (
-                airplay_kind(&a.renderer, prefer_realtime),
-                Live { buffered: Some(a.is_buffered()), ..Default::default() },
+                airplay_kind(&a.renderer, &route),
+                Live { pinned: !a.is_buffered() && a.general_render_floor_ms().is_none(), render_reported: a.receiver_need_ms().is_some(), render_floor_ms: a.general_render_floor_ms(), receiver_min_ms: a.receiver_min_ms(), buffered: Some(a.is_buffered()), ..Default::default() },
             ),
             ActiveSession::Sendspin(p) => {
                 let (own, most) = p.delay_bounds();
@@ -271,30 +366,71 @@ impl App {
 
     /// What kind of speaker `id` is, from its id and what discovery
     /// announced; an AirPlay speaker discovery doesn't list counts as a
-    /// plain one.
+    /// plain one of no known family, and a stereo pair it doesn't list has
+    /// the floor of HomePods that aren't minis, or of the need it reported.
     fn delay_kind(&self, id: &str) -> Kind {
         if id == crate::sendspin_app::MA_OUTPUT_ID {
             Kind::MusicAssistant
         } else if crate::sendspin_app::is_sendspin_id(id) {
             Kind::Sendspin
-        } else if id.starts_with("airplay:pair:") {
-            Kind::HomePodPair
         } else if id.starts_with("airplay:") {
-            let prefer_realtime = self.user_config.lock().unwrap().prefer_realtime_airplay;
-            match self.airplay_discovery.as_deref().and_then(|d| d.find_by_id(id)) {
-                Some(r) => airplay_kind(&r, prefer_realtime),
-                None => Kind::AirPlay { buffered_on_steady: false },
+            match self.find_airplay_renderer(id) {
+                Some(r) => airplay_kind(&r, &self.airplay_route(&r)),
+                None if id.starts_with("airplay:pair:") => {
+                    Kind::HomePodPair { floor_ms: super::homepod_floor_ms(false, self.delay.need(id)) }
+                }
+                None => Kind::AirPlay { buffered_on_steady: false, family: Family::Unknown },
             }
         } else {
             Kind::Upnp
         }
     }
 
-    /// `id`'s delay as its settings make it, with `live` from its session.
     fn delay_setting(&self, id: &str, kind: Kind, live: &Live) -> Setting {
-        let uc = self.user_config.lock().unwrap();
-        let stored = uc.speaker_settings.get(id).cloned().unwrap_or_default();
-        setting(kind, &stored, &uc.earlier_delays(), live)
+        self.setting_for_choice(id, kind, live, None, None)
+    }
+
+    fn setting_for_choice(&self, id: &str, kind: Kind, live: &Live, preview: Option<DelayChoice>, probed: Option<AirPlayRenderer>) -> Setting {
+        let (mut stored, earlier) = {
+            let uc = self.user_config.lock().unwrap();
+            (uc.speaker_settings.get(id).cloned().unwrap_or_default(), uc.earlier_delays())
+        };
+        if let Some(choice) = preview {
+            stored.airplay_heard_delay = !super::legacy_sync_depth(kind, &stored, &earlier);
+            stored.delay_choice = Some(choice);
+        }
+        let mut live = *live;
+        if live.buffered.is_none() && super::is_airplay(kind) {
+            if let Some(r) = probed.or_else(|| self.find_airplay_renderer(id)) {
+                let route = self.airplay_route(&r);
+                let over_ap2 = r.supports_airplay2() && (route.airplay2_first || !r.supports_legacy_raop());
+                if over_ap2 || r.pair.is_some() {
+                    let (choice, _) = super::choice_and_change(kind, &stored, &earlier);
+                    let pinned = r.pair.is_some() || (r.is_homepod() && r.expects_ptp() && choice == Some(DelayChoice::Short));
+                    live.render_reported = route.homepod_need_ms.is_some();
+                    if !pinned {
+                        live.render_floor_ms = Some(route.homepod_need_ms.unwrap_or_else(|| super::model_render_ms(&r))
+                            + super::HOMEPOD_NEED_MARGIN_MS);
+                    }
+                } else {
+                    live.receiver_min_ms = self.delay.shared.raop_minima.lock().unwrap().get(id).copied();
+                    live.offset_ms = Some(live.receiver_min_ms.filter(|_| super::USE_RAOP_AUDIO_LATENCY)
+                        .unwrap_or_else(|| super::frames_to_ms(super::receiver_offset_frames(route.family).into()) as u32));
+                }
+            }
+        }
+        setting(kind, &stored, &earlier, &live)
+    }
+
+    pub(crate) fn delay_preview(&self, id: &str, kind: Kind, choice: DelayChoice) -> Setting {
+        self.setting_for_choice(id, kind, &Live::default(), Some(choice), None)
+    }
+
+    /// The figure for an address that just answered the Settings probe.
+    pub(crate) fn probed_airplay_delay(&self, r: AirPlayRenderer) -> u32 {
+        let kind = airplay_kind(&r, &self.airplay_route(&r));
+        let s = self.setting_for_choice(&r.stable_id(), kind, &Live::default(), None, Some(r));
+        s.figure().with_change(s.change_ms)
     }
 
     /// The delay of the speaker that plays; `None` while sound plays on
@@ -317,6 +453,8 @@ impl App {
 
     fn status_with(&self, id: &str, name: String, kind: Kind, live: &Live, playing: bool) -> DelayStatus {
         let s = self.delay_setting(id, kind, live);
+        let transport = if playing { self.transport_sample(id) } else { None };
+        let calm_lead_ms = self.user_config.lock().unwrap().speaker_settings.get(id).and_then(|s| s.airplay_calm_lead_ms);
         let state = self.delay.state();
         let switching_way = state.choice_job.as_ref().is_some_and(|(speaker, _, _)| speaker == id);
         let progress = match s.applies {
@@ -336,6 +474,15 @@ impl App {
         };
         let notice = state.notice.as_ref().filter(|(nid, _)| nid == id).map(|(_, n)| *n);
         let offer = state.offer.as_ref().filter(|(oid, _)| oid == id).map(|(_, o)| *o);
+        let mut figure = s.figure();
+        if live.pinned && progress == Progress::Done {
+            if let Some((lead, _)) = transport.filter(|(lead, _)| *lead > figure.with_change(s.change_ms)) {
+                // The first pin may have used the model floor before the reply
+                // revealed that this receiver can play with a smaller one.
+                figure.floor_ms = lead;
+                figure.from = super::FigureFrom::Asked;
+            }
+        }
         DelayStatus {
             id: id.to_string(),
             name,
@@ -343,12 +490,17 @@ impl App {
             choice: s.choice,
             delay_ms: s.delay_ms(),
             own_delay_ms: s.own_ms,
+            figure,
+            adjustment_floor_ms: s.figure().floor_ms,
             change_ms: s.change_ms,
             limits: s.limits,
             applies: s.applies,
             progress,
             notice,
             offer,
+            active_lead_ms: transport.map(|(lead, _)| lead),
+            loss: transport.map(|(_, counts)| counts),
+            calm_lead_ms,
         }
     }
 
@@ -365,14 +517,19 @@ impl App {
         };
         let id = status.id.clone();
         let playing = self.bound_for_delay().is_some_and(|b| b.id == id);
-        let s = self.delay_setting(&id, status.kind, &self.live_for(&id));
+        let live = self.live_for(&id);
+        let s = self.delay_setting(&id, status.kind, &live);
         let (to_ms, clamped) = s.after(request).ok_or_else(|| s.applies.err().unwrap_or(Unchangeable::NoSpeaker))?;
         let from_ms = s.change_ms;
         {
             let mut uc = self.user_config.lock().unwrap();
             let earlier = uc.earlier_delays();
             let mut entry = uc.speaker_settings.remove(&id).unwrap_or_default();
-            super::store(&mut entry, status.kind, &earlier, s.choice, to_ms);
+            // A HomePod can fall back from Steady to its pinned short profile.
+            // Update the adjustment for the profile that the receiver is using.
+            let lane = if live.pinned && s.choice == Some(DelayChoice::Steady) { Some(DelayChoice::Short) } else { s.choice };
+            super::store(&mut entry, status.kind, &earlier, lane, to_ms);
+            if lane != s.choice { entry.delay_choice = s.choice; }
             if !entry.is_default() {
                 uc.speaker_settings.insert(id.clone(), entry);
             }
@@ -509,27 +666,40 @@ impl App {
     /// change), noted as what it starts with.
     pub(crate) fn delay_for_airplay(&self, r: &AirPlayRenderer) -> AirPlayDelay {
         let id = r.stable_id();
-        let prefer_realtime = self.user_config.lock().unwrap().prefer_realtime_airplay;
-        let kind = airplay_kind(r, prefer_realtime);
+        let kind = airplay_kind(r, &self.airplay_route(r));
         // The stream it ends up with decides whether the change counts:
         // what is asked for is the same either way.
         let live = Live { buffered: Some(false), ..Default::default() };
-        let s = self.delay_setting(&id, kind, &live);
-        let earlier = self.delay_earlier();
-        let homepod_short = matches!(kind, Kind::HomePodPair)
+        let (stored, earlier) = {
+            let uc = self.user_config.lock().unwrap();
+            (uc.speaker_settings.get(&id).cloned().unwrap_or_default(), uc.earlier_delays())
+        };
+        let s = setting(kind, &stored, &earlier, &live);
+        let legacy_sync_depth = super::legacy_sync_depth(kind, &stored, &earlier);
+        let homepod_short = matches!(kind, Kind::HomePodPair { .. })
             || (matches!(kind, Kind::HomePod { .. }) && s.choice == Some(DelayChoice::Short));
+        // The HomePod profile asks for the delay with its floor: no session
+        // has told anything yet, so the floor is the HomePod's own.
         let homepod_ms = if homepod_short {
-            s.buffer_ms()
+            s.delay_ms()
         } else {
             // On Steady a HomePod's short delay still has its change, in
             // case the session falls back to the short profile.
-            let stored = self.user_config.lock().unwrap().speaker_settings.get(&id).cloned().unwrap_or_default();
-            setting(kind, &crate::user_config::SpeakerSettings { delay_choice: Some(DelayChoice::Short), ..stored }, &earlier, &live)
-                .buffer_ms()
+            setting(kind, &crate::user_config::SpeakerSettings { delay_choice: Some(DelayChoice::Short), ..stored.clone() }, &earlier, &live)
+                .delay_ms()
+        };
+        let (_, raw) = super::choice_and_change(kind, &stored, &earlier);
+        let general_ms = if s.choice == Some(DelayChoice::Steady) {
+            (i64::from(super::STEADY_BASE_MS) + i64::from(raw)).clamp(super::STEADY_MIN_MS.into(), super::STEADY_MAX_MS.into()) as u32
+        } else if homepod_short {
+            (i64::from(super::HOMEPOD_BASE_MS) + i64::from(raw)).clamp(super::HOMEPOD_MIN_MS.into(), super::HOMEPOD_MAX_MS.into()) as u32
+        } else {
+            (i64::from(super::SHORT_BASE_MS) + i64::from(raw)).clamp(super::AIRPLAY_MIN_MS.into(), super::SHORT_MAX_MS.into()) as u32
         };
         self.delay.state().started = Some((id, s.change_ms));
         AirPlayDelay {
-            latency_ms: if homepod_short { super::STEADY_BASE_MS } else { s.buffer_ms() },
+            legacy_sync_depth,
+            latency_ms: general_ms,
             homepod_realtime: homepod_short,
             homepod_latency_ms: homepod_ms,
         }
@@ -551,6 +721,7 @@ impl App {
     pub(crate) fn delay_session_bound(self: &Arc<Self>) {
         let bound = self.bound_for_delay();
         let s = bound.as_ref().map(|b| self.delay_setting(&b.id, b.kind, &b.live));
+        let negotiated = bound.as_ref().and_then(|b| self.transport_sample(&b.id)).map(|(lead, _)| lead);
         let mut state = self.delay.state();
         let bound_id = bound.as_ref().map(|b| b.id.clone());
         if state.reconnect_for.is_some() && state.reconnect_for != bound_id {
@@ -576,7 +747,13 @@ impl App {
                 state.upnp = None;
                 self.delay.shared.catch_up.set_target(0);
                 let started = state.started.as_ref().filter(|(sid, _)| *sid == bound.id).map(|(_, c)| *c);
-                if started.is_some_and(|c| c != s.change_ms) && !state.schedule.waiting() {
+                // A floor learned during SETUP may change the effective adjustment
+                // even though the session is already sending exactly that lead.
+                // Frame-to-ms rounding of two independently reported depths can
+                // differ from rounding their sum by one millisecond.
+                if negotiated.is_some_and(|ms| ms.abs_diff(s.figure().with_change(s.change_ms)) <= 1) {
+                    state.started = Some((bound.id.clone(), s.change_ms));
+                } else if started.is_some_and(|c| c != s.change_ms) && !state.schedule.waiting() {
                     state.reconnect_for = Some(bound.id.clone());
                     state.schedule.press(Instant::now());
                     drop(state);
@@ -605,6 +782,60 @@ impl App {
                 app.delay_cut_out(c);
             }
         });
+    }
+
+    /// Called outside the session lock when media workers have stopped, and
+    /// at shutdown to include a session still playing when the app quits.
+    pub(crate) fn save_airplay_loss(&self) {
+        let mut config = self.user_config.lock().unwrap();
+        if self.delay.loss_history.save_into(&mut config) { config.save(); }
+    }
+
+    fn transport_sample(&self, id: &str) -> Option<(u32, crate::airplay::loss::LossCounts)> {
+        let guard = self.session.lock().unwrap();
+        match guard.as_ref().filter(|s| s.stable_id() == id && !s.is_newcomer())? {
+            ActiveSession::AirPlay(s) if !s.is_dead() => Some((s.latency_ms(), s.loss_counts())),
+            ActiveSession::AirPlay2(s) if !s.is_buffered() && !s.is_dead() => Some((s.lead_ms, s.loss_counts())),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn watch_airplay_loss(&self, number: u64, id: &str, now: Instant) {
+        let Some((lead, counts)) = self.transport_sample(id) else { return; };
+        if number != self.session_number() { return; }
+        self.record_airplay_sample(number, id, lead, counts, now);
+    }
+
+    fn record_airplay_sample(&self, number: u64, id: &str, lead: u32, counts: crate::airplay::loss::LossCounts, now: Instant) {
+        let advice = {
+            let mut state = self.delay.state();
+            if state.network.as_ref().is_none_or(|n| n.number != number) {
+                state.network = Some(super::network::Observation::new(number, now, counts));
+            }
+            state.network.as_mut().unwrap().sample(now, counts)
+        };
+        match advice {
+            super::network::Advice::Remember => {
+                let mut uc = self.user_config.lock().unwrap();
+                let entry = uc.speaker_settings.entry(id.to_owned()).or_default();
+                if entry.airplay_calm_lead_ms != Some(lead) {
+                    entry.airplay_calm_lead_ms = Some(lead);
+                    uc.save();
+                }
+            }
+            super::network::Advice::Offer => {
+                let status = self.delay_status_of(id);
+                if status.progress != Progress::Done { return; }
+                let Some(limits) = status.limits else { return; };
+                let room = (i64::from(limits.add_ms) - i64::from(status.change_ms)).max(0) as u32;
+                let add = status.calm_lead_ms.unwrap_or(lead).saturating_sub(lead).max(OFFER_ADD_MS).min(room);
+                let what = if add > 0 { Offered::Add(add) }
+                    else if status.choice == Some(DelayChoice::Short) { Offered::UseSteady }
+                    else { return; };
+                self.delay.state().offer = Some((id.to_owned(), DelayOffer { at: std::time::SystemTime::now(), what }));
+            }
+            super::network::Advice::None => {}
+        }
     }
 
     /// Speaker `id` stopped responding (its sound cut out): where delay
@@ -642,13 +873,47 @@ impl App {
         }
     }
 
-    /// Set speaker `id`'s delay itself to `delay_ms` (its own delay plus
-    /// what is removed or added): the field of *Set the delay…*. A figure
-    /// it can't play with becomes the nearest it can (`clamped`).
+    /// Set speaker `id`'s delay itself to `delay_ms`, the delay as it is
+    /// shown (its own figure plus what is removed or added, see
+    /// [`DelayStatus::figure`]): the field of *Set the delay…*. A figure it
+    /// can't play with becomes the nearest it can (`clamped`).
     pub fn set_delay_to(self: &Arc<Self>, id: &str, delay_ms: u32) -> Result<ChangeOutcome, Unchangeable> {
-        let own = self.delay_status_of(id).own_delay_ms;
+        let own = self.delay_status_of(id).figure.own_ms;
         let change = (delay_ms as i64 - own as i64).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
         self.change_delay(Some(id), Request::Set(change))
+    }
+
+    /// Does this speaker still inherit the earlier setting for this particular route?
+    pub(crate) fn delay_carried_over(&self, id: &str, kind: Kind) -> bool {
+        let cfg = self.user_config.lock().unwrap();
+        let earlier = cfg.earlier_delays();
+        let stored = cfg.speaker_settings.get(id);
+        if stored.is_some_and(|s| s.delay_choice.is_some()) { return false; }
+        if stored.is_some_and(|s| s.airplay_latency_ms.is_some()) { return super::is_airplay(kind); }
+        match kind {
+            Kind::HomePod { .. } => earlier.homepod_buffered || earlier.homepod_ms != super::HOMEPOD_BASE_MS,
+            Kind::HomePodPair { .. } => earlier.homepod_ms != super::HOMEPOD_BASE_MS,
+            Kind::AirPlay { .. } => earlier.buffer_ms != super::STEADY_BASE_MS,
+            _ => false,
+        }
+    }
+
+    /// Adopt this way's current default for one speaker, including when its
+    /// inherited value was expressed as a pre-compensation sync depth.
+    pub(crate) fn reset_carried_delay(self: &Arc<Self>, id: &str) {
+        let status = self.delay_status_of(id);
+        if !self.delay_carried_over(id, status.kind) { return; }
+        {
+            let mut cfg = self.user_config.lock().unwrap();
+            let earlier = cfg.earlier_delays();
+            let stored = cfg.speaker_settings.entry(id.to_owned()).or_default();
+            super::store(stored, status.kind, &earlier, status.choice, 0);
+            stored.airplay_heard_delay = true;
+            cfg.save();
+        }
+        if status.applies.is_ok() {
+            let _ = self.use_default_delay(id);
+        }
     }
 
     /// Speaker `id` back to its usual delay (*Use it*).
@@ -972,6 +1237,150 @@ mod tests {
     }
 
     #[test]
+    fn a_receivers_requests_offer_its_saved_calm_lead_on_the_next_session() {
+        use crate::airplay::{ap2_resend::Retransmitter, timing::ResendStats};
+        let app = App::for_tests();
+        let start = Instant::now();
+        let addr: std::net::SocketAddr = "127.0.0.1:9000".parse().unwrap();
+        let mut now = start;
+        let old = Arc::new(ResendStats::default());
+        app.record_airplay_sample(1, OFFICE, 400, old.loss(), now);
+        for _ in 0..30 {
+            now += Duration::from_secs(1);
+            old.originals.fetch_add(126, Ordering::Relaxed);
+            old.sounding.fetch_add(126, Ordering::Relaxed);
+            app.record_airplay_sample(1, OFFICE, 400, old.loss(), now);
+        }
+        assert_eq!(app.speaker_settings(OFFICE).airplay_calm_lead_ms, Some(400));
+        let counts = Arc::new(ResendStats::default());
+        let mut receiver = Retransmitter::new(addr.ip(), counts.clone(), OFFICE.into());
+        app.set_delay_choice(OFFICE, DelayChoice::Short).unwrap();
+        app.record_airplay_sample(2, OFFICE, 300, counts.loss(), now);
+        for _ in 0..2 {
+            now += Duration::from_secs(1);
+            counts.originals.fetch_add(125, Ordering::Relaxed);
+            counts.sounding.fetch_add(125, Ordering::Relaxed);
+            assert!(receiver.intake(&[0x80,0xd5,0,1,0,10,0,2], addr));
+            app.record_airplay_sample(2, OFFICE, 300, counts.loss(), now);
+        }
+        let status = app.delay_status_of(OFFICE);
+        assert_eq!(status.offer.map(|o| o.what), Some(Offered::Add(100)));
+        assert_eq!(status.calm_lead_ms, Some(400));
+        assert_eq!(app.delay_status_of("airplay:another").offer, None);
+        assert_eq!(app.delay_status_of("airplay:another").calm_lead_ms, None);
+        app.close_delay_offer(OFFICE);
+        app.record_airplay_sample(2, OFFICE, 300, counts.loss(), now);
+        assert_eq!(app.delay_status_of(OFFICE).offer, None);
+        app.request_shutdown();
+    }
+
+    /// A HomePod's connect asks for at least its floor: its model's until it
+    /// has reported what it needs, then that need plus the margin. A change
+    /// stored below the floor stays as stored. A stereo pair of minis has a
+    /// mini's floor.
+    #[test]
+    fn a_homepod_connect_asks_for_at_least_its_floor() {
+        use crate::airplay::discovery::{StereoPair, FEAT_AUDIO, FEAT_PTP, FEAT_TRANSIENT_PAIRING};
+        let app = App::for_tests();
+        let homepod = |mac: &str, model: &str| AirPlayRenderer {
+            friendly_name: "Kitchen".into(),
+            mac_id: mac.into(),
+            ip: "192.168.1.40".parse().unwrap(),
+            port: 7000,
+            airplay_port: Some(7000),
+            encryption_types: vec![0],
+            codecs: vec![0, 1],
+            password_protected: false,
+            encryption_key_required: false,
+            features: Some(FEAT_AUDIO | FEAT_PTP | FEAT_TRANSIENT_PAIRING),
+            pk: None,
+            model: Some(model.into()),
+            group: None,
+            pair: None,
+            raop: Default::default(),
+            firmware: None,
+        };
+        let mini = homepod("0E0000000061", "AudioAccessory5,1");
+        let id = mini.stable_id();
+        let store = |change: i32, choice| {
+            app.user_config.lock().unwrap().speaker_settings.insert(
+                id.clone(),
+                SpeakerSettings { delay_change_ms: change, delay_choice: Some(choice), ..Default::default() },
+            );
+        };
+        store(-150, DelayChoice::Short);
+        let d = app.delay_for_airplay(&mini);
+        assert_eq!((d.homepod_realtime, d.homepod_latency_ms), (true, super::super::HOMEPOD_MINI_FLOOR_MS));
+        assert_eq!(app.delay.state().started, Some((id.clone(), -80)), "the session begins with the change that applies");
+        // It said it needs 100 ms.
+        app.delay.note_need(&id, 100);
+        assert_eq!(app.delay_for_airplay(&mini).homepod_latency_ms, 150);
+        assert_eq!(app.user_config.lock().unwrap().speaker_settings[&id].delay_change_ms, -150, "what was stored stays");
+        // On Steady, the profile it may fall back to keeps the floor too.
+        store(-150, DelayChoice::Steady);
+        let d = app.delay_for_airplay(&mini);
+        assert_eq!((d.homepod_realtime, d.homepod_latency_ms), (false, 150));
+        // Above the floor nothing is raised.
+        store(-25, DelayChoice::Short);
+        assert_eq!(app.delay_for_airplay(&mini).homepod_latency_ms, 175);
+        // Another HomePod's floor, before it reports.
+        let other = homepod("0E0000000062", "AudioAccessory6,1");
+        app.user_config.lock().unwrap().speaker_settings.insert(
+            other.stable_id(),
+            SpeakerSettings { delay_change_ms: -150, delay_choice: Some(DelayChoice::Short), ..Default::default() },
+        );
+        assert_eq!(app.delay_for_airplay(&other).homepod_latency_ms, super::super::HOMEPOD_OTHER_FLOOR_MS);
+        // A pair of minis.
+        let pair = AirPlayRenderer {
+            pair: Some(StereoPair {
+                tsid: "kitchen-pair".into(),
+                members: vec![homepod("0E0000000063", "AudioAccessory5,1"), homepod("0E0000000064", "AudioAccessory5,1")],
+                expected: 2,
+            }),
+            ..homepod("0E0000000063", "AudioAccessory5,1")
+        };
+        app.user_config.lock().unwrap().speaker_settings.insert(
+            pair.stable_id(),
+            SpeakerSettings { delay_change_ms: -190, delay_choice: Some(DelayChoice::Short), ..Default::default() },
+        );
+        assert_eq!(app.delay_for_airplay(&pair).homepod_latency_ms, super::super::HOMEPOD_MINI_FLOOR_MS);
+        app.request_shutdown();
+    }
+
+    /// A speaker added by its address announced nothing over AirPlay 1, so
+    /// its connect and its row agree: no known family, Steady by default,
+    /// whatever its `/info` said of AirPlay 2.
+    #[test]
+    fn a_speaker_added_by_its_address_is_of_no_known_family() {
+        use crate::manual_speakers::{airplay_renderer, ManualKind, ManualSpeaker};
+        let entry = ManualSpeaker { kind: ManualKind::AirPlay, name: "Garage".into(), host: "192.0.2.40".into(), port: 7000 };
+        let r = airplay_renderer(&entry, "192.0.2.40".parse().unwrap(), None);
+        assert_eq!(airplay_family(&r), Family::Unknown);
+        let app = App::for_tests();
+        let s = app.delay_status_of(&r.stable_id());
+        assert_eq!((s.kind, s.choice), (Kind::AirPlay { buffered_on_steady: false, family: Family::Unknown }, Some(DelayChoice::Steady)));
+        app.request_shutdown();
+    }
+
+    #[test]
+    fn resetting_an_inherited_delay_adopts_the_current_default_for_one_speaker() {
+        let app = App::for_tests();
+        app.user_config.lock().unwrap().airplay_latency_ms = 500;
+        let first = "airplay:0A0000000001";
+        let second = "airplay:0A0000000002";
+        let before = app.delay_status_of(first);
+        let other = app.delay_status_of(second);
+        assert!(app.delay_carried_over(first, before.kind));
+        app.reset_carried_delay(first);
+        let after = app.delay_status_of(first);
+        assert!(!app.delay_carried_over(first, after.kind));
+        assert_eq!((after.choice, after.figure.with_change(after.change_ms)), (before.choice, super::super::SHORT_BASE_MS));
+        assert!(app.delay_carried_over(second, other.kind));
+        assert_eq!(app.delay_status_of(second), other);
+        app.request_shutdown();
+    }
+
+    #[test]
     fn a_change_is_stored_at_once_and_stops_at_the_limit() {
         let app = App::for_tests();
         let out = app.change_delay(Some("uuid:kitchen"), Request::Remove(150)).unwrap();
@@ -1045,7 +1454,7 @@ mod tests {
             Some(Bound {
                 id: OFFICE.into(),
                 name: "Office".into(),
-                kind: Kind::AirPlay { buffered_on_steady: false },
+                kind: Kind::AirPlay { buffered_on_steady: false, family: Family::Unknown },
                 live: Live::default(),
             })
         }

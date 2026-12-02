@@ -8,11 +8,38 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 #[derive(Default)]
-pub(super) struct WindowsDesk(Mutex<Option<(Instant, bool)>>);
+pub(super) struct WindowsDesk {
+    reader: Mutex<Option<(Instant, bool)>>,
+    popups: Mutex<Option<(Instant, crate::platform::PopupSettings)>>,
+}
 
 impl crate::platform::Desk for WindowsDesk {
+    fn popup_settings(&self) -> crate::platform::PopupSettings {
+        use windows_sys::Win32::UI::{Shell::{SHQueryUserNotificationState, QUNS_ACCEPTS_NOTIFICATIONS},
+            WindowsAndMessaging::{SystemParametersInfoW, SPI_GETMESSAGEDURATION}};
+        use windows::UI::Notifications::{ToastNotificationManager, ToastNotificationMode};
+        let mut cache = self.popups.lock().unwrap();
+        if let Some((at, settings)) = *cache {
+            if at.elapsed() < Duration::from_secs(1) { return settings; }
+        }
+        // The engine can ask from a worker that hasn't used WinRT yet.
+        let _apartment = super::Apartment::enter().ok();
+        let restricted = ToastNotificationManager::GetDefault().and_then(|user| user.NotificationMode())
+            .is_ok_and(|mode| matches!(mode, ToastNotificationMode::PriorityOnly | ToastNotificationMode::AlarmsOnly));
+        let mut minimum_seconds = 0u32;
+        let mut state = 0;
+        // Both calls write a single 32-bit value.
+        let settings = unsafe {
+            SystemParametersInfoW(SPI_GETMESSAGEDURATION, 0, (&raw mut minimum_seconds).cast(), 0);
+            let quiet_desktop = SHQueryUserNotificationState(&mut state) >= 0 && state != QUNS_ACCEPTS_NOTIFICATIONS;
+            crate::platform::PopupSettings { minimum_seconds, quiet_desktop: restricted || quiet_desktop }
+        };
+        *cache = Some((Instant::now(), settings));
+        settings
+    }
+
     fn screen_reader(&self) -> bool {
-        let mut cached = self.0.lock().unwrap();
+        let mut cached = self.reader.lock().unwrap();
         if let Some((at, running)) = *cached {
             if at.elapsed() < Duration::from_secs(1) {
                 return running;

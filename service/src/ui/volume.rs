@@ -23,13 +23,14 @@ pub struct Slider<'a> {
     max_allowed: Option<f32>,
     faint: bool,
     flyout: bool,
+    tip: Option<&'a str>,
 }
 
 impl<'a> Slider<'a> {
     /// `name` is what it sets, for readers of the display (*Kitchen's
     /// volume*, *Bass*).
     pub fn new(value: f32, range: std::ops::RangeInclusive<f32>, name: &'a str) -> Self {
-        Slider { value, range, step: 1.0, name, tick: None, max_allowed: None, faint: false, flyout: false }
+        Slider { value, range, step: 1.0, name, tick: None, max_allowed: None, faint: false, flyout: false, tip: None }
     }
 
     /// The unit a key press moves (1 by default); values snap to it.
@@ -56,6 +57,11 @@ impl<'a> Slider<'a> {
         self
     }
 
+    pub(crate) fn tip(mut self, words: Option<&'a str>) -> Self {
+        self.tip = words;
+        self
+    }
+
     /// A track press seeks immediately, while grabbing the thumb preserves
     /// the pointer’s offset. Positions land on whole pixels.
     pub(crate) fn flyout(mut self) -> Self {
@@ -66,9 +72,17 @@ impl<'a> Slider<'a> {
     /// Draw it across the available width, 20 points tall; the new value
     /// while the person drags, clicks or uses the keys.
     pub fn show(self, ui: &mut Ui) -> Option<f32> {
+        self.show_with_focus(ui, false)
+    }
+
+    pub(crate) fn show_with_focus(self, ui: &mut Ui, focus: bool) -> Option<f32> {
         let t = Theme::of(ui.ctx());
         let sense = if self.flyout && !ui.is_enabled() { Sense::hover() } else { Sense::click_and_drag() };
         let (track, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), sense);
+        if focus {
+            resp.request_focus();
+            resp.scroll_to_me(Some(egui::Align::Center));
+        }
         resp.widget_info(|| WidgetInfo::slider(!self.flyout || ui.is_enabled(), self.value as f64, self.name));
         let (lo, hi) = (*self.range.start(), *self.range.end());
         let top = self.max_allowed.unwrap_or(hi).min(hi);
@@ -95,7 +109,10 @@ impl<'a> Slider<'a> {
                 .filter(|_| resp.dragged() || resp.clicked() || resp.is_pointer_button_down_on())
                 .map(|p| p.x)
         };
+        let mut at_limit = top < hi && resp.dragged()
+            && resp.interact_pointer_pos().is_some_and(|p| p.x >= x_of(top));
         if let Some(x) = pointer_x {
+            at_limit = top < hi && x >= x_of(top);
             let f = ((x - x0) / (x1 - x0).max(1.0)).clamp(0.0, 1.0);
             let to = snap(lo + f * (hi - lo));
             if to != self.value {
@@ -121,6 +138,7 @@ impl<'a> Slider<'a> {
                 s
             });
             if steps != 0.0 {
+                at_limit |= top < hi && steps > 0.0 && self.value + steps * self.step >= top;
                 let to = snap(self.value + steps * self.step);
                 if to != self.value {
                     out = Some(to);
@@ -138,7 +156,13 @@ impl<'a> Slider<'a> {
         let thumb_x = if self.flyout { p.round_to_pixel(x_of(out.unwrap_or(self.value))) } else { x_of(self.value) };
         let fill = if self.faint { t.c.text_disabled } else { t.c.accent };
         let (left, right) = (track.left(), track.right());
-        p.rect_filled(bar(left, right), 2.0, t.c.track);
+        let end = if self.flyout && top < hi { x_of(top) } else { right };
+        p.rect_filled(bar(left, end), 2.0, t.c.track);
+        let mut x = end + 3.0;
+        while x < right {
+            p.circle_filled(egui::pos2(x, cy), 1.0, t.c.track);
+            x += 4.0;
+        }
         p.rect_filled(bar(left, thumb_x), 2.0, fill);
         if let Some(at) = self.tick {
             let mut tick = Rect::from_center_size(egui::pos2(x_of(at), cy), Vec2::new(2.0, 14.0));
@@ -150,7 +174,9 @@ impl<'a> Slider<'a> {
             p.rect_filled(tick, 1.0, t.c.text_secondary);
         }
         let thumb = egui::pos2(thumb_x, cy);
-        p.circle_filled(thumb + Vec2::new(0.0, 0.5), 10.5, t.c.card_border);
+        if t.mode.contrast().is_none() {
+            p.circle_filled(thumb + Vec2::new(0.0, 0.5), 10.5, t.c.card_border);
+        }
         p.circle(thumb, 10.0, if self.flyout { t.c.card } else { t.c.control }, Stroke::new(1.0_f32, t.c.control_border));
         let dot = if l.pressed {
             6.5
@@ -162,6 +188,18 @@ impl<'a> Slider<'a> {
         p.circle_filled(thumb, dot / 2.0, fill);
         if l.focused {
             focus_ring(p, track.expand2(Vec2::new(2.0, 4.0)), 4.0, false, &t);
+        }
+        if let Some(tip) = self.tip {
+            let now = ui.input(|i| i.time);
+            let key = resp.id.with("limit explanation");
+            if at_limit {
+                ui.data_mut(|d| d.insert_temp(key, now + 2.0));
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs(2));
+            }
+            if resp.hovered() || resp.has_focus() && ui.data(|d| d.get_temp::<f64>(key)).is_some_and(|until| now < until) || at_limit {
+                let anchor = Rect::from_center_size(thumb, Vec2::splat(20.0));
+                egui::show_tooltip_for(ui.ctx(), ui.layer_id(), key, &anchor, |ui| { ui.label(tip); });
+            }
         }
         out
     }

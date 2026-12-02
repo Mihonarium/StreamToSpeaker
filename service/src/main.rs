@@ -9,7 +9,7 @@
 //!     threads run. Use for service installs or when running over SSH.
 //!
 //! Settings enables phone and script control independently. `--web` enables
-//! the phone page at `/r/<key>/`. API calls send an enabled phone or scripts
+//! the phone page at `/r/<key>/`. Scripts send their own enabled
 //! key as `Authorization: Bearer <key>`. `--web-link` prints the phone link.
 
 // Windows subsystem = "windows" — no console window ever auto-allocated.
@@ -123,8 +123,7 @@ struct Cli {
     #[arg(long, default_value_t = false, hide = true)]
     startup: bool,
 
-    /// Enable Control from your phone. Its secret link opens the page and
-    /// authorizes API calls. Settings can also enable a separate scripts key.
+    /// Enable Control from your phone for this run.
     /// --headless prints the link at start, and --web-link prints it on demand.
     #[arg(long, default_value_t = false)]
     web: bool,
@@ -1096,11 +1095,11 @@ fn start_http(app: &Arc<App>, port_asked: bool) -> Result<u16> {
     };
     let stream_client_allowed: StreamClientAllowedCallback = {
         let app2 = app.clone();
-        Arc::new(move |ip, offer| app2.check_listening_peer(ip, offer))
+        Arc::new(move |ip, offer, plays| app2.check_stream_request(ip, offer, plays))
     };
     let stream_goes_on: StreamClientAllowedCallback = {
         let app2 = app.clone();
-        Arc::new(move |ip, _| app2.check_open_peer(ip))
+        Arc::new(move |ip, _, _| app2.check_open_peer(ip))
     };
 
     let listening = start_stream_server_with(HttpServerConfig {

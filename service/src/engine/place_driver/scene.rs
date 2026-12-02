@@ -4,9 +4,10 @@ use super::*;
 use crate::delay::{self, DelayChoice, DelayStatus};
 use crate::engine::facts::delay_range;
 use crate::model::facts::{
-    DelaySteps, Level, NoticeFacts, Progress, SearchFacts, SearchPhase, SpeakerDelay, SpeakerKind, VolumeFacts,
+    CutOutOffer, DelayFrom, DelaySteps, Level, NoticeFacts, Progress, SearchFacts, SearchPhase, SpeakerDelay, SpeakerKind,
+    VolumeFacts,
 };
-pub(super) const CANT_FIND_AFTER_MS: u64 = 10_000;
+const SEARCH_WINDOW: Duration = Duration::from_secs(10);
 use crate::model::scene::{Scene, SpeakerSeen, WaySeen};
 use crate::model::situation::SpeakerNow;
 use crate::model::text::t;
@@ -26,10 +27,22 @@ impl PlaceDriver {
         // The rules know an app by the name of its program's file; people
         // read the name Windows shows for it.
         for s in &mut situation.standing {
-            if let crate::model::situation::Standing::AppElsewhere { app, .. } = s {
-                if let Some(name) = self.app_names.get(app.as_str()) {
-                    *app = name.clone();
+            use crate::model::situation::Standing;
+            let display_name = |app: &mut String| {
+                if let Some(name) = self.app_names.get(app) { app.clone_from(name); }
+            };
+            match s {
+                Standing::AppElsewhere { app, .. } => display_name(app),
+                Standing::OnlySomeApps { apps, .. } => {
+                    if apps.iter().any(String::is_empty) {
+                        apps.clear();
+                    } else {
+                        apps.iter_mut().for_each(display_name);
+                        apps.sort();
+                        apps.dedup();
+                    }
                 }
+                _ => {}
             }
         }
         let place = situation.place_speaker();
@@ -95,14 +108,15 @@ impl PlaceDriver {
             })
             .unwrap_or(Progress::Settled);
         let mut search = SearchFacts::default();
-        if self.app.discovery.is_none() && self.app.airplay_discovery.is_none() {
+        if !self.app.speaker_search_enabled() {
             search.phase = SearchPhase::Off;
-        } else if !w.speakers.iter().any(|s| s.found) {
-            search.phase = if now.mono_ms < CANT_FIND_AFTER_MS {
-                SearchPhase::Looking
-            } else {
-                SearchPhase::NoneFound
-            };
+        } else {
+            let status = self.app.search_status.lock().unwrap();
+            search.searching = status.error.is_none() && (status.started.elapsed() < SEARCH_WINDOW
+                || self.app.rescan_in_flight.load(std::sync::atomic::Ordering::Acquire));
+            if !w.speakers.iter().any(|s| s.found && self.list.iter().any(|row| row.id == s.id && !row.hidden)) {
+                search.phase = if search.searching { SearchPhase::Looking } else { SearchPhase::NoneFound };
+            }
         }
         // Before the scene: its fields below hold the settings' lock until
         // the scene is made, and these facts take that lock too.
@@ -112,6 +126,7 @@ impl PlaceDriver {
             attempt: self.core.switch_generation(),
             lang: self.lang,
             start_at_sign_in: matches!(situation.first_run, Some(crate::model::situation::FirstRunStep::Three { .. })) && crate::autostart::is_enabled(),
+            apps_on_ours: self.apps_on_ours.clone().filter(|_| w.playback_on_pc() && obs.ours.is_some()),
             situation,
             speakers,
             unlisted,
@@ -144,7 +159,6 @@ impl PlaceDriver {
                 crate::discovery_net::Resolved::Paused { name } => Some(name),
                 _ => None,
             },
-            lab_on: app.lab_on(),
             update: app.update_offer(),
             updated_to: app.updated_to(),
             donation_due: self.donation_showing || app.should_show_donation_prompt(),
@@ -216,22 +230,39 @@ impl PlaceDriver {
             }
             let status = match way {
                 WayChoice::Native => {
-                    let app_id = ids?.native.as_deref()?;
+                    // A Sonos group can bind its coordinator under another row.
+                    // Read the same active setting that a delay press edits.
+                    let bound = self.bound_as.as_ref().filter(|(_, _, row)| row == id && state.way == way);
+                    let app_id = bound.map(|(_, bound, _)| bound.as_str()).or_else(|| ids?.native.as_deref())?;
                     self.app.delay_status_of(app_id)
                 }
                 _ => self.airplay_preview(ap?, way),
             };
-            // Music Assistant sets its own delay. Its row offers no delay controls.
-            if let Some((range, applies)) = delay_range(&status) {
+            let mut delay = SpeakerDelay {
+                own_ms: status.figure.own_ms,
+                change_ms: status.change_ms,
+                floor_ms: status.figure.floor_ms,
+                from: match status.figure.from {
+                    delay::FigureFrom::Asked => DelayFrom::Asked,
+                    delay::FigureFrom::Reported => DelayFrom::Reported,
+                },
+            };
+            if let Some(ms) = self.app.checked_delay_ms(&status, way, way == state.way) {
+                delay.from = DelayFrom::Measured(ms);
+            }
+            // Music Assistant owns the setting. Its page can still show a listening check.
+            let limits = delay_range(&status).or_else(|| (id.is_music_assistant() && matches!(delay.from, DelayFrom::Measured(_)))
+                .then_some((crate::model::facts::DelayRange { max_removed_ms: 0, max_added_ms: 0 }, crate::model::facts::Applies::Fixed)));
+            if let Some((range, applies)) = limits {
                 ways.push(WaySeen {
-                    way,
-                    delay: SpeakerDelay {
-                        own_ms: status.own_delay_ms,
-                        measured: false,
-                        change_ms: status.change_ms,
-                    },
+                    way, delay,
+                    adjustment_floor_ms: status.adjustment_floor_ms,
                     range,
                     applies,
+                    offer: status.offer.map(|o| match o.what {
+                        delay::Offered::Add(ms) => CutOutOffer::Add { ms },
+                        delay::Offered::UseSteady => CutOutOffer::UseSteady,
+                    }),
                 });
             }
         }
@@ -239,8 +270,25 @@ impl PlaceDriver {
             DelayChoice::Short => WayChoice::AirPlayShort,
             DelayChoice::Steady => WayChoice::AirPlaySteady,
         });
+        let mut realtime = crate::model::scene::RealtimeSeen::default();
+        let mut carried_delay = false;
+        if let Some(ap) = ap {
+            let settings = self.app.speaker_settings(&ap.id);
+            // Buffered can use the same transport. Only an answer about the named
+            // Real time choice belongs on its line.
+            realtime.heard = settings.realtime_answer;
+            realtime.failed = settings.realtime_start_failed;
+            realtime.back_to_buffered = self.realtime_until.get(id).is_some_and(|until| self.clock().mono_ms < *until);
+            carried_delay = self.app.delay_carried_over(&ap.id, ap.kind);
+        }
+        let airplay_id = ids.and_then(|s| s.airplay.as_deref());
+        let needs_airplay_password = airplay_id.is_some_and(|key| {
+            self.app.asked_for_password(key) || (self.list.iter().any(|s| s.id.as_str() == key && s.advertises_password)
+                && !self.app.user_config.lock().unwrap().airplay_passwords.contains_key(key))
+        });
         Some(SpeakerSeen {
-            airplay_id: ids.and_then(|s| s.airplay.as_deref()).map(SpeakerId::new),
+            realtime, carried_delay, needs_airplay_password,
+            airplay_id: airplay_id.map(SpeakerId::new),
             id: id.clone(),
             way: state.way,
             ways,
@@ -254,7 +302,8 @@ impl PlaceDriver {
     }
 
     /// The other AirPlay line previews a fresh connection with that
-    /// choice. The active session's buffered flag belongs to its own way.
+    /// choice. The active session's buffered flag belongs to its own way,
+    /// and so does an offer after its sound cut out.
     fn airplay_preview(&self, current: &DelayStatus, way: WayChoice) -> DelayStatus {
         let choice = if way == WayChoice::AirPlayShort {
             DelayChoice::Short
@@ -263,20 +312,18 @@ impl PlaceDriver {
         };
         let mut status = current.clone();
         if current.choice.is_some_and(|c| c != choice) {
-            let mut saved = self.app.speaker_settings(&current.id);
-            saved.delay_choice = Some(choice);
-            let setting = delay::setting(
-                current.kind,
-                &saved,
-                &delay::Earlier::default(),
-                &delay::Live::default(),
-            );
+            let setting = self.app.delay_preview(&current.id, current.kind, choice);
             status.choice = setting.choice;
             status.own_delay_ms = setting.own_ms;
             status.delay_ms = setting.delay_ms();
+            status.figure = setting.figure();
+            status.adjustment_floor_ms = status.figure.floor_ms;
             status.change_ms = setting.change_ms;
             status.limits = setting.limits;
             status.applies = setting.applies;
+            status.offer = None;
+            status.loss = None;
+            status.active_lead_ms = None;
         }
         status
     }

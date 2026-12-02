@@ -15,6 +15,46 @@ fn dropped() -> Rig {
     r
 }
 
+#[test]
+fn clock_handoff_connects_immediately_and_keeps_the_full_lock_window() {
+    let mut r = Rig::playing_on_kitchen();
+    r.speaker(K, SpeakerSignal::FollowAirPlayClock);
+    let job = r.job(Purpose::SoundStarted);
+    assert!(!job.look_first);
+    r.wait(numbers::FOLLOW_CONNECT_MS - 1);
+    assert_eq!((r.sit().doing, r.sit().note), (Doing::Connecting, None));
+    assert_eq!(r.job(Purpose::SoundStarted), job);
+    r.end(Purpose::SoundStarted, Ended::Ready);
+    assert!(r.jobs.is_empty());
+}
+
+#[test]
+fn sound_start_allows_a_remembered_follower_to_lock() {
+    let mut r = rested();
+    r.w.speakers.iter_mut().find(|s| s.id == id(K)).unwrap().follows_airplay_clock = true;
+    r.play(SPOTIFY);
+    let job = r.job(Purpose::SoundStarted);
+    r.wait(numbers::FOLLOW_CONNECT_MS - 1);
+    assert_eq!(r.job(Purpose::SoundStarted), job);
+}
+
+#[test]
+fn airplay_media_loss_retries_five_times_from_each_failure() {
+    let mut r = Rig::playing_on_kitchen();
+    r.speaker(K, SpeakerSignal::AirPlaySendFailed);
+    for delay in [1000, 2000, 5000, 10000, 15000] {
+        r.wait(delay - 1);
+        assert!(r.jobs.is_empty());
+        r.wait(1);
+        let job = r.job(Purpose::Retry);
+        r.wait(3100);
+        assert_eq!(r.job(Purpose::Retry), job, "allow the pending handshake to finish");
+        r.end(Purpose::Retry, Ended::NotResponding);
+    }
+    assert_eq!(r.sit().spot, this_pc());
+    assert!(r.jobs.is_empty());
+}
+
 /// … and didn't respond within the tries: the sound is on this PC.
 fn moved() -> Rig {
     let mut r = dropped();
@@ -319,7 +359,7 @@ fn a_failed_start_can_leave_the_speaker_the_place() {
     assert!(asks_no_player(&dos));
     r.wait(500);
     let s = r.sit();
-    assert_eq!((s.spot.clone(), s.doing, s.away), (Spot::Speaker(id(K)), Doing::Playing, Some(Away::NotResponding)));
+    assert_eq!((s.spot.clone(), s.doing, s.away), (Spot::Speaker(id(K)), Doing::NothingPlaying, Some(Away::NotResponding)));
     assert!(matches!(cause(&r), Some(Cause::NotRespondingAtStart { .. })));
     assert!(matches!(popup(&r), Some(Popup::Note(_))));
     // Someone else playing there, or a code it asks for, moves the sound
@@ -355,6 +395,101 @@ fn a_speaker_that_asks_for_its_code_is_never_available_again_by_itself() {
     let n = note(&r).expect("the note stands");
     assert!(!n.available_again && n.failure());
     assert_eq!(n.button(), Some(NoteButton::EnterSecret(id(K), Secret::Code)));
+}
+
+#[test]
+fn resuming_a_speaker_keeps_the_level_and_names_the_player_until_it_plays() {
+    let mut r = Rig::playing_on_kitchen();
+    r.sound(GAME);
+    r.wait(4_000);
+    r.speaker(K, SpeakerSignal::PausedAtSpeaker);
+    assert_eq!(r.sit().standing, vec![Standing::PausedAtSpeaker { speaker: id(K) }]);
+    r.cmd(Command::PlayOnSpeaker(id(K))).unwrap();
+    r.take();
+    r.end(Purpose::Resume, Ended::Ready);
+    let actions = r.take();
+    assert!(asks_no_player(&actions) && !actions.iter().any(|a| matches!(a, Do::Windows(_) | Do::SetLevel { .. })));
+    let paused = vec![Standing::PausedPlayer { speaker: id(K), app: "Spotify".into() }];
+    assert_eq!(r.sit().standing, paused);
+    r.speaker(K, SpeakerSignal::PlayingOurStream);
+    assert_eq!(r.sit().standing, paused);
+    r.play(SPOTIFY);
+    assert!(r.sit().standing.is_empty());
+}
+
+#[test]
+fn the_button_that_plays_the_paused_speaker_stays_until_it_plays_or_its_stream_ends() {
+    let mut r = Rig::playing_on_kitchen();
+    r.sound(GAME);
+    r.wait(4_000);
+    r.speaker(K, SpeakerSignal::PausedAtSpeaker);
+    let paused = vec![Standing::PausedAtSpeaker { speaker: id(K) }];
+    // The game goes quiet, then sounds again: Kitchen is still paused, and
+    // the button stays.
+    r.silence(GAME);
+    r.wait(6_000);
+    assert_eq!(r.sit().standing, paused);
+    r.sound(GAME);
+    r.wait(4_000);
+    assert_eq!(r.sit().standing, paused);
+    r.take();
+    assert!(r.cmd(Command::PlayOnSpeaker(id(K))).is_ok());
+    assert!(connects(&r.take(), Purpose::Resume));
+    r.end(Purpose::Resume, Ended::Ready);
+    assert!(!r.sit().standing.contains(&paused[0]));
+    // Played again on the speaker itself: the same.
+    let mut r = Rig::playing_on_kitchen();
+    r.sound(GAME);
+    r.wait(4_000);
+    r.speaker(K, SpeakerSignal::PausedAtSpeaker);
+    r.silence(GAME);
+    r.wait(6_000);
+    r.speaker(K, SpeakerSignal::PlayingOurStream);
+    // Spotify, which its pause stopped, is another matter: named as itself.
+    assert_eq!(r.sit().standing, vec![Standing::PausedPlayer { speaker: id(K), app: SPOTIFY.into() }]);
+    // Its session ends: nothing is paused at a speaker that doesn't play.
+    let mut r = Rig::playing_on_kitchen();
+    r.sound(GAME);
+    r.wait(4_000);
+    r.speaker(K, SpeakerSignal::PausedAtSpeaker);
+    r.cmd(Command::Switch { place: Place::ThisPc, way: None }).unwrap();
+    assert!(!r.sit().standing.iter().any(|s| matches!(s, Standing::PausedAtSpeaker { .. })));
+}
+
+#[test]
+fn a_script_may_play_the_paused_speaker_again_as_the_phone_may() {
+    for from in [Surface::Api, Surface::Phone, Surface::Panel] {
+        let mut r = Rig::playing_on_kitchen();
+        r.sound(GAME);
+        r.wait(4_000);
+        r.speaker(K, SpeakerSignal::PausedAtSpeaker);
+        r.take();
+        assert_eq!(r.cmd_from(from, Command::PlayOnSpeaker(id(K))), Ok(Effect::Done), "{from:?}");
+        assert!(connects(&r.take(), Purpose::Resume), "{from:?}");
+    }
+    // Nowhere else: the tray and the shortcuts don't offer it.
+    let mut r = Rig::playing_on_kitchen();
+    r.sound(GAME);
+    r.wait(4_000);
+    r.speaker(K, SpeakerSignal::PausedAtSpeaker);
+    assert_eq!(r.cmd_from(Surface::Shortcut, Command::PlayOnSpeaker(id(K))), Err(Refusal::WindowOnly));
+}
+
+#[test]
+fn play_on_a_paused_speaker_that_plays_something_else_now_takes_nothing_from_it() {
+    let mut r = Rig::playing_on_kitchen();
+    r.sound(GAME);
+    r.wait(4_000);
+    r.speaker(K, SpeakerSignal::PausedAtSpeaker);
+    r.cmd(Command::PlayOnSpeaker(id(K))).unwrap();
+    r.take();
+    r.end(Purpose::Resume, Ended::Busy { who: None });
+    let dos = r.take();
+    assert!(!dos.iter().any(|d| matches!(d, Do::Connect(_))), "no other try takes it: {dos:?}");
+    // As the speaker's own word would: the sound goes on from this PC, and
+    // the note says why.
+    assert_eq!(r.sit().spot, this_pc());
+    assert!(matches!(cause(&r), Some(Cause::PlayingElse { .. })));
 }
 
 #[test]
@@ -416,7 +551,7 @@ fn the_speakers_own_pause_and_play_are_passed_on() {
             },
         },
         Row {
-            name: "… until that sound ends",
+            name: "… and while it is quiet a moment: the speaker is still paused",
             given: || {
                 let mut r = Rig::playing_on_kitchen();
                 r.sound(GAME);
@@ -428,7 +563,7 @@ fn the_speakers_own_pause_and_play_are_passed_on() {
                 r.silence(GAME);
                 r.wait(6_000);
             },
-            then: |r, _| assert!(r.sit().standing.is_empty()),
+            then: |r, _| assert_eq!(r.sit().standing, vec![Standing::PausedAtSpeaker { speaker: id(K) }]),
         },
         Row {
             name: "play pressed on the speaker starts the players its pause stopped only where that is counted on",
@@ -518,23 +653,23 @@ fn someone_else_playing_on_the_speaker() {
             },
         },
         Row {
-            name: "a room taken into another group has no way back until it leaves the group",
+            name: "a group report never disconnects a playing room",
             given: Rig::playing_on_kitchen,
             when: |r| r.speaker(K, SpeakerSignal::GroupedInto { with: "Living Room".into() }),
             then: |r, _| {
-                assert!(matches!(cause(r), Some(Cause::GroupedInto { with, .. }) if with == "Living Room"));
-                assert_eq!((r.sit().spot, button(r)), (this_pc(), None));
+                assert_eq!(r.sit().spot, Spot::Speaker(id(K)));
+                assert!(cause(r).is_none());
             },
         },
         Row {
-            name: "… then a plain switch",
+            name: "the room leaving again keeps playing",
             given: || {
                 let mut r = Rig::playing_on_kitchen();
                 r.speaker(K, SpeakerSignal::GroupedInto { with: "Living Room".into() });
                 r
             },
             when: |r| r.speaker(K, SpeakerSignal::LeftGroup),
-            then: |r, _| assert_eq!(button(r), Some(NoteButton::SwitchTo(id(K)))),
+            then: |r, _| assert_eq!(r.sit().spot, Spot::Speaker(id(K))),
         },
     ]);
 }
@@ -603,7 +738,10 @@ fn the_note_follows_whether_the_speaker_can_play_again() {
             when: |r| r.speaker(K, SpeakerSignal::Responding),
             then: |r, _| {
                 assert!(note(r).expect("the note still stands").available_again);
-                assert_eq!(popup(r), None, "nothing by the clock");
+                assert_eq!(popup(r), note(r).map(Popup::Note), "the visible failure updates when the speaker answers");
+                r.wait(16_000);
+                assert_eq!(popup(r), None, "the recovery has a reading time");
+                assert!(note(r).unwrap().available_again);
             },
         },
         Row {
@@ -839,4 +977,45 @@ fn upnp_playing_ends_the_pause_reported_by_the_speaker() {
     r.speaker(K, transport("PLAYING"));
     assert!(!r.sit().standing.contains(&paused));
     assert_eq!(r.sit().doing, Doing::Playing);
+}
+
+#[test]
+fn a_pick_interrupts_clock_handoff_and_media_retries() {
+    for from in [Surface::Tray, Surface::Panel] {
+        for follow in [true, false] {
+            let bedroom = Command::Switch { place: Place::Speaker(id(B)), way: None };
+            for command in [Command::CancelSwitch, Command::Switch { place: Place::ThisPc, way: None }, Command::Quit, bedroom.clone()] {
+                let mut r = Rig::playing_on_kitchen();
+                let job = if follow {
+                    r.speaker(K, SpeakerSignal::FollowAirPlayClock);
+                    r.job(Purpose::SoundStarted)
+                } else {
+                    r.speaker(K, SpeakerSignal::AirPlaySendFailed);
+                    r.wait(1000);
+                    r.job(Purpose::Retry)
+                };
+                r.cmd_from(from, command.clone()).unwrap();
+                assert!(r.out.contains(&Do::Supersede(job.gen)));
+                r.event(Event::Connected { gen: job.gen, ended: Ended::Ready });
+                if command == bedroom {
+                    r.end(Purpose::Switch, Ended::Ready);
+                    assert_eq!(r.sit().spot, Spot::Speaker(id(B)));
+                } else {
+                    assert_eq!(r.sit().spot, this_pc());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_media_retry_without_a_reply_ends_at_the_deadline() {
+    let mut r = Rig::playing_on_kitchen();
+    r.speaker(K, SpeakerSignal::AirPlaySendFailed);
+    r.wait_long(numbers::FOLLOW_CONNECT_MS - 1);
+    let job = r.job(Purpose::Retry);
+    r.wait(1);
+    assert_eq!(r.sit().spot, this_pc());
+    assert!(r.out.contains(&Do::Supersede(job.gen)));
+    assert!(r.sit().note.is_some());
 }

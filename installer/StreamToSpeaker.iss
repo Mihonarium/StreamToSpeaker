@@ -189,9 +189,9 @@ WinVersionTooLowError=Stream To Speaker needs Windows 10 version 1809 or later, 
 OnlyOnTheseArchitectures=Stream To Speaker can't be installed on this PC. Its sound driver needs 64-bit Windows on an Intel or AMD processor; it doesn't run on ARM processors or on 32-bit Windows.
 FinishedRestartMessage=Windows must restart to finish installing Stream To Speaker's sound driver.%n%nRestart now?
 ConfirmUninstall=Remove %1 from this PC?%n%nIt is closed in every account on this PC. Each account's settings and speakers are kept.
-UninstalledAll=%1's uninstall is finished.%n%nEach account's settings and speakers stay in its AppData\Roaming\StreamToSpeaker folder, and its log in AppData\Local\StreamToSpeaker, so installing it again brings them back. To remove them too, delete those folders.
-UninstalledMost=%1's uninstall is finished, but some of its files couldn't be removed: delete them by hand, in the folder it was installed in.%n%nEach account's settings and speakers stay in its AppData\Roaming\StreamToSpeaker folder, and its log in AppData\Local\StreamToSpeaker. To remove them too, delete those folders.
-UninstalledAndNeedsRestart=%1's uninstall is finished. Until Windows restarts, its sound driver stays loaded and its sound output can still show in Windows' list of outputs.%n%nEach account's settings and speakers stay in its AppData\Roaming\StreamToSpeaker folder, and its log in AppData\Local\StreamToSpeaker. To remove them too, delete those folders.%n%nRestart now?
+UninstalledAll=%1 was removed from this PC.%n%nEach account's settings and speakers stay in its AppData\Roaming\StreamToSpeaker folder, and its log in AppData\Local\StreamToSpeaker, so installing it again brings them back. To remove them too, delete those folders.
+UninstalledMost=%1 was removed from this PC, but some of its files couldn't be removed: delete them by hand, in the folder it was installed in.%n%nEach account's settings and speakers stay in its AppData\Roaming\StreamToSpeaker folder, and its log in AppData\Local\StreamToSpeaker. To remove them too, delete those folders.
+UninstalledAndNeedsRestart=%1 was removed from this PC. Until Windows restarts, its sound driver stays loaded and its output device can still show in Windows' sound settings.%n%nEach account's settings and speakers stay in its AppData\Roaming\StreamToSpeaker folder, and its log in AppData\Local\StreamToSpeaker. To remove them too, delete those folders.%n%nRestart now?
 
 [CustomMessages]
 ServerRefused=Stream To Speaker can't be installed on Windows Server: its sound driver runs only on Windows 10 and Windows 11. Nothing was changed.
@@ -206,41 +206,46 @@ CloseUnknown=Stream To Speaker is running on this PC. Setup closes it to update 
 CloseButton=Close Stream To Speaker and install
 ClosePermission=Another copy of Stream To Speaker started before Setup could install the update. Go back and click Install to choose whether to close it.
 CheckCopiesFailed=Setup couldn't check which copies of Stream To Speaker are running. Close Setup and try the update again. If your app has closed, open it from the Start menu.
-CloseFailedMine=Setup couldn't close Stream To Speaker, so it installed nothing.%n%nQuit Stream To Speaker (right-click its icon in the notification area, then choose Quit), then run Setup again.
+CloseFailedMine=Setup couldn't close Stream To Speaker, so it installed nothing.%n%nQuit Stream To Speaker (right-click its icon in the system tray on the taskbar, then choose Quit), then run Setup again.
 CloseFailedOther=Setup couldn't close Stream To Speaker, which runs in another account on this PC, so it installed nothing.%n%nAsk the person who uses that account to quit it, or restart the PC, then run Setup again.
-CloseFailedUnknown=Setup couldn't close Stream To Speaker, so it installed nothing.%n%nQuit Stream To Speaker wherever it runs on this PC (right-click its icon in the notification area, then choose Quit), or restart the PC, then run Setup again.
-ClosedYoursStarts=Setup did close the copy that ran in your account, and starts it again when you close Setup.
-ClosedYoursStartIt=Setup did close the copy that ran in your account: start it again from the Start menu.
+CloseFailedUnknown=Setup couldn't close Stream To Speaker, so it installed nothing.%n%nQuit Stream To Speaker wherever it runs on this PC (right-click its icon in the system tray on the taskbar, then choose Quit), or restart the PC, then run Setup again.
+ClosedYoursStarts=Setup closed the copy that ran in your account, and starts it again when you close Setup.
+ClosedYoursStartIt=Setup closed the copy that ran in your account: start it again from the Start menu.
+StatusCheckDriver=Checking the Stream To Speaker sound driver...
 StatusDriver=Installing the Stream To Speaker sound driver (sound on this PC may stop for a moment)...
 StatusFirewall=Adding the Windows Firewall rules for Stream To Speaker...
 StatusEarlier=Removing the earlier copy of Stream To Speaker...
-DoneNew=Stream To Speaker is installed.%n%nNext: make Stream To Speaker the sound output in Windows (select the speaker icon on the taskbar and choose it), then pick a speaker in the app.
-NextAfterRestart=After the restart: start Stream To Speaker from the Start menu, make it the sound output in Windows (select the speaker icon on the taskbar and choose it), then pick a speaker in the app.
+DoneNew=Stream To Speaker is installed.%n%nNext: pick a speaker in the app. By default, the app switches Windows' sound output for you.
+NextAfterRestart=After the restart: open Stream To Speaker from the Start menu and pick a speaker.
 DoneUpdated=Stream To Speaker is installed.
-DoneStillDefault=Stream To Speaker is installed, and Windows still plays to it.
-DoneLostDefault=Stream To Speaker is installed, but Windows now plays to another output. To play to Stream To Speaker again, select the speaker icon on the taskbar and choose it.
-DoneReinstalled=Stream To Speaker is installed, and Setup installed its sound driver again.
-DoneReinstalledLost=Stream To Speaker is installed and Setup installed its sound driver again, but Windows now plays to another output. To play to Stream To Speaker again, select the speaker icon on the taskbar and choose it.
+DoneStillDefault=Stream To Speaker is installed, and Windows still plays to the Stream To Speaker output device.
+DoneLostDefault=Stream To Speaker is installed, but Windows now plays sound on another output device. To play on a speaker again, pick it in the app.
+DoneReinstalled=Stream To Speaker is installed, and Setup reinstalled its sound driver.
+DoneReinstalledLost=Stream To Speaker is installed and Setup reinstalled its sound driver, but Windows now plays sound on another output device. To play on a speaker again, pick it in the app.
 ReinstallGroup=Sound driver:
-ReinstallTask=Install the sound driver again, even if it is the one already installed (your sound may play on this PC for a moment)
-ExtrasRemoved=Windows showed more than one Stream To Speaker output; Setup removed the extra ones.
-ExtrasLeft=Windows still shows more than one Stream To Speaker output, and only one of them plays: Setup couldn't remove the others. To fix it, uninstall Stream To Speaker, restart the PC and install it again.
-SoundMoved=Setup closed Stream To Speaker and doesn't start it again, so Windows now plays to the sound output it used before.
+ReinstallTask=Reinstall the sound driver, even if it is the one already installed (your sound may play on this PC for a moment)
+ExtrasRemoved=Windows showed more than one Stream To Speaker output device; Setup removed the extra ones.
+ExtrasLeft=Windows still shows more than one Stream To Speaker output device, and only one of them plays: Setup couldn't remove the others. To fix it, uninstall Stream To Speaker, restart the PC and install it again.
+SoundMoved=Setup closed Stream To Speaker and doesn't start it again, so Windows now plays to the output device it used before.
 EarlierNotEmpty=Stream To Speaker is now in %1. The folder it was in before, %2, still holds other files, so Setup left the folder in place.
 EarlierLeftAlone=Stream To Speaker is now in %1. Setup left the folder it was in before, %2, as it was: it couldn't make sure that deleting there would remove only Stream To Speaker's earlier files. Delete that folder yourself when you no longer need it.
-StageFailedKept=Stream To Speaker is installed, but Windows didn't accept its new sound driver, so this PC keeps the driver it had.%n%nWhy Windows refused it is in %2. To report the problem, don't post that file (it names your Windows account and this PC): run this in PowerShell and post what it prints.%n%n%1
-StageFailed=Stream To Speaker is installed, but Windows didn't accept its sound driver, so it can't play this PC's sound.%n%nWhy Windows refused it is in %2. To report the problem, don't post that file (it names your Windows account and this PC): run this in PowerShell and post what it prints.%n%n%1
-TrustFailed=Stream To Speaker is installed, but Windows didn't accept this test build's certificate, so its sound driver isn't installed.%n%nDetails are in %1.
-DeviceFailedKept=Stream To Speaker is installed, but Windows couldn't update its sound device; the device still has the driver it had before.%n%nDetails are in %1.
-DeviceFailed=Stream To Speaker is installed, but Windows couldn't set up its sound device.%n%nDetails are in %1.
+StageFailedKept=Stream To Speaker is installed, but Windows didn't accept its new sound driver, so this PC keeps the driver it had.
+StageFailed=Stream To Speaker is installed, but Windows didn't accept its sound driver. The app can't play this PC's sound.
+TrustFailed=Stream To Speaker is installed, but Windows didn't accept this test build's certificate, so its sound driver isn't installed.
+DeviceFailedKept=Windows couldn't update the Stream To Speaker sound device. It still has its previous driver.
+DeviceFailed=Stream To Speaker is installed, but Windows couldn't set up its sound device.
 NotStartedTestBuild=Stream To Speaker is installed, but Windows didn't start its sound driver: this is a test build, whose driver starts only in Windows' test-signing mode. Windows now trusts the build's test certificate; uninstalling Stream To Speaker removes it.%n%nInstall the release instead, from github.com/Mihonarium/StreamToSpeaker/releases.
-NotStartedSignature=Stream To Speaker is installed, but Windows didn't accept its sound driver's signature, so the driver didn't start.%n%nUpdate Windows (Settings, Windows Update), then restart the PC: Windows tries the driver again when it starts. Details are in %1.
-NotStartedPolicy=Stream To Speaker is installed, but a policy on this PC blocks its sound driver. Ask whoever manages this PC to allow it.%n%nDetails are in %1.
+NotStartedSignature=Stream To Speaker is installed, but Windows didn't accept its sound driver's signature, so the driver didn't start.%n%nUpdate Windows (Settings, Windows Update), then restart the PC: Windows tries the driver again when it starts.
+NotStartedPolicy=Stream To Speaker is installed, but a policy on this PC blocks its sound driver. Ask whoever manages this PC to allow it.
 NotStartedTurnedOff=Stream To Speaker is installed, but its sound device is turned off in Device Manager. Turn on Stream To Speaker there, under Sound, video and game controllers.
-NotStarted=Stream To Speaker is installed, but Windows didn't start its sound driver (Device Manager shows problem code %2).%n%nRestart the PC; if the problem stays, details are in %1.
-EndpointMissing=Stream To Speaker is installed and its driver runs, but Windows doesn't show its sound output.%n%nRestart the PC. If it's still missing, run this in an elevated PowerShell, restart again and run Setup:%n%2
-EndpointOff=Stream To Speaker is installed, but its sound output is turned off in Windows.%n%nOpen Sound settings, choose Stream To Speaker and allow it, then pick a speaker in the app.
-ScriptFailed=Stream To Speaker's files are installed, but its driver step couldn't run to the end (a policy on this PC may block PowerShell scripts), so Setup can't tell whether the sound output works.%n%nDetails are in %1.
+NotStarted=Stream To Speaker is installed, but Windows didn't start its sound driver (Device Manager shows problem code %1).%n%nRestart the PC so Windows can try again.
+EndpointMissing=Windows doesn't show the Stream To Speaker output device. Restart the PC. If the output device is still missing, open Stream To Speaker and choose Repair.
+EndpointOff=The Stream To Speaker output device is turned off in Windows. To turn it back on, open Stream To Speaker and choose Repair.
+ReportSaved=Setup saved a report without names or addresses to %1. To get help, read it and share it in a new issue on GitHub.
+ReportFallback=Setup couldn't save the report. You can run this command in PowerShell and read the report before sharing it.%n%1
+RunOpenReport=Open the report
+RunOpenIssues=Open GitHub to report the problem
+ScriptFailed=Stream To Speaker's files are installed, but its driver step couldn't run to the end (a policy on this PC may block PowerShell scripts), so Setup can't tell whether the Stream To Speaker output device works.%n%nDetails are in %1.
 TestSigningOff=Stream To Speaker is installed, but its sound driver wasn't: this is a test build, whose driver runs only in Windows' test-signing mode.%n%nInstall the release instead, from github.com/Mihonarium/StreamToSpeaker/releases.
 FirewallFailed=Setup couldn't add the Windows Firewall rules for Stream To Speaker. If speakers stay silent, allow it in Windows Security, under Firewall & network protection, Allow an app through firewall.
 RestartReplacing=Windows must restart to start Stream To Speaker's new sound driver; until then, the driver it replaces keeps running.
@@ -356,6 +361,8 @@ Name: "{commondesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; AppUser
 ; itself then (CurStepChanged, ssDone).
 Filename: "{app}\{#MyAppExeName}"; Description: "Start {#MyAppName}"; \
     Flags: nowait postinstall skipifsilent; Check: StartBoxOffered
+Filename: "{sys}\notepad.exe"; Parameters: """{app}\logs\setup-problem.txt"""; Description: "{cm:RunOpenReport}"; Flags: nowait postinstall skipifsilent runasoriginaluser; Check: OfferReport
+Filename: "{#MyAppURL}/issues/new"; Description: "{cm:RunOpenIssues}"; Flags: shellexec nowait postinstall skipifsilent runasoriginaluser; Check: OfferReport
 
 [UninstallRun]
 ; Only CurUninstallStepChanged runs installed tools. Supersede each command
@@ -373,6 +380,7 @@ Filename: "{sys}\cmd.exe"; Parameters: "/D /C exit 0"; Flags: runhidden waitunti
 ; the driver again. The logs folder goes only when that leaves it empty:
 ; in a folder the person chose it can hold files of their own.
 Type: files; Name: "{app}\logs\install.log"
+Type: files; Name: "{app}\logs\setup-problem.txt"
 Type: files; Name: "{app}\logs\repair-output-*.log"
 Type: files; Name: "{app}\logs\reinstall-driver-*.log"
 Type: dirifempty; Name: "{app}\logs"
@@ -723,6 +731,13 @@ begin
     Result := Copy(Result, 1, Pos(' ', Result) - 1);
 end;
 
+procedure DriverStatus(const MessageKey: String);
+begin
+  WizardForm.StatusLabel.Caption := CustomMessage(MessageKey);
+  Log(WizardForm.StatusLabel.Caption);
+  WizardForm.StatusLabel.Refresh;
+end;
+
 procedure ScriptOutput(const S: String; const Error, FirstLine: Boolean);
 begin
   if Error then begin
@@ -730,7 +745,9 @@ begin
     Exit;
   end;
   Log(S);
-  if Pos('driver-step-result: ', S) = 1 then
+  if Pos('installing the driver: ', S) = 1 then
+    DriverStatus('StatusDriver')
+  else if Pos('driver-step-result: ', S) = 1 then
     DriverResultLine := S
   else if Pos('firewall-rule-result: ', S) = 1 then
     FirewallResultLine := S
@@ -1142,6 +1159,17 @@ begin
   end;
 end;
 
+function ReportSaved(): Boolean;
+begin
+  Result := (ResultField(DriverResultLine, 'report') = '1') and
+    FileExists(ExpandConstant('{app}\logs\setup-problem.txt'));
+end;
+
+function OfferReport(): Boolean;
+begin
+  Result := CanStartAsPerson and not RunningAsSystem() and ReportSaved();
+end;
+
 function FailureText(): String;
 var
   LogPath, Diagnose: String;
@@ -1153,36 +1181,39 @@ begin
   Diagnose := 'powershell -NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{app}\scripts\Diagnose.ps1') + '"';
   if DriverOutcome = 'stage-failed' then begin
     if DriverKeptBefore then
-      Result := FmtMessage(CustomMessage('StageFailedKept'), [Diagnose, LogPath])
+      Result := CustomMessage('StageFailedKept')
     else
-      Result := FmtMessage(CustomMessage('StageFailed'), [Diagnose, LogPath]);
+      Result := CustomMessage('StageFailed');
   end else if DriverOutcome = 'trust-failed' then
-    Result := FmtMessage(CustomMessage('TrustFailed'), [LogPath])
+    Result := CustomMessage('TrustFailed')
   else if DriverOutcome = 'test-signing-off' then
     Result := CustomMessage('TestSigningOff')
   else if DriverOutcome = 'device-failed' then begin
     if DriverKeptBefore then
-      Result := FmtMessage(CustomMessage('DeviceFailedKept'), [LogPath])
+      Result := CustomMessage('DeviceFailedKept')
     else
-      Result := FmtMessage(CustomMessage('DeviceFailed'), [LogPath]);
+      Result := CustomMessage('DeviceFailed');
   end else if DriverOutcome = 'driver-not-started' then begin
     if (DriverProblem = '52') and IsTestBuild() then
       Result := CustomMessage('NotStartedTestBuild')
     else if DriverProblem = '52' then
-      Result := FmtMessage(CustomMessage('NotStartedSignature'), [LogPath])
+      Result := CustomMessage('NotStartedSignature')
     else if DriverProblem = '48' then
-      Result := FmtMessage(CustomMessage('NotStartedPolicy'), [LogPath])
+      Result := CustomMessage('NotStartedPolicy')
     else if DriverProblem = '22' then
       Result := CustomMessage('NotStartedTurnedOff')
     else
-      Result := FmtMessage(CustomMessage('NotStarted'), [LogPath, DriverProblem]);
+      Result := FmtMessage(CustomMessage('NotStarted'), [DriverProblem]);
   end else if DriverOutcome = 'endpoint-missing' then
-    Result := FmtMessage(CustomMessage('EndpointMissing'), [LogPath,
-      'powershell -NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{app}\scripts\Reset-Install.ps1') + '"'])
+    Result := CustomMessage('EndpointMissing')
   else if DriverOutcome = 'endpoint-off' then
     Result := CustomMessage('EndpointOff')
   else
     Result := FmtMessage(CustomMessage('ScriptFailed'), [LogPath]);
+  if ReportSaved() then
+    Result := Result + #13#10#13#10 + FmtMessage(CustomMessage('ReportSaved'), [ExpandConstant('{app}\logs\setup-problem.txt')])
+  else if DriverOutcome <> 'script-failed' then
+    Result := Result + #13#10#13#10 + FmtMessage(CustomMessage('ReportFallback'), [Diagnose]);
 end;
 
 function OutcomeText(): String;
@@ -1252,7 +1283,7 @@ begin
   // Setup starts a ticked entry whether or not its list is shown, so the
   // entry is unticked before the list is hidden.
   OffersStart := CanStartAsPerson and not RunningAsSystem();
-  if WizardForm.RunList.Items.Count > 0 then begin
+  if not UpdatingFromApp and (WizardForm.RunList.Items.Count > 0) then begin
     if not OffersStart then begin
       WizardForm.RunList.Checked[0] := False;
       WizardForm.RunList.Visible := False;
@@ -1472,10 +1503,10 @@ var
   Code: Integer;
   Params, SavedCer: String;
 begin
-  WizardForm.StatusLabel.Caption := CustomMessage('StatusDriver');
+  DriverStatus('StatusCheckDriver');
   WizardForm.FilenameLabel.Caption := '';
-  Params := '';
-  if not IsTestBuild() then Params := ' -SkipTestCertificate';
+  Params := ' -SetupReportVersion {#VersionInfoVersion}';
+  if not IsTestBuild() then Params := Params + ' -SkipTestCertificate';
 #if !HasDriverCatalog
   Params := Params + ' -NoCatalog';
 #endif
@@ -1486,7 +1517,7 @@ begin
     Params := Params + ' -AllowTestBuild';
   if ReinstallAsked() then begin
     Params := Params + ' -Reinstall';
-    Log('Installing the sound driver again, as asked.');
+    Log('Reinstalling the sound driver, as asked.');
   end;
   if NoAppAfterwards() then begin
     Params := Params + ' -NoAppAfterwards';

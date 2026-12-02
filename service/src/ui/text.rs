@@ -69,8 +69,6 @@ pub enum Mark {
     Done,
     /// Something is happening now (a turning ring).
     Busy,
-    /// Lab settings (amber flask).
-    Lab,
     /// A request from the people who make the app (a person).
     Person,
 }
@@ -87,7 +85,6 @@ impl Mark {
             Mark::Error => Icon::ErrorCross.paint_weight(p, rect, t.c.red, 1.7),
             Mark::Done => Icon::Check.paint_weight(p, rect, t.c.green, 2.0),
             Mark::Busy => paint_spinner(p, rect.shrink(rect.width() * 0.08), t.c.accent, ui.input(|i| i.time)),
-            Mark::Lab => Icon::Flask.paint_weight(p, rect, t.c.amber, 1.6),
             Mark::Person => Icon::User.paint(p, rect, t.c.text_secondary),
         }
     }
@@ -131,7 +128,7 @@ pub struct Para<'a> {
     mark: Mark,
     lead: Option<&'a str>,
     text: &'a str,
-    links: Vec<&'a str>,
+    links: Vec<(&'a str, &'a str)>,
     dismiss: Option<&'a str>,
     size: f32,
     tone: Tone,
@@ -154,8 +151,10 @@ impl<'a> Para<'a> {
     }
 
     /// A link after the text (several follow each other).
-    pub fn link(mut self, link: &'a str) -> Self {
-        self.links.push(link);
+    pub fn link(self, link: &'a str) -> Self { self.named_link(link, link) }
+
+    pub fn named_link(mut self, link: &'a str, spoken: &'a str) -> Self {
+        self.links.push((link, spoken));
         self
     }
 
@@ -200,12 +199,12 @@ impl<'a> Para<'a> {
         // words (*50 ms removed*), and between links, with a middle dot.
         let words_before = if self.text.is_empty() { self.lead.unwrap_or("") } else { self.text };
         let ends_sentence = words_before.is_empty() || words_before.trim_end().ends_with(['.', '?', '!', ':']);
-        for (i, link) in self.links.iter().enumerate() {
+        for (i, (link, _)) in self.links.iter().enumerate() {
             let sep = if i == 0 && ends_sentence { " " } else { " · " };
             job.append(sep, 0.0, plain.clone());
             // The link never breaks inside: it moves to the next line whole.
             sections_of_links.push(job.sections.len());
-            job.append(&link.replace(' ', "\u{a0}"), 0.0, TextFormat { font_id: font.clone(), color: t.c.accent, ..Default::default() });
+            job.append(&link.replace(' ', "\u{a0}"), 0.0, TextFormat { font_id: font.clone(), color: t.link(), ..Default::default() });
         }
         let dismiss_section = self.dismiss.map(|_| {
             job.append("\u{a0}\u{a0}", 0.0, plain.clone());
@@ -251,7 +250,7 @@ impl<'a> Para<'a> {
             let resp: Response = ui.interact(target, id, Sense::click());
             let name = match what {
                 Some(ParaClick::Dismiss) => self.dismiss.unwrap_or("Close").to_owned(),
-                Some(ParaClick::Link(i)) => self.links[i].to_owned(),
+                Some(ParaClick::Link(i)) => self.links[i].1.to_owned(),
                 None => String::new(),
             };
             resp.widget_info(|| WidgetInfo::labeled(if what == Some(ParaClick::Dismiss) { WidgetType::Button } else { WidgetType::Link }, true, &name));

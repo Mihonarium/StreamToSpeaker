@@ -110,7 +110,7 @@ fn sound_starts_and_the_speaker_has_to_be_connected_first() {
         cause: Cause::NotRespondingAtStart { speaker: id(K), why: Away::NotResponding },
         at: None,
         available_again: false,
-        ahead: Some(Ahead::InAFewSeconds),
+        ahead: Some(Ahead::Connecting),
     };
     assert_eq!((s.spot.clone(), s.doing, s.amber), (Spot::Speaker(id(K)), Doing::Connecting, true));
     assert_eq!(s.note, Some(want.clone()));
@@ -149,7 +149,7 @@ fn sound_starts_and_the_speaker_has_to_be_connected_first() {
         cause: Cause::NotRespondingAtStart { speaker: id(K), why: Away::NoNetwork },
         at: None,
         available_again: false,
-        ahead: Some(Ahead::InAFewSeconds),
+        ahead: Some(Ahead::Connecting),
     };
     assert_eq!((rig.sit().note, rig.sit().amber, row(&rig, K)), (Some(want), true, RowState::Connecting));
     assert_eq!(button(&rig), Some(NoteButton::SwitchToThisPc));
@@ -232,7 +232,7 @@ fn the_speaker_stops_responding_during_play() {
         cause: Cause::StoppedResponding { speaker: id(K), vpn: None },
         at: Some(at),
         available_again: false,
-        ahead: Some(Ahead::InAFewSeconds),
+        ahead: Some(Ahead::Connecting),
     };
     assert_eq!(s.note, Some(want.clone()));
     assert_eq!(button(&rig), Some(NoteButton::SwitchToThisPc));
@@ -296,7 +296,9 @@ fn the_speaker_can_play_again() {
     let mut rig = Rig::playing_on_kitchen();
     rig.speaker(K, SpeakerSignal::NotResponding);
     rig.wait(30_000);
-    assert_eq!(popup(&rig), None, "set-up: the pop-up of the move has gone");
+    assert!(matches!(popup(&rig), Some(Popup::Note(ref n)) if n.failure()));
+    rig.cmd(Command::ClosePopup).unwrap();
+    assert_eq!(popup(&rig), None, "the person dismissed the failure");
     rig.take();
 
     rig.speaker(K, SpeakerSignal::Responding);
@@ -460,6 +462,10 @@ fn the_places_speaker_goes_away_while_nothing_plays() {
     // and the note has nothing left to say.
     let mut rig = Rig::on_kitchen();
     rig.speaker(K, SpeakerSignal::NotResponding);
+    rig.wait_long(39 * 60_000);
+    rig.take();
+    rig.wait_long(60_000);
+    assert!(rig.take().contains(&Do::Look(id(K))));
     rig.speaker(K, SpeakerSignal::Responding);
     assert_eq!((rig.sit().spot, rig.sit().away, rig.sit().note), (Spot::Speaker(id(K)), None, None));
     rig.play(SPOTIFY);
@@ -543,15 +549,19 @@ fn the_person_cancels_while_the_clicked_speaker_connects() {
     rig.cmd(Command::CancelSwitch).unwrap();
     assert_eq!((rig.sit().note, rig.sit().picking, rig.sit().spot), (Some(note), None, this_pc()));
 
-    // With nothing connecting it does nothing; the place's own connecting
-    // and the tries are not a person's switch.
+    // During ordinary playback Cancel is inert. Once a retry starts it
+    // becomes available and releases that attempt.
     let mut rig = Rig::playing_on_kitchen();
-    rig.speaker(K, SpeakerSignal::NotResponding);
-    rig.wait(500);
     rig.take();
     rig.cmd(Command::CancelSwitch).unwrap();
     assert!(rig.take().iter().all(|d| !matches!(d, Do::Supersede(_) | Do::Windows(_))));
-    assert_eq!((rig.sit().spot, rig.sit().doing), (Spot::Speaker(id(K)), Doing::Trying));
+    assert_eq!(rig.sit().spot, Spot::Speaker(id(K)));
+    rig.speaker(K, SpeakerSignal::NotResponding);
+    rig.wait(500);
+    assert_eq!(rig.sit().doing, Doing::Trying);
+    rig.cmd(Command::CancelSwitch).unwrap();
+    assert!(rig.jobs.is_empty());
+    assert_eq!(rig.sit().spot, this_pc());
 }
 
 #[test]
@@ -719,7 +729,10 @@ fn pause_is_pressed_on_the_speaker_itself() {
     rig.wait(6_000);
     let s = rig.sit();
     assert_eq!((s.spot.clone(), s.doing), (Spot::Speaker(id(K)), Doing::NothingPlaying));
-    assert_eq!((s.note.clone(), popup(&rig), s.standing.clone()), (None, None, Vec::new()));
+    // Kitchen is paused, which the situation says until it plays again,
+    // with the way to play it.
+    assert_eq!((s.note.clone(), popup(&rig), s.standing.clone()),
+        (None, None, vec![Standing::PausedAtSpeaker { speaker: id(K) }]));
 
     // The player starts again by the usual routes, and plays on Kitchen.
     rig.take();

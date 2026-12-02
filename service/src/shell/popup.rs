@@ -57,6 +57,8 @@ pub const WIDTH: f32 = 328.0;
 pub struct Contents<'a> {
     pub kind: PopupKind,
     pub seq: u64,
+    failure: bool,
+    tray_guide: bool,
     title: &'a str,
     sentence: Option<&'a str>,
     yes: Option<&'a Act>,
@@ -69,12 +71,17 @@ impl<'a> Contents<'a> {
     pub fn from_view(view: &'a Snapshot) -> Option<Self> {
         if let Some(q) = &view.confirmation {
             let v = &q.what;
-            return Some(Self { kind: PopupKind::Confirmation, seq: q.seq, title: &v.title,
+            return Some(Self { failure: false, kind: PopupKind::Confirmation, tray_guide: false, seq: q.seq, title: &v.title,
                 sentence: Some(&v.sentence), yes: Some(&v.yes), no: Some(&v.no), link: None, close: &v.no.command });
         }
         let p = view.popup.as_ref()?;
         let v = &p.what;
-        Some(Self { kind: PopupKind::Notification, seq: p.seq, title: &v.title,
+        let popup = view.scene.situation.popups.popup.as_ref();
+        Some(Self {
+            failure: popup.is_some_and(|p| p.what.failure()),
+            kind: PopupKind::Notification,
+            tray_guide: popup.is_some_and(|p| p.what == crate::model::situation::Popup::WindowClosed),
+            seq: p.seq, title: &v.title,
             sentence: v.sentence.as_deref(), yes: v.button.as_ref(), no: None, link: v.link.as_ref(), close: &v.close.command })
     }
 }
@@ -84,6 +91,7 @@ impl<'a> Contents<'a> {
 pub struct Slots {
     last: [Option<u64>; 2],
     active: Option<(PopupKind, u64)>,
+    covered: Option<u64>,
 }
 
 impl Slots {
@@ -91,7 +99,14 @@ impl Slots {
         let candidate = Contents::from_view(view);
         let key = candidate.map(|p| (p.kind, p.seq));
         if self.active != key {
-            self.active = key.filter(|(kind, seq)| self.last[*kind as usize].is_none_or(|last| *seq > last));
+            if let Some((PopupKind::Notification, seq)) = self.active {
+                if matches!(key, Some((PopupKind::Confirmation, _))) { self.covered = Some(seq); }
+            }
+            let visible_again = self.covered.filter(|seq| view.popup.as_ref().is_some_and(|p| p.seq == *seq));
+            self.covered = visible_again;
+            self.active = key.filter(|(kind, seq)| self.last[*kind as usize].is_none_or(|last| *seq > last)
+                || *kind == PopupKind::Notification && visible_again == Some(*seq));
+            if matches!(self.active, Some((PopupKind::Notification, _))) { self.covered = None; }
             if let Some((kind, seq)) = self.active {
                 self.last[kind as usize] = Some(seq);
             }
@@ -130,8 +145,18 @@ pub fn card(ui: &mut Ui, content: Contents<'_>, lang: crate::model::Lang) -> (f3
             });
         });
         ui.add_space(3.0);
-        ui.add(egui::Label::new(egui::RichText::new(content.title).font(t.strong(15.0)).color(t.c.text)).wrap());
-        if let Some(sentence) = content.sentence {
+        let title = ui.add(egui::Label::new(egui::RichText::new(content.title).font(t.strong(15.0)).color(t.c.text)).wrap());
+        let location = content.tray_guide.then(|| {
+            super::tray_guide::show(ui);
+            super::tray_guide::sentence(ui, lang)
+        });
+        if content.kind == PopupKind::Notification {
+            ui.ctx().accesskit_node_builder(title.id, |node| {
+                node.set_live(if content.failure { egui::accesskit::Live::Assertive } else { egui::accesskit::Live::Polite });
+                if let Some(line) = location.as_deref().or(content.sentence) { node.set_name(format!("{} {line}", content.title)); }
+            });
+        }
+        if let Some(sentence) = location.as_deref().or(content.sentence) {
             ui.add_space(2.0);
             ui.scope(|ui| {
                 if content.link.is_some() { ui.set_max_width(214.0); }
@@ -140,8 +165,7 @@ pub fn card(ui: &mut Ui, content: Contents<'_>, lang: crate::model::Lang) -> (f3
         }
         if let Some(link) = content.link {
             ui.add_space(10.0);
-            crate::ui::look::follow_input(ui.ctx());
-            if Button::link(&link.label).text_size(14.0).show(ui).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            if Button::link(&link.label).text_size(14.0).accessible_name(link.spoken.as_ref().unwrap_or(&link.label)).show(ui).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 clicked = Some(link.command.clone());
             }
         }
@@ -168,7 +192,8 @@ pub fn card(ui: &mut Ui, content: Contents<'_>, lang: crate::model::Lang) -> (f3
 pub fn popup_pass(ctx: &egui::Context, passes: &mut super::passes::Passes, content: Contents<'_>, lang: crate::model::Lang) -> f32 {
     passes.notice_close(ctx);
     let (height, action) = egui::CentralPanel::default().frame(egui::Frame::none())
-        .show(ctx, |ui| card(ui, content, lang)).inner;
+        .show(ctx, |ui| egui::ScrollArea::vertical().auto_shrink([false, true])
+            .show(ui, |ui| super::fit_content(ui, egui::vec2(WIDTH, 0.0), |ui| card(ui, content, lang))).inner).inner;
     let action = action.or_else(|| passes.asked_to_close.then(|| content.close.clone()));
     passes.end(ctx, action.is_some(), action.into_iter().collect(), Vec::new());
     height
@@ -177,8 +202,8 @@ pub fn popup_pass(ctx: &egui::Context, passes: &mut super::passes::Passes, conte
 /// Where a popup of `size` points goes: the corner by the clock, on the
 /// monitor of the tray icon; above `under` when another popup or the panel
 /// is already there.
-pub fn popup_rect(monitors: &[Monitor], icon: Option<PxRect>, size: Vec2, under: Option<PxRect>) -> Option<PxRect> {
-    let p = placement::place(monitors, icon, (size.x, size.y))?;
+pub fn popup_rect(monitors: &[Monitor], icon: Option<PxRect>, size: Vec2, under: Option<PxRect>, zoom: f32) -> Option<PxRect> {
+    let p = placement::place(monitors, icon, (size.x, size.y), zoom)?;
     let Some(under) = under else { return Some(p.rect) };
     let gap = (placement::GAP * p.scale).round() as i32;
     let h = p.rect.height();
@@ -189,7 +214,8 @@ pub fn popup_rect(monitors: &[Monitor], icon: Option<PxRect>, size: Vec2, under:
         Some(PxRect::new(p.rect.left, bottom - h, p.rect.right, bottom))
     } else {
         let right = under.left - gap;
-        Some(PxRect::new(right - p.rect.width(), p.rect.top, right, p.rect.bottom))
+        let left = (right - p.rect.width()).max(m.work.left);
+        Some(PxRect::new(left, p.rect.top, left + p.rect.width(), p.rect.bottom))
     }
 }
 
@@ -203,6 +229,7 @@ mod tests {
         let engine = ScriptedEngine::new("kitchen-playing");
         let mut slots = Slots::default();
         let mut scene = engine.snapshot().scene.clone();
+        let original = slots.current(&engine.snapshot()).unwrap().seq;
         scene.situation.popups.confirmation = samples::named("question").situation.popups.confirmation;
         engine.publish(scene.clone());
         let v = engine.snapshot();
@@ -215,6 +242,7 @@ mod tests {
         let v = engine.snapshot();
         let p = slots.current(&v).unwrap();
         assert_eq!(p.kind, PopupKind::Notification);
+        assert_eq!(p.seq, original);
         slots.act(&engine, p.yes.unwrap().command.clone());
         assert!(slots.current(&v).is_none());
         scene.situation.popups.popup.as_mut().unwrap().seq += 1;
@@ -249,7 +277,11 @@ mod tests {
     fn clicking_the_first_close_link_quits_from_the_notification() {
         use crate::model::fake::ScriptedEngine;
         use crate::ui::{preview, theme::Mode};
-        for (sample, expected) in [("kitchen-playing", "Quit, and play the sound on this PC"), ("pc-plain", "Quit the app")] {
+        for (sample, expected) in [
+            ("kitchen-playing", "Quit (sound returns to this PC)"),
+            ("pc-plain", "Quit"),
+            ("apps-panel-playing", "Quit, leaving selected apps silent"),
+        ] {
             let port = ScriptedEngine::new(sample);
             port.send(Surface::Panel, Command::PanelShown(true));
             port.send(Surface::Panel, Command::PanelShown(false));
@@ -264,7 +296,7 @@ mod tests {
             let draw = |ctx: &egui::Context, p: &mut super::super::passes::Passes| { popup_pass(ctx, p, content, snap.lang); };
             let output = ctx.run(input(), |ctx| draw(ctx, &mut passes));
             let pos = output.shapes.iter().find_map(|s| match &s.shape {
-                egui::Shape::Text(t) if t.galley.text() == expected => Some(t.pos + t.galley.size()/2.0),
+                egui::Shape::Text(t) if t.galley.text() == expected && !t.galley.elided => Some(t.pos + t.galley.size()/2.0),
                 _ => None,
             }).unwrap();
             let mut click = input();
@@ -290,7 +322,7 @@ mod tests {
 
     #[test]
     fn a_popup_sits_in_the_corner_by_the_clock_and_never_takes_the_focus() {
-        let r = popup_rect(&[monitor()], None, Vec2::new(280.0, 72.0), None).unwrap();
+        let r = popup_rect(&[monitor()], None, Vec2::new(280.0, 72.0), None, 1.0).unwrap();
         assert_eq!(r, PxRect::new(1920 - 12 - 280, 1032 - 12 - 72, 1920 - 12, 1032 - 12));
         let b = popup_builder(PopupKind::Confirmation, Vec2::new(280.0, 72.0), false);
         assert_eq!((b.active, b.visible, b.taskbar, b.decorations), (Some(false), Some(false), Some(false), Some(false)));
@@ -301,12 +333,34 @@ mod tests {
     #[test]
     fn a_second_popup_or_the_panel_pushes_it_above() {
         let panel = PxRect::new(1548, 500, 1908, 1020);
-        let r = popup_rect(&[monitor()], None, Vec2::new(360.0, 96.0), Some(panel)).unwrap();
+        let r = popup_rect(&[monitor()], None, Vec2::new(360.0, 96.0), Some(panel), 1.0).unwrap();
         assert_eq!((r.bottom, r.height()), (500 - 12, 96));
         // No room above a tall panel: beside it.
         let tall = PxRect::new(1548, 20, 1908, 1020);
-        let r = popup_rect(&[monitor()], None, Vec2::new(360.0, 96.0), Some(tall)).unwrap();
+        let r = popup_rect(&[monitor()], None, Vec2::new(360.0, 96.0), Some(tall), 1.0).unwrap();
         assert_eq!(r.right, 1548 - 12);
+        let large = popup_rect(&[monitor()], None, Vec2::new(WIDTH, 200.0), Some(tall), 2.25).unwrap();
+        assert_eq!((large.width(), large.height()), (738, 450));
+        assert!(large.left >= monitor().work.left);
     }
 
+}
+
+#[cfg(test)]
+#[test]
+fn a_popup_announces_its_title_and_sentence_at_the_right_priority() {
+    use crate::model::fake::ScriptedEngine;
+    use crate::ui::{preview, theme::Mode};
+    for (sample, priority) in [("kitchen-playing", egui::accesskit::Live::Polite),
+        ("pc-kitchen-stopped-responding", egui::accesskit::Live::Assertive)] {
+        let snap = ScriptedEngine::new(sample).snapshot();
+        let content = Contents::from_view(&snap).unwrap();
+        let words = content.sentence.map_or_else(|| content.title.into(), |line| format!("{} {line}", content.title));
+        let ctx = preview::context(crate::fonts::definitions(&[], &mut |_| None).0, Mode::Light);
+        ctx.enable_accesskit();
+        let out = ctx.run(preview::input(egui::vec2(WIDTH, 300.0), 1.0, 0.0), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| card(ui, content, snap.lang));
+        });
+        assert!(out.platform_output.accesskit_update.unwrap().nodes.iter().any(|(_,n)| n.name() == Some(&words) && n.live() == Some(priority)));
+    }
 }

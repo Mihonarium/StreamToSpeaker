@@ -266,11 +266,12 @@ impl App {
     /// down, like AirPlay and UPnP discovery. Safe to call any time; slow
     /// when it restarts the browse, so not on the GUI thread.
     pub(crate) fn sync_sendspin_discovery(&self) {
+        self.search_sendspin(false);
+    }
+
+    pub(crate) fn search_sendspin(&self, refresh: bool) {
         let mut browse = self.sendspin.browse.lock().unwrap();
-        let wanted = self.sendspin.discovery_allowed.load(Ordering::SeqCst)
-            && self.is_sendspin_available()
-            && self.is_sendspin_enabled();
-        if !wanted {
+        if !self.sendspin_search_enabled() {
             *self.sendspin.discovery.lock().unwrap() = None;
             *self.sendspin.discovery_error.lock().unwrap() = None;
             if let Some(ctl) = browse.take() {
@@ -288,7 +289,7 @@ impl App {
                 move || st.clear(),
             )
         });
-        let result = ctl.apply(&self.current_discovery_scope());
+        let result = ctl.search(&self.current_discovery_scope(), refresh);
         let mut error = self.sendspin.discovery_error.lock().unwrap();
         match result {
             Ok(()) => {
@@ -319,6 +320,10 @@ impl App {
         if self.sendspin_discovery_error().is_some() {
             self.sync_sendspin_discovery();
         }
+    }
+
+    pub(crate) fn sendspin_search_enabled(&self) -> bool {
+        self.sendspin.discovery_allowed.load(Ordering::SeqCst) && self.is_sendspin_available() && self.is_sendspin_enabled()
     }
 
     /// Why Sendspin speaker discovery is on but not running, for the window.
@@ -352,6 +357,7 @@ impl App {
         let source_saved = {
             let mut uc = self.user_config.lock().unwrap();
             if uc.sendspin.enabled != on {
+                self.search_restarted();
                 uc.sendspin.enabled = on;
                 uc.save();
             }
@@ -413,6 +419,16 @@ impl App {
             .unwrap_or_else(machine_name)
     }
 
+    pub fn rename_ma_source(&self, name: String) {
+        let _turning = self.sendspin.source_turning.lock().unwrap();
+        {
+            let mut cfg = self.user_config.lock().unwrap();
+            cfg.sendspin.source_name = Some(name.clone());
+            cfg.save();
+        }
+        if let Some(source) = self.sendspin.source.lock().unwrap().as_mut() { source.rename(&name); }
+    }
+
     fn start_sendspin_source(self: &Arc<Self>) -> Result<(), String> {
         if !self.is_sendspin_available() {
             return Err("Sendspin is disabled for this run".into());
@@ -459,6 +475,10 @@ impl App {
             self.end_ma_output();
             Ok(())
         }
+    }
+
+    pub fn connected_ma_names(&self) -> Option<(String, String, std::net::IpAddr)> {
+        self.sendspin.source.lock().unwrap().as_ref().and_then(|s| s.connected_names())
     }
 
     pub fn sendspin_source_state(&self) -> Option<SourceState> {
@@ -536,16 +556,28 @@ impl App {
         crate::sendspin::source::pairing_token(&*self.sendspin_store())
     }
 
-    /// Music Assistant servers this PC is paired with (names).
-    pub fn sendspin_paired_servers(&self) -> Vec<String> {
+    /// Music Assistant servers this PC is paired with, by identity and display name.
+    pub fn sendspin_paired_servers(&self) -> Vec<(String, String)> {
         self.user_config
             .lock()
             .unwrap()
             .sendspin
             .server_pairings
             .iter()
-            .map(|r| r.server_name.clone().unwrap_or_else(|| "Music Assistant".into()))
+            .map(|r| (r.server_id.clone(), r.server_name.clone().unwrap_or_else(|| "Music Assistant".into())))
             .collect()
+    }
+
+    pub fn unpair_ma_server(self: &Arc<Self>, id: &str) {
+        let _turning = self.sendspin.source_turning.lock().unwrap();
+        let live = match self.sendspin.source.lock().unwrap().as_ref() {
+            Some(source) => source.unpair(id),
+            None => {
+                self.sendspin_store().update(&mut |c| c.forget_server(id));
+                false
+            }
+        };
+        if live { self.end_ma_output(); }
     }
 
     pub fn stop_sendspin(&self) {
@@ -776,6 +808,16 @@ impl App {
             .ok_or_else(|| format!("no Sendspin speaker with id {:?}", id))
     }
 
+    fn sendspin_titles(self: &Arc<Self>, id: &str, title: fn(&App) -> Option<crate::now_playing::NowPlaying>) -> NowPlayingFn {
+        let app = Arc::downgrade(self);
+        let id = id.to_owned();
+        Arc::new(move || {
+            let app = app.upgrade()?;
+            if !app.song_titles_for(&id) { return None; }
+            title(&app).map(|song| (song.title, song.artist, song.album))
+        })
+    }
+
     /// Bring up a session to a Sendspin speaker.
     pub(crate) fn start_sendspin_player(
         self: &Arc<Self>,
@@ -787,16 +829,6 @@ impl App {
         let name = renderer.friendly_name.clone();
         // What was added to this speaker's delay (nothing can be removed).
         let extra = self.delay_for_sendspin(id);
-        let weak = Arc::downgrade(self);
-        // Track metadata from the OS media session, only while the
-        // existing "forward now-playing" setting is on.
-        let now_playing: NowPlayingFn = Arc::new(move || {
-            let app = weak.upgrade()?;
-            if !app.user_config.lock().unwrap().forward_now_playing {
-                return None;
-            }
-            app.title_now().map(|np| (np.title, np.artist, np.album))
-        });
         let cfg = PlayerSessionConfig {
             renderer,
             server_name: format!("{} on {}", PRODUCT_NAME, machine_name()),
@@ -804,7 +836,7 @@ impl App {
             samples_rx: self.hub.subscribe(),
             extra_latency_ms: extra,
             pairing: None,
-            now_playing: Some(now_playing),
+            now_playing: Some(self.sendspin_titles(id, App::title_now)),
             connect_timeout: Duration::from_secs(5),
         };
         let level = self.sendspin_start_level(id);
@@ -877,7 +909,7 @@ impl App {
     fn put_up_pair_prompt(&self, view: PairPromptView, picks_seen: u64, tx: Option<Sender<Option<String>>>) -> Option<u64> {
         static ATTEMPTS: AtomicU64 = AtomicU64::new(1);
         let mut slot = self.sendspin.prompt.lock().unwrap();
-        if slot.as_ref().is_some_and(|p| p.picks_seen > picks_seen) {
+        if picks_seen < self.user_pick_count() || slot.as_ref().is_some_and(|p| p.picks_seen > picks_seen) {
             return None;
         }
         let attempt = ATTEMPTS.fetch_add(1, Ordering::Relaxed);
@@ -918,6 +950,7 @@ impl App {
             .spawn(move || {
                 // Wait out the connect that discovered the need to pair.
                 for _ in 0..100 {
+                    if app.is_shutting_down() || picks_seen < app.user_pick_count() { return; }
                     if app.connecting.lock().unwrap().is_none() {
                         break;
                     }
@@ -939,6 +972,10 @@ impl App {
                 }
             })
             .ok();
+    }
+
+    pub(crate) fn dismiss_sendspin_prompt_before(&self, picks: u64) {
+        self.sendspin.prompt.lock().unwrap().take_if(|p| p.picks_seen < picks);
     }
 
     /// GUI: the pending Sendspin pairing prompt, if any.
@@ -988,6 +1025,34 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sendspin_metadata_follows_live_edits_to_this_speaker() {
+        use crate::settings::{real::AppSettings, Act, SettingsPort};
+        let app = App::for_tests();
+        let renderer = server::SendspinRenderer {
+            instance: "Living-Room".into(), friendly_name: "Den".into(),
+            ip: "192.0.2.7".parse().unwrap(), port: 8927, path: "/sendspin".into(),
+        };
+        let id = renderer.stable_id();
+        let discovery = SendspinDiscoveryState::new();
+        discovery.insert(renderer);
+        *app.sendspin.discovery.lock().unwrap() = Some(discovery);
+        app.user_config.lock().unwrap().sendspin.enabled = true;
+        let port = AppSettings::new(app.clone());
+        let row_id = port.speaker(&id).unwrap().row.id;
+        let titles = app.sendspin_titles(&id, |_| Some(crate::now_playing::NowPlaying {
+            title: "Song".into(), artist: "Artist".into(), album: "Album".into(),
+        }));
+        app.user_config.lock().unwrap().forward_now_playing = true;
+        assert!(titles().is_some());
+        port.act(Act::SongTitles(row_id.clone(), false));
+        port.act(Act::SongTitles("sendspin:office".into(), true));
+        assert_eq!(titles(), None);
+        app.user_config.lock().unwrap().forward_now_playing = false;
+        port.act(Act::SongTitles(row_id, true));
+        assert_eq!(titles(), Some(("Song".into(), "Artist".into(), "Album".into())));
+    }
 
     fn prompt_view(id: &str, kind: PairPromptKind) -> PairPromptView {
         PairPromptView { id: id.into(), name: id.into(), kind, lost_credential: false, identity_changed: false, until: None }
@@ -1058,6 +1123,7 @@ mod tests {
                     }))).unwrap();
                     if attempt == 0 {
                         assert!(matches!(events.recv_timeout(wait).unwrap(), pump::Event::Closed(_)));
+                        if picked { return None; }
                         continue;
                     }
                     let pump::Event::Json { value, .. } = events.recv_timeout(wait).unwrap() else { panic!() };
@@ -1076,7 +1142,7 @@ mod tests {
                     let pairing::PairOutcome::Finalized { long_term_psk } = result else { panic!("{result:?}") };
                     // The next frame must close the connection. Playback and audio never started.
                     assert!(matches!(events.recv_timeout(wait).unwrap(), pump::Event::Closed(_)));
-                    return (b64url(&noise::x25519_public(&key)), b64url(&long_term_psk));
+                    return Some((b64url(&noise::x25519_public(&key)), b64url(&long_term_psk)));
                 }
                 unreachable!()
             });
@@ -1093,6 +1159,13 @@ mod tests {
             assert!(app.start_sendspin_player(&id, true).is_err());
             if picked { app.release_job(&binding); }
             drop(checking);
+            if picked {
+                assert_eq!(peer.join().unwrap(), None);
+                assert_eq!(code.recv_timeout(wait), Err(crossbeam_channel::RecvTimeoutError::Disconnected));
+                assert!(app.pending_sendspin_pairing().is_none());
+                assert!(commands.try_recv().is_err());
+                continue;
+            }
             let digits = code.recv_timeout(wait).unwrap();
             assert!(server::test_player::eventually(|| app.pending_sendspin_pairing().is_some_and(|p| p.id == id)));
             // The prompt says until when the code can be typed: shortly
@@ -1107,15 +1180,13 @@ mod tests {
             assert_eq!(app.pending_sendspin_pairing().unwrap().id, id);
             port.act(Act::SubmitSendspin { id: id.clone(), code: digits });
             drop(port);
-            let (client, psk) = peer.join().unwrap();
+            let (client, psk) = peer.join().unwrap().unwrap();
             assert_eq!(app.sendspin_store().snapshot().player_pairings[&client].psk, psk);
             assert!(!app.is_speaker_bound());
             drop(app);
-            if !picked {
-                assert_eq!(commands.recv_timeout(wait).unwrap(), (Surface::Panel, Command::PlayAfterPairing {
-                    speaker: SpeakerId::new(&id), picks_seen,
-                }));
-            }
+            assert_eq!(commands.recv_timeout(wait).unwrap(), (Surface::Panel, Command::PlayAfterPairing {
+                speaker: SpeakerId::new(&id), picks_seen,
+            }));
             assert_eq!(commands.recv_timeout(wait), Err(crossbeam_channel::RecvTimeoutError::Disconnected));
         }
     }

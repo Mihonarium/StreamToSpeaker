@@ -17,7 +17,7 @@ pub enum BarKind {
 }
 
 /// A coloured bar with an icon, a title, words and an optional button:
-/// *Settings for testing speakers that aren't fully supported yet.*
+/// *Pairing is paused.*
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InfoBar<'a> {
     pub kind: BarKind,

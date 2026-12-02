@@ -1,7 +1,7 @@
 //! One cancellable worker for each connection the core asks for.
 
 use super::*;
-use crate::app::{TakenOff, CODE_WINDOW_CLOSED, SUPERSEDED};
+use crate::app::{HeldStream, TakenOff, CODE_WINDOW_CLOSED, SUPERSEDED};
 use crate::delay::{DelayChoice, Progress};
 use crate::engine::{cancel, driver};
 
@@ -9,6 +9,7 @@ pub(super) struct Attempt {
     pub binding: Arc<cancel::Binding>,
     pub speaker: SpeakerId,
     pub resumes: bool,
+    pub(super) realtime_start: bool,
     switching: bool,
     mixed_chime: Mutex<Option<u64>>,
 }
@@ -25,6 +26,7 @@ impl PlaceDriver {
     pub(super) fn cancel_job(&mut self, gen: u64) -> Option<SpeakerId> {
         let job = self.jobs.remove(&gen)?;
         let (released, thread) = self.app.release_job(&job.binding);
+        self.app.engine_connect_ended(job.speaker.as_str(), gen, Err(SUPERSEDED.into()));
         self.threads.extend(thread);
         if let Some(number) = job.mixed_chime.lock().unwrap().take() {
             self.app.stop_test_sound_on(number);
@@ -39,6 +41,9 @@ impl PlaceDriver {
 
     pub(super) fn finished(&mut self, gen: u64, ended: Ended, released: Vec<(String, u64)>) {
         let job = self.jobs.get(&gen);
+        let ended = if job.is_some_and(|j| j.realtime_start) && ended == Ended::Refused {
+            Ended::RealtimeFailed
+        } else { ended };
         let failed_switch = ended != Ended::Ready && job.is_some_and(|job| job.switching);
         let target = job.map(|job| job.speaker.clone());
         let released: Vec<_> = released.into_iter().map(|(id, n)| self.released_speaker(&id, n)).collect();
@@ -56,6 +61,11 @@ impl PlaceDriver {
 
     pub(super) fn connect(&mut self, job: Job) {
         let gen = job.gen;
+        if job.purpose == Purpose::Chime {
+            *self.app.hub.chime.lock().unwrap() = Some(crate::http_server::ChimeAttempt {
+                gen, speaker: job.speaker.clone(), evidence: crate::http_server::ChimeEvidence::Unknown, fetched: false,
+            });
+        }
         let id = self.app_id(&job.speaker, job.way);
         let app = self.app.clone();
         let tx = self.tx.clone();
@@ -64,11 +74,14 @@ impl PlaceDriver {
         let chime_here = own.as_ref().filter(|_| self.core.connected_speaker() == Some(&job.speaker)).map(|(_, n)| *n);
         let parked = self.parked.clone().filter(|p| p.speaker == job.speaker && job.purpose != Purpose::Chime);
         let answers = tx.clone();
-        let binding = Arc::new(cancel::Binding::new(job.speaker.clone(), job.welcome_level, app.user_pick_count(), move || {
+        let mut binding = cancel::Binding::new(job.speaker.clone(), job.welcome_level, app.user_pick_count(), move || {
             let _ = answers.send(PlaceInput::Answered(gen));
-        }));
-        let switching = matches!(job.purpose, Purpose::Way | Purpose::Switch | Purpose::TryAgain);
-        let attempt = Arc::new(Attempt { binding, speaker: job.speaker.clone(), resumes: parked.is_some(), switching, mixed_chime: Mutex::new(None) });
+        });
+        let pairing = tx.clone();
+        binding.pairing = Some(Box::new(move |asking| { let _ = pairing.send(PlaceInput::Pairing { gen, asking }); }));
+        let binding = Arc::new(binding);
+        let switching = matches!(job.purpose, Purpose::Way | Purpose::Switch | Purpose::TryAgain | Purpose::Resume);
+        let attempt = Arc::new(Attempt { realtime_start: job.way == WayChoice::AirPlayShort && job.purpose != Purpose::Chime, binding, speaker: job.speaker.clone(), resumes: parked.is_some(), switching, mixed_chime: Mutex::new(None) });
         self.jobs.insert(gen, attempt.clone());
         let speaker = job.speaker.clone();
         self.app.engine_connect_started(speaker.as_str(), gen);
@@ -157,6 +170,18 @@ impl Worker {
             }
             let mut mixed = self.attempt.mixed_chime.lock().unwrap();
             if cancel::cancelled() { return Err(SUPERSEDED.into()); }
+            let realtime_choice = app.delay_status_of(target).choice != Some(DelayChoice::Steady);
+            {
+                let guard = app.session.lock().unwrap();
+                if let Some(s) = guard.as_ref().filter(|_| app.session_number() == number) {
+                    if let Some(probe) = s.evidence_probe() {
+                        app.hub.chime_evidence(job.gen, crate::http_server::ChimeEvidence::AirPlay {
+                            way: probe.read().way, ip: s.ip(), reached: s.reached(),
+                            realtime_choice: realtime_choice && probe.read().way.stream == crate::airplay::record::Stream::Realtime,
+                        });
+                    }
+                }
+            }
             app.play_test_sound_on(number);
             *mixed = Some(number);
             return Ok(Ended::Ready);
@@ -169,8 +194,30 @@ impl Worker {
         if cancel::cancelled() {
             return Err(SUPERSEDED.into());
         }
+        if job.purpose == Purpose::Resume {
+            if let Some((_, number)) = own.as_ref().filter(|(id, _)| id == target) {
+                match app.play_held_stream(*number) {
+                    HeldStream::Played => return Ok(Ended::Ready),
+                    // Someone started something else there meanwhile: the
+                    // button that plays the paused speaker again never takes
+                    // it from them.
+                    HeldStream::OtherSource { who } => return Ok(Ended::Busy { who }),
+                    HeldStream::NotPlayed => {}
+                }
+            }
+            // What follows connects again, which would replace whatever
+            // plays there: it doesn't, whatever the switch rules say.
+            if !job.look_first {
+                if let Some(who) = driver::busy(app, target) {
+                    return Ok(Ended::Busy { who });
+                }
+            }
+            if cancel::cancelled() {
+                return Err(SUPERSEDED.into());
+            }
+        }
         if job.purpose == Purpose::Chime {
-            app.chime_beside(target, !job.look_first, job.welcome_level, job.in_window)?;
+            app.chime_beside(target, !job.look_first, job.welcome_level, job.in_window, job.gen)?;
             return Ok(Ended::Ready);
         }
         // Before anything is taken off the speaker that plays now: without
@@ -238,7 +285,7 @@ impl Worker {
                 return Ok(Ended::Ready);
             }
         }
-        app.engine_connect(target, job.in_window)?;
+        app.engine_connect(target, job.ask_for_secret, job.in_window)?;
         Ok(if self.attempt.binding.number.load(Ordering::Acquire) != 0 { Ended::Ready } else { Ended::NotResponding })
     }
 }

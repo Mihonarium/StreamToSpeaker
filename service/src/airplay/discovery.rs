@@ -33,6 +33,7 @@
 //! | `pw`      | Password protected                              |
 //! | `ek`      | Expects an encryption key (classic AirPort Express) |
 //! | `am`      | Apple model, e.g. `AirPort4,107`                |
+//! | `vs`, `ov`, `fv` | AirPlay version, OS version, firmware version (see [`AirPlayRenderer::firmware`]) |
 //!
 //! `et` decides the encryption: plaintext when 0 is offered, and for MFi
 //! receivers (`et` lists 4, with or without 0) after `/auth-setup`, as
@@ -50,6 +51,7 @@
 //! | `pk`        | device HomeKit Ed25519 public key (hex)              |
 //! | `model`     | e.g. `AudioAccessory5,1` (HomePod), `AppleTV6,2`     |
 //! | `srcvers`   | AirPlay source version, e.g. `366.0`                 |
+//! | `osvers`, `fv` | OS version (Apple devices), firmware version      |
 //! | `tsid`      | group id shared by the members of a stereo pair      |
 //! | `gpn`       | group (pair) name                                    |
 //! | `igl`       | `1` on the group leader                              |
@@ -64,7 +66,7 @@
 //! every member present.
 
 use anyhow::Result;
-use log::{debug, info, warn};
+use log::debug;
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo, TxtProperties};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
@@ -101,14 +103,47 @@ pub const FEAT_HK_PAIRING: u64 = 1 << 46;
 /// accepts HomeKit *transient* pairing (PIN-less, the path we use).
 pub const FEAT_TRANSIENT_PAIRING: u64 = 1 << 48;
 
-/// Which audio transport we'll use to talk to a receiver.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Whether an Apple TV or a HomePod that offers AirPlay 2 (see
+/// [`AirPlayRenderer::supports_airplay2`]) is tried over AirPlay 2 before
+/// AirPlay 1, by what it announces it can do. Since tvOS 27 and HomePod
+/// Software 27, Apple TVs and HomePods are reported to refuse third-party
+/// AirPlay 1 (a 403 on the first request) or to accept it and play
+/// nothing, which no fallback can follow; the senders with reports from
+/// those devices all send AirPlay 2 when it is offered. AirPlay 1 stays the
+/// fallback after an error. Going back (false): an Apple TV with a usable
+/// AirPlay 1 record gets AirPlay 1 first, as before (HomePods go AirPlay 2
+/// first either way: they require it).
+pub const APPLE_DEVICES_AIRPLAY2_FIRST: bool = true;
+
+/// Whether an Apple TV that also has a usable AirPlay 1 record is offered
+/// the buffered stream on the general AirPlay 2 path. Such an Apple TV went
+/// AirPlay 1 first until [`APPLE_DEVICES_AIRPLAY2_FIRST`], so it got the
+/// realtime stream on either delay choice; and on OS 27 the buffered
+/// stream's anchor is reported to be refused without `networkTimeFlags`,
+/// which this app doesn't send. So its longer delay stays the realtime
+/// stream at that delay. An Apple TV without a usable
+/// AirPlay 1 record went AirPlay 2 first before and keeps the buffered
+/// stream it was offered there. Going back (true): an Apple TV that
+/// announces bit 40 is offered the buffered stream on the longer delay, as
+/// any other receiver.
+pub const APPLE_TV_BUFFERED_STREAM: bool = false;
+
+/// How the models Apple's receivers announce begin (`am=` on AirPlay 1,
+/// `model` on AirPlay 2): HomePods, Apple TVs, AirPort Express, Macs.
+const APPLE_MODEL_PREFIXES: [&str; 5] = ["AudioAccessory", "AppleTV", "AirPort", "Mac", "iMac"];
+
+/// Which audio transport we'll use to talk to a receiver. Saved in a
+/// speaker's record of its ways of sending (`airplay::record`) as
+/// `airplay1` or `airplay2`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Transport {
     /// AirPlay 1 / RAOP: unencrypted (`et=0`) or RSA-AES (`et=1`), no
     /// pairing. The existing `rtsp.rs` + `rtp.rs` path handles this.
+    #[serde(rename = "airplay1")]
     RaopLegacy,
     /// AirPlay 2 with HomeKit transient pairing + ChaCha20-Poly1305.
     /// Required by HomePod and AP2-only receivers.
+    #[serde(rename = "airplay2")]
     AirPlay2,
 }
 
@@ -158,12 +193,18 @@ pub struct AirPlayRenderer {
     pub pair: Option<StereoPair>,
     /// What the `_raop._tcp` announcement says beyond the fields above.
     pub raop: RaopDetails,
+    /// What it announces about its software (see [`announced_firmware`]),
+    /// for the record kept of each way of sending to it: a fact noted on
+    /// one firmware isn't taken for another (`record::same_firmware`).
+    pub firmware: Option<String>,
 }
 
 /// Details of a receiver's `_raop._tcp` announcement. Default (empty)
 /// for a receiver without one.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RaopDetails {
+    /// Manufacturer from the companion _airplay record, when available.
+    pub airplay_manufacturer: Option<String>,
     /// The TXT record as announced, in order, for the log of a connect.
     pub txt: Vec<(String, String)>,
     /// Every IPv4 address announced for the service, in the order a
@@ -453,6 +494,62 @@ impl AirPlayRenderer {
             .unwrap_or(false)
     }
 
+    /// Apple TV detection by model prefix (`AppleTV6,2`).
+    pub fn is_apple_tv(&self) -> bool {
+        self.model.as_deref().is_some_and(|m| m.starts_with("AppleTV"))
+    }
+
+    /// A HomePod mini, by model: `AudioAccessory5,x`, and the second
+    /// generation's `AudioAccessory11,x`.
+    pub fn is_homepod_mini(&self) -> bool {
+        self.model.as_deref().is_some_and(|m| m.starts_with("AudioAccessory5,") || m.starts_with("AudioAccessory11,"))
+    }
+
+    /// Folding needs one unambiguous native speaker at the same address.
+    pub(crate) fn can_fold_with_upnp(&self, unique: bool) -> bool {
+        unique && self.pair.is_none() && !self.is_newcomer() && self.transport().is_some()
+    }
+
+    /// Whether the model identifies an Apple receiver.
+    pub fn is_apple(&self) -> bool {
+        self.model.as_deref().is_some_and(|m| APPLE_MODEL_PREFIXES.iter().any(|p| m.starts_with(p)))
+    }
+
+    /// Whether what it announces says it takes AirPlay 2: its
+    /// `_airplay._tcp` record does ([`Self::supports_airplay2`]), or the
+    /// features word its `_raop._tcp` record carries (`ft`) has the audio
+    /// bit and a HomeKit pairing bit, as AirPlay 2 receivers' records do
+    /// before their `_airplay._tcp` record has been seen.
+    pub fn announces_airplay2(&self) -> bool {
+        let raop_features = self
+            .raop
+            .txt
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("ft") || k.eq_ignore_ascii_case("features"))
+            .and_then(|(_, v)| parse_features(v));
+        self.supports_airplay2()
+            || raop_features.is_some_and(|ft| ft & FEAT_AUDIO != 0 && ft & (FEAT_TRANSIENT_PAIRING | FEAT_HK_PAIRING) != 0)
+    }
+
+    /// Whether a connect tries AirPlay 2 before AirPlay 1: the receiver
+    /// requires it ([`Self::requires_airplay2`]), or it is an Apple TV or a
+    /// HomePod that offers it ([`APPLE_DEVICES_AIRPLAY2_FIRST`]). AirPlay 1
+    /// stays the fallback after an error. A speaker's record can put
+    /// AirPlay 2 first too (see `App::airplay_route`).
+    pub fn airplay2_first(&self) -> bool {
+        self.requires_airplay2()
+            || (APPLE_DEVICES_AIRPLAY2_FIRST && (self.is_apple_tv() || self.is_homepod()) && self.supports_airplay2())
+    }
+
+    /// Whether the general AirPlay 2 path offers this receiver the buffered
+    /// stream when that is what its delay asks for: it announces it (bit 40),
+    /// and it isn't an Apple TV that also has a usable AirPlay 1 record
+    /// ([`APPLE_TV_BUFFERED_STREAM`]).
+    pub fn offers_buffered_stream(&self) -> bool {
+        self.supports_buffered_audio()
+            && (APPLE_TV_BUFFERED_STREAM || !(self.is_apple_tv() && self.supports_legacy_raop()))
+    }
+
     /// True if the device expects IEEE-1588 PTP timing (feature bit 41).
     /// HomePods set this; many older AP2 devices accept NTP instead.
     pub fn expects_ptp(&self) -> bool {
@@ -466,11 +563,13 @@ impl AirPlayRenderer {
         self.features.map(|f| f & FEAT_BUFFERED_AUDIO != 0).unwrap_or(false)
     }
 
-    /// The transport we'll use for this device, if any. Prefers the
-    /// proven legacy RAOP path for devices that support it and don't
-    /// *require* AP2 — that keeps Apple TV / Sonos / AirPort Express on
-    /// the well-tested code path and reserves the AP2 path for HomePods
-    /// and AP2-only receivers.
+    /// The transport this device is listed under, if any: whether it can
+    /// be played at all, and over what for a pair and for a newcomer (each
+    /// is played over this one only). Legacy RAOP for devices that support
+    /// it and don't *require* AP2 (Sonos, AirPort Express, an Apple TV with
+    /// a usable AirPlay 1 record), AP2 for HomePods and AP2-only receivers.
+    /// A connect to any other device tries both, in the order
+    /// [`Self::airplay2_first`] and the speaker's record give.
     pub fn transport(&self) -> Option<Transport> {
         // A pair is played over AirPlay 2 by every member, so all of them
         // must be present and reachable that way.
@@ -530,6 +629,7 @@ struct RaopInfo {
 
 #[derive(Debug, Clone, Default)]
 struct AirPlayInfo {
+    manufacturer: Option<String>,
     /// `flags`.
     status_flags: Option<u32>,
     friendly_name: String,
@@ -540,6 +640,8 @@ struct AirPlayInfo {
     pk: Option<String>,
     model: Option<String>,
     group: Option<GroupTxt>,
+    /// `osvers`, `srcvers`, `fv`.
+    software: Software,
 }
 
 /// Stable-id prefix of a stereo-pair entry.
@@ -1095,6 +1197,7 @@ fn merge(
         group: airplay.and_then(|a| a.group.clone()),
         pair: None,
         raop: RaopDetails {
+            airplay_manufacturer: airplay.and_then(|a| a.manufacturer.clone()),
             txt: raop.map(|r| r.txt.clone()).unwrap_or_default(),
             addresses: raop_addresses,
             transports: raop.and_then(|r| r.transports.clone()),
@@ -1103,7 +1206,69 @@ fn merge(
             instance: raop.map(|r| r.fullname.clone()),
             newcomer: false,
         },
+        firmware: announced_firmware(
+            airplay.map(|a| &a.software),
+            &raop
+                .map(|r| {
+                    let get = |k: &str| r.txt.iter().find(|(key, _)| key.eq_ignore_ascii_case(k)).map(|(_, v)| v.clone());
+                    software_of(get, RAOP_SOFTWARE_KEYS)
+                })
+                .unwrap_or_default(),
+        ),
     })
+}
+
+/// What a receiver says about its software: its OS version, its AirPlay
+/// version and a firmware version, each where it announces one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Software {
+    os: Option<String>,
+    airplay: Option<String>,
+    firmware: Option<String>,
+}
+
+/// The TXT keys that carry [`Software`]'s three parts, in `_airplay._tcp`
+/// and in `_raop._tcp`.
+const AIRPLAY_SOFTWARE_KEYS: [&str; 3] = ["osvers", "srcvers", "fv"];
+const RAOP_SOFTWARE_KEYS: [&str; 3] = ["ov", "vs", "fv"];
+
+/// Most characters kept of one announced version.
+const SOFTWARE_VALUE_CHARS: usize = 32;
+
+/// [`Software`] from a TXT record, read through `get` with `keys`. Values
+/// come off the network: only version characters are kept, cut short.
+fn software_of(get: impl Fn(&str) -> Option<String>, keys: [&str; 3]) -> Software {
+    let clean = |v: Option<String>| -> Option<String> {
+        let v: String = v?
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+            .take(SOFTWARE_VALUE_CHARS)
+            .collect();
+        (!v.is_empty()).then_some(v)
+    };
+    Software { os: clean(get(keys[0])), airplay: clean(get(keys[1])), firmware: clean(get(keys[2])) }
+}
+
+/// One line for what a receiver announces about its software, each part
+/// from `_airplay._tcp` where it says, else from `_raop._tcp`:
+/// `os=27.2 airplay=1005.13.2 fw=p20.1`, the parts it announces only;
+/// `None` when it announces none. The two records needn't carry the same
+/// parts, so one firmware gives a line with more or fewer parts depending
+/// on which records were read: lines are compared with
+/// `record::same_firmware`, which takes a part only one of them names as
+/// unknown, not as another firmware.
+fn announced_firmware(airplay: Option<&Software>, raop: &Software) -> Option<String> {
+    let empty = Software::default();
+    let airplay = airplay.unwrap_or(&empty);
+    let parts: Vec<String> = [
+        ("os", airplay.os.as_ref().or(raop.os.as_ref())),
+        ("airplay", airplay.airplay.as_ref().or(raop.airplay.as_ref())),
+        ("fw", airplay.firmware.as_ref().or(raop.firmware.as_ref())),
+    ]
+    .into_iter()
+    .filter_map(|(k, v)| v.map(|v| format!("{k}={v}")))
+    .collect();
+    (!parts.is_empty()).then(|| parts.join(" "))
 }
 
 /// Browse both `_raop._tcp` and `_airplay._tcp` on a caller-built daemon
@@ -1113,42 +1278,15 @@ fn merge(
 pub fn spawn_airplay_discovery_on(
     state: Arc<AirPlayDiscoveryState>,
     daemon: ServiceDaemon,
-) -> Result<()> {
-    info!("AirPlay discovery: browsing {} + {}", RAOP_SERVICE, AIRPLAY_SERVICE);
-
-    for service in [RAOP_SERVICE, AIRPLAY_SERVICE] {
-        let receiver = daemon
-            .browse_with_txt(service, service == AIRPLAY_SERVICE)
-            .map_err(|e| anyhow::anyhow!("mdns browse {}: {}", service, e))?;
+) -> Result<Vec<crate::discovery_net::RefreshBrowse>> {
+    [RAOP_SERVICE, AIRPLAY_SERVICE].into_iter().map(|service| {
         let state = state.clone();
-        // Each consumer holds its own clone of the daemon handle so the
-        // background daemon thread stays alive as long as either consumer
-        // is running.
-        let daemon = daemon.clone();
-        thread::Builder::new()
-            .name(format!("stream-to-speaker-airplay-mdns:{}", service))
-            .spawn(move || {
-                let _daemon_keepalive = daemon;
-                loop {
-                    match receiver.recv_timeout(Duration::from_secs(60)) {
-                        Ok(ServiceEvent::ServiceResolved(info)) => {
-                            ingest_resolution(&state, service, &info);
-                        }
-                        Ok(ServiceEvent::ServiceRemoved(_, fullname)) => {
-                            ingest_removal(&state, service, &fullname);
-                        }
-                        Ok(_) => { /* SearchStarted / ServiceFound / etc. */ }
-                        Err(flume::RecvTimeoutError::Timeout) => {}
-                        Err(flume::RecvTimeoutError::Disconnected) => {
-                            warn!("AirPlay mDNS daemon disconnected ({}); discovery stops", service);
-                            return;
-                        }
-                    }
-                }
-            })?;
-    }
-
-    Ok(())
+        crate::discovery_net::browse_service(daemon.clone(), service, service == AIRPLAY_SERVICE, move |event| match event {
+            ServiceEvent::ServiceResolved(info) => ingest_resolution(&state, service, &info),
+            ServiceEvent::ServiceRemoved(_, fullname) => ingest_removal(&state, service, &fullname),
+            _ => {}
+        })
+    }).collect()
 }
 
 // -----------------------------------------------------------------------------
@@ -1215,6 +1353,7 @@ fn ingest_resolution(state: &AirPlayDiscoveryState, service: &str, info: &Servic
             return;
         };
         let a = AirPlayInfo {
+            manufacturer: read_txt_string(txt, "manufacturer"),
             status_flags: read_txt_string(txt, "flags").and_then(|v| parse_flags(&v)),
             friendly_name: airplay_instance_name(fullname),
             addresses,
@@ -1227,6 +1366,7 @@ fn ingest_resolution(state: &AirPlayDiscoveryState, service: &str, info: &Servic
                 read_txt_string(txt, "gpn"),
                 read_txt_bool(txt, "igl"),
             ),
+            software: software_of(|k| read_txt_string(txt, k), AIRPLAY_SOFTWARE_KEYS),
         };
         debug!(
             "AirPlay v2 resolved: {} @ {:?}:{} ft={:?} model={:?} group={:?}",
@@ -1407,6 +1547,7 @@ mod tests {
             group: None,
             pair: None,
             raop: RaopDetails::default(),
+            firmware: None,
         }
     }
 
@@ -1497,6 +1638,8 @@ mod tests {
             model: Some("AudioAccessory5,1".into()),
             group: group_txt(Some("t1"), Some("Pair".into()), true),
             status_flags: None,
+            manufacturer: None,
+            software: Software::default(),
         };
         state.upsert_airplay("AA".into(), "a._airplay._tcp.local.", info);
         let v = state.renderers();
@@ -1591,6 +1734,8 @@ mod tests {
             model: Some("AudioAccessory5,1".into()),
             group: group_txt(Some(tsid), Some("Pair".into()), leader),
             status_flags: None,
+            manufacturer: None,
+            software: Software::default(),
         };
         state.upsert_airplay("AA".into(), "a._airplay._tcp.local.", info("t1", true));
         state.upsert_airplay("BB".into(), "b._airplay._tcp.local.", info("t1", false));
@@ -1630,6 +1775,25 @@ mod tests {
 
     fn raop_info(instance: &str, addrs: &str, txt: &[(&str, &str)]) -> ServiceInfo {
         ServiceInfo::new(RAOP_SERVICE, instance, "speaker.local.", addrs, 5000, txt).unwrap()
+    }
+
+    #[test]
+    fn sonos_family_uses_either_manufacturer_record_and_the_announced_model() {
+        use crate::delay::{engine::airplay_family, Family};
+        let id = "airplay:AABBCCDDEE10";
+        for (model, raop_maker, ap_maker) in [
+            ("Unlisted", "Sonos", ""), ("Unlisted", "", "Sonos, Inc."),
+            ("Sonos New Model", "", ""), ("Beam", "", ""), ("Arc", "", ""),
+            ("Five", "", ""), ("Move 2", "", ""), ("Roam SL", "", ""), ("Era 300", "", ""),
+        ] {
+            let state = AirPlayDiscoveryState::with_lan(home_lan());
+            let raop = raop_info("AABBCCDDEE10@Den", "192.168.1.30", &[("am", model), ("manufacturer", raop_maker)]);
+            let ap = ServiceInfo::new(AIRPLAY_SERVICE, "Den", "speaker.local.", "192.168.1.30", 7000,
+                &[("deviceid", "AA:BB:CC:DD:EE:10"), ("model", "Audio"), ("manufacturer", ap_maker)][..]).unwrap();
+            ingest_resolution(&state, RAOP_SERVICE, &raop);
+            ingest_resolution(&state, AIRPLAY_SERVICE, &ap);
+            assert_eq!(airplay_family(&state.find_by_id(id).unwrap()), Family::Sonos);
+        }
     }
 
     /// The announcement's status flag that another device sends to the
@@ -2059,8 +2223,9 @@ mod tests {
 
     #[test]
     fn appletv_with_legacy_et_prefers_legacy() {
-        // Apple TV supports HK pairing but also legacy RAOP — keep it on
-        // the proven path.
+        // Apple TV supports HK pairing but also legacy RAOP: it doesn't
+        // require AirPlay 2 and is listed under AirPlay 1, and a connect
+        // tries AirPlay 2 first, AirPlay 1 after it.
         let r = renderer(
             Some("AppleTV6,2"),
             vec![0, 1],
@@ -2070,6 +2235,115 @@ mod tests {
         );
         assert!(!r.requires_airplay2());
         assert_eq!(r.transport(), Some(Transport::RaopLegacy));
+        assert!(r.airplay2_first());
+    }
+
+    /// What a receiver's model and announcements say of it, as the delay
+    /// defaults read it: HomePod minis of both generations, Apple's models,
+    /// and AirPlay 2 announced by the `_airplay._tcp` record or by the
+    /// features word of the `_raop._tcp` record, when that word has the
+    /// audio bit and a HomeKit pairing bit (an AirPlay 1-era word has
+    /// neither pairing bit).
+    #[test]
+    fn models_and_announcements_tell_minis_apple_and_airplay_2() {
+        let with_model = |m: Option<&str>| renderer(m, vec![0, 1], None, 5000, None);
+        for (model, mini, apple) in [
+            (Some("AudioAccessory5,1"), true, true),
+            (Some("AudioAccessory11,1"), true, true),
+            (Some("AudioAccessory1,1"), false, true),
+            (Some("AudioAccessory6,1"), false, true),
+            (Some("AppleTV6,2"), false, true),
+            (Some("AirPort10,115"), false, true),
+            (Some("MacBookPro18,1"), false, true),
+            (Some("iMac21,1"), false, true),
+            (Some("One"), false, false),
+            (Some("Dock1,1"), false, false),
+            (None, false, false),
+        ] {
+            let r = with_model(model);
+            assert_eq!((r.is_homepod_mini(), r.is_apple()), (mini, apple), "{model:?}");
+        }
+        let raop_ft = |ft: &str| {
+            let mut r = with_model(Some("One"));
+            r.raop.txt = vec![("et".into(), "0,4".into()), ("ft".into(), ft.into())];
+            r
+        };
+        assert!(raop_ft("0x445F8A00,0x1C340").announces_airplay2());
+        assert!(!raop_ft("0x5A7FFFF7,0xE").announces_airplay2());
+        assert!(!raop_ft("not a number").announces_airplay2());
+        assert!(!with_model(Some("Dock1,1")).announces_airplay2());
+        let ap2 = renderer(Some("One"), vec![0, 4], Some(FEAT_AUDIO | FEAT_TRANSIENT_PAIRING), 5000, Some(7000));
+        assert!(ap2.announces_airplay2());
+    }
+
+    /// AirPlay 2 goes first for Apple TVs and HomePods that offer it, by
+    /// what they announce; not for an Apple TV without it, nor for other
+    /// receivers that don't require it. An Apple TV that AirPlay 2 now goes
+    /// first to (it has a usable AirPlay 1 record) isn't offered the
+    /// buffered stream it announces; one that went AirPlay 2 first before
+    /// (no usable AirPlay 1 record) still is, as other receivers are.
+    #[test]
+    fn apple_devices_that_offer_airplay_2_get_it_first() {
+        let ft = Some(FEAT_AUDIO | FEAT_TRANSIENT_PAIRING | FEAT_PTP | FEAT_BUFFERED_AUDIO);
+        let apple_tv = renderer(Some("AppleTV14,1"), vec![0, 1], ft, 7000, Some(7000));
+        let homepod = renderer(Some("AudioAccessory5,1"), vec![0, 3, 5], ft, 7000, Some(7000));
+        let old_apple_tv = renderer(Some("AppleTV3,2"), vec![0, 1], Some(FEAT_AUDIO), 7000, Some(7000));
+        let sonos = renderer(Some("One"), vec![0, 4], ft, 5000, Some(7000));
+        assert!(apple_tv.is_apple_tv() && apple_tv.airplay2_first());
+        assert!(homepod.airplay2_first());
+        assert!(old_apple_tv.is_apple_tv() && !old_apple_tv.supports_airplay2() && !old_apple_tv.airplay2_first());
+        assert!(!sonos.is_apple_tv() && !sonos.airplay2_first());
+        assert!(apple_tv.supports_legacy_raop() && apple_tv.supports_buffered_audio() && !apple_tv.offers_buffered_stream());
+        assert!(sonos.offers_buffered_stream() && homepod.offers_buffered_stream());
+        // Its AirPlay 1 record not read, or not one AirPlay 1 can use.
+        let unread = renderer(Some("AppleTV14,1"), vec![], ft, 0, Some(7000));
+        let unusable = renderer(Some("AppleTV14,1"), vec![3, 5], ft, 7000, Some(7000));
+        for apple_tv in [unread, unusable] {
+            assert!(apple_tv.requires_airplay2() && apple_tv.offers_buffered_stream(), "{apple_tv:?}");
+        }
+    }
+
+    /// What a receiver announces about its software is one line, each part
+    /// from `_airplay._tcp` where it says, else from `_raop._tcp`; values
+    /// keep version characters only and are cut short. One speaker read
+    /// from its `_raop._tcp` record, from its `_airplay._tcp` record or from
+    /// both gives lines with different parts, and every two of them are
+    /// the same firmware; a part announced with another value is another.
+    #[test]
+    fn the_announced_firmware_is_one_line_from_either_record() {
+        use crate::airplay::record::same_firmware;
+        let lan = || LanTargets::from_networks([("192.168.1.1".parse().unwrap(), 24)]);
+        let state = AirPlayDiscoveryState::with_lan(lan());
+        let txt = [("et", "0,1"), ("cn", "0,1"), ("vs", "1005.13.2"), ("ov", "27.2")];
+        ingest_resolution(&state, RAOP_SERVICE, &raop_info("AABBCCDDEE31@Den", "192.168.1.65", &txt));
+        let from_raop = state.find_by_id("airplay:AABBCCDDEE31").unwrap();
+        assert_eq!(from_raop.firmware.as_deref(), Some("os=27.2 airplay=1005.13.2"));
+        let ap_txt = |fv: &'static str| {
+            [("deviceid", "AA:BB:CC:DD:EE:31"), ("features", "0x445F8A00,0x1C340"), ("srcvers", "1005.13.2"), ("fv", fv)]
+        };
+        let ap = |fv| ServiceInfo::new(AIRPLAY_SERVICE, "Den", "den.local.", "192.168.1.65", 7000, &ap_txt(fv)[..]).unwrap();
+        ingest_resolution(&state, AIRPLAY_SERVICE, &ap("p20.\u{1}T<x>"));
+        let both = state.find_by_id("airplay:AABBCCDDEE31").unwrap();
+        assert_eq!(both.firmware.as_deref(), Some("os=27.2 airplay=1005.13.2 fw=p20.Tx"));
+        let alone = AirPlayDiscoveryState::with_lan(lan());
+        ingest_resolution(&alone, AIRPLAY_SERVICE, &ap("p20.\u{1}T<x>"));
+        let from_airplay = alone.find_by_id("airplay:AABBCCDDEE31").unwrap();
+        assert_eq!(from_airplay.firmware.as_deref(), Some("airplay=1005.13.2 fw=p20.Tx"));
+        let views = [&from_raop.firmware, &both.firmware, &from_airplay.firmware];
+        for a in views {
+            for b in views {
+                assert!(same_firmware(a.as_deref(), b.as_deref()), "{a:?} / {b:?}");
+            }
+        }
+        let updated = AirPlayDiscoveryState::with_lan(lan());
+        ingest_resolution(&updated, AIRPLAY_SERVICE, &ap("p20.Ty"));
+        let updated = updated.find_by_id("airplay:AABBCCDDEE31").unwrap().firmware;
+        assert!(!same_firmware(updated.as_deref(), both.firmware.as_deref()));
+        assert!(same_firmware(updated.as_deref(), from_raop.firmware.as_deref()), "a view without the part that changed can't tell");
+        let long = "9".repeat(80);
+        let software = software_of(|k| (k == "srcvers").then(|| long.clone()), AIRPLAY_SOFTWARE_KEYS);
+        assert_eq!(announced_firmware(Some(&software), &Software::default()).unwrap().len(), "airplay=".len() + SOFTWARE_VALUE_CHARS);
+        assert_eq!(announced_firmware(None, &Software::default()), None);
     }
 
     #[test]

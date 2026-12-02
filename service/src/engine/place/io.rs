@@ -65,6 +65,7 @@ pub struct World {
     pub settings: SettingsWorld,
     /// A screen reader runs (Windows' flag, or Narrator's process).
     pub screen_reader: bool,
+    pub popup_settings: crate::platform::PopupSettings,
     /// The panel is open: nothing shows by the clock meanwhile.
     pub panel_open: bool,
     /// Music Assistant plays this PC's sound (while it is the place).
@@ -83,7 +84,7 @@ impl World {
         self.default_output == Some(OutputRef::Ours) || self.multimedia_output == Some(OutputRef::Ours)
     }
 
-    pub(super) fn playback_on_pc(&self) -> bool {
+    pub(crate) fn playback_on_pc(&self) -> bool {
         matches!(self.default_output, Some(OutputRef::Pc(_))) && matches!(self.multimedia_output, Some(OutputRef::Pc(_)))
     }
 }
@@ -105,6 +106,7 @@ pub struct SpeakerWorld {
     pub can_chime: bool,
     /// The app sets its starting level, as on AirPlay and fixed-volume Sendspin players.
     pub level_unreadable: bool,
+    pub follows_airplay_clock: bool,
     /// Its level now, where it can be read.
     pub level: Option<u8>,
     /// *Maximum volume from this PC*.
@@ -123,6 +125,14 @@ pub struct SpeakerWorld {
 }
 
 impl SpeakerWorld {
+    pub(crate) fn unsupported(&self) -> bool {
+        self.found && self.ways.is_empty() && self.grouped_with.is_none() && self.pair_waiting.is_none()
+    }
+
+    pub(crate) fn available(&self) -> bool {
+        self.found && (!self.ways.is_empty() || self.grouped_with.is_some())
+    }
+
     /// A speaker that is found, by one way, and says what it is doing.
     pub fn found(id: &str) -> Self {
         SpeakerWorld {
@@ -132,6 +142,7 @@ impl SpeakerWorld {
             shows_doing: true,
             can_chime: true,
             level_unreadable: false,
+            follows_airplay_clock: false,
             level: None,
             max_level: None,
             network: None,
@@ -189,7 +200,7 @@ pub struct SettingsWorld {
     pub switch_back_after_quiet: bool,
     /// *Show pop-ups by the clock about where the sound is playing* (on).
     pub notes: bool,
-    /// *Only send some apps to the speaker* (off): Windows' output is never
+    /// *Send only selected apps to the speaker* (off): Windows' output is never
     /// changed.
     pub only_some_apps: bool,
 }
@@ -231,6 +242,8 @@ pub enum Event {
 /// How a connection ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ended {
+    /// The requested Real time connection failed during bring-up.
+    RealtimeFailed,
     /// The speaker is ready and plays this PC's stream (or the chime).
     Ready,
     /// The look found it playing something else; nothing was sent.
@@ -353,10 +366,10 @@ pub struct Job {
     /// Look first whether it is playing something else (it ends
     /// [`Ended::Busy`] then, without sending anything).
     pub look_first: bool,
-    /// A person asked for it in the app's own windows: only then may a code
-    /// or password be asked, and only then may a receiver that announces
-    /// another speaker's identity be played to.
+    /// Only an explicit window pick may play to a receiver claiming another identity.
     pub in_window: bool,
+    /// A window or system tray pick can bring up a credential dialog.
+    pub ask_for_secret: bool,
 }
 
 /// Why a connection is made.
@@ -371,6 +384,7 @@ pub enum Purpose {
     Retry,
     /// *Try … again*.
     TryAgain,
+    Resume,
     /// Another way of the place's speaker.
     Way,
     /// A test chime only.

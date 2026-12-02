@@ -14,6 +14,17 @@ pub use crate::model::facts::SpeakerKind;
 pub use crate::user_config::ListeningScope;
 use crate::model::text::{Lang, LocalTime};
 
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum ChimeCheck {
+    #[default]
+    Unknown,
+    Waiting,
+    Requested,
+    Reached,
+    NotFetched(Option<(String, bool)>),
+    NotReached(Option<(String, bool)>),
+}
+
 /// Everything the Settings window and its dialogs read and do.
 pub trait SettingsPort: Send + Sync {
     /// The language the window speaks.
@@ -37,8 +48,13 @@ pub trait SettingsPort: Send + Sync {
     }
     fn privacy(&self) -> PrivacyView;
     fn about(&self) -> AboutView;
-    fn lab(&self) -> LabView;
-    fn playback_check(&self) -> PlaybackCheck;
+    fn advanced(&self) -> AdvancedSettings;
+    fn carried_over(&self) -> Option<CarriedOver>;
+    fn live_counters(&self) -> Option<Vec<(String, String)>>;
+    fn start_delay_check(&self, connection: u64, way: crate::model::situation::WayChoice, shown_ms: u32) -> Option<crate::delay::check::Check>;
+    fn finish_delay_check(&self, run: &crate::delay::check::Check, heard: crate::airplay::record::Heard) -> bool;
+    fn chime_check(&self, speaker: &crate::model::SpeakerId) -> ChimeCheck;
+    fn playback_check(&self, scene: &crate::model::scene::Scene) -> PlaybackCheck;
     /// Installing the sound driver again, offered at the end of *Can't hear
     /// it?*; [`DriverAgain::Off`] where this copy can't.
     fn driver_again(&self) -> DriverAgain {
@@ -62,7 +78,8 @@ pub trait SettingsPort: Send + Sync {
     fn tone(&self, id: &str) -> Option<ToneView>;
     /// The report's text with these parts, exactly as it would be copied.
     fn report(&self, parts: ReportParts) -> String;
-    fn save_report(&self, text: &str) -> ReportSave;
+    fn save_report(&self, text: &str) -> crossbeam_channel::Receiver<ReportSave>;
+    fn open_report_issue(&self) -> Result<(), String>;
     /// Do something. Returns at once; what changed shows in the next read.
     fn act(&self, act: Act);
 }
@@ -129,8 +146,6 @@ pub struct SpeakerRow {
     pub kind: SpeakerKind,
     pub presence: Presence,
     pub added_by_address: bool,
-    /// Why this app can't play to it, when it can't.
-    pub cant_play: Option<CantPlay>,
 }
 
 /// Where a speaker is, as its page header says it.
@@ -144,6 +159,8 @@ pub enum Presence {
     Connecting,
     /// Found, not the current place.
     Available,
+    /// The speaker was found but advertises no supported connection.
+    CantPlay,
     /// Not found right now; when it was last seen, if known.
     NotFound { last_seen: Option<Seen> },
 }
@@ -163,19 +180,14 @@ pub struct Date {
     pub month: u8,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CantPlay {
-    /// An Apple TV with AirPlay turned off for this PC (or that only takes
-    /// encrypted audio this app can't send).
-    AirPlayOff,
-}
-
 // -------------------------------------------------------------------------
 // A speaker's page
 // -------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SpeakerView {
+    pub saved_password: bool,
+    pub saved_pairing: bool,
     pub row: SpeakerRow,
     /// The volume limit (0–100; 100 = none); `None` where the app can't
     /// limit this speaker.
@@ -227,7 +239,7 @@ pub struct Details {
 #[derive(Clone, Debug, PartialEq)]
 pub struct GeneralView {
     pub what_plays: Option<WhatPlays>,
-    /// *Play calls on the speaker too*.
+    /// Whether the default communication device follows the speaker.
     pub play_calls: Option<bool>,
     /// *Start when I sign in to Windows*, or why it can't be read
     /// or set.
@@ -271,12 +283,18 @@ pub struct MaView {
     pub failed: Option<String>,
     /// The name this PC appears as in Music Assistant.
     pub appears_as: String,
-    /// Step 1: found by this Music Assistant (and its address).
-    pub found_by: Option<(String, Option<String>)>,
+    /// Name already given to the connected server, if a rename is pending.
+    pub previous_name: Option<String>,
+    /// Step 1: the server that found this PC.
+    pub found_by: Option<String>,
+    pub paired_connection: bool,
+    /// Connected server identity and address, to distinguish servers with the same name.
+    pub connected_at: Option<(String, std::net::IpAddr)>,
+    pub picked: bool,
     /// Step 2: the code to type there, and the seconds it has left.
     pub code: Option<(String, Option<u32>)>,
     /// Step 2 done: paired with these servers.
-    pub paired_with: Vec<String>,
+    pub paired_with: Vec<(String, String)>,
     /// Step 3 done: it has played this PC's sound (on that day, if known).
     pub played: Option<Option<Date>>,
     /// Too many wrong codes: pairing with a code is paused.
@@ -310,9 +328,13 @@ pub struct Elsewhere {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PrivacyView {
+    pub blocked: Vec<Allowed>,
+    pub notices: Vec<crate::model::facts::ListeningNotice>,
     pub permissions: Vec<ListeningPermission>,
-    /// `true`: only the speaker you're playing on.
-    pub only_playing: bool,
+    pub mode: crate::user_config::ListeningMode,
+    /// It was turned on (any device's access closed), and that couldn't be
+    /// saved: after a restart any device could get the sound again.
+    pub only_playing_unsaved: bool,
     /// Devices in the order they first asked.
     pub refused: Option<Vec<Refused>>,
     pub phone: Option<Phone>,
@@ -330,6 +352,7 @@ pub struct ListeningPermission {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Refused {
+    pub part_of: bool,
     /// Allowing it lasts for this run because its identity cannot be verified.
     pub temporary: bool,
     /// The device's name, when it said one.
@@ -350,6 +373,12 @@ pub struct Phone {
     pub problem: Option<String>,
     /// The link is new because this app listens on another port now: why.
     pub moved: Option<String>,
+    /// That new link couldn't be saved: the old one could work again
+    /// after a restart.
+    pub moved_unsaved: bool,
+    /// It was turned off, and that couldn't be saved: the link would work
+    /// again after a restart.
+    pub off_unsaved: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -359,8 +388,15 @@ pub struct Api {
     pub address: String,
     pub on: bool,
     pub key: Option<String>,
+    /// Scripts can use the app now: on, with a key it can read. Off while
+    /// on when the key saved for scripts can't be read (sealed under
+    /// another Windows account, say).
+    pub usable: bool,
     /// The key is new because this app listens on another port now: why.
     pub moved: Option<String>,
+    /// That new key couldn't be saved: the old one could work again after
+    /// a restart.
+    pub moved_unsaved: bool,
 }
 
 // -------------------------------------------------------------------------
@@ -370,7 +406,6 @@ pub struct Api {
 #[derive(Clone, Debug, PartialEq)]
 pub struct AboutView {
     pub version: String,
-    pub show_lab: bool,
     pub updates: Updates,
 }
 
@@ -457,11 +492,12 @@ pub enum UpdateState {
 }
 
 // -------------------------------------------------------------------------
-// Lab
+// Advanced settings
 // -------------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct LabView {
+/// Available values on read. In an edit, only supplied values are applied.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AdvancedSettings {
     /// Sonos and other UPnP speakers apply a change at once, with a short
     /// skip, instead of gradually.
     pub at_once: Option<bool>,
@@ -476,10 +512,6 @@ pub struct LabView {
     pub realtime: Option<bool>,
     pub mfi: Option<bool>,
     pub uncompressed_alac: Option<bool>,
-    pub counters: Option<Vec<(String, String)>>,
-    /// Values from an earlier version that still give some speakers their
-    /// delay, when they aren't the defaults.
-    pub carried_over: Option<CarriedOver>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -494,24 +526,35 @@ pub struct CarriedOver {
     pub speakers: Vec<String>,
 }
 
-impl LabView {
-    /// Whether a Lab setting differs from its default (what makes the
-    /// panel say *Lab settings are on*). Values carried over from an
-    /// earlier version are not Lab settings and don't count.
-    pub fn differs(&self) -> bool {
-        self.at_once == Some(true)
-            || self.catch_up_frames.is_some_and(|v| v != LAB_CATCH_UP_DEFAULT)
-            || self.drift_ppm.is_some_and(|v| v != 0)
-            || self.silence_pace_ms.is_some_and(|v| v != LAB_SILENCE_PACE_DEFAULT)
-            || self.realtime == Some(true)
-            || self.mfi == Some(true)
-            || self.uncompressed_alac == Some(true)
+impl AdvancedSettings {
+    pub fn changed_count(&self) -> usize {
+        [
+            self.at_once == Some(true),
+            self.realtime == Some(true),
+            self.mfi == Some(true),
+            self.uncompressed_alac == Some(true),
+            self.catch_up_frames.is_some_and(|v| v != CATCH_UP_DEFAULT),
+            self.drift_ppm.is_some_and(|v| v != 0),
+            self.silence_pace_ms.is_some_and(|v| v != SILENCE_PACE_DEFAULT),
+        ].into_iter().filter(|changed| *changed).count()
+    }
+
+    /// Defaults for just the settings offered here.
+    pub fn defaults(&self) -> Self {
+        Self {
+            at_once: self.at_once.map(|_| false),
+            realtime: self.realtime.map(|_| false),
+            mfi: self.mfi.map(|_| false),
+            uncompressed_alac: self.uncompressed_alac.map(|_| false),
+            catch_up_frames: self.catch_up_frames.map(|_| CATCH_UP_DEFAULT),
+            drift_ppm: self.drift_ppm.map(|_| 0),
+            silence_pace_ms: self.silence_pace_ms.map(|_| SILENCE_PACE_DEFAULT),
+        }
     }
 }
 
-/// The defaults of the Lab's numbers.
-pub const LAB_CATCH_UP_DEFAULT: u32 = 4;
-pub const LAB_SILENCE_PACE_DEFAULT: u32 = 10;
+pub const CATCH_UP_DEFAULT: u32 = 4;
+pub const SILENCE_PACE_DEFAULT: u32 = 10;
 
 // -------------------------------------------------------------------------
 // Help: the two checks
@@ -525,7 +568,7 @@ pub struct PlaybackCheck {
     pub playing: Link<Option<String>>,
     pub windows: Link<WindowsSends>,
     pub connected: Link<()>,
-    pub taking: Link<Taking>,
+    pub taking: Option<Taking>,
     /// The room whose allowances apply when a device asked beside a Sonos group.
     pub group_leader: Option<String>,
     /// While a speaker that fetches the sound itself (Sonos and other UPnP
@@ -553,6 +596,9 @@ pub struct PlaybackCheck {
     /// silent until it does, and where `public_network` names what may
     /// be why.
     pub not_reached: bool,
+    /// While an AirPlay speaker is connected: what its session shows and
+    /// what its record holds for the way it is sent (see [`AirPlayCheck`]).
+    pub airplay: Option<AirPlayCheck>,
     pub volume: Link<Volume>,
     /// Routes nobody has tried on real hardware.
     pub untested: bool,
@@ -568,6 +614,20 @@ pub struct PlaybackCheck {
 /// One link of the playback check: `None` while not known (an earlier
 /// link is broken).
 pub type Link<T> = Option<Result<T, T>>;
+
+/// What the playback check knows of the AirPlay speaker it is connected
+/// to, beyond reaching this PC. None of it says that the speaker plays:
+/// only a person can say that.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AirPlayCheck {
+    /// What the session shows of the speaker's clock and of its way of
+    /// sending (see `airplay::evidence`).
+    pub evidence: crate::airplay::evidence::SessionEvidence,
+    /// The speaker's record for that way: what a person said they hear on
+    /// it, what the app saw fail, each with the firmware it was noted on
+    /// (see `airplay::record`); `None` when nothing is recorded.
+    pub record: Option<crate::airplay::record::WayRecord>,
+}
 
 /// Installing the app's sound driver again on purpose, also where Windows
 /// says it has this one and it works.
@@ -589,12 +649,8 @@ pub enum DriverAgain {
 #[derive(Clone, Debug, PartialEq)]
 pub enum WindowsSends {
     ToUs,
-    /// An app still plays on another output. Found while the rest goes to
-    /// the speaker, it doesn't end the check.
-    AppElsewhere {
-        app: String,
-        output: String,
-    },
+    /// Named apps heard on other outputs, with the Windows name of each output.
+    AppsElsewhere(Vec<(String, String)>),
     /// The app can't read the sound Windows sends it and is trying again.
     InputLost,
 }
@@ -602,6 +658,10 @@ pub enum WindowsSends {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Taking {
     Yes,
+    /// The renderer itself requested the stream (a group's coordinator).
+    Renderer(String),
+    /// A separate reader is confirmed. Reception at the speaker is unknown.
+    OtherReader(String),
     /// Accepted the connection but doesn't ask for the sound.
     NotAsking {
         two_ways: bool,
@@ -711,9 +771,8 @@ pub struct PasswordAsk {
 pub struct SendspinAsk {
     pub id: String,
     pub name: String,
-    /// The speaker shows or says a code now (otherwise only a token
-    /// works).
-    pub live_code: bool,
+    /// Where to find the credential the speaker accepts.
+    pub kind: crate::sendspin_app::PairPromptKind,
     pub seconds_left: Option<u32>,
     pub identity_changed: bool,
     /// It was paired but forgot it.
@@ -724,7 +783,7 @@ pub struct SendspinAsk {
 #[derive(Clone, Debug, PartialEq)]
 pub struct MaCodeShow {
     pub code: String,
-    pub this_pc: String,
+    pub server: String,
     pub seconds_left: Option<u32>,
 }
 
@@ -773,10 +832,10 @@ pub struct ToneView {
     pub headroom_db: Option<f32>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReportSave {
-    Opened,
-    SavedOnly,
+    Saved(String),
+    Cancelled,
     Failed,
 }
 
@@ -798,6 +857,14 @@ impl Default for ReportParts {
 // What the window does
 // -------------------------------------------------------------------------
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum AfterPassword {
+    #[default]
+    Save,
+    Connect,
+    Chime(crate::model::SpeakerId),
+}
+
 /// Every change and act the window and its dialogs ask for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Act {
@@ -813,6 +880,8 @@ pub enum Act {
     SongTitles(String, bool),
     PairAgain(String),
     ClearSpeakerCredentials(String),
+    ForgetPassword(String),
+    ForgetPairing(String),
     ShowAs(String, String),
     // General
     WhatPlays(WhatPlays),
@@ -820,7 +889,6 @@ pub enum Act {
     StartAtSignIn(bool),
     SwitchBackAfterQuiet(bool),
     NotesByClock(bool),
-    ShowLab(bool),
     Shortcuts(bool),
     RecordShortcuts(bool),
     ShortcutKeys(crate::platform::DelayKeys),
@@ -830,16 +898,19 @@ pub enum Act {
     Unpair(String),
     AllowPairingAgain,
     AppearsAs(String),
-    OpenMusicAssistant,
-    CancelMaPairing,
+    CloseMaCode,
     // Privacy & remote
-    OnlyPlaying(bool),
+    ListeningMode(crate::user_config::ListeningMode),
+    AllowAgain(String),
     /// Let a refused device get the sound whenever `speaker` (the id of
-    /// the page that lists it) plays; from Lab's list of devices refused
-    /// beside no speaker (`speaker` empty), for the rest of this run.
+    /// the page that lists it) plays, or until this app closes where its
+    /// line said so (`until_close`); from Settings’ list of devices refused
+    /// beside no speaker (`speaker` empty), for the rest of this run. When
+    /// the line would say otherwise now, it is offered again instead.
     Allow {
         address: String,
         speaker: String,
+        until_close: bool,
     },
     /// Refuse a device allowed for `speaker` again.
     StopAllowing {
@@ -847,11 +918,15 @@ pub enum Act {
         speaker: String,
     },
     Phone(bool),
+    /// Save the settings again, for a change that couldn't be saved.
+    SaveAgain,
     NewLink,
     Api(bool),
     NewKey,
     // Help
     OpenLogFolder,
+    OpenSettingsFolder,
+    ShowSettingsCopy,
     /// Install the sound driver again, with administrator approval.
     ReinstallDriver,
     Reconnect,
@@ -873,8 +948,9 @@ pub enum Act {
     ReleaseNotes,
     Donate,
     LicenceAndSource,
-    // Lab
-    Lab(LabAct),
+    // Advanced settings
+    Advanced(AdvancedSettings),
+    ResetCarriedOver,
     // Dialogs
     SubmitCode {
         id: String,
@@ -882,12 +958,11 @@ pub enum Act {
     },
     NewCode(String),
     CancelPairing(String),
-    /// A password typed in the dialog; `connect`: connect with it now
-    /// (otherwise it is only kept for next time).
+    /// What to do with a password entered for this AirPlay identity.
     SubmitPassword {
         id: String,
         password: String,
-        connect: bool,
+        after: AfterPassword,
     },
     CancelPassword(String),
     SubmitSendspin {
@@ -906,12 +981,11 @@ pub enum Act {
     AddByHand {
         airplay: bool,
         host: String,
-        port: Option<u16>,
+        port: String,
         description: String,
         name: String,
     },
     ResetProbe,
-    OpenIssue(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -922,19 +996,4 @@ pub enum ToneAct {
     Preamp(f32),
     Preset(usize),
     Flat,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum LabAct {
-    AtOnce(bool),
-    CatchUpFrames(u32),
-    DriftPpm(i32),
-    SilencePace(u32),
-    Realtime(bool),
-    Mfi(bool),
-    UncompressedAlac(bool),
-    ResetAll,
-    /// Return the values carried over from an earlier version to the
-    /// defaults.
-    ResetCarriedOver,
 }

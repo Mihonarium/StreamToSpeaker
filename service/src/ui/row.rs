@@ -155,7 +155,7 @@ impl PlaceRow<'_> {
         let width = full_w - indent;
         let (icon_box, min_h) = if two { (24.0, space::ROW_HEIGHT) } else { (20.0, 40.0) };
         let fade = if self.dimmed { 0.5 } else { 1.0 };
-        let name_color = t.c.text.gamma_multiply(fade);
+        let name_color = if self.dimmed && t.mode.contrast().is_some() { t.c.text_disabled } else { t.c.text.gamma_multiply(fade) };
 
         // The right end: its width first, so the words know their room.
         let status_galley = match self.status {
@@ -185,7 +185,7 @@ impl PlaceRow<'_> {
         let elided = name.elided;
         let second: Option<(String, Color32)> = match self.problem {
             Some(p) => Some((p.text.to_owned(), p.tone.color(&t))),
-            None if two => Some((self.about.to_owned(), t.c.text_secondary.gamma_multiply(if self.dimmed { 0.8 } else { 1.0 }))),
+            None if two => Some((self.about.to_owned(), if self.dimmed && t.mode.contrast().is_some() { t.c.text_disabled } else { t.c.text_secondary.gamma_multiply(if self.dimmed { 0.8 } else { 1.0 }) })),
             None => None,
         };
         let second = second.map(|(s, c)| (ui.painter().layout(s, t.font(size::CAPTION), c, text_w), c));

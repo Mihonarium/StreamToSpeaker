@@ -507,6 +507,7 @@ impl Core {
             None => {
                 if w.uses_app_output() {
                     if let Some(t) = self.pc_target(w) {
+                        if self.first_run != FirstRun::Off { self.no_speaker_chosen = true; }
                         self.win(WinTarget::Output(t), w, out);
                     }
                 }
@@ -586,6 +587,9 @@ impl Core {
     /// A note that already stands (This PC being the place) stays for the
     /// next start.
     pub(super) fn quit(&mut self, w: &World, now: Clock, out: &mut Vec<Do>) {
+        self.cancel_switch(w, out);
+        self.cancel_chime(out);
+        self.confirm = None;
         self.give_windows_back(w, out);
         if self.place.take().is_some() {
             self.place_changed(now);
@@ -668,7 +672,7 @@ impl Core {
             return;
         }
         if self.place.as_ref() == Some(&k) {
-            let busy = self.sent_to_speaker(now) || matches!(self.stream, Stream::Trying(_) | Stream::Connecting { .. });
+            let busy = self.input_active(now) || matches!(self.stream, Stream::Trying(_) | Stream::Connecting { .. });
             if !busy {
                 self.other_net = None;
                 self.switched_to_pc(k.clone(), Cause::OtherNetwork { speaker: k }, None, false, w, now, out);

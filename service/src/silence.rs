@@ -63,8 +63,7 @@ impl SilenceDetector {
     /// place with low-amplitude noise. Returns the current state after the
     /// update.
     pub fn process(&mut self, pkt: &mut AudioPacket) -> SilenceState {
-        let peak = peak_abs_i16(&pkt.samples);
-        self.heard_sound = peak > SILENCE_PEAK_THRESHOLD;
+        self.heard_sound = has_sound(&pkt.samples);
 
         if self.heard_sound {
             // Real audio. Immediately back to Active.
@@ -101,6 +100,18 @@ impl SilenceDetector {
             *s = n;
         }
     }
+}
+
+pub(crate) fn has_sound(samples: &[i16]) -> bool {
+    audible_peak(peak_abs_i16(samples) as u16)
+}
+
+pub(crate) fn pcm_has_sound(bytes: &[u8]) -> bool {
+    bytes.chunks_exact(2).any(|s| audible_peak(i16::from_le_bytes([s[0], s[1]]).unsigned_abs()))
+}
+
+fn audible_peak(peak: u16) -> bool {
+    peak > SILENCE_PEAK_THRESHOLD as u16
 }
 
 /// Scan an i16 slice for the absolute peak.

@@ -6,6 +6,7 @@
 //! Work that touches the network (connecting, probing an address) runs on
 //! a thread of its own; nothing here waits for a speaker.
 
+use crate::user_config::ListeningMode;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -20,7 +21,7 @@ use crate::manual_speakers::{self, ManualKind};
 use crate::model::facts::NetworkSeen;
 use crate::model::situation::ConnKind;
 use crate::model::text::{Lang, LocalTime};
-use crate::sendspin_app::{is_sendspin_id, PairPromptKind, MA_OUTPUT_ID};
+use crate::sendspin_app::{is_sendspin_id, MA_OUTPUT_ID};
 
 use super::port::*;
 use super::words::w;
@@ -29,8 +30,14 @@ use super::words::w;
 /// browser or a folder, and the time zone. Behind a trait so tests can see
 /// what was opened.
 pub trait Desktop: Send + Sync {
-    fn open_url(&self, url: &str);
+    fn open_url(&self, url: &str) -> std::io::Result<()>;
+    fn report_destination(&self, _owner: isize, _title: &str, _suggested: &str) -> std::io::Result<Option<std::path::PathBuf>> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
     fn open_folder(&self, dir: &std::path::Path) -> std::io::Result<()>;
+    fn show_file(&self, _file: &std::path::Path) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
     /// The local time's offset from UTC now, in seconds.
     fn utc_offset_secs(&self) -> i64;
     /// Whether this copy can install its sound driver again.
@@ -49,13 +56,16 @@ pub trait Desktop: Send + Sync {
 pub struct SystemDesktop;
 
 impl Desktop for SystemDesktop {
-    fn open_url(&self, url: &str) {
+    fn open_url(&self, url: &str) -> std::io::Result<()> {
         #[cfg(windows)]
-        if let Err(e) = crate::open_url(url) {
-            log::warn!("settings: couldn't open the browser: {e}");
-        }
+        { crate::open_url(url) }
         #[cfg(not(windows))]
-        log::info!("settings: would open {url}");
+        { Err(std::io::Error::new(std::io::ErrorKind::Unsupported, url.to_owned())) }
+    }
+
+    #[cfg(windows)]
+    fn report_destination(&self, owner: isize, title: &str, suggested: &str) -> std::io::Result<Option<std::path::PathBuf>> {
+        super::save_dialog::choose(owner, title, suggested).map_err(std::io::Error::other)
     }
 
     fn open_folder(&self, dir: &std::path::Path) -> std::io::Result<()> {
@@ -63,6 +73,19 @@ impl Desktop for SystemDesktop {
         { crate::shell_open(dir.as_os_str()) }
         #[cfg(not(windows))]
         { Err(std::io::Error::new(std::io::ErrorKind::Unsupported, format!("cannot open {}", dir.display()))) }
+    }
+
+    fn show_file(&self, file: &std::path::Path) -> std::io::Result<()> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let mut arg = std::ffi::OsString::from("/select,\"");
+            arg.push(file);
+            arg.push("\"");
+            std::process::Command::new("explorer.exe").raw_arg(arg).spawn().map(|_| ())
+        }
+        #[cfg(not(windows))]
+        { self.open_folder(file.parent().unwrap_or(file)) }
     }
 
     fn utc_offset_secs(&self) -> i64 {
@@ -184,6 +207,7 @@ pub struct AppSettings {
 #[derive(Default)]
 struct Inner {
     probe: Probe,
+    probed_airplay: Option<crate::airplay::AirPlayRenderer>,
     /// Counts the probes started, so a late answer to an earlier *Find*
     /// is dropped.
     probe_seq: u64,
@@ -206,7 +230,7 @@ struct Inner {
 const DRIVER_OFFER_FOR: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The repository's pages.
-const REPOSITORY: &str = "https://github.com/Mihonarium/StreamToSpeaker";
+pub(super) const REPOSITORY: &str = "https://github.com/Mihonarium/StreamToSpeaker";
 const DONATE: &str = "https://buymeacoffee.com/ms00";
 
 impl AppSettings {
@@ -246,10 +270,8 @@ impl AppSettings {
             Some(view.scene.speaker_name(id))
         };
         let (state, stopped) = update_view(checked, progress, stop);
-        let show_lab = app.user_config.lock().unwrap().show_lab;
         AboutView {
             version: crate::display_version().to_string(),
-            show_lab,
             updates: Updates { speaker: speaker(), daily: (!dev).then(|| app.is_check_for_updates()), state, installs_here: app.installs_here(), stopped },
         }
     }
@@ -276,13 +298,13 @@ impl AppSettings {
     }
 
     /// The speaker for whose connection the device asked for sound.
-    fn beside(&self, r: &crate::app::RefusedDevice) -> Option<crate::model::SpeakerId> {
+    fn beside(&self, r: &crate::app::ListeningRequest) -> Option<crate::model::SpeakerId> {
         r.speaker.as_deref().map(|id| crate::engine::place_driver::speaker_for_pick(&self.app, id))
     }
 
     /// Whether the device refused in `r` was allowed since for the
     /// speaker it asked beside.
-    fn allowed_since(&self, r: &crate::app::RefusedDevice) -> bool {
+    fn allowed_since(&self, r: &crate::app::ListeningRequest) -> bool {
         self.app.allowed_for(r.speaker.as_deref().unwrap_or("")).iter().any(|d| d.address == r.address)
     }
 
@@ -297,13 +319,13 @@ impl AppSettings {
     /// lists it, with its day. None while any device may listen.
     fn turned_away_now(&self, speaker: &crate::model::SpeakerId) -> Vec<TurnedAway> {
         let app = &self.app;
-        if !app.is_privacy_mode() {
+        if app.listening_mode() != ListeningMode::AlwaysBlock {
             return Vec::new();
         }
         let Some((_, session)) = app.listening_connection() else { return Vec::new() };
-        app.recently_refused()
+        app.listening_requests()
             .into_iter()
-            .filter(|r| r.session == session && self.beside(r).as_ref() == Some(speaker))
+            .filter(|r| !r.playing && !r.stopped && r.session == session && self.beside(r).as_ref() == Some(speaker))
             .map(|r| {
                 let address = r.address.to_string();
                 TurnedAway { allowed: self.allowed_since(&r), at: self.seen_of(r.at), device: (r.name != address).then_some(r.name), address }
@@ -314,9 +336,9 @@ impl AppSettings {
 
     /// The refusal of `address` listed beside `speaker` (beside none, for
     /// an empty one).
-    fn refusal(&self, address: crate::stream_gate::Peer, speaker: &str) -> Option<crate::app::RefusedDevice> {
-        self.app.recently_refused().into_iter().find(|r| {
-            r.address == address && self.beside(r).as_ref().map_or("", |id| id.as_str()) == speaker
+    fn refusal(&self, address: crate::stream_gate::Peer, speaker: &str) -> Option<crate::app::ListeningRequest> {
+        self.app.listening_requests().into_iter().find(|r| {
+            !r.playing && !r.stopped && r.address == address && self.beside(r).as_ref().map_or("", |id| id.as_str()) == speaker
         })
     }
 
@@ -349,8 +371,11 @@ impl AppSettings {
     /// whether the speaker is on this PC's own part of it: Setup's rule
     /// lets in only this PC's own subnets there.
     fn public_network_toward_speaker(&self) -> Option<(String, bool)> {
+        self.public_network_toward(self.app.selected_speaker()?.ip)
+    }
+
+    fn public_network_toward(&self, speaker: IpAddr) -> Option<(String, bool)> {
         let app = &self.app;
-        let speaker = app.selected_speaker()?.ip;
         let IpAddr::V4(ours) = app.local_ip_toward(speaker).ok()? else {
             return None;
         };
@@ -364,35 +389,38 @@ impl AppSettings {
     fn rows(&self) -> Vec<(SpeakerRow, bool)> {
         let app = &self.app;
         let view = app.speaker_view_opts(true);
+        let listed = crate::engine::facts::speaker_list(app);
         let connecting = app.connecting_to();
         let sending = app.receiving_windows_audio();
         view.speakers
             .iter()
             .filter(|s| s.id != MA_OUTPUT_ID)
-            .map(|s| {
-                let (name, unsupported) = clean_name(&s.friendly_name);
-                let kind = self.kind_of(&s.id);
-                let presence = if s.active {
+            .filter_map(|s| {
+                let facts = listed.iter().find(|f| f.id.as_str() == s.id)?;
+                if s.id.starts_with("airplay:") && facts.twin.is_some() { return None; }
+                let name = &facts.own_name;
+                let twin_active = facts.twin.as_ref().is_some_and(|id| Some(id.as_str()) == view.active_id.as_deref());
+                let presence = if s.active || twin_active {
                     if sending {
                         Presence::PlayingNow
                     } else {
                         Presence::Ready
                     }
-                } else if connecting.as_deref().is_some_and(|c| clean_name(c).0 == name) {
+                } else if connecting.as_deref().is_some_and(|c| clean_name(c) == *name) {
                     Presence::Connecting
+                } else if facts.presence == crate::model::facts::Presence::CantPlay {
+                    Presence::CantPlay
                 } else {
                     Presence::Available
                 };
-                let stored = app.speaker_settings(&s.id);
                 let row = SpeakerRow {
                     id: s.id.clone(),
-                    name: stored.show_as.clone().filter(|n| !n.trim().is_empty()).unwrap_or(name),
-                    kind: kind.clone(),
+                    name: facts.name.clone(),
+                    kind: facts.kind.clone(),
                     presence,
                     added_by_address: s.manual,
-                    cant_play: unsupported.then_some(CantPlay::AirPlayOff),
                 };
-                (row, s.hidden)
+                Some((row, s.hidden))
             })
             .collect()
     }
@@ -407,7 +435,7 @@ impl AppSettings {
             return SpeakerKind::HomePodPair;
         }
         if id.starts_with("airplay:") {
-            return match app.airplay_discovery.as_deref().and_then(|d| d.find_by_id(id)) {
+            return match app.find_airplay_renderer(id) {
                 Some(r) if r.is_homepod() => SpeakerKind::HomePod,
                 Some(r) if r.model.as_deref().is_some_and(|m| m.starts_with("AppleTV")) => SpeakerKind::AppleTv,
                 _ => SpeakerKind::AirPlay,
@@ -470,21 +498,22 @@ impl AppSettings {
             inner.probe_seq
         };
         let inner = self.inner.clone();
-        let lang = self.lang();
+        let app = self.app.clone();
         let spawned = std::thread::Builder::new().name("stream-to-speaker-probe".into()).spawn(move || {
-            let result = probe(lang, &address, &name);
+            let (result, airplay) = probe(&app, &address, &name);
             let mut i = inner.lock().unwrap();
             if i.probe_seq == seq {
                 i.probe = result;
+                i.probed_airplay = airplay;
             }
         });
         if spawned.is_err() {
-            self.inner.lock().unwrap().probe = Probe::Invalid(w!(lang, SetProbeNoThread));
+            self.inner.lock().unwrap().probe = Probe::Invalid(w!(self.lang(), SetProbeNoThread));
         }
     }
 
-    fn add(&self, kind: ManualKind, name: &str, host: &str, port: &str) {
-        let r = self.app.add_manual_speaker(kind, name, host, port);
+    fn add(&self, kind: ManualKind, name: &str, host: &str, port: &str, receiver: Option<crate::airplay::AirPlayRenderer>) {
+        let r = self.app.add_probed_speaker(kind, name, host, port, receiver);
         let mut inner = self.inner.lock().unwrap();
         inner.probe = match r {
             Ok(_) => Probe::Added,
@@ -494,10 +523,9 @@ impl AppSettings {
 }
 
 /// A speaker list name without the suffixes the old window added (*(AirPlay)*,
-/// *(Sendspin)*, *, password*…); and whether one said the app can't play to it.
-fn clean_name(name: &str) -> (String, bool) {
+/// *(Sendspin)*, *, password*…).
+fn clean_name(name: &str) -> String {
     let mut n = name.trim().to_string();
-    let mut unsupported = false;
     loop {
         let Some(open) = n.rfind(" (") else { break };
         if !n.ends_with(')') {
@@ -508,21 +536,20 @@ fn clean_name(name: &str) -> (String, bool) {
         if !ours {
             break;
         }
-        unsupported |= inside.contains("unsupported");
         n.truncate(open);
     }
     if let Some(stripped) = n.strip_suffix(", password") {
         n = stripped.to_string();
     }
-    (n, unsupported)
+    n
 }
 
 /// What answers at `address`: an AirPlay receiver, a Sonos, or both.
-fn probe(lang: Lang, address: &str, name: &str) -> Probe {
+fn probe(app: &App, address: &str, name: &str) -> (Probe, Option<crate::airplay::AirPlayRenderer>) {
     let host = address.trim();
     let ip = match manual_speakers::resolve_ipv4(host, 7000) {
         Ok(ip) => ip,
-        Err(why) => return Probe::Invalid(why),
+        Err(why) => return (Probe::Invalid(why), None),
     };
     let mut ways = Vec::new();
     // A Sonos answers with its description on port 1400.
@@ -532,15 +559,20 @@ fn probe(lang: Lang, address: &str, name: &str) -> Probe {
         ways.push(Found { name: found, kind: SpeakerKind::Sonos, delay_ms: crate::delay::UPNP_OWN_MS, way: Way::Upnp });
     }
     // An AirPlay receiver accepts a connection on port 7000.
-    if let Ok(info) = manual_speakers::probe_info(SocketAddr::new(IpAddr::V4(ip), 7000), Duration::from_secs(3)) {
-        let found = if !name.is_empty() { name.to_string() } else { info.and_then(|i| i.name).unwrap_or_else(|| host.to_string()) };
-        ways.push(Found { name: found, kind: SpeakerKind::AirPlay, delay_ms: crate::delay::STEADY_BASE_MS, way: Way::AirPlay });
-    }
-    let _ = lang;
+    let receiver = manual_speakers::probe_info(SocketAddr::new(IpAddr::V4(ip), 7000), Duration::from_secs(3)).ok().map(|info| {
+        let found = if !name.is_empty() { name.to_string() } else {
+            info.as_ref().and_then(|i| i.name.clone()).unwrap_or_else(|| host.to_string())
+        };
+        let entry = manual_speakers::ManualSpeaker { kind: ManualKind::AirPlay, name: found.clone(), host: host.into(), port: 7000 };
+        let receiver = manual_speakers::airplay_renderer(&entry, ip, info.as_ref());
+        let delay_ms = app.probed_airplay_delay(receiver.clone());
+        ways.push(Found { name: found, kind: SpeakerKind::AirPlay, delay_ms, way: Way::AirPlay });
+        receiver
+    });
     if ways.is_empty() {
-        Probe::Nothing { address: host.to_string() }
+        (Probe::Nothing { address: host.to_string() }, None)
     } else {
-        Probe::Found { address: host.to_string(), ways }
+        (Probe::Found { address: host.to_string(), ways }, receiver)
     }
 }
 
@@ -566,13 +598,6 @@ impl App {
         self.eq_preview(&eq);
     }
 
-    /// Whether song titles go to the speaker that plays: its own choice,
-    /// or the app-wide setting it had before.
-    pub(crate) fn song_titles_for_playing(&self) -> bool {
-        let id = self.session.lock().unwrap().as_ref().map(|s| s.stable_id());
-        let uc = self.user_config.lock().unwrap();
-        id.and_then(|id| uc.speaker_settings.get(&id).and_then(|s| s.song_titles)).unwrap_or(uc.forward_now_playing)
-    }
 }
 
 impl SettingsPort for AppSettings {
@@ -588,7 +613,7 @@ impl SettingsPort for AppSettings {
     fn speakers(&self) -> SpeakersView {
         let app = &self.app;
         let (hidden, shown): (Vec<_>, Vec<_>) = self.rows().into_iter().partition(|(_, h)| *h);
-        let networks = app.discovery.is_some().then(|| {
+        let networks = app.speaker_search_enabled().then(|| {
             let st = app.discovery_net_status();
             let adapters = app.network_adapters();
             let networks = self.networks();
@@ -635,7 +660,7 @@ impl SettingsPort for AppSettings {
                 .unwrap_or_else(|| w!(self.lang(), KindSpeaker));
             drop(cfg);
             Some(SpeakerRow { id: id.into(), kind: self.kind_of(id), name, presence: Presence::NotFound { last_seen: None },
-                added_by_address: false, cant_play: None })
+                added_by_address: false })
         })?;
         let shown_name = row.name.clone();
         let stored = app.speaker_settings(id);
@@ -648,7 +673,7 @@ impl SettingsPort for AppSettings {
             matches!(row.kind, SpeakerKind::AirPlay | SpeakerKind::AppleTv),
             |r| r.transport() == Some(crate::airplay::Transport::RaopLegacy),
         );
-        let song_titles = titles.then(|| stored.song_titles.unwrap_or(app.is_forward_now_playing()));
+        let song_titles = titles.then(|| app.song_titles_for(id));
         let tone = self.tone_of(id);
         let connection = match &row.kind {
             SpeakerKind::Sonos | SpeakerKind::SonosPair | SpeakerKind::SonosGroup if twin.is_some() => "Sonos / AirPlay",
@@ -659,8 +684,22 @@ impl SettingsPort for AppSettings {
             _ if airplay.as_ref().is_some_and(|r| r.requires_airplay2()) => "AirPlay 2",
             _ => "AirPlay",
         };
-        let address = app.speaker_view_opts(true).speakers.into_iter().find(|s| s.id == id).map(|s| s.ip);
+        let address = app.find_manual_speaker(id).map(|m| m.host).or_else(||
+            app.speaker_view_opts(true).speakers.into_iter().find(|s| s.id == id).map(|s| s.ip));
+        let ids = self.transport_ids(id);
+        let (saved_password, saved_pairing) = {
+            let cfg = app.user_config.lock().unwrap();
+            let has = |table: &str, id: &str| {
+                let path = crate::secret_store::pointer(&[table.into(), id.into()]);
+                cfg.locked_secrets.iter().any(|n| n.pointer.as_ref() == Some(&path))
+            };
+            (ids.iter().any(|id| cfg.airplay_passwords.contains_key(id) || has("airplay_passwords", id)),
+             ids.iter().any(|id| cfg.airplay_pairings.contains_key(id) || has("airplay_pairings", id) ||
+                 id.strip_prefix("sendspin:").and_then(|i| cfg.sendspin.pinned_client_id(i)).is_some()))
+        };
         Some(SpeakerView {
+            saved_password,
+            saved_pairing,
             details: Details {
                 model: model.clone(),
                 address,
@@ -707,8 +746,8 @@ impl SettingsPort for AppSettings {
         let app = &self.app;
         let state = app.sendspin_source_state();
         let (found_by, failed, streaming) = match &state {
-            Some(SourceState::NeedsPairing { server }) => (Some((server.clone(), None)), None, false),
-            Some(SourceState::Connected { server, streaming }) => (Some((server.clone(), None)), None, *streaming),
+            Some(SourceState::NeedsPairing { server }) => (Some(server.clone()), None, false),
+            Some(SourceState::Connected { server, streaming }) => (Some(server.clone()), None, *streaming),
             Some(SourceState::Failed(why)) => (None, Some(why.clone()), false),
             _ => (None, None, false),
         };
@@ -730,11 +769,20 @@ impl SettingsPort for AppSettings {
                 FindLine::Profile { network, private: false } => Some(network),
                 _ => None,
             });
+        let appears_as = app.sendspin_source_name();
+        let (previous_name, connected_at) = match app.connected_ma_names() {
+            Some((name, id, address)) => ((name != appears_as).then_some(name), Some((id, address))),
+            None => (None, None),
+        };
         MaView {
             offer: app.is_sendspin_available().then(|| app.is_sendspin_source_enabled() || app.user_config.lock().unwrap().sendspin.source_enabled),
             failed,
-            appears_as: app.sendspin_source_name(),
+            previous_name,
+            connected_at,
+            appears_as,
             found_by,
+            paired_connection: matches!(state, Some(SourceState::Connected { .. })),
+            picked: app.is_ma_output_selected(),
             code: app.sendspin_source_code().map(|(code, _, until)| (code, Some(seconds_until(until)))),
             paired_with: app.sendspin_paired_servers(),
             played,
@@ -774,13 +822,25 @@ impl SettingsPort for AppSettings {
         }
         let allowed: std::collections::HashSet<_> = permissions.iter().filter(|p| !p.unsaved && p.scope != ListeningScope::AwaitingIdentity)
             .map(|p| (p.speaker.clone(), p.device.address.clone())).collect();
-        let refused = app.recently_refused();
+        let refused = app.listening_requests();
         let mut seen = std::collections::HashSet::new();
+        let closures = app.unsaved_closures();
+        let mode = app.listening_mode();
+        let blocked: Vec<_> = app.user_config.lock().unwrap().blocked_devices.iter()
+            .map(|d| Allowed { name: d.name.clone(), address: d.address.to_string() }).collect();
+        let connection = app.listening_connection();
+        let notices = connection.as_ref().map(|(key, n)| {
+            let place = crate::engine::place_driver::speaker_for_pick(app, key);
+            app.listening_notices(&place, key, *n)
+        }).unwrap_or_default();
+        let moved = app.link_move();
         PrivacyView {
             permissions,
-            only_playing: app.is_privacy_mode(),
+            notices, blocked: blocked.clone(), mode,
+            only_playing_unsaved: mode == ListeningMode::AlwaysBlock && closures.contains(&crate::app::Closing::AnyDevice),
             refused: Some(
-                refused.into_iter()
+                refused.into_iter().filter(|r| !r.playing && !r.stopped && !blocked.iter().any(|d| d.address == r.address.to_string())
+                    && (mode == ListeningMode::AlwaysBlock || connection.is_none() || r.speaker.is_none()))
                     .filter_map(|r| {
                         // A device allowed since for the speaker it asked
                         // beside is listed with that speaker's allowed ones.
@@ -797,7 +857,8 @@ impl SettingsPort for AppSettings {
                                 .or_else(|| app.speaker_name(&id)).unwrap_or_else(|| w!(self.lang(), KindSpeaker));
                             (id, name)
                         });
-                        Some(Refused { temporary: !r.identity.known(), name: (r.name != address).then_some(r.name), address, at, group_of })
+                        let part_of = r.speaker.as_ref().is_some_and(|key| app.reported_member(key, r.address));
+                        Some(Refused { part_of, temporary: !r.identity.known(), name: (r.name != address).then_some(r.name), address, at, group_of })
                     })
                     .collect(),
             ),
@@ -805,16 +866,21 @@ impl SettingsPort for AppSettings {
                 on,
                 link: on.then(|| app.web_link()).flatten(),
                 problem: self.inner.lock().unwrap().phone_problem.clone(),
-                moved: app.link_move().filter(|m| m.phone).map(|m| link_moved_line(self.lang(), &m)),
+                moved: moved.as_ref().filter(|m| m.phone).map(|m| link_moved_line(self.lang(), m)),
+                moved_unsaved: moved.as_ref().is_some_and(|m| m.phone && !m.saved),
+                off_unsaved: !on && closures.contains(&crate::app::Closing::Phone),
             }),
             api: Some({
-                let moved = app.link_move().filter(|m| m.scripts);
+                let moved = moved.filter(|m| m.scripts);
                 let address = format!("http://{}/api", std::net::SocketAddr::new(app.this_pc_address(), app.stream_port()));
+                let usable = app.web_access.api_enabled();
                 let cfg = app.user_config.lock().unwrap();
                 Api {
                     address,
                     on: cfg.scripts_enabled,
                     key: cfg.scripts_key.clone(),
+                    usable: cfg.scripts_enabled && usable,
+                    moved_unsaved: moved.as_ref().is_some_and(|m| !m.saved),
                     moved: moved.map(|m| if m.saved { w!(self.lang(), SetKeyMoved, old = m.old, new = m.new) } else { w!(self.lang(), SetKeyMoveUnsaved) }),
                 }
             }),
@@ -825,28 +891,10 @@ impl SettingsPort for AppSettings {
         self.about_as(crate::release_version().is_none())
     }
 
-    fn lab(&self) -> LabView {
+    fn advanced(&self) -> AdvancedSettings {
         let app = &self.app;
-        let uc = app.user_config.lock().unwrap().clone();
-        let earlier = uc.earlier_delays();
-        let default = crate::delay::Earlier::default();
-        let carried_over = (earlier != default).then(|| {
-            let speakers = self
-                .rows()
-                .into_iter()
-                .filter(|(r, _)| matches!(r.kind, SpeakerKind::AirPlay | SpeakerKind::AppleTv | SpeakerKind::HomePod | SpeakerKind::HomePodPair))
-                .filter(|(r, _)| uc.speaker_settings.get(&r.id).map_or(true, |s| s.delay_choice.is_none()))
-                .map(|(r, _)| r.name)
-                .collect();
-            CarriedOver {
-                airplay_ms: (earlier.buffer_ms != default.buffer_ms).then_some(earlier.buffer_ms),
-                homepod_ms: (earlier.homepod_ms != default.homepod_ms).then_some(earlier.homepod_ms),
-                homepod_buffered: earlier.homepod_buffered,
-                speakers,
-            }
-        });
-        let counters = app.diagnostics_snapshot().rows().into_iter().map(|(k, v)| (k.to_string(), v)).collect();
-        LabView {
+        let uc = app.user_config.lock().unwrap();
+        AdvancedSettings {
             at_once: Some(uc.delay_at_once),
             catch_up_frames: Some(app.latency_adjust_step_frames.load(Ordering::Relaxed)),
             drift_ppm: Some(app.rate_fudge_ppm.load(Ordering::Relaxed)),
@@ -854,9 +902,30 @@ impl SettingsPort for AppSettings {
             realtime: Some(uc.prefer_realtime_airplay),
             mfi: Some(uc.airplay_mfi_encryption),
             uncompressed_alac: Some(uc.airplay_uncompressed_alac),
-            counters: Some(counters),
-            carried_over,
         }
+    }
+
+    fn live_counters(&self) -> Option<Vec<(String, String)>> {
+        Some(self.app.diagnostics_snapshot().rows().into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+    }
+
+    fn carried_over(&self) -> Option<CarriedOver> {
+        let uc = self.app.user_config.lock().unwrap().clone();
+        let earlier = uc.earlier_delays();
+        let default = crate::delay::Earlier::default();
+        (earlier != default).then(|| {
+            let listed = crate::engine::facts::speaker_list(&self.app);
+            let speakers = listed.iter().filter(|r| r.id.as_str().starts_with("airplay:"))
+                .filter(|r| self.app.delay_carried_over(r.id.as_str(), self.app.delay_status_of(r.id.as_str()).kind))
+                .map(|r| r.twin.as_ref().and_then(|id| listed.iter().find(|other| other.id == *id)).unwrap_or(r).name.clone())
+                .collect();
+            CarriedOver {
+                airplay_ms: (earlier.buffer_ms != default.buffer_ms).then_some(earlier.buffer_ms),
+                homepod_ms: (earlier.homepod_ms != default.homepod_ms).then_some(earlier.homepod_ms),
+                homepod_buffered: earlier.homepod_buffered,
+                speakers,
+            }
+        })
     }
 
     fn driver_again(&self) -> DriverAgain {
@@ -885,13 +954,31 @@ impl SettingsPort for AppSettings {
         }
     }
 
-    fn playback_check(&self) -> PlaybackCheck {
-        use crate::model::situation::{Doing, Standing};
+    fn start_delay_check(&self, connection: u64, way: crate::model::situation::WayChoice, shown_ms: u32) -> Option<crate::delay::check::Check> { self.app.start_delay_check(connection, way, shown_ms) }
+    fn finish_delay_check(&self, run: &crate::delay::check::Check, heard: crate::airplay::record::Heard) -> bool { self.app.finish_delay_check(run, heard) }
+    fn chime_check(&self, speaker: &crate::model::SpeakerId) -> ChimeCheck {
+        use crate::http_server::ChimeEvidence;
+        let observation = self.app.hub.chime.lock().unwrap().as_ref()
+            .filter(|a| &a.speaker == speaker).map(|a| (a.evidence, a.fetched));
+        match observation {
+            Some((ChimeEvidence::Play { .. }, true)) => ChimeCheck::Requested,
+            Some((ChimeEvidence::Play { accepted, .. }, false)) if accepted.elapsed().as_secs() < 5 => ChimeCheck::Waiting,
+            Some((ChimeEvidence::Play { ip, .. }, false)) => ChimeCheck::NotFetched(self.public_network_toward(ip)),
+            Some((ChimeEvidence::AirPlay { reached: Some(crate::airplay::Reached::Yes), .. }, _)) => ChimeCheck::Reached,
+            Some((ChimeEvidence::AirPlay { reached: reached @ Some(crate::airplay::Reached::No { .. }), ip, .. }, _)) => {
+                let public = self.public_network_toward(ip);
+                if says_not_reached(reached, public.is_some()) { ChimeCheck::NotReached(public) } else { ChimeCheck::Unknown }
+            }
+            _ => ChimeCheck::Unknown,
+        }
+    }
+
+    fn playback_check(&self, scene: &crate::model::scene::Scene) -> PlaybackCheck {
+        use crate::model::situation::Standing;
         let app = &self.app;
-        let view = app.engine_view();
-        let place = view.as_ref().and_then(|view| view.scene.situation.place_speaker().map(|id| (&view.scene, id)));
+        let place = scene.situation.place_speaker();
         let mut c = PlaybackCheck {
-            speaker: place.map(|(scene, id)| scene.speaker_name(id)),
+            speaker: place.map(|id| scene.speaker_name(id)),
             playing: None,
             windows: None,
             connected: None,
@@ -901,13 +988,14 @@ impl SettingsPort for AppSettings {
             public_network: None,
             public_network_near: false,
             not_reached: false,
+            airplay: None,
             volume: None,
             untested: false,
             apple_tv: false,
             on_short: false,
             server_away: false,
         };
-        let Some((scene, id)) = place else {
+        let Some(id) = place else {
             return c;
         };
         c.apple_tv = scene.speaker(id).is_some_and(|row| row.kind == SpeakerKind::AppleTv);
@@ -918,17 +1006,17 @@ impl SettingsPort for AppSettings {
         //
         // 1. Something plays: sound that goes to the place, or an app that
         // stayed on another output of this PC, which is then named.
-        let elsewhere = scene.situation.standing.iter().find_map(|s| match s {
+        let elsewhere: Vec<_> = scene.situation.standing.iter().filter_map(|s| match s {
             Standing::AppElsewhere { app, output } => {
                 let output = scene.outputs.iter().find(|o| o.id == *output).map_or_else(|| output.as_str().to_string(), |o| scene.output_label(o));
-                Some(WindowsSends::AppElsewhere { app: app.clone(), output })
+                Some((app.clone(), output))
             }
             _ => None,
-        });
-        let sent = matches!(scene.situation.doing, Doing::Playing | Doing::Connecting | Doing::Trying);
-        c.playing = Some(match &elsewhere {
+        }).collect();
+        let sent = scene.situation.input_active;
+        c.playing = Some(match elsewhere.first() {
             _ if sent => Ok(None),
-            Some(WindowsSends::AppElsewhere { app, .. }) => Ok(Some(app.clone())),
+            Some((app, _)) => Ok(Some(app.clone())),
             _ => Err(None),
         });
         // 2. Windows sends it to the app's output, and the app reads it
@@ -936,6 +1024,7 @@ impl SettingsPort for AppSettings {
         // while nothing goes to the place: the speaker may be playing the
         // rest, and the links after this one say whether it does.
         let lost = sent && app.sound_input_lost();
+        let elsewhere = (!elsewhere.is_empty()).then_some(WindowsSends::AppsElsewhere(elsewhere));
         c.windows = Some(match elsewhere {
             _ if lost => Err(WindowsSends::InputLost),
             Some(found) if sent => Ok(found),
@@ -951,21 +1040,26 @@ impl SettingsPort for AppSettings {
         // choosing Music Assistant binds a session with or without it.
         c.server_away = id.is_music_assistant()
             && !matches!(app.sendspin_source_state(), Some(crate::sendspin::source::SourceState::Connected { .. }));
-        let bound = app.is_speaker_bound() && !app.selected_session_dead() && !c.server_away;
+        let bound = {
+            let session = app.session.lock().unwrap();
+            if scene.connection != 0 && session.is_some() && app.session_number() != scene.connection {
+                return c;
+            }
+            !c.server_away && scene.connection != 0 && session.as_ref().is_some_and(|s| !s.is_dead())
+        };
         c.connected = Some(if bound { Ok(()) } else { Err(()) });
         if !bound {
             return c;
         }
         let status = app.delay_status();
         let kind = status.as_ref().map(|s| s.kind);
-        c.untested = kind == Some(Kind::HomePodPair);
-        c.on_short = matches!(kind, Some(Kind::AirPlay { .. } | Kind::HomePod { .. }))
-            && status.as_ref().and_then(|s| s.choice) == Some(crate::delay::DelayChoice::Short);
+        c.untested = matches!(kind, Some(Kind::HomePodPair { .. }));
+        c.on_short = c.untested || status.as_ref().and_then(|s| s.choice) == Some(crate::delay::DelayChoice::Short);
         // A pause pressed on the speaker that left sound going, sent and
         // not heard: the panel's note says the same.
         let paused = scene.situation.standing.iter().any(|s| matches!(s, Standing::PausedAtSpeaker { .. }));
         let taking = match kind {
-            _ if paused => Err(Taking::Paused),
+            _ if paused => Taking::Paused,
             Some(Kind::Upnp) => {
                 // The devices privacy turned away during this connection,
                 // whether the speaker takes the sound or not: one may play
@@ -975,28 +1069,37 @@ impl SettingsPort for AppSettings {
                 if !c.turned_away.is_empty() {
                     c.group_leader = self.group_rooms(id.as_str()).map(|g| g.leader);
                 }
-                if app.listening_connection().is_some_and(|(key, _)| app.speaker_is_fetching(&key)) {
-                    Ok(Taking::Yes)
-                } else {
-                    // Nothing fetches the sound. With no device turned
-                    // away either, nothing reached this PC for it: a
-                    // network Windows treats as public may be why. Windows
-                    // Firewall is stricter there, and such networks often
-                    // keep their devices apart.
-                    if c.turned_away.is_empty() {
-                        if let Some((network, near)) = self.public_network_toward_speaker() {
-                            c.public_network = Some(network);
-                            c.public_network_near = near;
+                match app.upnp_reception(scene.connection) {
+                    Some(crate::app::UpnpReception::Renderer { coordinator: Some(name) }) => Taking::Renderer(name),
+                    Some(crate::app::UpnpReception::Renderer { coordinator: None }) => Taking::Yes,
+                    Some(crate::app::UpnpReception::Other(name)) => Taking::OtherReader(name),
+                    None => return c,
+                    Some(crate::app::UpnpReception::NoReader) => {
+                        // Nothing fetches the sound. With no device turned
+                        // away either, nothing reached this PC for it: a
+                        // network Windows treats as public may be why. Windows
+                        // Firewall is stricter there, and such networks often
+                        // keep their devices apart.
+                        if c.turned_away.is_empty() {
+                            if let Some((network, near)) = self.public_network_toward_speaker() {
+                                c.public_network = Some(network);
+                                c.public_network_near = near;
+                            }
                         }
+                        // The speaker can be reached by AirPlay as well.
+                        Taking::NotAsking { two_ways: scene.speaker(id).is_some_and(|row| row.airplay_way().is_some()) }
                     }
-                    // The speaker can be reached by AirPlay as well.
-                    Err(Taking::NotAsking { two_ways: scene.speaker(id).is_some_and(|row| row.airplay_way().is_some()) })
                 }
             }
-            Some(Kind::AirPlay { .. } | Kind::HomePod { .. } | Kind::HomePodPair) => {
+            Some(Kind::AirPlay { .. } | Kind::HomePod { .. } | Kind::HomePodPair { .. }) => {
                 // An AirPlay speaker keeps time with this PC and has to
                 // reach it for that. Whether one that hasn't plays, the
-                // app still can't tell.
+                // app still can't tell: what its session shows of the
+                // clock, and what a person said of the way it is sent, go
+                // along for the step to say.
+                c.airplay = app.airplay_way_now().and_then(|(speaker, way)| {
+                    Some(AirPlayCheck { evidence: app.airplay_evidence(&speaker)?, record: app.airplay_way_record(&speaker, way) })
+                });
                 let reached = app.speaker_reached_this_pc();
                 if matches!(reached, Some(crate::airplay::Reached::No { .. })) {
                     let public = self.public_network_toward_speaker();
@@ -1008,14 +1111,15 @@ impl SettingsPort for AppSettings {
                         }
                     }
                 }
-                Ok(Taking::CantTell)
+                Taking::CantTell
             }
             // Music Assistant's server is connected and hasn't started this
             // PC's sound: the panel's note says the same.
-            _ if scene.situation.standing.contains(&Standing::MusicAssistantNotStarted) => Err(Taking::NotAsking { two_ways: false }),
-            _ => Ok(Taking::Yes),
+            _ if scene.situation.standing.contains(&Standing::MusicAssistantNotStarted) => Taking::NotAsking { two_ways: false },
+            Some(Kind::MusicAssistant) if matches!(app.sendspin_source_state(), Some(crate::sendspin::source::SourceState::Connected { streaming: true, .. })) => Taking::Yes,
+            _ => Taking::CantTell,
         };
-        let broken = taking.is_err();
+        let broken = matches!(taking, Taking::NotAsking { .. } | Taking::Paused | Taking::OtherReader(_));
         c.taking = Some(taking);
         if broken {
             return c;
@@ -1027,13 +1131,20 @@ impl SettingsPort for AppSettings {
     fn discovery_check(&self) -> DiscoveryCheck {
         let app = &self.app;
         let st = app.discovery_net_status();
-        let found = app.speaker_view().speakers.iter().filter(|s| s.id != MA_OUTPUT_ID).count();
+        let found = self.rows().iter().filter(|(row, hidden)| !*hidden || matches!(row.presence, Presence::PlayingNow | Presence::Ready)).count();
         let mut lines = find_lines(&st.scope, &app.network_adapters(), &self.networks(), found);
         if app.airplay_discovery_error().is_some() {
             lines.push(FindLine::AirPlaySearchFailed);
         }
         if app.sendspin_discovery_error().is_some() {
             lines.push(FindLine::SendspinSearchFailed);
+        }
+        if let Some(why) = app.search_status.lock().unwrap().error.clone() {
+            let adapter = match st.scope {
+                Resolved::Active { name, .. } | Resolved::Paused { name } => name,
+                Resolved::All => w!(self.lang(), SetAllNetworks).to_lowercase(),
+            };
+            lines.push(FindLine::Failed { adapter, why });
         }
         DiscoveryCheck { lines }
     }
@@ -1045,23 +1156,23 @@ impl SettingsPort for AppSettings {
     fn wanted_dialog(&self) -> Option<Wanted> {
         let app = &self.app;
         if let Some(mut ask) = app.pairing_code_ask() {
-            ask.name = clean_name(&ask.name).0;
+            ask.name = clean_name(&ask.name);
             return Some(Wanted::PairingCode(ask));
         }
         if let Some(p) = app.pending_sendspin_pairing() {
             return Some(Wanted::SendspinCode(SendspinAsk {
                 id: p.id,
-                name: clean_name(&p.name).0,
-                live_code: p.kind != PairPromptKind::TokenOnly,
+                name: clean_name(&p.name),
+                kind: p.kind,
                 seconds_left: p.until.map(seconds_until),
                 identity_changed: p.identity_changed,
                 lost: p.lost_credential,
                 wrong: false,
             }));
         }
-        if let Some((code, _, until)) = app.sendspin_source_code() {
+        if let Some((code, server, until)) = app.sendspin_source_code() {
             if self.inner.lock().unwrap().ma_code_closed.as_deref() != Some(code.as_str()) {
-                return Some(Wanted::MaCode(MaCodeShow { code, this_pc: app.sendspin_source_name(), seconds_left: Some(seconds_until(until)) }));
+                return Some(Wanted::MaCode(MaCodeShow { code, server, seconds_left: Some(seconds_until(until)) }));
             }
         }
         None
@@ -1092,22 +1203,52 @@ impl SettingsPort for AppSettings {
         }
         if parts.speakers {
             for s in self.app.speaker_view_opts(true).speakers {
-                out.push(format!("{} — {} ({})", s.friendly_name, s.ip, s.id));
+                let kind = super::words::kind_short(lang, &self.kind_of(&s.id));
+                out.push(format!("{} — {kind}, {} ({})", s.friendly_name, s.ip, s.id));
             }
         }
         if parts.log && parts.speakers {
-            if let Some(text) = crate::log_dir().and_then(|d| newest_log(&d)).and_then(|p| std::fs::read_to_string(p).ok()) {
-                // The end of the log: what happened most recently.
-                let lines: Vec<&str> = text.lines().collect();
-                let from = lines.len().saturating_sub(400);
-                out.push(lines[from..].join("\n"));
-            }
+            out.push(report_log(lang, crate::log_dir().and_then(|d| newest_log(&d)).as_deref()));
         }
         out.join("\n\n")
     }
 
-    fn save_report(&self, text: &str) -> ReportSave {
-        self.save_report_in(crate::log_dir().as_deref(), text)
+    fn save_report(&self, text: &str) -> crossbeam_channel::Receiver<ReportSave> {
+        let local = now_unix() as i64 + self.desktop.utc_offset_secs();
+        let (year, month, day) = civil_from_days(local.div_euclid(86400));
+        let minute = local.rem_euclid(86400) / 60;
+        let date = format!("{year:04}-{month:02}-{day:02}");
+        let time = format!("{:02}.{:02}", minute / 60, minute % 60);
+        let suggested = w!(self.lang(), SetReportFileName, date = &date, time = &time);
+        let title = w!(self.lang(), SetSaveReportTitle);
+        let desktop = self.desktop.clone();
+        let text = text.to_owned();
+        // Only the thread that owns the report window can ask for its active HWND.
+        #[cfg(windows)]
+        let owner = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow() } as isize;
+        #[cfg(not(windows))]
+        let owner = 0;
+        let (send, result) = crossbeam_channel::bounded(1);
+        // The native dialog runs its own modal message loop in its STA.
+        // A failed spawn drops the sender and is shown as a failed save.
+        let _ = std::thread::Builder::new().name("report-save".into()).spawn(move || {
+            let saved = match desktop.report_destination(owner, &title, &suggested) {
+                Ok(None) => ReportSave::Cancelled,
+                // A folder is never replaced by the report, whatever the
+                // file system would allow.
+                Ok(Some(path)) if !path.is_dir()
+                    && crate::settings_file::replace_file(&crate::settings_file::Disk, &path, text.as_bytes()).is_ok() =>
+                    ReportSave::Saved(path.display().to_string()),
+                _ => ReportSave::Failed,
+            };
+            let _ = send.send(saved);
+        });
+        result
+    }
+
+    fn open_report_issue(&self) -> Result<(), String> {
+        let url = format!("{REPOSITORY}/issues/new");
+        self.desktop.open_url(&url).map_err(|_| url)
     }
 
     fn act(&self, act: Act) {
@@ -1159,22 +1300,27 @@ impl SettingsPort for AppSettings {
                 app.forget_airplay_pairing(&id);
                 app.select_speaker_async(&id);
             }
-            Act::ClearSpeakerCredentials(id) => {
-                // The place command clears both transports' settings. Clear their
-                // credentials too, before a manual speaker disappears from discovery.
-                let ids = self.transport_ids(&id);
+            Act::ForgetPassword(ref id) | Act::ForgetPairing(ref id) | Act::ClearSpeakerCredentials(ref id) => {
+                let password = !matches!(act, Act::ForgetPairing(_));
+                let pairing = !matches!(act, Act::ForgetPassword(_));
+                let reset = matches!(act, Act::ClearSpeakerCredentials(_));
+                // Both ways of connecting to the same speaker share these choices.
+                let ids = self.transport_ids(id);
                 let mut cfg = app.user_config.lock().unwrap();
                 for key in ids {
-                    cfg.remove_airplay_password(&key);
+                    if password { cfg.remove_airplay_password(&key); }
+                    if reset {
+                        if let Some(stored) = cfg.speaker_settings.get_mut(&key) { stored.tone = None; }
+                    }
+                    if !pairing { continue; }
                     cfg.remove_airplay_pairing(&key);
-                    if let Some(stored) = cfg.speaker_settings.get_mut(&key) { stored.tone = None; }
                     if let Some(instance) = key.strip_prefix("sendspin:") {
                         if let Some(client) = cfg.sendspin.pinned_client_id(instance) { cfg.sendspin.player_pairings.remove(&client); }
                     }
                 }
                 cfg.save();
                 drop(cfg);
-                app.tone_follows_speaker();
+                if reset { app.tone_follows_speaker(); }
             }
             Act::VolumeLimit(id, limit) => {
                 let ids = self.change_speaker(&id, |s| s.volume_limit = (limit < 100).then_some(limit));
@@ -1200,22 +1346,21 @@ impl SettingsPort for AppSettings {
                 cfg.delay_keys = keys;
                 cfg.save();
             }
-            Act::SwitchBackAfterQuiet(on) | Act::NotesByClock(on) | Act::ShowLab(on)
+            Act::SwitchBackAfterQuiet(on) | Act::NotesByClock(on)
             | Act::PlayCalls(on) | Act::Shortcuts(on) => {
                 let mut cfg = app.user_config.lock().unwrap();
                 match act {
                     Act::SwitchBackAfterQuiet(_) => cfg.switch_back_after_quiet = on,
                     Act::NotesByClock(_) => cfg.notes_by_clock = on,
                     Act::PlayCalls(_) => cfg.play_calls = on,
-                    Act::Shortcuts(_) => cfg.delay_shortcuts = on,
-                    _ => cfg.show_lab = on,
+                    _ => cfg.delay_shortcuts = on,
                 }
                 cfg.save();
             }
-            Act::Allow { address, speaker } => match address.parse::<crate::stream_gate::Peer>() {
+            Act::Allow { address, speaker, until_close } => match address.parse::<crate::stream_gate::Peer>() {
                 Ok(ip) => match self.refusal(ip, &speaker) {
                     Some(r) => {
-                        app.allow_refused(&r);
+                        app.allow_refused(&r, until_close);
                     }
                     None => log::warn!("settings: {address} wasn't refused beside {speaker:?}: not allowed"),
                 },
@@ -1244,39 +1389,20 @@ impl SettingsPort for AppSettings {
                     log::warn!("settings: Music Assistant input: {e}");
                 }
             }
-            Act::Unpair(server) => {
-                let mut uc = app.user_config.lock().unwrap();
-                uc.sendspin.server_pairings.retain(|p| p.server_name.as_deref().unwrap_or("Music Assistant") != server);
-                uc.save();
-            }
+            Act::Unpair(id) => app.unpair_ma_server(&id),
             Act::AllowPairingAgain => app.allow_sendspin_pairing_again(),
-            Act::AppearsAs(name) => {
-                {
-                    let mut uc = app.user_config.lock().unwrap();
-                    uc.sendspin.source_name = Some(name);
-                    uc.save();
-                }
-                // The new name is announced when the input starts again.
-                if app.is_sendspin_source_enabled() {
-                    let app = app.clone();
-                    let _ = std::thread::Builder::new().name("stream-to-speaker-ma-rename".into()).spawn(move || {
-                        let _ = app.set_sendspin_source_enabled(false);
-                        let _ = app.set_sendspin_source_enabled(true);
-                    });
-                }
-            }
-            Act::CancelMaPairing => {
+            Act::AppearsAs(name) => app.rename_ma_source(name),
+            Act::CloseMaCode => {
                 self.inner.lock().unwrap().ma_code_closed = app.sendspin_source_code().map(|(c, ..)| c);
             }
-            Act::OnlyPlaying(on) => app.set_privacy_mode(on),
+            Act::ListeningMode(mode) => app.set_listening_mode(mode),
+            Act::AllowAgain(address) => { if let Ok(peer) = address.parse() { app.allow_again(peer); } }
             Act::Phone(on) => {
-                let r = app.set_web_ui_enabled(on);
-                if r.is_ok() {
-                    let mut cfg = app.user_config.lock().unwrap();
-                    cfg.phone_enabled = on;
-                    cfg.save();
-                }
+                let r = app.set_phone_enabled(on);
                 self.inner.lock().unwrap().phone_problem = r.err();
+            }
+            Act::SaveAgain => {
+                let _ = app.save_settings_again();
             }
             Act::Api(on) => {
                 if let Err(e) = app.set_scripts_access(on, false) { app.record_error(e); }
@@ -1284,11 +1410,28 @@ impl SettingsPort for AppSettings {
             Act::NewKey => {
                 if let Err(e) = app.set_scripts_access(true, true) { app.record_error(e); }
             }
-            Act::OpenApiHelp => self.desktop.open_url(&format!("{REPOSITORY}/blob/main/TECHNICAL.md#http-api")),
+            Act::OpenApiHelp => self.open_page(&format!("{REPOSITORY}/blob/main/TECHNICAL.md#http-api")),
             Act::ReinstallDriver => self.reinstall_driver(),
             Act::NewLink => {
                 if let Err(e) = app.new_web_link() {
                     self.inner.lock().unwrap().phone_problem = Some(e);
+                }
+            }
+            Act::OpenSettingsFolder | Act::ShowSettingsCopy => {
+                let copy = matches!(act, Act::ShowSettingsCopy);
+                let path = {
+                    let cfg = app.user_config.lock().unwrap();
+                    let n = cfg.load_notice();
+                    if copy { n.reset_kept_as.clone().or_else(|| n.unusable_kept_as.clone()) }
+                    else { cfg.file().and_then(|p| p.parent().map(std::path::Path::to_owned)) }
+                };
+                if let Some(p) = path {
+                    let result = if copy { self.desktop.show_file(&p) } else { self.desktop.open_folder(&p) };
+                    match result {
+                        Ok(()) if copy => app.dismiss_settings_notice(),
+                        Err(e) => app.record_error(e.to_string()),
+                        _ => {}
+                    }
                 }
             }
             Act::OpenLogFolder => {
@@ -1319,7 +1462,7 @@ impl SettingsPort for AppSettings {
             }
             Act::WhatsNew | Act::UpdateNow(_) => {
                 let url = app.settings_update_release().map(|r| r.url).unwrap_or_else(|| crate::update_check::RELEASES_PAGE.to_string());
-                self.desktop.open_url(&url);
+                self.open_page(&url);
             }
             Act::Install => app.install_update(),
             Act::CancelInstall => app.cancel_update(),
@@ -1329,11 +1472,18 @@ impl SettingsPort for AppSettings {
                 let url = crate::release_version()
                     .map(|v| format!("{REPOSITORY}/releases/tag/v{v}"))
                     .unwrap_or_else(|| crate::update_check::RELEASES_PAGE.to_string());
-                self.desktop.open_url(&url);
+                self.open_page(&url);
             }
-            Act::Donate => self.desktop.open_url(DONATE),
-            Act::LicenceAndSource => self.desktop.open_url(REPOSITORY),
-            Act::Lab(l) => self.lab_act(l),
+            Act::Donate => self.open_page(DONATE),
+            Act::LicenceAndSource => self.open_page(REPOSITORY),
+            Act::Advanced(values) => self.set_advanced(values),
+            Act::ResetCarriedOver => {
+                let mut uc = app.user_config.lock().unwrap();
+                uc.airplay_latency_ms = crate::user_config::AIRPLAY_LATENCY_MS_DEFAULT;
+                uc.airplay_homepod_latency_ms = crate::user_config::HOMEPOD_LATENCY_MS_DEFAULT;
+                uc.airplay_homepod_buffered = false;
+                uc.save();
+            }
             Act::SubmitCode { id, code } => {
                 if !app.submit_pin(&id, Some(code)) {
                     app.record_error(w!(self.lang(), SetPairingEnded));
@@ -1347,10 +1497,17 @@ impl SettingsPort for AppSettings {
             Act::CancelPairing(id) => {
                 let _ = app.submit_pin(&id, None);
             }
-            Act::SubmitPassword { id, password, connect } => {
+            Act::SubmitPassword { id, password, after } => {
                 let name = self.rows().into_iter().find(|(r, _)| r.id == id).map(|(r, _)| r.name).unwrap_or_else(|| id.clone());
                 let dialog = app.password_dialog(&id, &name);
-                let r = if connect { app.submit_password_dialog(&dialog, &password) } else { app.enter_airplay_password(&dialog, &password) };
+                let r = match after {
+                    AfterPassword::Connect => app.submit_password_dialog(&dialog, &password),
+                    AfterPassword::Save => app.enter_airplay_password(&dialog, &password),
+                    AfterPassword::Chime(speaker) => app.enter_airplay_password(&dialog, &password).map(|()| {
+                        app.send_command(crate::model::Surface::Panel, crate::model::Command::FirstRunAction(
+                            crate::model::command::FirstRunAction::Chime(speaker)));
+                    }),
+                };
                 if let Err(e) = r {
                     app.record_error(e);
                 }
@@ -1359,27 +1516,27 @@ impl SettingsPort for AppSettings {
             Act::CancelSendspin(id) => app.submit_sendspin_pairing(&id, None),
             Act::Find { address, name } => self.find(address, name),
             Act::AddFound { way, name } => {
-                let address = match self.probe() {
-                    Probe::Found { address, .. } => address,
-                    _ => return,
+                let (address, receiver) = {
+                    let inner = self.inner.lock().unwrap();
+                    let Probe::Found { address, .. } = &inner.probe else { return };
+                    (address.clone(), inner.probed_airplay.clone())
                 };
                 match way {
-                    Way::AirPlay => self.add(ManualKind::AirPlay, &name, &address, "7000"),
+                    Way::AirPlay => self.add(ManualKind::AirPlay, &name, &address, "7000", receiver),
                     Way::Upnp => {
                         let host = match manual_speakers::resolve_ipv4(&address, 1400) {
                             Ok(ip) => ip.to_string(),
                             Err(_) => address.clone(),
                         };
-                        self.add(ManualKind::Upnp, &name, &format!("http://{host}:1400/xml/device_description.xml"), "")
+                        self.add(ManualKind::Upnp, &name, &format!("http://{host}:1400/xml/device_description.xml"), "", None)
                     }
                 }
             }
             Act::AddByHand { airplay, host, port, description, name } => {
                 if airplay {
-                    let port = port.map(|p| p.to_string()).unwrap_or_else(|| "7000".into());
-                    self.add(ManualKind::AirPlay, &name, &host, &port);
+                    self.add(ManualKind::AirPlay, &name, &host, &port, None);
                 } else {
-                    self.add(ManualKind::Upnp, &name, &description, "");
+                    self.add(ManualKind::Upnp, &name, &description, "", None);
                 }
             }
             Act::ResetProbe => {
@@ -1387,10 +1544,8 @@ impl SettingsPort for AppSettings {
                 inner.probe_seq += 1;
                 inner.probe = Probe::Idle;
             }
-            Act::OpenIssue(_) => self.desktop.open_url(&format!("{REPOSITORY}/issues/new")),
             // Controls the real app's views leave out.
             Act::Language(_)
-            | Act::OpenMusicAssistant
             | Act::CancelPassword(_) => log::debug!("settings: {described} isn't offered by this version"),
         }
     }
@@ -1459,50 +1614,30 @@ pub(crate) fn volume_found(level: u8, muted: bool) -> Result<Volume, Volume> {
 }
 
 impl AppSettings {
-    pub(super) fn save_report_in(&self, dir: Option<&std::path::Path>, text: &str) -> ReportSave {
-        let Some(dir) = dir else { return ReportSave::Failed };
-        let path = dir.join(format!("report-{}.txt", now_unix()));
-        if let Err(e) = std::fs::write(&path, text) {
-            log::warn!("couldn't save the report: {e}");
-            return ReportSave::Failed;
-        }
-        match self.desktop.open_folder(dir) {
-            Ok(()) => ReportSave::Opened,
-            Err(e) => {
-                log::warn!("couldn't open the report folder: {e}");
-                ReportSave::SavedOnly
-            }
-        }
+    fn open_page(&self, url: &str) {
+        if let Err(e) = self.desktop.open_url(url) { log::warn!("settings: couldn't open the browser: {e}"); }
     }
 
     fn set_hidden(&self, id: &str, hidden: bool) {
         self.change_speaker(id, |s| s.hidden = hidden);
     }
 
-    fn lab_act(&self, l: LabAct) {
+    fn set_advanced(&self, values: AdvancedSettings) {
         let app = &self.app;
-        let set_config = |f: &dyn Fn(&mut crate::user_config::UserConfig)| {
-            let mut uc = app.user_config.lock().unwrap();
-            f(&mut uc);
+        if let Some(f) = values.catch_up_frames { app.set_latency_adjust_step_frames(f); }
+        if let Some(p) = values.drift_ppm { app.set_rate_fudge_ppm(p); }
+        if let Some(ms) = values.silence_pace_ms { app.set_silence_pace_ms(ms.into()); }
+
+        let mut uc = app.user_config.lock().unwrap();
+        if let Some(on) = values.at_once {
+            app.delay.catch_up().set_at_once(on);
+            uc.delay_at_once = on;
+        }
+        if let Some(on) = values.realtime { uc.prefer_realtime_airplay = on; }
+        if let Some(on) = values.mfi { uc.airplay_mfi_encryption = on; }
+        if let Some(on) = values.uncompressed_alac { uc.airplay_uncompressed_alac = on; }
+        if [values.at_once, values.realtime, values.mfi, values.uncompressed_alac].iter().any(Option::is_some) {
             uc.save();
-        };
-        match l {
-            LabAct::AtOnce(on) => {
-                set_config(&|uc| uc.delay_at_once = on);
-                app.delay.catch_up().set_at_once(on);
-            }
-            LabAct::CatchUpFrames(f) => app.set_latency_adjust_step_frames(f),
-            LabAct::DriftPpm(p) => app.set_rate_fudge_ppm(p),
-            LabAct::SilencePace(ms) => app.set_silence_pace_ms(ms as u64),
-            LabAct::Realtime(on) => set_config(&|uc| uc.prefer_realtime_airplay = on),
-            LabAct::Mfi(on) => set_config(&|uc| uc.airplay_mfi_encryption = on),
-            LabAct::UncompressedAlac(on) => set_config(&|uc| uc.airplay_uncompressed_alac = on),
-            LabAct::ResetAll => app.turn_off_lab(),
-            LabAct::ResetCarriedOver => set_config(&|uc| {
-                uc.airplay_latency_ms = crate::user_config::AIRPLAY_LATENCY_MS_DEFAULT;
-                uc.airplay_homepod_latency_ms = crate::user_config::HOMEPOD_LATENCY_MS_DEFAULT;
-                uc.airplay_homepod_buffered = false;
-            }),
         }
     }
 
@@ -1568,7 +1703,7 @@ pub(super) fn beyond_own_subnets(lan: &crate::discovery_net::LanTargets, speaker
     matches!(lan.refusal(speaker), Some(crate::discovery_net::Refusal::Elsewhere(_)))
 }
 
-/// The lines of *Check step by step* about where the app looks: each
+/// The network checks on *Speaker missing?*: each
 /// network, a VPN beside them, and what Windows treats each network as.
 pub(super) fn find_lines(scope: &Resolved, adapters: &[NetAdapter], networks: &[NetworkSeen], found: usize) -> Vec<FindLine> {
     let mut lines = Vec::new();
@@ -1625,6 +1760,16 @@ fn link_moved_line(lang: Lang, m: &crate::app::LinkMove) -> String {
         Some(PortRefused::Kept) => w!(lang, SetLinkMovedKept, old = m.old, new = m.new),
         None => w!(lang, SetLinkMoved, old = m.old, new = m.new),
     }
+}
+
+/// The excerpt included in both the on-screen preview and the saved report.
+pub(super) fn report_log(lang: Lang, path: Option<&std::path::Path>) -> String {
+    let Some(text) = path.and_then(|p| std::fs::read_to_string(p).ok()) else {
+        return w!(lang, SetReportLogUnread);
+    };
+    let mut tail: Vec<_> = text.lines().rev().take(400).collect();
+    tail.reverse();
+    tail.join("\n")
 }
 
 /// The newest file in the log folder.

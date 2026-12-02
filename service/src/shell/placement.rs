@@ -103,11 +103,11 @@ pub fn monitor_for(monitors: &[Monitor], icon: Option<PxRect>) -> Option<&Monito
 /// in the corner of the work area at the end of the taskbar where the clock
 /// is, `GAP` points in from its edges; as tall as wanted up to the work
 /// area's height, and never wider than the work area.
-pub fn place(monitors: &[Monitor], icon: Option<PxRect>, size: (f32, f32)) -> Option<Placement> {
+pub fn place(monitors: &[Monitor], icon: Option<PxRect>, size: (f32, f32), zoom: f32) -> Option<Placement> {
     let m = monitor_for(monitors, icon)?;
-    let s = m.scale.max(0.5);
+    let s = m.scale * zoom;
     let px = |points: f32| (points * s).round() as i32;
-    let gap = px(GAP);
+    let gap = (m.scale * GAP).round() as i32;
     let work = m.work;
     let max_h = (work.height() - 2 * gap).max(1);
     let max_w = (work.width() - 2 * gap).max(1);
@@ -174,7 +174,7 @@ mod tests {
             let (w, h) = ((360.0 * scale).round() as i32, (500.0 * scale).round() as i32);
             for edge in [Edge::Bottom, Edge::Top, Edge::Left, Edge::Right] {
                 let m = monitor(0, 0, scale, edge, true);
-                let p = place(&[m], None, (360.0, 500.0)).unwrap();
+                let p = place(&[m], None, (360.0, 500.0), 1.0).unwrap();
                 assert_eq!((p.rect.width(), p.rect.height()), (w, h), "{edge:?} {scale}");
                 let expect = match edge {
                     Edge::Bottom => (m.work.right - gap - w, m.work.bottom - gap - h),
@@ -196,12 +196,12 @@ mod tests {
         let second = monitor(-2880, -300, 1.5, Edge::Bottom, false);
         let all = [primary, second];
         let icon_on_second = PxRect::new(-200, 1250, -170, 1290);
-        let p = place(&all, Some(icon_on_second), (360.0, 500.0)).unwrap();
+        let p = place(&all, Some(icon_on_second), (360.0, 500.0), 1.0).unwrap();
         assert_eq!(p.scale, 1.5);
         assert!(second.work.contains(p.rect.left, p.rect.top));
         assert_eq!(p.rect.width(), 540);
         // From Start or a second launch: the primary monitor.
-        let p = place(&all, None, (360.0, 500.0)).unwrap();
+        let p = place(&all, None, (360.0, 500.0), 1.0).unwrap();
         assert_eq!(p.scale, 1.0);
         assert!(primary.work.contains(p.rect.left, p.rect.top));
     }
@@ -210,26 +210,29 @@ mod tests {
     fn a_display_too_small_caps_the_panel_to_the_work_area() {
         // 1366 × 768 at 200 %: 683 × 384 points, less the taskbar.
         let m = Monitor { bounds: PxRect::new(0, 0, 1366, 768), work: PxRect::new(0, 0, 1366, 672), scale: 2.0, primary: true };
-        let p = place(&[m], None, (360.0, 900.0)).unwrap();
+        let p = place(&[m], None, (360.0, 900.0), 1.0).unwrap();
         assert_eq!(p.rect.height(), 672 - 2 * 24);
         assert_eq!(p.rect.top, 24);
         assert!((p.max_height - 312.0).abs() < 0.01);
         // Narrower than the panel: as wide as the work area allows.
         let tiny = Monitor { bounds: PxRect::new(0, 0, 640, 480), work: PxRect::new(0, 0, 640, 440), scale: 2.0, primary: true };
-        let p = place(&[tiny], None, (360.0, 300.0)).unwrap();
+        let p = place(&[tiny], None, (360.0, 300.0), 1.0).unwrap();
         assert_eq!(p.rect.width(), 640 - 48);
         assert!(p.rect.left >= 0);
+        let enlarged = place(&[m], None, (360.0, 900.0), 2.25).unwrap();
+        assert_eq!(enlarged.rect, PxRect::new(24, 24, 1342, 648));
+        assert_eq!(enlarged.max_height, 624.0 / 4.5);
     }
 
     #[test]
     fn resizing_keeps_the_edge_by_the_taskbar() {
         let m = monitor(0, 0, 1.5, Edge::Bottom, true);
-        let p = place(&[m], None, (360.0, 400.0)).unwrap();
+        let p = place(&[m], None, (360.0, 400.0), 1.0).unwrap();
         let taller = resize(&p, &[m], 500.0);
         assert_eq!(taller.rect.bottom, p.rect.bottom);
         assert_eq!(taller.rect.height(), 750);
         let t = monitor(0, 0, 1.0, Edge::Top, true);
-        let p = place(&[t], None, (360.0, 400.0)).unwrap();
+        let p = place(&[t], None, (360.0, 400.0), 1.0).unwrap();
         let taller = resize(&p, &[t], 500.0);
         assert_eq!(taller.rect.top, p.rect.top);
         // Never past the work area.

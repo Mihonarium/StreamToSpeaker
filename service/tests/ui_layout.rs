@@ -1,5 +1,5 @@
 //! Headless layout tests for the shared parts of the windows: each part is
-//! laid out at the narrowest width it is used at, at 100 % and 200 %, with
+//! laid out at the narrowest width it is used at, at 100 %, 200 % and 225 %, with
 //! words a third longer than the English and with a long Chinese name, and
 //! the emitted shapes are inspected: no two pieces of text overlap, no text
 //! runs past the part's width or out of its button, and no text is squeezed
@@ -28,7 +28,7 @@ const PANEL_ROW: f32 = 342.0;
 const SPEAKER_PAGE_DELAY: f32 = 470.0;
 /// Settings at its smallest (640 points, the navigation as icons).
 const SETTINGS_CONTENT: f32 = 550.0;
-const SCALES: [f32; 2] = [1.0, 2.0];
+const SCALES: [f32; 3] = [1.0, 2.0, 2.25];
 
 const CHINESE: &str = "客厅里的索诺斯音箱和餐厅的音箱";
 const LONG_NAME: &str = "Living Room + Dining Room + Kitchen";
@@ -46,6 +46,7 @@ struct Text {
     text: String,
     rect: Rect,
     words_per_row: Vec<usize>,
+    elided: bool,
     /// Each row where it is drawn: a link can follow a paragraph's last,
     /// shorter row.
     row_rects: Vec<Rect>,
@@ -65,12 +66,20 @@ fn fonts() -> egui::FontDefinitions {
 /// passes (fonts settle on the first), with `events` in the last pass.
 fn draw_with(width: f32, scale: f32, passes: &mut dyn FnMut(usize) -> Vec<Event>, add: &mut dyn FnMut(&mut egui::Ui)) -> Drawn {
     let ctx = preview::context(fonts(), Mode::Light);
+    // The 225% case uses Windows text size on a 100% display.
+    let native = if scale == 2.25 {
+        ctx.set_zoom_factor(scale);
+        1.0
+    } else {
+        scale
+    };
     let mut out = None;
     let mut used = Rect::NOTHING;
     for pass in 0..4 {
-        let mut input = preview::input(Vec2::new(width + 40.0, 1400.0), scale, pass as f64 * 0.1);
+        let mut input = preview::input(Vec2::new(width + 40.0, 1400.0), native, pass as f64 * 0.1);
         input.events = passes(pass);
         out = Some(ctx.run(input, |ctx| {
+            assert_eq!(ctx.pixels_per_point(), scale);
             egui::CentralPanel::default().frame(egui::Frame::none().inner_margin(20.0)).show(ctx, |ui| {
                 ui.set_width(width);
                 used = ui.scope(|ui| add(ui)).response.rect;
@@ -101,7 +110,8 @@ fn collect(shape: &Shape, d: &mut Drawn) {
                 .collect();
             d.texts.push(Text {
                 text: t.galley.text().to_string(),
-                rect: Rect::from_min_size(t.pos, t.galley.size()),
+                elided: t.galley.elided,
+                rect: t.galley.rect.translate(t.pos.to_vec2()),
                 words_per_row,
                 row_rects: t.galley.rows.iter().map(|r| r.rect.translate(t.pos.to_vec2())).collect(),
             });
@@ -209,7 +219,7 @@ fn the_delay_control_fits_the_speakers_page_and_the_panel_in_every_state() {
                     assert_text_inside_controls(&d, control, &what);
                 }
             }
-            // Large steps from the Lab, and the field for any amount.
+            // Large delay steps, and the field for any amount.
             let big = DelayView { small_step_ms: 500, large_step_ms: 1000, ..view(speaker, -150, None) };
             let d = draw(width, scale, |ui| {
                 let _ = DelayControl::new(&big, &mut DelayState::default()).show(ui);
@@ -518,20 +528,25 @@ fn a_click_on_a_row_chooses_it() {
 fn notices_and_bars_wrap_cleanly_in_the_panel_and_in_dialogs() {
     use stream_to_speaker::model::{panel::panel, samples};
     use stream_to_speaker::surface::{grid, panel::{show, PanelUi}};
-    let lab = "They can stop a speaker from playing. While any of them differs from its default, the panel says \"Lab settings are on\".";
+    let warning = "Pairing with a code is paused because wrong codes were entered too many times.";
     for scale in SCALES {
         // The panel's notice line, each of them, also with words a third
         // longer: its words and its link stay in its part and clear of
         // each other, and of the × after them.
-        for sample in ["listening-refused", "listening-allowed", "listening-any", "listening-unknown", "notice-update", "notice-update-here", "notice-updated", "notice-donation", "notice-lab", "notice-not-looking-listed"] {
+        for sample in ["listening-playing", "listening-playing-unknown", "listening-blocked", "listening-others-blocked", "listening-refused", "listening-allowed", "listening-any", "listening-unknown", "listening-part-unnamed", "listening-unknown-v4", "notice-update", "notice-update-here", "notice-updated", "notice-donation", "notice-not-looking-listed"] {
             let base = panel(&samples::named(sample));
             let words = base.notice.as_ref().unwrap().text.clone();
             for text in [words.clone(), longer(&words)] {
                 let mut p = base.clone();
                 p.notice.as_mut().unwrap().text = text;
                 let mut part = Rect::NOTHING;
+                let mut close_left = None;
                 let mut d = draw(grid::WIDTH, scale, |ui| {
-                    part = show(ui, &p, &mut PanelUi::default(), f32::INFINITY).parts[3];
+                    let panel = show(ui, &p, &mut PanelUi::default(), f32::INFINITY);
+                    part = panel.parts[3];
+                    if let Some(close) = &p.notice.as_ref().unwrap().close {
+                        close_left = Some(panel.controls.iter().find(|c| c.command.as_ref() == Some(&close.command)).unwrap().rect.left());
+                    }
                 });
                 d.texts.retain(|t| part.intersects(t.rect));
                 assert_eq!(d.texts.len(), 2 + p.notice.as_ref().unwrap().other_links.len(), "{sample}: the words and all links");
@@ -539,15 +554,18 @@ fn notices_and_bars_wrap_cleanly_in_the_panel_and_in_dialogs() {
                 assert_clean(&d, sample);
                 let end = part.left() + if p.notice.as_ref().unwrap().close.is_some() { grid::END } else { grid::RIGHT };
                 for t in &d.texts {
+                    let compact = t.text == p.notice.as_ref().unwrap().text
+                        && t.rect.left() < part.left() + grid::TEXT - 1.0;
+                    let end = if compact { close_left.unwrap() } else { end };
                     assert!(part.contains_rect(t.rect), "{sample}: {:?} runs out of its line", t.text);
                     assert!(t.rect.right() <= end + 0.5, "{sample}: {:?} runs under the ×", t.text);
                 }
             }
         }
         for width in [360.0, SETTINGS_CONTENT] {
-            for text in [lab.to_string(), longer(lab)] {
+            for text in [warning.to_string(), longer(warning)] {
                 let d = draw(width, scale, |ui| {
-                    let b = InfoBar { kind: BarKind::Warning, title: Some("Settings for testing speakers that aren't fully supported yet."), text: &text, action: Some("Reset everything in Lab") };
+                    let b = InfoBar { kind: BarKind::Warning, title: Some("Pairing is paused."), text: &text, action: Some("Allow pairing again") };
                     let _ = info_bar(ui, &b);
                 });
                 assert_clean(&d, &format!("bar at {width}"));
@@ -588,5 +606,209 @@ fn menu_items_wrap_long_words() {
             let _ = MenuItem::new(CHINESE).checked(true).show(ui);
         });
         assert_clean(&d, "menu");
+    }
+}
+
+#[test]
+fn unknown_maker_way_rows_fit_on_the_speaker_page() {
+    use stream_to_speaker::{model::{samples, view::view}, settings::{port::SpeakerKind, scripted::ScriptedSettings, views::SpeakerOptions}, shell::ViewContent};
+    use stream_to_speaker::surface::grid::{LEFT, WIDTH};
+
+    let snap = view(samples::named("airplay-upnp"), None, false, 1);
+    let port = std::sync::Arc::new(ScriptedSettings::new());
+    port.set(|s| {
+        let page = s.pages.iter_mut().find(|p| p.row.id == "kitchen").unwrap();
+        page.row.kind = SpeakerKind::Other { maker: None };
+    });
+    for percent in (100..=300).step_by(25) {
+        let mut page = SpeakerOptions::new(port.clone(), "kitchen");
+        let drawn = draw(WIDTH - 2.0 * LEFT, percent as f32 / 100.0, |ui| page.show(ui, &snap, &mut |_| ()));
+        for (name, delay) in [
+            ("UPnP", "about 0.15 s delay"),
+            ("AirPlay · Real time", "about 0.3 s delay"),
+            ("AirPlay · Buffered", "about 2 s delay · cuts out less"),
+        ] {
+            let whole = |words: &str| {
+                let t = drawn.texts.iter().find(|t| t.text == words).unwrap_or_else(|| panic!("{percent}%: {words}"));
+                assert!(!t.elided && t.words_per_row.len() == 1, "{percent}%: {words}");
+                assert!(drawn.used.contains_rect(t.rect));
+                t.rect
+            };
+            let (label, value) = (whole(name), whole(delay));
+            assert!(label.right() < value.left() && label.y_range().contains(value.center().y));
+        }
+    }
+}
+
+#[test]
+fn airplay_and_discovery_pages_fit_at_windows_scales() {
+    let fonts = fonts();
+    let pages = stream_to_speaker::settings::scenes();
+    for page in pages.iter().filter(|s| s.name.starts_with("view-speaker-airplay-") || matches!(s.name, "view-help-airplay-realtime" | "view-help-realtime-not-reached"
+        | "view-missing-two-ways" | "view-missing-nothing" | "view-missing-unsupported" | "view-speaker-unsupported" | "view-help-unsupported"
+        | "view-music-assistant-failed" | "view-settings-music-assistant-failed")) {
+        for scale in [1.0, 1.25, 2.0, 2.25, 3.0] {
+            let image = preview::render(page, &fonts, preview::Settings { mode: Mode::Light, scale, time: 0.25 })
+                .unwrap_or_else(|e| panic!("{} at {scale}: {e}", page.name));
+            assert_eq!(image.width, (page.size[0] * scale).round() as u32);
+        }
+    }
+}
+
+
+#[test]
+fn delay_matching_pages_fit_from_100_to_300_percent() {
+    use stream_to_speaker::settings::views::scenes::delay_check_example;
+    use stream_to_speaker::shell::page::{show_view, ViewState};
+    let width = stream_to_speaker::surface::panel::WIDTH;
+    for state in ["before", "approach", "high-tick", "result", "no-ticks"] {
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 2.75, 3.0] {
+            let (mut page, snap) = delay_check_example(state);
+            let mut view_state = ViewState::default();
+            let mut d = draw(width, scale, |ui| {
+                show_view(ui, &mut page, &snap, &mut view_state, 0);
+            });
+            let title = d.texts.iter().find(|t| t.text == "Check the delay").unwrap().rect;
+            let close = d.texts.iter().find(|t| t.text == "Close").unwrap().rect;
+            let part = Rect::from_min_max(
+                egui::pos2(d.used.left() + 16.0, title.top()), egui::pos2(d.used.left() + width - 16.0, close.bottom()),
+            );
+            d.texts.retain(|t| (title.top()..=close.bottom()).contains(&t.rect.center().y));
+            d.used = part;
+            assert_clean(&d, &format!("{state} at {scale}"));
+            if matches!(state, "approach" | "high-tick") {
+                for t in d.texts.iter().filter(|t| matches!(t.text.as_str(), "0.01 s" | "0.1 s")) {
+                    assert!(d.fills.iter().any(|(r, _)| r.height() <= 32.0 && r.contains_rect(t.rect) && part.contains_rect(*r)),
+                        "step button outside the check or too small for its label at {scale}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn stream_permission_notices_fit_from_100_to_300_percent() {
+    let scenes = stream_to_speaker::ui::scenes();
+    let fonts = std::env::var_os("PANEL_PREVIEW_FONTS")
+        .map(|dir| preview::fonts_from_dir(std::path::Path::new(&dir)))
+        .unwrap_or_else(fonts);
+    for name in ["flyout-listening-playing", "flyout-listening-blocked", "view-speaker-listening", "flyout-listening-refused", "view-settings-listening", "view-speaker-refused"] {
+        let scene = scenes.iter().find(|s| s.name == name).unwrap();
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0] {
+            preview::render(scene, &fonts, preview::Settings { mode: Mode::Light, scale, time: 0.25 })
+                .unwrap_or_else(|e| panic!("{name} at {scale}: {e}"));
+        }
+    }
+}
+
+#[test]
+fn pairing_boxes_follow_the_keyboard_and_accept_digits_on_the_opening_frame() {
+    use stream_to_speaker::settings::{Act, CodeDialog, Dialog, port::{CodeAsk, CodeStage, Wanted}, scripted::ScriptedSettings};
+
+    let port = ScriptedSettings::new();
+    let ask = |stage| port.set(|s| s.wanted = Some(Wanted::PairingCode(CodeAsk {
+        id: "den".into(), name: "Den TV".into(), stage, seconds_left: None,
+    })));
+    ask(CodeStage::Showing);
+    let mut dialog = Dialog::Code(CodeDialog::new("den"));
+    let ctx = preview::context(fonts(), Mode::Light);
+    let mut frame = |focused, time, events: Vec<Event>| {
+        let mut input = preview::input(Vec2::new(720.0, 400.0), 1.25, time);
+        input.focused = focused;
+        input.events = events;
+        let out = ctx.run(input, |ctx| { dialog.show(ctx, &port); });
+        let theme = Theme::of(&ctx);
+        let digit_height = ctx.fonts(|f| f.layout_no_wrap("0".into(), theme.strong(24.0), theme.c.text).mesh_bounds.height());
+        let colors = theme.c;
+        let mut rings = vec![];
+        let mut carets = vec![];
+        for s in out.shapes {
+            match s.shape {
+                Shape::Rect(r) if r.stroke.color == colors.focus_outer && (r.rect.width() - 56.0).abs() < 0.1 => rings.push(r.rect.center()),
+                Shape::LineSegment { points: [a, b], stroke } if stroke.color == egui::epaint::ColorMode::Solid(colors.text) && a.x == b.x && (b.y - a.y - digit_height).abs() < 0.1 =>
+                    carets.push(a.lerp(b, 0.5)),
+                _ => {}
+            }
+        }
+        (rings, carets)
+    };
+    // The very first frame already has typed input.
+    let (rings, carets) = frame(true, 0.0, vec![Event::Text("12".into())]);
+    assert_eq!(carets.len(), 1);
+    assert_eq!(rings, carets);
+    let third = carets[0];
+    let arrow = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+    let (left, _) = frame(true, 0.005, vec![arrow(egui::Key::ArrowLeft)]);
+    assert_eq!(left, [third - egui::vec2(64.0, 0.0)], "the ring must follow the insertion point");
+    let select_right = Event::Key { key: egui::Key::ArrowRight, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::SHIFT };
+    frame(true, 0.007, vec![select_right]);
+    frame(true, 0.008, vec![Event::Text("9".into())]);
+    assert_eq!(frame(false, 0.01, vec![]), (vec![], vec![]));
+    let (rings, carets) = frame(true, 0.02, vec![Event::Text("34".into())]);
+    assert!(rings.is_empty() && carets.is_empty(), "all four boxes are full");
+    assert_eq!(port.acts(), vec![Act::SubmitCode { id: "den".into(), code: "1934".into() }]);
+
+    ask(CodeStage::Wrong);
+    ctx.memory_mut(|m| m.request_focus(egui::Id::new("another control")));
+    let (rings, carets) = frame(true, 0.03, vec![]);
+    assert_eq!(carets.len(), 1);
+    assert_eq!(rings, carets);
+    let first = carets[0];
+    assert!((third.x - first.x - 128.0).abs() < 0.1, "the caret moved back two boxes");
+    ctx.memory_mut(|m| m.request_focus(egui::Id::new("another control")));
+    assert_eq!(frame(true, 0.04, vec![]), (vec![], vec![]));
+    // Clicking the last box gives the single field the keyboard again.
+    let pos = first + egui::vec2(192.0, 0.0);
+    frame(true, 0.05, vec![Event::PointerMoved(pos)]);
+    let click = |pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    frame(true, 0.06, vec![click(true)]);
+    let (rings, carets) = frame(true, 0.07, vec![click(false)]);
+    assert_eq!(rings, [first]);
+    assert_eq!(carets, [first]);
+}
+
+#[test]
+fn enter_uses_each_welcome_steps_initial_control() {
+    use stream_to_speaker::{
+        model::{command::FirstRunAction as A, samples, view::view, Command, SpeakerId},
+        shell::{main_window::MainWindow, Ask},
+    };
+    for (sample, typed, label, expected) in [
+        ("pc-welcome-chime", "", "I heard it", Command::FirstRunAction(A::Heard)),
+        ("apps-first-switch-no-chime", "", "Switch to Desk", Command::FirstRunAction(A::UseWithoutChecking)),
+        ("kitchen-welcome-done", "", "Done", Command::FirstRunAction(A::Done)),
+        ("pc-welcome-pick", "", "Bedroom", Command::FirstRunAction(A::Chime(SpeakerId::new("bedroom")))),
+        ("pc-welcome-pick", "off", "Office", Command::FirstRunAction(A::Chime(SpeakerId::new("office")))),
+        ("pc-welcome-connecting", "", "Cancel", Command::CancelSwitch),
+        ("pc-welcome-confirm-switch", "", "Cancel", Command::Confirm { yes: false }),
+        ("pc-welcome-busy", "", "Cancel", Command::Confirm { yes: false }),
+    ] {
+        let snap = view(samples::named(sample), None, false, 1);
+        let mut window = MainWindow::new(None, None);
+        let ctx = preview::context(fonts(), Mode::Light);
+        let mut commands = Vec::new();
+        for frame in 0..4 {
+            let mut input = preview::input(Vec2::new(384.0, 700.0), 1.25, frame as f64 * 0.1);
+            if frame == 0 && !typed.is_empty() { input.events.push(Event::Text(typed.into())); }
+            if frame == 3 {
+                input.events.push(Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() });
+            }
+            let out = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
+                    for ask in window.draw(ui, &snap, true, 700.0).asks {
+                        if let Ask::Command(c) = ask { commands.push(c); }
+                    }
+                });
+            });
+            if frame == 2 {
+                let focused = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).expect("initial focus");
+                let ink = Theme::of(&ctx).c.focus_outer;
+                assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r) if
+                    r.stroke.color == ink && r.rect.center().distance(focused.rect.center()) < 1.0 && s.clip_rect.contains(r.rect.center()))), "{sample}: visible ring");
+                assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t) if
+                    t.galley.text() == label && focused.rect.contains(t.pos + t.galley.size() / 2.0))), "{sample}: {label}");
+            }
+        }
+        assert_eq!(commands, [expected], "{sample} {typed}");
     }
 }

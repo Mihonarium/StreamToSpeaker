@@ -29,6 +29,27 @@ pub fn tray_icon(arcs: Arcs, badge: Badge, dark_taskbar: bool) -> &'static [u8] 
     }
 }
 
+/// Map the laptop, arcs and badge in the tray artwork to the system colours.
+/// The original alpha channel keeps the silhouette on either taskbar.
+pub fn themed_tray_icon(arcs: Arcs, badge: Badge, mode: crate::ui::theme::Mode) -> Vec<u8> {
+    let Some(c) = mode.contrast() else { return tray_icon(arcs, badge, mode.is_dark()).to_vec(); };
+    let palette = [
+        ([0x54, 0x5c, 0xc4], c.text),
+        ([0x15, 0xa3, 0x49], c.highlight),
+        ([0xf2, 0xa9, 0x00], c.highlight),
+        ([0xf0, 0xf0, 0xf0], c.window),
+        ([0x1b, 0x1b, 0x1b], c.highlight_text),
+    ];
+    let mut pixels = tray_icon(arcs, badge, false).to_vec();
+    for pixel in pixels.chunks_exact_mut(4).filter(|p| p[3] != 0) {
+        let (_, color) = palette.iter().min_by_key(|(rgb, _)| {
+            (0..3).map(|i| (i32::from(pixel[i]) - rgb[i]).pow(2)).sum::<i32>()
+        }).unwrap();
+        pixel[..3].copy_from_slice(&color.to_array()[..3]);
+    }
+    pixels
+}
+
 pub fn appearance(tray: &crate::model::by_clock::Tray) -> (Arcs, Badge) {
     (if tray.accent { Arcs::Green } else { Arcs::Ink },
      if tray.amber { Badge::Attention } else { Badge::None })
@@ -37,7 +58,7 @@ pub fn appearance(tray: &crate::model::by_clock::Tray) -> (Arcs, Badge) {
 pub fn app_mark(ui: &egui::Ui) -> egui::TextureHandle {
     let id = egui::Id::new("popup-app-icon");
     if let Some(image) = ui.ctx().data(|d| d.get_temp(id)) { return image; }
-    let pixels = tray_icon(Arcs::Ink, Badge::None, false).chunks_exact(4)
+    let pixels = tray_icon(Arcs::Green, Badge::None, false).chunks_exact(4)
         .map(|rgba| egui::Color32::from_white_alpha(rgba[3])).collect();
     let image = egui::ColorImage { size: [SIDE as usize; 2], pixels };
     let texture = ui.ctx().load_texture("app-mark", image, egui::TextureOptions::LINEAR);
@@ -61,6 +82,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tray_keeps_the_state_and_badge_in_custom_colours() {
+        use crate::ui::{preview::CONTRAST, theme::Mode};
+        let palette = [CONTRAST.text, CONTRAST.highlight, CONTRAST.highlight_text, CONTRAST.window];
+        for arcs in [Arcs::Ink, Arcs::Green] {
+            for badge in [Badge::None, Badge::Attention] {
+                let bytes = themed_tray_icon(arcs, badge, Mode::Contrast(CONTRAST));
+                let mut seen = std::collections::HashSet::new();
+                for (pixel, original) in bytes.chunks_exact(4).zip(tray_icon(arcs, badge, false).chunks_exact(4)) {
+                    assert_eq!(pixel[3], original[3]);
+                    if pixel[3] != 0 {
+                        let color = egui::Color32::from_rgb(pixel[0], pixel[1], pixel[2]);
+                        assert!(palette.contains(&color));
+                        seen.insert(color);
+                    }
+                }
+                assert!(seen.contains(&CONTRAST.text));
+                assert_eq!(seen.contains(&CONTRAST.highlight), arcs == Arcs::Green || badge == Badge::Attention);
+                assert_eq!(seen.contains(&CONTRAST.highlight_text), badge == Badge::Attention);
+                for mode in [Mode::Light, Mode::Dark] {
+                    assert_eq!(themed_tray_icon(arcs, badge, mode), tray_icon(arcs, badge, mode.is_dark()));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn every_state_has_a_whole_icon_and_they_differ() {
         let mut seen = std::collections::HashSet::new();
         for arcs in [Arcs::Ink, Arcs::Green] {
@@ -82,5 +129,26 @@ mod tests {
         assert!(t.starts_with("Stream To Speaker – Living Room"));
         assert!(t.ends_with('…'));
         assert_eq!(tooltip("Stream To Speaker – Kitchen · Playing"), "Stream To Speaker – Kitchen · Playing");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_tray_places_have_distinct_silhouettes_at_sixteen_pixels() {
+    let alpha = |image: &[u8], x: usize, y: usize| {
+        let mut total = 0u32;
+        for dy in 0..2 {
+            for dx in 0..2 { total += u32::from(image[((2*y+dy)*32 + 2*x+dx)*4 + 3]); }
+        }
+        total / 4
+    };
+    for dark in [false, true] {
+        for badge in [Badge::None, Badge::Attention] {
+            let pc = tray_icon(Arcs::Ink, badge, dark);
+            let speaker = tray_icon(Arcs::Green, badge, dark);
+            let extra = (0..16).flat_map(|x| (0..16).map(move |y| (x,y)))
+                .filter(|&(x,y)| alpha(speaker,x,y) > 100 && alpha(pc,x,y) < 25).count();
+            assert!(extra >= 10, "{extra} distinct speaker pixels");
+        }
     }
 }

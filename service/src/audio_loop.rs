@@ -26,6 +26,7 @@ use crate::app::App;
 use crate::audio_source::{AudioPacket, AudioSource, LocalPlayback, PACKET_FLAG_HINT_SILENT, PACKET_FLAG_STREAM_RESTART};
 use crate::equalizer::Equalizer;
 use crate::http_server::{samples_to_wav_le_bytes, PcmFrame};
+use crate::pro_audio::ProAudio;
 use crate::silence::SilenceDetector;
 use crate::{WIRE_CHANNELS, WIRE_SAMPLE_RATE};
 
@@ -62,55 +63,17 @@ struct Timing {
 
 const TIMING: Timing = Timing { reopen_delays: REOPEN_DELAYS, back_after: BACK_AFTER };
 
-/// The loop thread's scheduling class while it runs: the "Pro Audio" class
-/// the driver read has too (the source sets that on the reader), so the
-/// processing doesn't fall behind under load as it would at normal
-/// priority. Set and reverted on the thread that runs the loop.
-struct ProAudio {
-    #[cfg(windows)]
-    handle: windows_sys::Win32::Foundation::HANDLE,
-}
-
-impl ProAudio {
-    fn for_this_thread() -> Self {
-        #[cfg(windows)]
-        {
-            use windows_sys::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
-            let task: Vec<u16> = "Pro Audio\0".encode_utf16().collect();
-            let mut task_index: u32 = 0;
-            // SAFETY: a NUL-terminated wide string and a valid u32 pointer.
-            let handle = unsafe { AvSetMmThreadCharacteristicsW(task.as_ptr(), &mut task_index) };
-            if handle.is_null() {
-                warn!("audio loop: couldn't give the loop thread the Pro Audio priority");
-            }
-            Self { handle }
-        }
-        #[cfg(not(windows))]
-        Self {}
-    }
-}
-
-impl Drop for ProAudio {
-    fn drop(&mut self) {
-        #[cfg(windows)]
-        if !self.handle.is_null() {
-            // SAFETY: obtained from AvSetMmThreadCharacteristicsW on this thread.
-            unsafe { windows_sys::Win32::System::Threading::AvRevertMmThreadCharacteristics(self.handle) };
-        }
-    }
-}
-
 /// 10 ms of silence per packet, the length the driver's stop marker has.
 const SILENCE_FRAMES: usize = WIRE_SAMPLE_RATE as usize / 100;
 
 enum PacketOrigin {
-    Source(LocalPlayback),
-    Idle,
+    Source(LocalPlayback, Instant),
+    Idle(Instant),
 }
 
 /// What the reader hands the loop.
 enum FromReader {
-    Packet(AudioPacket, LocalPlayback),
+    Packet(AudioPacket, LocalPlayback, Instant),
     /// The source failed (why); the reader is opening it again.
     Lost(String),
     /// A reopened source is being read.
@@ -133,20 +96,27 @@ fn run_with(app: Arc<App>, source: Box<dyn AudioSource>, reopen: Reopen, timing:
         .spawn(move || read_source(&reader_app, source, reopen, timing.reopen_delays, &tx))
         .context("spawning the audio reader thread")?;
 
-    let _priority = ProAudio::for_this_thread();
+    // The loop thread's scheduling class while it runs: the "Pro Audio"
+    // class the driver read has too (the source sets that on the reader), so
+    // the processing doesn't fall behind under load as it would at normal
+    // priority.
+    let _priority = ProAudio::for_this_thread("audio loop");
     let mut rx = rx;
     let mut out = Output::new(&app);
     let mut feed = Feed::new(Instant::now());
     let mut back = BackCheck::new(timing.back_after);
     while !app.is_shutting_down() {
-        let pace = Duration::from_millis(app.silence_pace_ms.load(Ordering::Relaxed).max(1));
+        // A listening check is real audio even when capture is idle. Deliver
+        // its frames at the wire rate instead of the optional keep-alive rate.
+        let pace = if app.ticks_playing() { duration_of(SILENCE_FRAMES) }
+            else { Duration::from_millis(app.silence_pace_ms.load(Ordering::Relaxed).max(1)) };
         let wake = match back.wake_at() {
             Some(at) => at.min(feed.wake_at()),
             None => feed.wake_at(),
         };
         let got = rx.recv_deadline(wake);
         match got {
-            Ok(FromReader::Packet(mut pkt, playback)) => {
+            Ok(FromReader::Packet(mut pkt, playback, received)) => {
                 if is_stream_stop(&pkt) {
                     // The driver completes the read it holds with nothing
                     // when Windows stops the stream.
@@ -155,14 +125,15 @@ fn run_with(app: Arc<App>, source: Box<dyn AudioSource>, reopen: Reopen, timing:
                 } else {
                     let handover = feed.source_packet(Instant::now(), pkt.frame_count(), pace);
                     if handover.fill > 0 {
-                        out.publish(&app, AudioPacket::silence(handover.fill), PacketOrigin::Idle);
+                        let at = received.checked_sub(duration_of(handover.fill)).unwrap_or(received);
+                        out.publish(&app, AudioPacket::silence(handover.fill), PacketOrigin::Idle(at));
                     }
                     if handover.trim > 0 {
                         let cut = (handover.trim * pkt.channels as usize).min(pkt.samples.len());
                         pkt.samples.drain(..cut);
                     }
                     if !pkt.samples.is_empty() {
-                        out.publish(&app, pkt, PacketOrigin::Source(playback));
+                        out.publish(&app, pkt, PacketOrigin::Source(playback, received + duration_of(handover.trim)));
                     }
                     back.sound();
                 }
@@ -173,8 +144,8 @@ fn run_with(app: Arc<App>, source: Box<dyn AudioSource>, reopen: Reopen, timing:
             }
             Ok(FromReader::Reopened) => back.reopened(Instant::now()),
             Err(RecvTimeoutError::Timeout) => {
-                if feed.silence_due(Instant::now(), pace) {
-                    out.publish(&app, AudioPacket::silence(SILENCE_FRAMES), PacketOrigin::Idle);
+                if let Some(at) = feed.silence_due(Instant::now(), pace) {
+                    out.publish(&app, AudioPacket::silence(SILENCE_FRAMES), PacketOrigin::Idle(at));
                 }
             }
             Err(RecvTimeoutError::Disconnected) => {
@@ -223,8 +194,15 @@ fn read_source(
             match source.recv_packet() {
                 Ok(_) if source.needs_reopen() => break None,
                 Ok(pkt) => {
+                    let received = Instant::now();
+                    let packet_time = if pkt.timestamp_qpc == 0 {
+                        received.checked_sub(duration_of(pkt.frame_count())).unwrap_or(received)
+                    } else {
+                        let age = crate::qpc::query_performance_counter().saturating_sub(pkt.timestamp_qpc);
+                        received.checked_sub(crate::qpc::qpc_delta_to_duration(age)).unwrap_or(received)
+                    };
                     attempts = 0;
-                    if tx.send(FromReader::Packet(pkt, playback.clone())).is_err() {
+                    if tx.send(FromReader::Packet(pkt, playback.clone(), packet_time)).is_err() {
                         return;
                     }
                 }
@@ -337,10 +315,10 @@ impl Output {
             return;
         }
         match &origin {
-            PacketOrigin::Source(playback) => {
+            PacketOrigin::Source(playback, _) => {
                 if let Some(tap) = app.capture_tap.get() { tap.block_from(&pkt.samples, playback); }
             }
-            PacketOrigin::Idle => { app.idle_silence_packets.fetch_add(1, Ordering::Relaxed); }
+            PacketOrigin::Idle(_) => { app.idle_silence_packets.fetch_add(1, Ordering::Relaxed); }
         }
 
         // EQ before the silence detector, so the keep-alive noise floor
@@ -348,15 +326,21 @@ impl Output {
         if let Some(design) = app.eq.take_ready() {
             self.eq.set_design(design);
         }
-        if matches!(origin, PacketOrigin::Source(LocalPlayback::WindowsDefault)) && app.user_config.lock().unwrap().only_some_apps {
+        let excluded = matches!(origin, PacketOrigin::Source(LocalPlayback::WindowsDefault, _)) && app.user_config.lock().unwrap().only_some_apps;
+        if excluded {
             pkt.samples.fill(0);
-        } else {
+        }
+        // The tap for local playback above still gets the PC. Only replace the
+        // samples headed to the speaker, before EQ, keep-alive and rate trim.
+        let ingress = match &origin { PacketOrigin::Source(_, at) | PacketOrigin::Idle(at) => *at };
+        let checking = app.replace_with_ticks(&mut pkt.samples, ingress);
+        if checking.is_some() || !excluded {
             self.eq.process(&mut pkt.samples);
         }
 
         self.silence.process(&mut pkt);
-        if matches!(origin, PacketOrigin::Source(_)) {
-            app.note_source_packet(self.silence.heard_sound());
+        if matches!(origin, PacketOrigin::Source(_, _)) {
+            app.note_source_packet(checking.unwrap_or_else(|| self.silence.heard_sound()));
         }
 
         // Rate-fudge: insert / drop a frame when the accumulator crosses ±1.0.
@@ -382,7 +366,7 @@ impl Output {
             }
         }
 
-        app.mix_test_sound(&mut pkt.samples, pkt.channels);
+        if checking.is_none() { app.mix_test_sound(&mut pkt.samples, pkt.channels); }
         let bytes = samples_to_wav_le_bytes(&pkt.samples);
         app.hub.publish(PcmFrame(Arc::new(bytes)));
         app.packets_published_total.fetch_add(1, Ordering::Relaxed);
@@ -510,7 +494,7 @@ fn frames_in(d: Duration) -> usize {
 }
 
 /// How long `frames` of sound last at the wire rate.
-fn duration_of(frames: usize) -> Duration {
+pub(crate) fn duration_of(frames: usize) -> Duration {
     Duration::from_nanos((frames as u128 * 1_000_000_000 / WIRE_SAMPLE_RATE as u128) as u64)
 }
 
@@ -562,26 +546,24 @@ impl Feed {
         0
     }
 
-    /// Whether a silence packet is due at `now`; if so it counts as sent.
-    fn silence_due(&mut self, now: Instant, pace: Duration) -> bool {
+    /// The first frame time of the silence packet due at `now`, counting it as sent.
+    fn silence_due(&mut self, now: Instant, pace: Duration) -> Option<Instant> {
         if let Feed::Source { last } = *self {
             if now < last + QUIET_BEFORE_SILENCE {
-                return false;
+                return None;
             }
             *self = Feed::Silence { next: last + QUIET_BEFORE_SILENCE + pace };
         }
-        let Feed::Silence { next } = self else { return false };
+        let Feed::Silence { next } = self else { return None };
         if now < *next {
-            return false;
+            return None;
         }
         // On the schedule, not from now: a late wake-up is made up by the
         // next packets going out at once, so the silence keeps pace with
         // the clock.
-        *next += pace;
-        if now.saturating_duration_since(*next) > SILENCE_MAX_BEHIND {
-            *next = now + pace;
-        }
-        true
+        let end = if now.saturating_duration_since(*next + pace) > SILENCE_MAX_BEHIND { now } else { *next };
+        *next = end + pace;
+        Some(end - pace)
     }
 }
 
@@ -599,7 +581,7 @@ mod feed_tests {
     /// loop is behind its schedule).
     fn due_at(feed: &mut Feed, now: Instant) -> usize {
         let mut n = 0;
-        while feed.silence_due(now, PACE) {
+        while feed.silence_due(now, PACE).is_some() {
             n += 1;
             assert!(n < 1000, "silence without end at one instant");
         }
@@ -684,7 +666,7 @@ mod feed_tests {
                 break;
             }
             now = wake;
-            while feed.silence_due(now, PACE) {
+            while feed.silence_due(now, PACE).is_some() {
                 out += SILENCE_FRAMES;
             }
         }
@@ -727,7 +709,7 @@ mod feed_tests {
             let mut now = t0;
             while feed.wake_at() <= t1 {
                 now = feed.wake_at().max(now);
-                while feed.silence_due(now, PACE) {
+                while feed.silence_due(now, PACE).is_some() {
                     out += SILENCE_FRAMES;
                 }
             }
@@ -999,7 +981,7 @@ mod tests {
         for some in [false, true, false] {
             app.user_config.lock().unwrap().only_some_apps = some;
             for (source, muted) in [(&default, some), (&ours, false), (&named, false), (&unlisted, false)] {
-                out.publish(&app, sound(), PacketOrigin::Source(source.clone()));
+                out.publish(&app, sound(), PacketOrigin::Source(source.clone(), Instant::now()));
                 let frame = next_frame(&hub, "captured packet");
                 assert_eq!(frame.0.len(), 441 * 4);
                 for sample in frame.0.chunks_exact(2) {
@@ -1081,7 +1063,7 @@ mod tests {
         new.reads.recv_timeout(PATIENCE).unwrap();
         assert!(rx.is_empty());
         new.items.send(Ok(sound())).unwrap();
-        assert!(matches!(rx.recv_timeout(PATIENCE), Ok(FromReader::Packet(_, _))));
+        assert!(matches!(rx.recv_timeout(PATIENCE), Ok(FromReader::Packet(_, _, _))));
         app.request_shutdown();
         drop(new);
         reader.join().unwrap();
@@ -1140,7 +1122,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         assert!(feeder.reads.try_recv().is_err(), "read ahead of a loop that took nothing");
         // Taking one lets exactly one more read happen.
-        assert!(matches!(rx.recv_timeout(PATIENCE), Ok(FromReader::Packet(_, _))));
+        assert!(matches!(rx.recv_timeout(PATIENCE), Ok(FromReader::Packet(_, _, _))));
         feeder.reads.recv_timeout(PATIENCE).expect("no read after the hand-over");
         app.request_shutdown();
         drop(rx);

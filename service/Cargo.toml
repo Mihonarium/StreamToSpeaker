@@ -39,6 +39,7 @@ socket2 = { version = "0.5", features = ["all"] }
 if-addrs = "0.13"
 byteorder = "1"
 url = "2"
+unicode-segmentation = "1"
 # Persisted user preferences live in %APPDATA%\StreamToSpeaker\config.json
 # (last selected speaker, onboarding dismissal). Tiny surface, serde is
 # the obvious fit.
@@ -65,7 +66,7 @@ mdns-sd = { version = "0.13", default-features = false, features = ["async"] }
 # mdns-sd's receiver is a `flume::Receiver<ServiceEvent>` — pull flume
 # in directly so we can name the error type without leaking the transit
 # crate through mdns-sd's API surface.
-flume = { version = "0.11", default-features = false }
+flume = { version = "0.11", default-features = false, features = ["select"] }
 # RSA-OAEP encryption of the per-session AES key, sent in the SDP
 # `rsaaeskey` attribute. We use the public "Apple AirTunes" RSA key
 # whose private half lives on every RAOP receiver (AirPort Express
@@ -152,12 +153,14 @@ windows = { version = "0.58", features = [
     # (title/artist/album) for the opt-in metadata-forwarding feature.
     "Foundation",
     "Media_Control",
+    "UI_Notifications",
     # Core Audio for the platform seam (src/platform/win.rs): Windows'
     # outputs, their names and levels, and which apps play where.
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
     "Win32_Devices_FunctionDiscovery",
     "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_Shell_Common",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Variant",
     "Foundation_Collections",
@@ -192,6 +195,8 @@ raw-window-handle = "0.6"
 version = "0.59"
 features = [
     "Win32_Foundation",
+    "Win32_NetworkManagement_QoS",
+    "Win32_Networking_WinSock",
     "Win32_System_IO",
     "Win32_Storage_FileSystem",
     "Win32_Devices_DeviceAndDriverInstallation",

@@ -1,48 +1,13 @@
-//! IEEE-1588 (PTPv2) timing for AirPlay 2 — the path HomePods / Sonos expect.
-//!
-//! ## The sender is the grandmaster
-//!
-//! In AirPlay 2 the *sender* owns the timeline: it runs a small PTP master
-//! and the receiver follows the sender's clock (this is how iOS → HomePod
-//! works, how shairport-sync/nqptp receive, and how OwnTone's `libairptp`
-//! sends — `ptpd_slave_add()` registers the *receiver* as a slave of the
-//! sender's daemon). Getting this backwards (following the receiver) leaves
-//! the receiver with no clock to bind to: it accepts and decrypts audio but
-//! never schedules it — session shows "playing", output is silence.
-//!
-//! One master serves every receiver of a session — a HomePod stereo pair's
-//! members all follow the same grandmaster, so they share one timeline.
-//! In HomePod sessions packets from hosts that aren't members are ignored.
-//! The ports belong to one service per local address that every session
-//! joins with its own clock, so two sessions can overlap (a switch from
-//! one speaker to another) and both are served from 319/320.
-//!
-//! Per registered peer we send unicast:
-//!   * **Announce** → port 320, ~1 s cadence
-//!   * **Signaling** with Apple's TLVs → port 320, ~1 s cadence
-//!   * **Sync** (two-step) → port 319, 125 ms cadence, followed by
-//!     **Follow_Up** → port 320 carrying the precise origin timestamp
-//!   * **Delay_Resp** → port 320, answering the peer's Delay_Req (→ our 319)
-//!
-//! Wire details mirror `libairptp` (OwnTone), verified against Sonos and
-//! HomePod: flags `UNICAST|TIMESCALE` (+ `TWO_STEP` on Sync), Announce
-//! grandmaster fields priority1/2 = 128, clockClass 0x06, clockAccuracy
-//! 0x21, offsetScaledLogVariance 0x436A, timeSource 0x20, sourcePortIdentity
-//! port number 0x8005.
-//!
-//! ## The clock
-//!
-//! The timeline we serve is a **monotonic** clock (libairptp uses
-//! `CLOCK_MONOTONIC`; we use `Instant` from session start) — *not* wall
-//! time. The `0xD4` audio sync packet must carry this same timeline with
-//! the NTP 1900-epoch delta added to the seconds (that is exactly what
-//! OwnTone's `rtp_sync_packet_next` does), so the receiver can equate
-//! "sync-packet time − 0x83AA7E80" with the PTP clock it follows.
-//!
-//! On Unix, binding 319/320 needs `CAP_NET_BIND_SERVICE`; on Windows no
-//! special privilege is required. Because we transmit first from both
-//! ports, Windows Firewall's stateful UDP handling admits the receiver's
-//! replies (Delay_Req) without dedicated inbound rules.
+//! Session clocks for AirPlay 2. One UDP service per local address owns
+//! 319/320 and dispatches packets to the newest session for each member.
+//! The HomePod profile can serve a monotonic clock or subscribe to the
+//! receiver's clock. A pair shares one election and one media timeline.
+
+mod follower;
+pub use follower::{ClockMode, ClockStatus, FORCE_HOMEPOD_CLOCK_MODE, FOLLOW_SETUP_TIMEOUT, REMEMBER_HOMEPOD_CLOCK_MODE};
+pub(crate) use follower::ClockMap;
+use follower::{Estimate, Follower};
+pub(crate) use follower::FOLLOW_SHARED_PAIR_CLOCK;
 
 use anyhow::{Context, Result};
 use log::{debug, info, warn};
@@ -53,6 +18,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::airplay::evidence::{PeerClocks, PtpContact};
+
 pub const PTP_EVENT_PORT: u16 = 319;
 pub const PTP_GENERAL_PORT: u16 = 320;
 
@@ -60,8 +27,30 @@ const PTP_VERSION: u8 = 2;
 const HEADER_LEN: usize = 34;
 
 // Message types (low nibble of byte 0).
+/// gPTP for Apple receivers (saundo and airplay-cli). Zero restores the
+/// earlier IEEE 1588 header. Other families retain their working header.
+const APPLE_TRANSPORT_SPECIFIC: u8 = 1;
+const OTHER_TRANSPORT_SPECIFIC: u8 = 0;
+/// Two-step Sync carries zero in its origin field (OwnTone).
+const ZERO_SYNC_ORIGIN: bool = true;
+/// OwnTone and saundo attach zeroed 802.1AS information and the Apple
+/// clock identity. False restores timestamp-only Follow_Up packets.
+const FOLLOW_UP_EXTENSIONS: bool = true;
+/// Set false to return to ignoring peer-delay requests or unicast requests.
+const ANSWER_PEER_DELAY: bool = true;
+const GRANT_UNICAST: bool = true;
+/// One request for each of Sync, Announce and Delay_Resp fits. Larger lists get no grant.
+const MAX_SIGNALING_REQUESTS: usize = 3;
+/// Apple extension payload: identity immediately after the subtype. The
+/// reports identify the fields but do not document intervening padding.
+const APPLE_CLOCK_PADDING: usize = 0;
+/// OwnTone zeros the standard rate offset, time-base indicator, phase
+/// change and frequency change. Change these bytes to test a captured layout.
+const FOLLOW_UP_INFO_DATA: [u8; 22] = [0; 22];
+
+const REQUEST: u16 = 4;
+const GRANT: u16 = 5;
 const MSG_SYNC: u8 = 0x0;
-#[cfg(test)]
 const MSG_DELAY_REQ: u8 = 0x1;
 const MSG_FOLLOW_UP: u8 = 0x8;
 const MSG_DELAY_RESP: u8 = 0x9;
@@ -98,13 +87,19 @@ const APPLE_UNKNOWN: [u8; 4] = [0x00, 0x00, 0x03, 0x01];
 /// normal: Announce, Follow_Up, Signaling from each receiver).
 const MAX_GENERAL_PER_TICK: usize = 64;
 
-// libairptp's AIRPTP_INTERVAL_MS_*.
+/// OwnTone/airplay-cli served Announce dataset. A native pair served by
+/// saundo uses (96, 248, 0xfe, 0xffff, 128, 0xa0) instead.
+const SERVED_CLOCK_QUALITY: (u8, u8, u8, u16, u8, u8) = (128, 6, 0x21, 0x436a, 128, 0x20);
+/// OwnTone leaves the UTC offset zero; Apple captures report 37.
+const ANNOUNCE_UTC_OFFSET: i16 = 0;
+/// OwnTone sends Announce every second (log 0). To test the mini 2
+/// cadence use 250 ms and log -2 together.
 const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(1);
 const SYNC_INTERVAL: Duration = Duration::from_millis(125);
 const SIGNALING_INTERVAL: Duration = Duration::from_secs(1);
 
 /// The monotonic timeline we serve as PTP grandmaster. Receivers follow
-/// this clock; the `0xD4` audio sync packets must be stamped from the
+/// this clock; the `0xD7` audio sync packets must be stamped from the
 /// same instance (see [`crate::airplay::timing::spawn_sync_sender_ptp`]).
 pub struct PtpMasterClock {
     start: Instant,
@@ -120,8 +115,9 @@ impl PtpMasterClock {
         self.ns_at(Instant::now())
     }
 
-    /// `at` on our PTP timeline, in nanoseconds.
-    fn ns_at(&self, at: Instant) -> u64 {
+    /// `at` on our PTP timeline, in nanoseconds: a packet's slot for a sync
+    /// packet that names it.
+    pub(crate) fn ns_at(&self, at: Instant) -> u64 {
         at.saturating_duration_since(self.start).as_nanos() as u64
     }
 }
@@ -134,6 +130,8 @@ impl PtpMasterClock {
 #[derive(Clone)]
 pub struct PtpTimeline {
     pub clock: Arc<PtpMasterClock>,
+    mode: ClockMode,
+    estimate: Arc<Mutex<Estimate>>,
     /// Our 8-byte clock identity as a u64 — goes BE into every PTP header
     /// and (as int64) into the RTSP `timingPeerInfo.ClockID`.
     pub clock_id: u64,
@@ -144,6 +142,9 @@ pub struct PtpTimeline {
     peer_locked: Arc<AtomicBool>,
     /// Anything at all arrived on the PTP ports for this session.
     peer_heard: Arc<AtomicBool>,
+    /// What each receiver did about the clock: a Delay_Req, an Announce of
+    /// a clock of its own (see `airplay::evidence`).
+    peer_clocks: Arc<Mutex<PeerClocks>>,
     /// Why the service this session joined is on temporary ports, if it is
     /// (shared with the service, so it clears when the service moves back).
     ports_problem: Arc<Mutex<Option<PortsProblem>>>,
@@ -153,13 +154,99 @@ impl PtpTimeline {
     pub(crate) fn new(clock: Arc<PtpMasterClock>, clock_id: u64) -> Self {
         Self {
             clock,
+            mode: ClockMode::Serve,
+            estimate: Default::default(),
             clock_id,
             peer_clock_id: Arc::new(AtomicU64::new(0)),
             peer_offset_ns: Arc::new(AtomicI64::new(0)),
             peer_locked: Arc::new(AtomicBool::new(false)),
             peer_heard: Arc::new(AtomicBool::new(false)),
+            peer_clocks: Arc::new(Mutex::new(PeerClocks::new(&[], Instant::now()))),
             ports_problem: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// The timeline served to `members` from now on: what each of them does
+    /// about the clock is noted from here.
+    pub(crate) fn serving(self, members: &[IpAddr]) -> Self {
+        *lock(&self.peer_clocks) = PeerClocks::new(members, Instant::now());
+        self
+    }
+
+    /// As [`Self::serving`], as if this PC had begun serving them `since`.
+    #[cfg(test)]
+    pub(crate) fn served_since(self, members: &[IpAddr], since: Instant) -> Self {
+        *lock(&self.peer_clocks) = PeerClocks::new(members, since);
+        self
+    }
+
+    pub(crate) fn stream_setup(&self, at: Instant) {
+        lock(&self.peer_clocks).stream_setup(at);
+    }
+
+    /// What the receivers did about the clock, judged at `now`.
+    pub fn peer_contact(&self, now: Instant) -> PtpContact {
+        lock(&self.peer_clocks).contact(now)
+    }
+
+    pub(crate) fn note_receiver_delay_req(&self, ip: IpAddr) {
+        lock(&self.peer_clocks).note_delay_req(ip);
+    }
+
+    pub(crate) fn note_receiver_announce(&self, ip: IpAddr, grandmaster: u64) {
+        lock(&self.peer_clocks).note_announce(ip, grandmaster, self.clock_id);
+    }
+
+    /// As if the receiver announced clock `id` and its Sync/Follow_Up had
+    /// arrived: this PC now has the receiver's clock.
+    #[cfg(test)]
+    pub(crate) fn note_receiver_clock_for_tests(&self, id: u64) {
+        self.set_peer_clock_id(id);
+        let now = self.our_now_ns();
+        self.note_peer_sync(now, now);
+    }
+
+    pub fn mode(&self) -> ClockMode {
+        self.mode
+    }
+
+    /// A coherent observation of the active HomePod clock and its lock.
+    pub fn clock_status(&self, at: Instant) -> ClockStatus {
+        let mode = self.mode();
+        if mode == ClockMode::Serve {
+            return ClockStatus { mode, ready: self.peer_contact(at) == PtpContact::Follows,
+                grandmaster: Some(self.clock_id), offset_ns: None, drift_ppm: None };
+        }
+        let (map, ready) = self.followed_map(at);
+        let local = self.our_ns_at(at);
+        ClockStatus { mode, ready, grandmaster: map.map(|m| m.gm),
+            offset_ns: map.map(|m| (m.peer_at(local) as i128 - local as i128) as i64),
+            drift_ppm: map.filter(|m| m.rate_measured).map(|m| m.ppm) }
+    }
+
+    pub(crate) fn followed_map(&self, at: Instant) -> (Option<ClockMap>, bool) {
+        let e = lock(&self.estimate);
+        (e.map, e.ready(self.our_ns_at(at)))
+    }
+
+    pub(crate) fn instant_at(&self, ns: u64) -> Instant {
+        self.clock.start + Duration::from_nanos(ns)
+    }
+
+    /// What a single receiver's session notes of a Delay_Req from `ip`.
+    #[cfg(test)]
+    pub(crate) fn note_delay_req_for_tests(&self, ip: IpAddr) {
+        self.peer_heard.store(true, Ordering::Release);
+        self.note_receiver_delay_req(ip);
+    }
+
+    /// What a single receiver's session notes of an Announce from `ip`
+    /// naming a clock `id` of its own.
+    #[cfg(test)]
+    pub(crate) fn note_announce_for_tests(&self, ip: IpAddr, id: u64) {
+        self.peer_heard.store(true, Ordering::Release);
+        self.note_receiver_announce(ip, id);
+        self.set_peer_clock_id(id);
     }
 
     /// Why this PC's PTP ports can't be used for this session now, if
@@ -189,6 +276,7 @@ impl PtpTimeline {
 
     /// Whether its Sync/Follow_Up pairs arrived, so we follow its clock.
     pub fn locked_to_receiver(&self) -> bool {
+        if self.mode() == ClockMode::Follow { return self.followed_map(Instant::now()).1; }
         self.peer_locked.load(Ordering::Acquire)
     }
 
@@ -196,9 +284,24 @@ impl PtpTimeline {
         self.clock.now_ns()
     }
 
+    /// `at` on our timeline, in ns.
+    pub fn our_ns_at(&self, at: Instant) -> u64 {
+        self.clock.ns_at(at)
+    }
+
     /// `(receiver clock id, receiver "now" in ns)` once we've locked onto
     /// the receiver's Sync/Follow_Up stream; None before that.
     pub fn receiver_now_ns(&self) -> Option<(u64, u64)> {
+        self.receiver_ns_at(Instant::now())
+    }
+
+    /// `(receiver clock id, `at` on the receiver's clock in ns)` once we've
+    /// locked onto the receiver's Sync/Follow_Up stream; None before that.
+    pub fn receiver_ns_at(&self, at: Instant) -> Option<(u64, u64)> {
+        if self.mode() == ClockMode::Follow {
+            let (Some(map), true) = self.followed_map(Instant::now()) else { return None };
+            return Some((map.gm, map.peer_at(self.our_ns_at(at))));
+        }
         if !self.peer_locked.load(Ordering::Acquire) {
             return None;
         }
@@ -206,8 +309,8 @@ impl PtpTimeline {
         if id == 0 {
             return None;
         }
-        let now = (self.clock.now_ns() as i64).checked_add(self.peer_offset_ns.load(Ordering::Acquire))?;
-        u64::try_from(now).ok().map(|n| (id, n))
+        let t = (self.clock.ns_at(at) as i64).checked_add(self.peer_offset_ns.load(Ordering::Acquire))?;
+        u64::try_from(t).ok().map(|n| (id, n))
     }
 
     /// Ingest one Sync/Follow_Up pair from the receiver: `t1` = its
@@ -245,6 +348,14 @@ pub struct PtpMaster {
 }
 
 impl PtpMaster {
+    /// Start the subscriber after RECORD. The sockets were bound before
+    /// the timing SETUP, but a follower has emitted no packets yet.
+    pub(crate) fn activate(&self) {
+        if let Some(s) = lock(&self.shared.sessions).iter_mut().find(|s| s.id == self.id) {
+            s.follower.active = true;
+        }
+    }
+
     /// See [`PtpTimeline::ports_problem`].
     pub fn ports_problem(&self) -> Option<PortsProblem> {
         self.timeline.ports_problem()
@@ -270,15 +381,20 @@ impl Drop for PtpMaster {
 /// while another still runs (a switch between speakers) gets them too.
 /// The new clock's first Announce, Signaling and Sync are sent before this
 /// returns, so the clock is live before the RTSP SETUP that advertises it.
-/// `members_only`: ignore PTP traffic from any other host (otherwise every
-/// source is answered, as before).
-pub fn spawn_ptp_master(
+/// `apple` selects the Apple wire profile. Only registered members receive replies.
+pub fn spawn_ptp_master(members: &[IpAddr], local_ip: IpAddr, receiver_name: String, apple: bool) -> Result<PtpMaster> {
+    spawn_ptp_master_on(members, local_ip, PTP_PORTS, receiver_name, apple)
+}
+
+/// Bind before timing SETUP. A serving clock is sent immediately, while
+/// a follower waits for activation at RECORD.
+pub fn spawn_homepod_clock(
     members: &[IpAddr],
     local_ip: IpAddr,
     receiver_name: String,
-    members_only: bool,
+    mode: ClockMode,
 ) -> Result<PtpMaster> {
-    spawn_ptp_master_on(members, local_ip, PTP_PORTS, receiver_name, members_only)
+    spawn_clock_on(members, local_ip, PTP_PORTS, receiver_name, true, mode)
 }
 
 /// The UDP ports PTP runs on: ours and the receivers'. Always
@@ -304,7 +420,13 @@ pub(crate) fn spawn_ptp_master_on(
     local_ip: IpAddr,
     ports: PtpPorts,
     receiver_name: String,
-    members_only: bool,
+    apple: bool,
+) -> Result<PtpMaster> {
+    spawn_clock_on(members, local_ip, ports, receiver_name, apple, ClockMode::Serve)
+}
+
+pub(crate) fn spawn_clock_on(
+    members: &[IpAddr], local_ip: IpAddr, ports: PtpPorts, receiver_name: String, apple: bool, mode: ClockMode,
 ) -> Result<PtpMaster> {
     anyhow::ensure!(!members.is_empty(), "PTP master needs at least one receiver");
     let mut rng = rand::thread_rng();
@@ -315,7 +437,8 @@ pub(crate) fn spawn_ptp_master_on(
     // strict receiver would see two different timeline ids.
     let clock_id: u64 = rng.gen::<u64>() & 0x7FFF_FFFF_FFFF_FFFF;
     let clock_uuid = format_uuid(rng.gen());
-    let mut timeline = PtpTimeline::new(PtpMasterClock::new(), clock_id);
+    let mut timeline = PtpTimeline::new(PtpMasterClock::new(), clock_id).serving(members);
+    timeline.mode = mode;
     let id = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
 
     let mut registry = lock(&SERVICES);
@@ -337,7 +460,7 @@ pub(crate) fn spawn_ptp_master_on(
     timeline.ports_problem = shared.ports_problem.clone();
     {
         let mut sessions = lock(&shared.sessions);
-        sessions.push(Registration::new(id, members.to_vec(), members_only, timeline.clone(), receiver_name));
+        sessions.push(Registration::new(id, members.to_vec(), apple, timeline.clone(), receiver_name));
         // A service in the registry has its sockets (see `leave`).
         if let Some(sockets) = shared.sockets() {
             transmit_due(&mut sessions, &sockets.event, &sockets.general, ports, Instant::now());
@@ -346,8 +469,8 @@ pub(crate) fn spawn_ptp_master_on(
     drop(registry);
 
     info!(
-        "AirPlay 2 PTP: serving as grandmaster for {:?} (clock_id={:#018x})",
-        members, clock_id
+        "AirPlay 2 PTP: {:?} for {:?} (clock_id={:#018x})",
+        mode, members, clock_id
     );
     Ok(PtpMaster { timeline, clock_uuid, shared, id })
 }
@@ -552,11 +675,12 @@ struct Registration {
     id: u64,
     name: String,
     members: Vec<IpAddr>,
-    members_only: bool,
     timeline: PtpTimeline,
     /// Following a receiver's own clock (the Sonos anchor nuance) only
     /// makes sense with a single receiver; several members follow us.
     follow_receiver_clock: bool,
+    apple: bool,
+    follower: Follower,
     announce_seq: u16,
     sync_seq: u16,
     signaling_seq: u16,
@@ -580,12 +704,6 @@ fn owner(sessions: &[Registration], ip: IpAddr) -> Option<usize> {
     sessions.iter().rposition(|s| s.members.contains(&ip))
 }
 
-/// The session a packet from `ip` is for: its owner, else the newest
-/// session that answers every host.
-fn recipient(sessions: &[Registration], ip: IpAddr) -> Option<usize> {
-    owner(sessions, ip).or_else(|| sessions.iter().rposition(|s| !s.members_only))
-}
-
 /// Send what is due, for every session, to the receivers it owns.
 fn transmit_due(sessions: &mut [Registration], event: &UdpSocket, general: &UdpSocket, ports: PtpPorts, now: Instant) {
     for i in 0..sessions.len() {
@@ -596,8 +714,9 @@ fn transmit_due(sessions: &mut [Registration], event: &UdpSocket, general: &UdpS
 }
 
 fn run_service(shared: Arc<Shared>) {
+    let _class = super::pacing::timing_thread_class("AirPlay PTP");
     let ports = shared.ports;
-    let mut buf = [0u8; 256];
+    let mut buf = [0u8; u16::MAX as usize];
     while !shared.stop.load(Ordering::Acquire) {
         let Some(sockets) = shared.sockets() else { break };
         let (event, general) = (&sockets.event, &sockets.general);
@@ -609,8 +728,8 @@ fn run_service(shared: Arc<Shared>) {
             Ok((n, src)) => {
                 let received = Instant::now();
                 let mut sessions = lock(&shared.sessions);
-                match recipient(&sessions, src.ip()) {
-                    Some(i) => sessions[i].on_event(&buf[..n], src, received, general, ports),
+                match owner(&sessions, src.ip()) {
+                    Some(i) => sessions[i].on_event(&buf[..n], src, received, event, general, ports),
                     None => debug!("AP2 PTP: ignoring packet from non-member {}", src),
                 }
             }
@@ -636,14 +755,14 @@ fn run_service(shared: Arc<Shared>) {
 /// [`MAX_GENERAL_PER_TICK`] of what is queued, so a host flooding the port
 /// can't keep the thread from sending or from noticing a stop. Returns how
 /// many packets were read.
-fn drain_general(general: &UdpSocket, shared: &Shared, buf: &mut [u8; 256]) -> usize {
+fn drain_general(general: &UdpSocket, shared: &Shared, buf: &mut [u8]) -> usize {
     let mut read = 0;
     while read < MAX_GENERAL_PER_TICK {
         let Ok((n, src)) = general.recv_from(buf) else { break };
         read += 1;
         let mut sessions = lock(&shared.sessions);
-        match recipient(&sessions, src.ip()) {
-            Some(i) => sessions[i].on_general(&buf[..n], src, shared.ports),
+        match owner(&sessions, src.ip()) {
+            Some(i) => sessions[i].on_general(&buf[..n], src, general, shared.ports),
             None => debug!("AP2 PTP: ignoring packet from non-member {}", src),
         }
     }
@@ -651,13 +770,14 @@ fn drain_general(general: &UdpSocket, shared: &Shared, buf: &mut [u8; 256]) -> u
 }
 
 impl Registration {
-    fn new(id: u64, members: Vec<IpAddr>, members_only: bool, timeline: PtpTimeline, name: String) -> Self {
+    fn new(id: u64, members: Vec<IpAddr>, apple: bool, timeline: PtpTimeline, name: String) -> Self {
         Self {
             id,
             name,
             follow_receiver_clock: members.len() == 1,
+            follower: Follower::new(&members),
+            apple,
             members,
-            members_only,
             timeline,
             announce_seq: 0,
             sync_seq: 0,
@@ -676,9 +796,17 @@ impl Registration {
 
     fn transmit_due(&mut self, owned: &[IpAddr], event: &UdpSocket, general: &UdpSocket, ports: PtpPorts, now: Instant) {
         let clock_id = self.timeline.clock_id;
+        if self.timeline.mode() == ClockMode::Follow {
+            self.follower.transmit(clock_id, owned, self.timeline.our_ns_at(now), |is_event, ip, pkt| {
+                let (socket, port) = if is_event { (event, ports.peer_event) } else { (general, ports.peer_general) };
+                let _ = socket.send_to(pkt, (ip, port));
+            });
+            return;
+        }
         let clock = self.timeline.clock.clone();
+        let profile = |p| wire_profile(p, self.apple);
         if self.last_announce.map_or(true, |t| now.duration_since(t) >= ANNOUNCE_INTERVAL) {
-            let pkt = build_announce(clock_id, self.announce_seq);
+            let pkt = profile(build_announce(clock_id, self.announce_seq));
             for ip in owned {
                 let _ = general.send_to(&pkt, SocketAddr::new(*ip, ports.peer_general));
             }
@@ -690,7 +818,7 @@ impl Registration {
         // peer from the moment it's added (1 s cadence). Observed from iOS
         // senders; receivers appear to expect them before engaging a master.
         if self.last_signaling.map_or(true, |t| now.duration_since(t) >= SIGNALING_INTERVAL) {
-            let pkt = build_signaling(clock_id, self.signaling_seq);
+            let pkt = profile(build_signaling(clock_id, self.signaling_seq));
             for ip in owned {
                 let _ = general.send_to(&pkt, SocketAddr::new(*ip, ports.peer_general));
             }
@@ -704,10 +832,10 @@ impl Registration {
             // Per member, each with its own precise timestamp.
             for ip in owned {
                 let coarse = clock.now_ns();
-                let sync = build_sync(clock_id, self.sync_seq, coarse);
+                let sync = profile(build_sync(clock_id, self.sync_seq, if ZERO_SYNC_ORIGIN { 0 } else { coarse }));
                 let _ = event.send_to(&sync, SocketAddr::new(*ip, ports.peer_event));
                 let precise = clock.now_ns();
-                let fup = build_follow_up(clock_id, self.sync_seq, precise);
+                let fup = profile(build_follow_up(clock_id, self.sync_seq, precise));
                 let _ = general.send_to(&fup, SocketAddr::new(*ip, ports.peer_general));
             }
             self.sync_seq = self.sync_seq.wrapping_add(1);
@@ -718,16 +846,34 @@ impl Registration {
     /// A packet on the event port, received at `received`. Every inbound
     /// packet is logged so the log shows whether the receiver engages our
     /// clock at all.
-    fn on_event(&mut self, pkt: &[u8], src: SocketAddr, received: Instant, general: &UdpSocket, ports: PtpPorts) {
+    fn on_event(&mut self, pkt: &[u8], src: SocketAddr, received: Instant, event: &UdpSocket, general: &UdpSocket, ports: PtpPorts) {
+        if self.timeline.mode() == ClockMode::Follow && !self.follower.active { return; }
         let t_recv = self.timeline.clock.ns_at(received);
         self.rx_total += 1;
         self.timeline.peer_heard.store(true, Ordering::Release);
         let Some(h) = parse_header(pkt) else { return };
+        let pkt = &pkt[..h.length];
         note_inbound(&mut self.seen_types, h.msg_type, ports.local_event, src);
+        if h.msg_type == 2 && self.apple && ANSWER_PEER_DELAY && pkt.len() >= 54 {
+            let reply = |kind, time| wire_profile(peer_delay_reply(self.timeline.clock_id, &h, kind, time), self.apple);
+            let _ = event.send_to(&reply(3, t_recv), (src.ip(), ports.peer_event));
+            let mut follow_up = reply(10, self.timeline.our_now_ns());
+            follow_up[8..16].copy_from_slice(&pkt[8..16]);
+            let _ = general.send_to(&follow_up, (src.ip(), ports.peer_general));
+            return;
+        }
+        if self.timeline.mode() == ClockMode::Follow {
+            self.follower.receive(&self.timeline, src.ip(), &h, pkt, t_recv);
+            return;
+        }
         match h.msg_type {
-            0x1 => {
+            MSG_DELAY_REQ if pkt.len() >= 44 => {
                 let resp = build_delay_resp(self.timeline.clock_id, h.sequence_id, t_recv, &h.source_port_identity);
-                let _ = general.send_to(&resp, SocketAddr::new(src.ip(), ports.peer_general));
+                let _ = general.send_to(&wire_profile(resp, self.apple), SocketAddr::new(src.ip(), ports.peer_general));
+                // A follower asks its grandmaster this: the receiver
+                // follows this PC's clock (only a receiver of the session's
+                // counts).
+                self.timeline.note_receiver_delay_req(src.ip());
                 self.delay_resps += 1;
                 if self.delay_resps == 1 {
                     info!("AirPlay 2 PTP: receiver {} is exchanging Delay_Req — clock lock in progress", src.ip());
@@ -745,20 +891,55 @@ impl Registration {
 
     /// A packet on the general port: Announce / Follow_Up / Signaling /
     /// Delay_Resp from the receiver.
-    fn on_general(&mut self, pkt: &[u8], src: SocketAddr, ports: PtpPorts) {
+    fn on_general(&mut self, pkt: &[u8], src: SocketAddr, general: &UdpSocket, ports: PtpPorts) {
+        if self.timeline.mode() == ClockMode::Follow && !self.follower.active { return; }
         self.rx_total += 1;
         self.timeline.peer_heard.store(true, Ordering::Release);
         let Some(h) = parse_header(pkt) else { return };
+        let pkt = &pkt[..h.length];
         note_inbound(&mut self.seen_types, h.msg_type, ports.local_general, src);
+        if self.timeline.mode() == ClockMode::Follow {
+            if let Some((gm, _)) = (h.msg_type == MSG_ANNOUNCE).then(|| parse_announce_grandmaster(pkt)).flatten() {
+                self.timeline.note_receiver_announce(src.ip(), gm);
+            }
+            self.follower.receive(&self.timeline, src.ip(), &h, pkt, self.timeline.our_now_ns());
+            return;
+        }
+        if h.msg_type == MSG_SIGNALING && self.apple && GRANT_UNICAST && targets(pkt, self.timeline.clock_id) {
+            let requests = || tlvs(pkt).filter(|(typ, _)| *typ == REQUEST);
+            if requests().nth(MAX_SIGNALING_REQUESTS).is_some() { return; }
+            for (_, v) in requests() {
+                if v.len() != 6 { continue; }
+                let kind = v[0] >> 4;
+                let interval = match kind {
+                    MSG_SYNC => LOG_INTERVAL_SYNC,
+                    MSG_ANNOUNCE => LOG_INTERVAL_ANNOUNCE,
+                    MSG_DELAY_RESP => LOG_INTERVAL_DELAY_RESP,
+                    _ => continue,
+                };
+                let seconds = u32::from_be_bytes(v[2..6].try_into().unwrap());
+                let pkt = subscription(self.timeline.clock_id, self.signaling_seq, &h.source_port_identity,
+                    true, kind, interval, seconds);
+                self.signaling_seq = self.signaling_seq.wrapping_add(1);
+                let _ = general.send_to(&pkt, (src.ip(), ports.peer_general));
+                break;
+            }
+        }
         match h.msg_type {
-            0xB if self.follow_receiver_clock => {
+            // Every session notes which receivers announce a clock of their
+            // own (see `airplay::evidence`); only one with a single receiver
+            // follows that clock.
+            0xB => {
                 if let Some((gm, class)) = parse_announce_grandmaster(pkt) {
-                    let prev = self.timeline.set_peer_clock_id(gm);
-                    if prev != gm {
-                        info!(
-                            "AirPlay 2 PTP: receiver announces its own clock {:#018x} (clockClass {})",
-                            gm, class
-                        );
+                    self.timeline.note_receiver_announce(src.ip(), gm);
+                    if self.follow_receiver_clock {
+                        let prev = self.timeline.set_peer_clock_id(gm);
+                        if prev != gm {
+                            info!(
+                                "AirPlay 2 PTP: receiver announces its own clock {:#018x} (clockClass {})",
+                                gm, class
+                            );
+                        }
                     }
                 }
             }
@@ -844,13 +1025,15 @@ fn note_inbound(seen: &mut u16, msg_type: u8, port: u16, src: SocketAddr) {
 // ---------------------------------------------------------------------------
 
 struct PtpHeader {
+    length: usize,
     msg_type: u8,
     sequence_id: u16,
     source_port_identity: [u8; 10],
 }
 
 fn parse_header(buf: &[u8]) -> Option<PtpHeader> {
-    if buf.len() < HEADER_LEN {
+    let length = usize::from(u16::from_be_bytes(buf.get(2..4)?.try_into().ok()?));
+    if !(HEADER_LEN..=buf.len()).contains(&length) {
         return None;
     }
     let msg_type = buf[0] & 0x0f;
@@ -860,7 +1043,7 @@ fn parse_header(buf: &[u8]) -> Option<PtpHeader> {
     let sequence_id = u16::from_be_bytes([buf[30], buf[31]]);
     let mut source_port_identity = [0u8; 10];
     source_port_identity.copy_from_slice(&buf[20..30]);
-    Some(PtpHeader { msg_type, sequence_id, source_port_identity })
+    Some(PtpHeader { length, msg_type, sequence_id, source_port_identity })
 }
 
 fn build_header(
@@ -874,7 +1057,7 @@ fn build_header(
     log_interval: i8,
 ) {
     let total = HEADER_LEN + body_len;
-    out.push(msg_type & 0x0f); // transportSpecific=0
+    out.push((APPLE_TRANSPORT_SPECIFIC << 4) | (msg_type & 0x0f));
     out.push(PTP_VERSION & 0x0f);
     out.extend_from_slice(&(total as u16).to_be_bytes()); // messageLength
     out.push(0); // domainNumber
@@ -896,6 +1079,50 @@ fn push_tlv(out: &mut Vec<u8>, tlv_type: u16, value: &[u8]) {
     out.extend_from_slice(value);
 }
 
+fn wire_profile(mut pkt: Vec<u8>, apple: bool) -> Vec<u8> {
+    if !apple { pkt[0] = (pkt[0] & 15) | (OTHER_TRANSPORT_SPECIFIC << 4); }
+    pkt
+}
+
+fn port_identity(id: u64) -> [u8; 10] {
+    let mut port = [0; 10];
+    port[..8].copy_from_slice(&id.to_be_bytes());
+    port[8..].copy_from_slice(&PORT_NUMBER);
+    port
+}
+fn targets(pkt: &[u8], id: u64) -> bool {
+    pkt.get(34..44).is_some_and(|p| p == port_identity(id) || p == [0xff; 10])
+}
+fn tlvs(pkt: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
+    let mut rest = pkt.get(44..).unwrap_or_default();
+    std::iter::from_fn(move || {
+        let head = rest.get(..4)?;
+        let kind = u16::from_be_bytes([head[0], head[1]]);
+        let end = 4 + usize::from(u16::from_be_bytes([head[2], head[3]]));
+        let value = rest.get(4..end)?;
+        rest = &rest[end..];
+        Some((kind, value))
+    })
+}
+fn subscription(ours: u64, seq: u16, target: &[u8; 10], grant: bool, kind: u8, interval: i8, seconds: u32) -> Vec<u8> {
+    let mut v = vec![kind << 4, interval as u8];
+    v.extend_from_slice(&seconds.to_be_bytes());
+    if grant { v.extend_from_slice(&[0, 1]); } // renewal invited
+    let mut p = Vec::new();
+    build_header(&mut p, MSG_SIGNALING, FLAGS_GENERAL, ours, seq, 14 + v.len(), 5, LOG_INTERVAL_SIGNALING);
+    p.extend_from_slice(target);
+    push_tlv(&mut p, if grant { GRANT } else { REQUEST }, &v);
+    p
+}
+fn peer_delay_reply(id: u64, request: &PtpHeader, kind: u8, time: u64) -> Vec<u8> {
+    let mut p = Vec::new();
+    build_header(&mut p, kind, if kind == 3 { FLAGS_SYNC } else { FLAGS_GENERAL },
+        id, request.sequence_id, 20, 5, 0x7f);
+    write_timestamp(&mut p, time);
+    p.extend_from_slice(&request.source_port_identity);
+    p
+}
+
 fn build_announce(clock_id: u64, seq: u16) -> Vec<u8> {
     // Body: originTimestamp(10) currentUtcOffset(2) reserved(1)
     // grandmasterPriority1(1) grandmasterClockQuality(4)
@@ -906,19 +1133,18 @@ fn build_announce(clock_id: u64, seq: u16) -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER_LEN + body_len);
     build_header(&mut out, MSG_ANNOUNCE, FLAGS_GENERAL, clock_id, seq, body_len, 0x05, LOG_INTERVAL_ANNOUNCE);
     out.extend_from_slice(&[0u8; 10]); // originTimestamp
-    out.extend_from_slice(&0i16.to_be_bytes()); // currentUtcOffset
+    out.extend_from_slice(&ANNOUNCE_UTC_OFFSET.to_be_bytes());
     out.push(0); // reserved
     // Grandmaster fields — libairptp's exact values: a confident master
     // (clockClass 6 "primary reference") so the receiver's own clock
     // (clockClass 248) loses BMCA and follows us.
-    out.push(128); // priority1
-    out.push(0x06); // clockClass
-    out.push(0x21); // clockAccuracy (100 ns)
-    out.extend_from_slice(&0x436Au16.to_be_bytes()); // offsetScaledLogVariance
-    out.push(128); // priority2
+    let (priority, class, accuracy, variance, priority2, source) = SERVED_CLOCK_QUALITY;
+    out.extend_from_slice(&[priority, class, accuracy]);
+    out.extend_from_slice(&variance.to_be_bytes());
+    out.push(priority2);
     out.extend_from_slice(&clock_id.to_be_bytes()); // grandmasterIdentity
     out.extend_from_slice(&0u16.to_be_bytes()); // stepsRemoved
-    out.push(0x20); // timeSource = GPS
+    out.push(source);
     push_tlv(&mut out, TLV_PATH_TRACE, &clock_id.to_be_bytes());
     out
 }
@@ -958,6 +1184,17 @@ fn build_follow_up(clock_id: u64, seq: u16, origin_ns: u64) -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER_LEN + 10);
     build_header(&mut out, MSG_FOLLOW_UP, FLAGS_GENERAL, clock_id, seq, 10, 0x02, LOG_INTERVAL_SYNC);
     write_timestamp(&mut out, origin_ns);
+    if FOLLOW_UP_EXTENSIONS {
+        let mut ieee = vec![0, 0x80, 0xc2, 0, 0, 1];
+        ieee.extend_from_slice(&FOLLOW_UP_INFO_DATA);
+        push_tlv(&mut out, TLV_ORG_EXTENSION, &ieee);
+        let mut apple = vec![0, 0x0d, 0x93, 0, 0, 4];
+        apple.resize(6 + APPLE_CLOCK_PADDING, 0);
+        apple.extend_from_slice(&clock_id.to_be_bytes());
+        push_tlv(&mut out, TLV_ORG_EXTENSION, &apple);
+        let len = out.len() as u16;
+        out[2..4].copy_from_slice(&len.to_be_bytes());
+    }
     out
 }
 
@@ -969,7 +1206,6 @@ fn build_delay_resp(clock_id: u64, seq: u16, receive_ns: u64, requesting_port_id
     out
 }
 
-#[cfg(test)]
 fn build_delay_req(clock_id: u64, seq: u16) -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER_LEN + 10);
     build_header(&mut out, MSG_DELAY_REQ, FLAG_UNICAST, clock_id, seq, 10, 0x01, 0x7f);
@@ -1017,6 +1253,7 @@ fn read_timestamp(buf: &[u8], off: usize) -> Option<u64> {
         | (buf[off + 5] as u64);
     let nanos = u32::from_be_bytes([buf[off + 6], buf[off + 7], buf[off + 8], buf[off + 9]]);
     // 48-bit seconds from the network can exceed u64 nanoseconds.
+    if nanos >= 1_000_000_000 { return None; }
     secs.checked_mul(1_000_000_000)?.checked_add(nanos as u64)
 }
 
@@ -1174,6 +1411,198 @@ mod tests {
         stranger.general.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
         let mut buf = [0u8; 256];
         assert!(stranger.general.recv_from(&mut buf).is_err(), "a non-member got a PTP message");
+    }
+
+    #[test]
+    fn serving_homepod_accepts_gptp_extensions_peer_delay_and_grants() {
+        let ports = test_ports("127.0.0.25");
+        let rx = FakeReceiver::bind("127.0.0.25", ports);
+        let session = spawn_ptp_master_on(&[rx.ip], LOCAL.parse().unwrap(), ports, "HomePod".into(), true).unwrap();
+        let ours = session.timeline.clock_id;
+        let (sync, _) = FakeReceiver::next(&rx.event, 0);
+        assert_eq!((sync[0], &sync[6..8], &sync[34..44]), (0x10, &[6,8][..], &[0;10][..]));
+        let (follow, _) = FakeReceiver::next(&rx.general, 8);
+        assert_eq!(sync[30..32], follow[30..32]);
+        assert_eq!(follow[0], 0x18);
+        assert_eq!(&follow[44..54], &[0,3,0,28,0,0x80,0xc2,0,0,1]);
+        assert_eq!(&follow[54..76], &[0;22]);
+        assert_eq!(&follow[76..86], &[0,3,0,14,0,0x0d,0x93,0,0,4]);
+        assert_eq!(follow[86..], ours.to_be_bytes());
+        let id = 0xbb12;
+        let mut req = build_delay_req(id, 77);
+        req[0] = 0x12;
+        req.resize(54, 0);
+        req[2..4].copy_from_slice(&54u16.to_be_bytes());
+        req.extend_from_slice(&[0; 12]); // link padding beyond the declared 54 bytes
+        rx.event.send_to(&req, (LOCAL, ports.local_event)).unwrap();
+        let (response, from_event) = FakeReceiver::next(&rx.event, 3);
+        let (follow, from_general) = FakeReceiver::next(&rx.general, 10);
+        assert_eq!((from_event.port(), from_general.port()), (ports.local_event, ports.local_general));
+        for p in [&response, &follow] {
+            assert_eq!(&p[30..32], &[0,77]);
+            assert_eq!(&p[44..54], &req[20..30]);
+        }
+        assert_eq!((response[0], follow[0]), (0x13, 0x1a));
+        assert!(read_timestamp(&follow, 34) >= read_timestamp(&response, 34));
+        let req = subscription(id, 0x4321, &port_identity(ours), false, MSG_SYNC, -3, 30);
+        rx.general.send_to(&req, (LOCAL, ports.local_general)).unwrap();
+        loop {
+            let (grant, _) = FakeReceiver::next(&rx.general, 12);
+            if grant[44..46] == [0, 5] {
+                assert_eq!(grant[34..44], req[20..30]);
+                assert_eq!(&grant[46..], &[0,8,0,0xfd,0,0,0,30,0,1]);
+                break;
+            }
+        }
+        assert_eq!(rx.delay_resp_clock(ports, 111), ours);
+        assert!(session.timeline.clock_status(Instant::now()).ready);
+    }
+
+    #[test]
+    fn only_registered_apple_receivers_get_peer_delay_and_bounded_grants() {
+        let ports = test_ports("127.0.0.24");
+        let local: IpAddr = LOCAL.parse().unwrap();
+        let rx = FakeReceiver::bind("127.0.0.24", ports);
+        let stranger = FakeReceiver::bind("127.0.0.23", ports);
+        let count = |socket: &UdpSocket, kind: u8| {
+            socket.set_nonblocking(true).unwrap();
+            let mut buf = [0; 256];
+            let mut total = 0;
+            while let Ok(n) = socket.recv(&mut buf) {
+                if buf[0] & 15 == kind && (kind != MSG_SIGNALING || buf.get(44..46) == Some(&[0, 5])) && n >= HEADER_LEN {
+                    total += 1;
+                }
+            }
+            socket.set_nonblocking(false).unwrap();
+            total
+        };
+        for apple in [false, true] {
+            let session = spawn_clock_on(&[rx.ip], local, ports, "member".into(), apple, ClockMode::Serve).unwrap();
+            let target = port_identity(session.timeline.clock_id);
+            for (peer, requests, grants) in [(&stranger, 1, 0), (&rx, 2, usize::from(apple)), (&rx, MAX_SIGNALING_REQUESTS + 1, 0)] {
+                let mut packet = subscription(42, 1, &target, false, MSG_SYNC, -3, 30);
+                let tlv = packet[44..].to_vec();
+                for _ in 1..requests { packet.extend_from_slice(&tlv); }
+                let length = packet.len() as u16;
+                packet[2..4].copy_from_slice(&length.to_be_bytes());
+                // Further apparent TLVs are datagram padding, outside the declared message.
+                for _ in 0..4 { packet.extend_from_slice(&tlv); }
+                peer.general.send_to(&packet, (local, ports.local_general)).unwrap();
+                let mut delay = build_delay_req(42, 2);
+                delay[0] = 0x12;
+                delay.resize(54, 0);
+                delay[2..4].copy_from_slice(&54u16.to_be_bytes());
+                peer.event.send_to(&delay, (local, ports.local_event)).unwrap();
+                // Allow the socket service to dispatch both inputs.
+                std::thread::sleep(Duration::from_millis(120));
+                assert_eq!(count(&peer.general, MSG_SIGNALING), grants);
+                assert_eq!(count(&peer.event, 3), usize::from(apple && peer.ip == rx.ip));
+            }
+            session.stop();
+        }
+    }
+
+    /// An Announce as a receiver that keeps its own clock sends it: its own
+    /// grandmaster identity, with a HomePod's priority and clock class.
+    fn own_announce(grandmaster: u64, seq: u16) -> Vec<u8> {
+        let mut ann = build_announce(grandmaster, seq);
+        ann[HEADER_LEN + 13] = 248; // priority1
+        ann[HEADER_LEN + 14] = 248; // clockClass
+        ann
+    }
+
+    /// Wait until the timeline reads `want` at `at(now)`, for up to 3 s.
+    fn wait_for_contact(timeline: &PtpTimeline, at: impl Fn() -> Instant, want: PtpContact) -> PtpContact {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let got = timeline.peer_contact(at());
+            if got == want || Instant::now() >= deadline {
+                return got;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Send, as `rx`, the time of the clock it keeps as such a receiver
+    /// does: `rounds` Syncs, each completed by its Follow_Up a little later
+    /// (the service reads the two from different sockets, a Follow_Up
+    /// before its Sync completes nothing).
+    fn send_own_time(rx: &FakeReceiver, ports: PtpPorts, grandmaster: u64, rounds: u16) {
+        for seq in 1..=rounds {
+            rx.event.send_to(&build_sync(grandmaster, seq, 0), (LOCAL, ports.local_event)).unwrap();
+            thread::sleep(Duration::from_millis(30));
+            rx.general.send_to(&build_follow_up(grandmaster, seq, 5_000_000_000), (LOCAL, ports.local_general)).unwrap();
+        }
+    }
+
+    /// What each receiver does about the clock reaches the session: one
+    /// that sends a Delay_Req follows this PC's clock; one that announces
+    /// a clock of its own and never asks keeps it, once it has had its
+    /// time to ask; in a stereo pair, one member keeping its own clock is
+    /// enough. A single receiver's session follows the clock it keeps once
+    /// its Sync/Follow_Up arrive; a pair's session follows no receiver's,
+    /// whatever its members send.
+    #[test]
+    fn the_session_learns_whether_each_receiver_follows_or_keeps_its_own_clock() {
+        use crate::airplay::evidence::KEEPS_OWN_CLOCK_AFTER;
+        let ports = test_ports("127.0.0.20");
+        let local: IpAddr = LOCAL.parse().unwrap();
+        let after = || Instant::now() + KEEPS_OWN_CLOCK_AFTER;
+
+        let follower = FakeReceiver::bind("127.0.0.20", ports);
+        let session = spawn_ptp_master_on(&[follower.ip], local, ports, "Follower".into(), true).unwrap();
+        assert_eq!(session.timeline.peer_contact(after()), PtpContact::Neither, "nothing came yet");
+        follower.delay_resp_clock(ports, 0x90);
+        assert_eq!(wait_for_contact(&session.timeline, after, PtpContact::Follows), PtpContact::Follows);
+        session.stop();
+
+        let keeper = FakeReceiver::bind("127.0.0.21", ports);
+        let session = spawn_ptp_master_on(&[keeper.ip], local, ports, "Keeper".into(), true).unwrap();
+        keeper.general.send_to(&own_announce(0x0011_2233_4455_6677, 1), (LOCAL, ports.local_general)).unwrap();
+        assert_eq!(wait_for_contact(&session.timeline, after, PtpContact::KeepsOwn), PtpContact::KeepsOwn);
+        assert_eq!(session.timeline.peer_contact(Instant::now()), PtpContact::Neither, "it still has time to ask");
+        // A Delay_Req, however late, makes it a follower.
+        keeper.delay_resp_clock(ports, 0x91);
+        assert_eq!(wait_for_contact(&session.timeline, after, PtpContact::Follows), PtpContact::Follows);
+        session.stop();
+
+        // A receiver that keeps its own clock and sends its time: this PC
+        // follows that clock.
+        let solo_rx = FakeReceiver::bind("127.0.0.24", ports);
+        let solo = spawn_ptp_master_on(&[solo_rx.ip], local, ports, "Solo".into(), true).unwrap();
+        let solo_clock = 0x0011_2233_4455_6699;
+        solo_rx.general.send_to(&own_announce(solo_clock, 1), (LOCAL, ports.local_general)).unwrap();
+        send_own_time(&solo_rx, ports, solo_clock, 5);
+        assert_eq!(wait_for_contact(&solo.timeline, after, PtpContact::KeepsOwn), PtpContact::KeepsOwn);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while solo.timeline.receiver_now_ns().is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(solo.timeline.receiver_now_ns().map(|(id, _)| id), Some(solo_clock), "a single receiver's clock is followed");
+        // On the general path that counts as the way coming up for a
+        // receiver other than a HomePod; a HomePod keeping its own clock is
+        // a failed way of sending however much of it this PC has.
+        use crate::airplay::evidence::{ClockContact, EvidenceProbe};
+        use crate::airplay::record::AirPlayWay;
+        let general = |homepod| EvidenceProbe::general_path(AirPlayWay::AIRPLAY2_REALTIME, solo.timeline.clone(), homepod).read_at(after());
+        assert_eq!(general(false).clock, ClockContact::KeepsItsOwnClock { followed: true });
+        assert!(general(false).came_up() && !general(false).way_failed());
+        assert_eq!(general(true).clock, ClockContact::KeepsItsOwnClock { followed: false });
+        assert!(general(true).way_failed() && !general(true).came_up());
+        solo.stop();
+
+        // A pair whose member sends the same time signals the single
+        // receiver's session followed. Its Announce comes last: once the
+        // session has read it, it has read the Follow_Ups before it.
+        let (m1, m2) = (FakeReceiver::bind("127.0.0.22", ports), FakeReceiver::bind("127.0.0.23", ports));
+        let pair = spawn_ptp_master_on(&[m1.ip, m2.ip], local, ports, "Pair".into(), true).unwrap();
+        m1.delay_resp_clock(ports, 0x92);
+        let m2_clock = 0x0011_2233_4455_6688;
+        send_own_time(&m2, ports, m2_clock, 5);
+        m2.general.send_to(&own_announce(m2_clock, 1), (LOCAL, ports.local_general)).unwrap();
+        assert_eq!(wait_for_contact(&pair.timeline, after, PtpContact::KeepsOwn), PtpContact::KeepsOwn);
+        assert_eq!(pair.timeline.receiver_now_ns(), None, "a pair's session follows no receiver's clock");
+        pair.stop();
     }
 
     /// A receiver listed by two sessions (a pair member picked on its own
@@ -1481,3 +1910,6 @@ mod tests {
         assert_eq!(u.matches('-').count(), 4);
     }
 }
+
+#[cfg(test)]
+pub(crate) mod clock_peer;

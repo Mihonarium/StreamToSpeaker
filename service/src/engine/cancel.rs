@@ -19,7 +19,7 @@ thread_local! {
 /// A connect job and the binding made on its behalf. A delay reconnect
 /// can carry the same job onto the thread that applies the change.
 pub(crate) struct Binding {
-    pub cancelled: AtomicBool,
+    pub cancelled: Arc<AtomicBool>,
     pub speaker: crate::model::SpeakerId,
     pub picks_seen: u64,
     welcome_level: Option<u8>,
@@ -30,6 +30,7 @@ pub(crate) struct Binding {
     pub number: AtomicU64,
     /// The transport ids and numbers of the sessions this connect let go.
     pub released: Mutex<Vec<(String, u64)>>,
+    pub pairing: Option<Box<dyn Fn(bool) + Send + Sync>>,
     first_answer: Once,
     on_answer: Box<dyn Fn() + Send + Sync>,
 }
@@ -44,12 +45,13 @@ impl Binding {
         Self {
             speaker,
             picks_seen,
-            cancelled: AtomicBool::new(false),
+            cancelled: Arc::new(AtomicBool::new(false)),
             number: AtomicU64::new(0),
             released: Mutex::new(Vec::new()),
             welcome_level,
             password_rejected: OnceLock::new(),
             delay_failure: OnceLock::new(),
+            pairing: None,
             first_answer: Once::new(),
             on_answer: Box::new(on_answer),
         }

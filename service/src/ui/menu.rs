@@ -14,6 +14,7 @@ use super::theme::{focus_ring, radius, size, space, Theme};
 #[must_use = "call .show(ui)"]
 pub struct MenuItem<'a> {
     label: &'a str,
+    status: Option<&'a str>,
     checked: bool,
     selected: bool,
     enabled: bool,
@@ -22,8 +23,10 @@ pub struct MenuItem<'a> {
 
 impl<'a> MenuItem<'a> {
     pub fn new(label: &'a str) -> Self {
-        MenuItem { label, checked: false, selected: false, enabled: true, submenu: false }
+        MenuItem { label, status: None, checked: false, selected: false, enabled: true, submenu: false }
     }
+
+    pub fn status(mut self, status: Option<&'a str>) -> Self { self.status = status; self }
 
     /// A tick before the words (the place sound plays on now).
     pub fn checked(mut self, checked: bool) -> Self {
@@ -55,6 +58,8 @@ impl<'a> MenuItem<'a> {
         let width = ui.available_width();
         let text_w = width - 34.0 - if self.submenu { 24.0 } else { 12.0 };
         let color = if self.enabled { t.c.text } else { t.c.text_disabled };
+        let status = self.status.map(|s| ui.painter().layout_no_wrap(s.into(), t.font(size::SMALL), color));
+        let text_w = text_w - status.as_ref().map_or(0.0, |g| g.size().x + 12.0);
         let galley = ui.painter().layout(self.label.to_owned(), t.font(size::CONTROL), color, text_w);
         let height = (galley.size().y + 13.0).max(space::MENU_ITEM_HEIGHT);
         let sense = if self.enabled { Sense::click() } else { Sense::hover() };
@@ -62,8 +67,8 @@ impl<'a> MenuItem<'a> {
         resp.widget_info(|| WidgetInfo::selected(WidgetType::Button, self.enabled, self.checked || self.selected, self.label));
         let l = look_as(ui, &resp, self.label);
         let p = ui.painter();
-        if self.enabled && (l.hovered || l.pressed || self.selected) {
-            p.rect_filled(rect, radius::CONTROL, if l.pressed { t.c.pressed } else { t.c.hover });
+        if self.enabled && (l.hovered || l.pressed || self.selected && t.mode.contrast().is_none()) {
+            t.hover_plate(p, rect, radius::CONTROL, l.pressed);
         }
         if self.selected {
             let bar = Rect::from_center_size(egui::pos2(rect.left() + 1.5, rect.center().y), Vec2::new(3.0, 16.0));
@@ -73,6 +78,9 @@ impl<'a> MenuItem<'a> {
             Icon::Check.paint(p, Rect::from_center_size(egui::pos2(rect.left() + 18.0, rect.center().y), Vec2::splat(16.0)), color);
         }
         p.galley(egui::pos2(rect.left() + 34.0, rect.center().y - galley.size().y / 2.0), galley, color);
+        if let Some(status) = status {
+            p.galley(egui::pos2(rect.right() - 12.0 - status.size().x, rect.center().y - status.size().y / 2.0), status, color);
+        }
         if self.submenu {
             let r = Rect::from_center_size(egui::pos2(rect.right() - 14.0, rect.center().y), Vec2::splat(14.0));
             Icon::ChevronRight.paint(p, r, t.c.text_secondary);

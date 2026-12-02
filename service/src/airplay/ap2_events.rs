@@ -5,9 +5,7 @@
 //! exists, then uses it to send *requests* to the sender (e.g. remote
 //! commands, state updates). Traffic is HAP-framed and encrypted with the
 //! event keys from pairing ([`crate::airplay::ap2_crypto::SessionKeys::event_ciphers`]).
-//! Every inbound request is answered `200 OK` with its CSeq,
-//! `Content-Length: 0` and `Audio-Latency: 0`, in the request's own
-//! protocol. Long idle periods are normal; records and requests may be
+//! Each event gets an RTSP 200, the AirTunes server header and its CSeq if supplied. Long idle periods are normal; records and requests may be
 //! split across reads and are reassembled.
 //!
 //! The peer closing the channel means the receiver dropped the session.
@@ -85,18 +83,28 @@ pub fn parse_request(buf: &mut Vec<u8>) -> Result<Option<EventRequest>, String> 
     Ok(Some(EventRequest { method, uri, protocol, cseq, body_len }))
 }
 
+/// saundo's minimal RTSP reply. False restores the request protocol and the
+/// length and latency headers that can silence an Apple TV or HomePod.
+const MINIMAL_EVENT_REPLY: bool = true;
+
 /// The reply to every event request.
 pub fn build_reply(req: &EventRequest) -> Vec<u8> {
-    let protocol = if req.protocol.starts_with("HTTP/") || req.protocol.starts_with("RTSP/") {
+    let protocol = if !MINIMAL_EVENT_REPLY && (req.protocol.starts_with("HTTP/") || req.protocol.starts_with("RTSP/")) {
         req.protocol.as_str()
     } else {
         "RTSP/1.0"
     };
     let mut out = format!("{protocol} 200 OK\r\n");
+    if MINIMAL_EVENT_REPLY {
+        out.push_str("Server: AirTunes/550.10\r\n");
+    }
     if let Some(c) = &req.cseq {
         out.push_str(&format!("CSeq: {c}\r\n"));
     }
-    out.push_str("Content-Length: 0\r\nAudio-Latency: 0\r\n\r\n");
+    if !MINIMAL_EVENT_REPLY {
+        out.push_str("Content-Length: 0\r\nAudio-Latency: 0\r\n");
+    }
+    out.push_str("\r\n");
     out.into_bytes()
 }
 
@@ -263,7 +271,7 @@ mod tests {
         };
         assert_eq!(
             build_reply(&req),
-            b"HTTP/1.1 200 OK\r\nCSeq: 7\r\nContent-Length: 0\r\nAudio-Latency: 0\r\n\r\n".to_vec()
+            b"RTSP/1.0 200 OK\r\nServer: AirTunes/550.10\r\nCSeq: 7\r\n\r\n".to_vec()
         );
     }
 
@@ -382,7 +390,7 @@ mod tests {
             assert!(n > 0);
             got.extend(reader.push(&b[..n]).unwrap());
         }
-        assert_eq!(got, b"RTSP/1.0 200 OK\r\nCSeq: 5\r\nContent-Length: 0\r\nAudio-Latency: 0\r\n\r\n".to_vec());
+        assert_eq!(got, b"RTSP/1.0 200 OK\r\nServer: AirTunes/550.10\r\nCSeq: 5\r\n\r\n".to_vec());
         assert!(!dead.load(Ordering::Acquire));
 
         drop(peer);

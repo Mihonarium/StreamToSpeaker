@@ -28,7 +28,7 @@ grey, taskbar dark and black alike.
 | --- | --- |
 | `StreamToSpeaker.ico` | the exe resource (`service/build.rs`), the installer's `SetupIconFile`, and every shortcut — rendered from `brand/app-brand.svg` |
 | `window-brand-64.rgba` | the title bars and taskbar buttons of the app's windows (`service/src/shell/mod.rs`) — rendered from `brand/app-brand.svg` |
-| `panel-tray/*-32.rgba` | the icon by the clock (`service/src/shell/icons.rs`): `pc-*` or `speaker-*`, `-none-` or `-attention-` (the amber "!"), `-light` or `-dark` for the taskbar. The small mark in the pop-ups by the clock (in the text's colour) and in the window's bottom line (in the accent colour) is `pc-none-light`'s shape. Rendered from `brand/panel-tray-*.svg` |
+| `panel-tray/*-32.rgba` | the icon by the clock (`service/src/shell/icons.rs`): `pc-*` or `speaker-*`, `-none-` or `-attention-` (the amber "!"), `-light` or `-dark` for the taskbar. The small mark in the pop-ups by the clock (in the text's colour) and in the window's bottom line (in the accent colour) is `speaker-none-light`'s three-arc shape. Rendered from `brand/panel-tray-*.svg` |
 | `banner.gif` | the README header |
 | `brand/*.svg` | the sources of the rasters above |
 | `brand/reference.png` | the concept art the geometry is fitted to |

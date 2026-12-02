@@ -202,7 +202,8 @@ macro_rules! looks {
                 let target=Target::$target;
                 let sample=match target {
                     Target::NoteButton|Target::Close => "pc-kitchen-stopped-responding",
-                    Target::NoticeLink|Target::NoticeClose => "notice-update",
+                    Target::NoticeLink => "notice-update",
+                    Target::NoticeClose => "notice-updated",
                     _ => "kitchen-playing",
                 };
                 draw(ui,stage,sample,Some((target,Force::$force)));

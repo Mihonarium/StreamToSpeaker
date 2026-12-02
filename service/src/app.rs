@@ -31,7 +31,7 @@ use crate::silence::DEFAULT_QUIESCENT_AFTER_PACKETS;
 use crate::ssdp::{DiscoveryState, Renderer, SearchScope};
 use crate::stream_profile::{self, Sinks, StreamProfile};
 use crate::stream_gate::{canonical_ip, is_local_address, Grant, Peer, Refusal, StreamGate};
-use crate::user_config::{SpeakerSettings, UserConfig};
+use crate::user_config::{ListeningMode, SpeakerSettings, UserConfig};
 #[cfg(test)]
 use crate::user_config::AutoConnect;
 use crate::volume_sync::{sonos_to_millibels, PendingCommands, SpeakerCommand, VolumeSync};
@@ -177,6 +177,15 @@ pub enum ActiveSession {
     MusicAssistant(crate::sendspin_app::MaOutputSession),
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum UpnpReception {
+    /// A standalone speaker keeps its chosen name. For a group only the
+    /// coordinator’s own request confirms receipt there.
+    Renderer { coordinator: Option<String> },
+    Other(String),
+    NoReader,
+}
+
 impl ActiveSession {
     pub fn stable_id(&self) -> String {
         match self {
@@ -188,6 +197,17 @@ impl ActiveSession {
             ActiveSession::AirPlay2(s) => s.renderer.stable_id(),
             ActiveSession::Sendspin(s) => s.renderer.stable_id(),
             ActiveSession::MusicAssistant(_) => crate::sendspin_app::MA_OUTPUT_ID.to_string(),
+        }
+    }
+
+    pub(crate) fn delay_route(&self) -> crate::delay::check::Route {
+        use crate::delay::check::Route;
+        match self {
+            Self::Upnp(s) => Route::Upnp(s.profile),
+            Self::Sendspin(_) => Route::Sendspin,
+            Self::MusicAssistant(s) => Route::MusicAssistant(s.ip()),
+            Self::AirPlay(s) => Route::AirPlay(s.evidence_probe().read().way),
+            Self::AirPlay2(s) => Route::AirPlay(s.evidence_probe().read().way),
         }
     }
 
@@ -375,6 +395,26 @@ impl ActiveSession {
         match self {
             ActiveSession::AirPlay(s) => Some(s.reached()),
             ActiveSession::AirPlay2(s) => Some(s.reached()),
+            ActiveSession::Upnp(_) | ActiveSession::Sendspin(_) | ActiveSession::MusicAssistant(_) => None,
+        }
+    }
+
+    /// What an AirPlay session shows of its speaker's clock and of the
+    /// buffered stream (see `airplay::evidence`); `None` for the other
+    /// kinds of session.
+    pub fn evidence_probe(&self) -> Option<crate::airplay::evidence::EvidenceProbe> {
+        match self {
+            ActiveSession::AirPlay(s) => Some(s.evidence_probe()),
+            ActiveSession::AirPlay2(s) => Some(s.evidence_probe()),
+            ActiveSession::Upnp(_) | ActiveSession::Sendspin(_) | ActiveSession::MusicAssistant(_) => None,
+        }
+    }
+
+    /// What an AirPlay session's speaker announced about its software.
+    fn airplay_firmware(&self) -> Option<String> {
+        match self {
+            ActiveSession::AirPlay(s) => s.renderer.firmware.clone(),
+            ActiveSession::AirPlay2(s) => s.renderer.firmware.clone(),
             ActiveSession::Upnp(_) | ActiveSession::Sendspin(_) | ActiveSession::MusicAssistant(_) => None,
         }
     }
@@ -627,15 +667,91 @@ fn run_speaker_control(
     }
 }
 
-/// How long quitting waits for a connect still in flight to finish (it then
-/// tears down what it set up).
-const QUIT_CONNECT_WAIT: Duration = Duration::from_secs(5);
 /// How long quitting waits for the speaker to answer its Stop or TEARDOWN.
 const QUIT_TEARDOWN_WAIT: Duration = Duration::from_secs(2);
 /// How long an AirPlay speaker has to reach this PC before the app says it
 /// hasn't. Speakers ask for the time every few seconds; the AirPlay 2
 /// clock's own log says so of a silent one after 5 s.
 const REACH_WAIT: Duration = Duration::from_secs(6);
+
+/// Whether a speaker that refused the buffered stream itself (it answered
+/// the stream's SETUP with a refusal, or refused every anchor while its
+/// clock and this PC's reached each other) gets the realtime stream at the
+/// same delay on the connects after it, as its record says, for
+/// [`BUFFERED_REFUSAL_KEPT_FOR`] or until it announces another firmware. A
+/// refused SETUP already went on with realtime within the session; a
+/// refused anchor ends the session, and the reconnect after it is the
+/// realtime one. A failure that tells nothing about the speaker (no answer,
+/// a reply that can't be read, this PC's PTP ports or a firewall in the
+/// way) isn't kept: the reconnect offers the buffered stream again and,
+/// failing the same way, says what to fix. Going back (false): every
+/// connect offers the buffered stream again (a refused anchor is then
+/// tried again on the reconnect, and reported for good after the second).
+const REMEMBER_BUFFERED_REFUSAL: bool = true;
+
+/// How long after the app last saw a speaker refuse the buffered stream it
+/// keeps that speaker on the realtime stream ([`REMEMBER_BUFFERED_REFUSAL`]).
+/// Then the buffered stream is offered again: a speaker whose firmware
+/// changed without its announcement saying so, or that refused for a while
+/// only, gets it back; one that still refuses costs one refused SETUP, or
+/// one session's anchor wait and a reconnect, per this time. Longer: fewer
+/// such tries; shorter: a refusal that passed is forgotten sooner.
+const BUFFERED_REFUSAL_KEPT_FOR: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// Whether an Apple TV or a HomePod that also offers AirPlay 2 is tried
+/// over AirPlay 2 first once a person said that AirPlay 1 stays silent on
+/// it (on the firmware it announces now), unless they said the same of
+/// AirPlay 2: the record's part of how Apple devices are routed, which
+/// [`crate::airplay::discovery::APPLE_DEVICES_AIRPLAY2_FIRST`] already
+/// covers while it is set. Other speakers keep the order they have
+/// whatever a person said (a Sonos is kept on AirPlay 1 on purpose, see
+/// `airplay_attempts`). AirPlay 1 stays the fallback after an error. Going
+/// back (false): what a person said doesn't change the order.
+const AIRPLAY2_FIRST_AFTER_SILENT_AIRPLAY1: bool = true;
+
+/// The AirPlay session bound last, as the app keeps it to read its evidence
+/// while it runs and after it has ended, and to note in its speaker's
+/// record what it showed.
+struct BoundEvidence {
+    /// The speaker's id.
+    id: String,
+    /// The session number it was bound under.
+    number: u64,
+    /// What the speaker announced about its software.
+    firmware: Option<String>,
+    /// Its facts may go into the speaker's record: not a newcomer.
+    own: bool,
+    probe: crate::airplay::evidence::EvidenceProbe,
+    /// What of it has gone into the record already.
+    noted: Noted,
+}
+
+/// What a session's evidence put into its speaker's record, once each.
+#[derive(Clone, Copy, Debug, Default)]
+struct Noted {
+    buffered_refused: bool,
+    failed: bool,
+    came_up: bool,
+}
+
+/// How a connect to an AirPlay speaker goes, from what it announces, the
+/// app-wide settings and its record (see [`App::airplay_route`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AirPlayRoute {
+    pub family: crate::delay::Family,
+    /// AirPlay 2 is tried before AirPlay 1.
+    pub airplay2_first: bool,
+    /// `prefer_realtime_airplay`: the realtime stream on every delay.
+    pub prefer_realtime: bool,
+    /// The speaker refused the buffered stream lately, on the firmware it
+    /// announces now: realtime at the same delay (see
+    /// [`REMEMBER_BUFFERED_REFUSAL`]).
+    pub buffered_refused: bool,
+    /// What a HomePod, or a stereo pair, reported it needs between a
+    /// packet's arrival and its playing when it last played in this run,
+    /// ms: its floor follows it (see [`crate::delay::homepod_floor_ms`]).
+    pub homepod_need_ms: Option<u32>,
+}
 
 /// What [`App::take_stream_off_number`] did.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -644,6 +760,36 @@ pub(crate) enum TakenOff {
     Stopped,
     /// The receiver (this id) was let go.
     LetGo(String),
+}
+
+/// Access the person closed (see [`App::unsaved_closures`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Closing {
+    /// The person chose Always block it.
+    AnyDevice,
+    /// *Control from your phone* turned off.
+    Phone,
+}
+
+/// What [`App::play_held_stream`] found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HeldStream {
+    /// The speaker held this binding's stream and was told Play.
+    Played,
+    /// The speaker holds another source now, named by `who` when it is
+    /// another PC running this app: it is left as it is.
+    OtherSource { who: Option<String> },
+    /// The speaker couldn't be asked, didn't play, or this binding is gone.
+    NotPlayed,
+}
+
+/// Whether two addresses are on the same server (scheme, host and port):
+/// a speaker that rewrote this PC's stream address still plays from it.
+fn same_origin(a: &str, b: &str) -> bool {
+    match (url::Url::parse(a), url::Url::parse(b)) {
+        (Ok(a), Ok(b)) => a.origin() == b.origin() && a.origin().is_tuple(),
+        _ => false,
+    }
 }
 
 /// What [`ActiveSession::ended_by_speaker`] says of an AirPlay receiver
@@ -888,6 +1034,22 @@ impl crate::update_install::Host for UpdateHost {
     }
 }
 
+pub(crate) struct SearchStatus {
+    pub started: Instant,
+    pub error: Option<String>,
+    /// Windows joined a different network on a discovery adapter. Its IP
+    /// address can stay the same, so the adapter monitor also checks this.
+    network_changed: bool,
+}
+
+impl SearchStatus {
+    fn restart(&mut self) -> Instant {
+        self.started = Instant::now();
+        self.error = None;
+        self.started
+    }
+}
+
 pub struct App {
     /// Resolved-at-startup configuration. Immutable after `new`.
     pub config: AppConfig,
@@ -937,11 +1099,8 @@ pub struct App {
     /// device but this PC may pull `/stream.raw` (the stream gate holds
     /// this same flag).
     pub streaming_enabled: Arc<AtomicBool>,
-    /// The web UI / JSON API: whether it is on, and the secret its link
-    /// and API key carry (see `web_access`). Starts on with `--web`; the
-    /// user can flip it at runtime from the GUI. The `/stream.raw` route
-    /// is always served (the speaker needs it); only the user-facing
-    /// routes (the page under `/r/<key>/`, `/api/*`) honour this.
+    /// Phone and scripts access switches and their respective credentials.
+    /// `--web` enables phone control for this run.
     pub web_access: Arc<WebAccess>,
     /// Each speaker's delay: what was removed or added, how it applies
     /// (see `delay`).
@@ -965,6 +1124,9 @@ pub struct App {
     pub started_at: Instant,
     /// Id of the bound session and when it came up (session uptime).
     session_started: Mutex<Option<(String, Instant)>>,
+    /// The AirPlay session bound last and what of its evidence went into
+    /// its speaker's record.
+    airplay_evidence: Mutex<Option<BoundEvidence>>,
     /// Automatic reconnects since the user last picked a speaker.
     reconnects: AtomicU32,
     /// The last dropped / failed connection, with the counters as they
@@ -988,6 +1150,10 @@ pub struct App {
     /// by the rescan thread on exit. Read by the GUI to show a
     /// spinner / "Scanning…" caption.
     pub rescan_in_flight: Arc<AtomicBool>,
+    /// A request for every protocol can arrive during a Sonos topology scan.
+    rescan_browsers: AtomicBool,
+    /// Start of the current search and any failure of its requested rescan.
+    pub(crate) search_status: Mutex<SearchStatus>,
     /// Unix-seconds timestamp of the last completed rescan; 0 if
     /// none has run yet. GUI uses this to flash a "Found N speakers"
     /// caption for a few seconds after completion.
@@ -1000,7 +1166,7 @@ pub struct App {
     /// `App::save_user_config` whenever it changes. Behind a Mutex
     /// because saves happen lazily from any thread (GUI click,
     /// auto-reconnect bg thread, ...).
-    pub user_config: crate::user_config::SettingsCell,
+    pub user_config: Arc<crate::user_config::SettingsCell>,
     pub(crate) delay_shortcuts: Mutex<std::sync::Weak<Mutex<crate::engine::place_driver::DelayShortcuts>>>,
     /// Whether settings saves reach `config.json` (shared with the settings).
     settings_health: crate::user_config::SaveHealth,
@@ -1035,10 +1201,7 @@ pub struct App {
     /// Where a `--player` wait stands (see [`App::connect_when_listed`]).
     player_wish: Mutex<Option<PlayerWish>>,
 
-    /// The stream gate for `/stream.raw` (see `stream_gate.rs`): no device
-    /// but this PC while streaming is disabled, and with privacy mode on
-    /// only the speaker being played on. Sessions hold grants in it; the
-    /// HTTP threads consult it per request.
+    /// The HTTP reader policy and the live speaker grants, including setup.
     pub stream_gate: Arc<StreamGate>,
 
     /// The one in-flight HomeKit PIN pairing ceremony, if any. Single
@@ -1078,17 +1241,23 @@ pub struct App {
     engine_connect_ended: Condvar,
     /// The session the chime plays on and its next frame.
     test_sound: Mutex<Option<(u64, usize)>>,
+    delay_check: Mutex<crate::delay::check::SessionCheck>,
     pub(crate) capture_tap: std::sync::OnceLock<crate::engine::place_driver::tap::Tap>,
-    /// Devices refused the stream, in the order they first asked.
-    refused: Mutex<Vec<RefusedDevice>>,
+    /// Reported devices, in the order they first asked.
+    listeners: Mutex<Vec<ListeningRequest>>,
+    hidden_listeners: Mutex<std::collections::HashSet<Peer>>,
     /// Devices let in by the person for this run.
     allowed: Mutex<Vec<(Peer, Grant)>>,
     push_grant: Mutex<Option<Grant>>,
     neighbour: fn(Peer) -> Option<String>,
     unsaved_revocations: Mutex<std::collections::BTreeMap<(String, Peer), Option<String>>>,
-    /// The bound UPnP speaker's latest transport event, until the engine
+    /// Access closed in this run that the settings file still holds open,
+    /// because saving failed: the next start would open it again.
+    unsaved_closures: Mutex<std::collections::BTreeSet<Closing>>,
+    /// A UPnP speaker's latest transport event, with the subscription it
+    /// came on (none for one noted outside a NOTIFY), until the engine
     /// reads it.
-    transport_change: Mutex<Option<crate::gena::TransportChange>>,
+    transport_change: Mutex<Option<(Option<String>, crate::gena::TransportChange)>>,
     /// The bound Sonos room's latest topology event, until the engine
     /// reads it.
     topology: Mutex<Option<Vec<crate::sonos::ZoneGroup>>>,
@@ -1109,19 +1278,25 @@ pub struct App {
 /// ticket brings its outcome.
 pub type CommandSink = Box<dyn Fn(crate::model::Surface, crate::model::Command) -> crate::model::Ticket + Send + Sync>;
 
-/// The most refused devices remembered: any device on the network can ask.
+/// The most request notes remembered: any device on the network can ask.
 const REFUSALS_KEPT: usize = 50;
 
-/// A device that asked for the stream and was refused (privacy mode).
+/// Undo restores an explicit choice or the installation default, as it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PreviousChoice(Option<ListeningMode>);
+
+/// A fetch that the app reported, attributed to the speaker connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RefusedDevice {
+pub struct ListeningRequest {
     /// The speaker the app was connected to when the device asked.
     pub speaker: Option<String>,
     /// The number of that connection's session.
     pub session: u64,
     pub address: Peer,
     pub hidden: bool,
-    pub allowed_any: bool,
+    pub playing: bool,
+    previous_choice: Option<PreviousChoice>,
+    pub stopped: bool,
     pub identity: crate::user_config::DeviceIdentity,
     /// Its name when discovery knows it, else its address.
     pub name: String,
@@ -1226,10 +1401,17 @@ struct PinCeremonyState {
     /// Friendly name, for the modal + toasts.
     name: String,
     stage: PinStage,
+    job: Option<Arc<crate::engine::cancel::Binding>>,
     /// The person cancelled the dialog.
     cancelled: Arc<AtomicBool>,
     /// What the last code, or the last ask for a new one, came to.
     code_try: Option<CodeTry>,
+}
+
+impl PinCeremonyState {
+    fn ended(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire) || self.job.as_ref().is_some_and(|j| j.cancelled.load(Ordering::Acquire))
+    }
 }
 
 /// What became of the last code typed for a pairing, or of the last ask
@@ -1262,7 +1444,7 @@ enum PinStage {
 
 /// Result of one AirPlay bring-up attempt (one entry from
 /// `airplay_attempts`). `NeedsPin` is distinguished from a generic failure
-/// so `start_airplay` can surface the PIN requirement only after every
+/// so `start_airplay_from` can surface the PIN requirement only after every
 /// path — including the fallback legacy RAOP that most Apple TVs also
 /// expose — has failed.
 #[derive(Debug)]
@@ -1307,7 +1489,7 @@ fn clip_chars(s: &str, max: usize) -> String {
 /// side effects: whatever the receiver answered, the stored pairing stays.
 fn ap2_attempt_error(e: Ap2StartError, addr: IpAddr) -> AttemptError {
     match e {
-        // 470 with no stored keys: typed, so start_airplay surfaces the
+        // 470 with no stored keys: typed, so the select surfaces the
         // PIN requirement only after the RAOP fallback has also failed.
         Ap2StartError::NeedsPin => AttemptError::NeedsPin(PinReason::Required),
         Ap2StartError::PairingNotProven(e) => AttemptError::NeedsPin(PinReason::NotProven {
@@ -1381,7 +1563,7 @@ fn forget_pairing_hint(name: &str, has_pairing: bool) -> String {
     )
 }
 
-/// Failure of a whole [`App::start_airplay`] select: either "this device
+/// Failure of a whole [`App::start_airplay_from`] select: either "this device
 /// needs a one-time PIN ceremony" (typed, so the caller decides per its
 /// interactivity whether to launch one) or a plain message. Flows through
 /// the return path — no side-channel state — so every caller, including
@@ -1420,6 +1602,14 @@ fn chime_airplay<T>(
         SelectFailure::Msg(m) => m,
         SelectFailure::NeedsPin { name, .. } => format!("{name} needs its code"),
     })
+}
+
+/// Addresses checked on the connecting worker before it takes the session
+/// lock. Revocations are checked again when the session actually binds.
+struct SessionListeners {
+    ways: Vec<String>,
+    peers: Vec<IpAddr>,
+    allowed: Vec<Peer>,
 }
 
 #[derive(Default)]
@@ -1563,7 +1753,8 @@ impl App {
         let streaming_enabled = Arc::new(AtomicBool::new(true));
         // Check this PC's addresses as they are when someone asks for sound.
         let stream_gate =
-            StreamGate::new(user_config.privacy_mode, streaming_enabled.clone(), is_local_address);
+            StreamGate::new(user_config.listening_mode(), streaming_enabled.clone(), is_local_address);
+        stream_gate.set_blocked(user_config.blocked_devices.iter().map(|d| d.address));
         let catch_up_step = Arc::new(AtomicU32::new(4));
         let app = Arc::new(Self {
             stream_port: std::sync::atomic::AtomicU16::new(config.bind.port()),
@@ -1584,7 +1775,7 @@ impl App {
             sound_input_lost: Mutex::new(None),
             streaming_enabled,
             web_access: access,
-            delay: crate::delay::DelayEngine::new(catch_up_step.clone()),
+            delay: crate::delay::DelayEngine::new(catch_up_step.clone(), &user_config),
             rate_fudge_ppm: Arc::new(AtomicI32::new(0)),
             silence_pace_ms: Arc::new(AtomicU64::new(10)),
             latency_adjust_step_frames: catch_up_step,
@@ -1595,6 +1786,7 @@ impl App {
             source_sound_at_ms: AtomicU64::new(0),
             started_at: Instant::now(),
             session_started: Mutex::new(None),
+            airplay_evidence: Mutex::new(None),
             reconnects: AtomicU32::new(0),
             last_fault: Mutex::new(None),
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -1604,6 +1796,8 @@ impl App {
             update: Mutex::new(UpdateState::default()),
             update_install: crate::update_install::Pipeline::new(crate::update_install::Parts::this_pc()),
             rescan_in_flight: Arc::new(AtomicBool::new(false)),
+            rescan_browsers: AtomicBool::new(false),
+            search_status: Mutex::new(SearchStatus { started: Instant::now(), error: None, network_changed: false }),
             last_rescan_finished_unix: Arc::new(AtomicI64::new(0)),
             last_rescan_count: Arc::new(AtomicUsize::new(0)),
             stream_gate,
@@ -1611,7 +1805,7 @@ impl App {
             settings_notice: Mutex::new(Some(user_config.load_notice().clone()).filter(|n| !n.is_empty())),
             settings_retry_at: Mutex::new(None),
             settings_retrying: Arc::new(AtomicBool::new(false)),
-            user_config: crate::user_config::SettingsCell::new(user_config),
+            user_config: Arc::new(crate::user_config::SettingsCell::new(user_config)),
             delay_shortcuts: Mutex::default(),
             last_error: Mutex::new(None),
             connecting: Mutex::new(None),
@@ -1634,12 +1828,15 @@ impl App {
             engine_connects: Mutex::new(EngineConnects::default()),
             engine_connect_ended: Condvar::new(),
             test_sound: Mutex::new(None),
+            delay_check: Mutex::default(),
             capture_tap: Default::default(),
-            refused: Mutex::new(Vec::new()),
+            listeners: Mutex::new(Vec::new()),
+            hidden_listeners: Mutex::default(),
             allowed: Mutex::new(Vec::new()),
             push_grant: Mutex::new(None),
             neighbour,
             unsaved_revocations: Mutex::new(Default::default()),
+            unsaved_closures: Mutex::new(Default::default()),
             transport_change: Mutex::new(None),
             topology: Mutex::new(None),
             topology_watch: Mutex::default(),
@@ -1694,10 +1891,15 @@ impl App {
         (problem, notice.and_then(|n| n.describe(&|id| self.speaker_name(id))))
     }
 
-    pub(crate) fn panel_settings_attention(&self, lang: crate::model::text::Lang) -> (Option<String>, Option<String>) {
-        let save = self.settings_health.problem().map(|problem| problem.panel_text(lang));
-        let load = self.settings_notice.lock().unwrap().clone()
-            .and_then(|n| n.panel_text(lang, &|id| self.speaker_name(id)));
+    pub(crate) fn panel_settings_attention(&self, lang: crate::model::text::Lang) -> (Option<crate::model::facts::SettingsNotice>, Option<crate::model::facts::SettingsNotice>) {
+        use crate::model::{facts::SettingsNotice, Open};
+        let save = self.settings_health.problem().map(|p| p.panel_notice(lang));
+        let load = self.settings_notice.lock().unwrap().clone().and_then(|n| {
+            Some(SettingsNotice {
+                text: n.panel_text(lang, &|id| self.speaker_name(id))?,
+                open: (n.reset_kept_as.is_some() || n.unusable_kept_as.is_some()).then_some(Open::ShowSettingsCopy),
+            })
+        });
         (save, load)
     }
 
@@ -2312,32 +2514,51 @@ impl App {
         self.eq.report()
     }
 
-    // ---- Privacy mode ---------------------------------------------------
+    // ---- Other devices --------------------------------------------------
 
-    /// Whether a speaker connection is required before anyone may fetch sound.
-    pub fn is_privacy_mode(&self) -> bool {
-        self.stream_gate.privacy()
+    pub fn listening_mode(&self) -> ListeningMode { self.stream_gate.mode() }
+
+    pub fn set_listening_mode(&self, mode: ListeningMode) {
+        self.apply_listening_choice(Some(mode));
     }
 
-    /// Persist the privacy-mode preference and apply it. Turning it ON
-    /// also cuts off any `/stream.raw` listener the gate wouldn't admit
-    /// now — otherwise an established connection would keep receiving
-    /// audio indefinitely.
-    pub fn set_privacy_mode(&self, on: bool) {
-        {
-            let mut uc = self.user_config.lock().unwrap();
-            if uc.privacy_mode == on && uc.listening_chosen {
-                return;
-            }
-            uc.privacy_mode = on;
-            uc.listening_chosen = true;
-            self.stream_gate.set_privacy(on);
-            uc.save();
+    fn apply_listening_choice(&self, choice: Option<ListeningMode>) {
+        let mut cfg = self.user_config.lock().unwrap();
+        cfg.set_listening_choice(choice);
+        let mode = cfg.listening_mode();
+        self.stream_gate.set_mode(mode);
+        self.note_closing(Closing::AnyDevice, mode == ListeningMode::AlwaysBlock, cfg.try_save());
+        drop(cfg);
+        for r in self.listeners.lock().unwrap().iter_mut() { r.previous_choice = None; }
+        if mode == ListeningMode::AlwaysBlock { self.prune_stream_clients(); }
+    }
+
+    fn stop_listener(&self, row: &ListeningRequest) {
+        let mut cfg = self.user_config.lock().unwrap();
+        if !cfg.blocked_devices.iter().any(|d| d.address == row.address) {
+            cfg.blocked_devices.push(crate::user_config::AllowedDevice {
+                address: row.address, identity: row.identity.clone(),
+                name: (row.name != row.address.to_string()).then(|| row.name.clone()),
+            });
         }
-        info!("privacy mode {}", if on { "enabled" } else { "disabled" });
-        if on {
-            for r in self.refused.lock().unwrap().iter_mut() { r.allowed_any = false; }
-            self.prune_stream_clients();
+        self.stream_gate.set_blocked(cfg.blocked_devices.iter().map(|d| d.address));
+        self.prune_stream_clients();
+        cfg.save();
+    }
+
+    fn allow_picked_room(&self, r: &Renderer) {
+        for ip in std::iter::once(&r.ip).chain(&r.host_addrs) { self.allow_again((*ip).into()); }
+    }
+
+    pub fn allow_again(&self, address: Peer) {
+        let mut cfg = self.user_config.lock().unwrap();
+        let before = cfg.blocked_devices.len();
+        cfg.blocked_devices.retain(|d| d.address != address);
+        if cfg.blocked_devices.len() != before {
+            self.stream_gate.set_blocked(cfg.blocked_devices.iter().map(|d| d.address));
+            cfg.save();
+            // It may now ask again. Its closed stream is no longer playing.
+            self.listeners.lock().unwrap().retain(|r| r.address != address || !r.stopped);
         }
     }
 
@@ -2353,17 +2574,25 @@ impl App {
     }
 
     pub fn check_listening_peer(&self, peer: Peer, offer: Option<u64>) -> Result<(), Refusal> {
-        self.refresh_listener(peer);
-        let verdict = self.stream_gate.check_peer(peer);
+        self.check_stream_request(peer, offer, true)
+    }
+
+    pub fn check_stream_request(&self, peer: Peer, offer: Option<u64>, plays: bool) -> Result<(), Refusal> {
+        self.refresh_listener(peer, true);
+        let admission = self.stream_gate.admission(peer);
+        if plays && admission == Ok(crate::stream_gate::Admission::TellMe) {
+            // A reader can reuse an old URL. Describe the speaker playing now.
+            let by = self.stream_gate.live_offer(offer);
+            if let Some(id) = by { self.note_listener(peer, Some(id), true); }
+        }
+        let verdict = admission.map(|_| ());
         if verdict == Err(Refusal::NotGranted) || (verdict == Err(Refusal::StreamingOff)
-            && self.is_privacy_mode() && self.stream_gate.offered_by(None).is_none()) {
-            self.note_refused(peer, offer);
+            && self.stream_gate.offered_by(None) == crate::stream_gate::Offer::NoSpeaker) {
+            self.note_listener(peer, offer, false);
         }
         if verdict == Err(Refusal::NotGranted) && self.stream_gate.note_refusal(peer.ip) {
-            self.record_error(format!(
-                "Refused a connection to the audio stream from {}: only the picked speaker \
-                 may listen. You can allow this device in Settings.",
-                self.describe_peer(peer.ip)
+            self.record_error(crate::model::view::refused_stream(
+                crate::model::text::Lang::English, &self.describe_peer(peer.ip),
             ));
         }
         verdict
@@ -2379,7 +2608,7 @@ impl App {
     }
 
     pub fn check_open_peer(&self, peer: Peer) -> Result<(), Refusal> {
-        self.refresh_listener(peer);
+        self.refresh_listener(peer, false);
         self.stream_gate.check_peer(peer)
     }
 
@@ -2390,7 +2619,7 @@ impl App {
         let upnp = self.discovery.as_ref().and_then(|d| {
             d.renderers()
                 .into_iter()
-                .find(|r| r.stream_peers().iter().any(|ip| canonical_ip(*ip) == peer))
+                .find(|r| r.own_addresses().any(|ip| canonical_ip(ip) == peer))
                 .map(|r| r.friendly_name)
         });
         let name = upnp.or_else(|| {
@@ -2419,7 +2648,7 @@ impl App {
             info!(
                 "stream: disconnected {} listener(s) no longer allowed ({})",
                 cut,
-                if !snapshot.streaming() { "streaming is disabled" } else { "privacy mode" }
+                if !snapshot.streaming() { "streaming is disabled" } else { "stream access changed" }
             );
         }
     }
@@ -2464,11 +2693,20 @@ impl App {
         host: &str,
         port: &str,
     ) -> Result<String, String> {
+        self.add_probed_speaker(kind, name, host, port, None)
+    }
+
+    pub(crate) fn add_probed_speaker(
+        &self, kind: ManualKind, name: &str, host: &str, port: &str, receiver: Option<AirPlayRenderer>,
+    ) -> Result<String, String> {
         let mut uc = self.user_config.lock().unwrap();
         let entry = manual_speakers::validate(kind, name, host, port, &uc.manual_speakers)?;
         let id = entry.id();
         info!("manual speaker added: {} ({})", entry.display_name(), id);
         uc.manual_speakers.push(entry);
+        if let Some(r) = receiver.filter(|r| r.stable_id() == id) {
+            self.manual_resolved.lock().unwrap().insert(id.clone(), r);
+        }
         uc.save();
         Ok(id)
     }
@@ -2652,17 +2890,14 @@ impl App {
         };
         let mut speakers: Vec<SpeakerInfo> = Vec::new();
 
-        // Track the IPs that have a non-AirPlay (UPnP) entry, so we can
-        // warn on the AirPlay twin that it'll have higher latency (the
-        // AirPlay path buffers ~1–2 s; the UPnP path is lower-latency).
-        let mut upnp_ips: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut upnp_at = std::collections::HashMap::<IpAddr, usize>::new();
 
         if let Some(d) = self.discovery.as_ref() {
             for r in d.renderers() {
                 let id = r.stable_id();
                 let active = active_id.as_deref() == Some(id.as_str())
                     || active_upnp.as_ref().map(|a| a.same_device_as(&r)).unwrap_or(false);
-                upnp_ips.insert(r.ip.to_string());
+                *upnp_at.entry(r.ip).or_default() += 1;
                 // Sonos group coordinators present as one row for the
                 // whole group ("Living Room + Kitchen"); the grouped
                 // members themselves are filtered out at discovery time
@@ -2696,12 +2931,7 @@ impl App {
                 let id = r.stable_id();
                 let active = active_id.as_deref() == Some(id.as_str());
                 let transport = r.transport();
-                let usable = transport.is_some();
-                // Same physical speaker also reachable over UPnP → AirPlay
-                // will add noticeably more delay; flag it (only when the
-                // AirPlay path is actually usable — no point warning about
-                // latency on an entry they can't select).
-                let has_upnp_twin = usable && upnp_ips.contains(&r.ip.to_string());
+                let has_upnp_twin = r.can_fold_with_upnp(upnp_at.get(&r.ip) == Some(&1));
                 // Annotate the row so the user can tell which protocol a
                 // click will use (Sonos advertises both UPnP and AirPlay)
                 // and why an unsupported one might fail.
@@ -2742,12 +2972,6 @@ impl App {
                     continue;
                 }
                 let name = match transport {
-                    Some(Transport::RaopLegacy) if has_upnp_twin => {
-                        format!("{} (AirPlay, higher delay{})", r.friendly_name, pw)
-                    }
-                    Some(Transport::AirPlay2) if has_upnp_twin => {
-                        format!("{} (AirPlay 2, higher delay{})", r.friendly_name, pw)
-                    }
                     Some(Transport::RaopLegacy) => {
                         format!("{} (AirPlay{})", r.friendly_name, pw)
                     }
@@ -2758,11 +2982,7 @@ impl App {
                     None => format!("{} (AirPlay, unsupported)", r.friendly_name),
                 };
                 let note = has_upnp_twin.then(|| {
-                    "This speaker also has a non-AirPlay (UPnP) entry in the list, which has \
-                     lower latency. AirPlay buffers about 1–2 seconds of audio, so it will be \
-                     more out of sync with video. Prefer the plain entry unless you specifically \
-                     need AirPlay."
-                        .to_string()
+                    "This speaker also has a UPnP entry. Its page shows the delay for each way.".to_string()
                 });
                 speakers.push(SpeakerInfo {
                     id,
@@ -2856,6 +3076,188 @@ impl App {
         old_enough.then_some(reached)
     }
 
+    /// What the AirPlay session to speaker `id` shows of its way of sending
+    /// (see `airplay::evidence`): the bound session's evidence as it stands,
+    /// or the last session's as it stood when that ended. `None` when no
+    /// AirPlay session to `id` was bound since the app started, or another
+    /// AirPlay session was bound since.
+    pub fn airplay_evidence(&self, id: &str) -> Option<crate::airplay::evidence::SessionEvidence> {
+        self.airplay_evidence.lock().unwrap().as_ref().filter(|b| b.id == id).map(|b| b.probe.read())
+    }
+
+    /// The bound AirPlay session's speaker and the way of sending it uses:
+    /// what [`Self::record_heard`] is told when a person says what they hear.
+    pub fn airplay_way_now(&self) -> Option<(String, crate::airplay::record::AirPlayWay)> {
+        let number = self.session_number();
+        let bound = self.session.lock().unwrap().as_ref().filter(|s| s.evidence_probe().is_some()).map(|s| s.stable_id())?;
+        let evidence = self.airplay_evidence.lock().unwrap();
+        evidence.as_ref().filter(|b| b.number == number && b.id == bound).map(|b| (b.id.clone(), b.probe.read().way))
+    }
+
+    /// What speaker `id`'s record holds about sending it `way` (see
+    /// `airplay::record`): what a person said they hear, what the app saw
+    /// fail, each with its date and the firmware it was noted on. `None`
+    /// when nothing is recorded for that way.
+    pub fn airplay_way_record(&self, id: &str, way: crate::airplay::record::AirPlayWay) -> Option<crate::airplay::record::WayRecord> {
+        let uc = self.user_config.lock().unwrap();
+        crate::airplay::record::find(&uc.speaker_settings.get(id)?.airplay_ways, way).cloned()
+    }
+
+    /// A person says what they hear on speaker `id` sent `way`: it plays
+    /// ([`Heard::Plays`](crate::airplay::record::Heard)) or it stays silent
+    /// ([`Heard::Silent`](crate::airplay::record::Heard)). Kept with today's
+    /// date and the firmware the speaker announces now, replacing what was
+    /// said of that way before. Nothing is kept under a newcomer's id.
+    pub fn record_heard(&self, id: &str, way: crate::airplay::record::AirPlayWay, says: crate::airplay::record::Heard) {
+        let realtime = way.stream == crate::airplay::record::Stream::Realtime
+            && self.delay_status_of(id).choice != Some(crate::delay::DelayChoice::Steady);
+        self.record_airplay_answer(id, Some(way), realtime, says);
+    }
+
+    /// Keep an answer for the named delay choice and, when a session exists,
+    /// its actual transport. Buffered can use a realtime transport at a longer delay.
+    pub(crate) fn record_airplay_answer(&self, id: &str, way: Option<crate::airplay::record::AirPlayWay>,
+        realtime_choice: bool, says: crate::airplay::record::Heard) {
+        if crate::airplay::discovery::is_instance_id(id) { return; }
+        let firmware = self.announced_firmware(id);
+        let mut cfg = self.user_config.lock().unwrap();
+        let entry = cfg.speaker_settings.entry(id.to_owned()).or_default();
+        let changed = way.is_some_and(|way| crate::airplay::record::note_heard(
+            &mut entry.airplay_ways, way, firmware.as_deref(), says, crate::airplay::record::now_secs()));
+        let choice_changed = realtime_choice && entry.realtime_answer != Some(says);
+        if choice_changed { entry.realtime_answer = Some(says); }
+        if changed || choice_changed { cfg.save(); }
+    }
+
+    /// What speaker `id` announces about its software now: the bound
+    /// session's record of it, else discovery's.
+    fn announced_firmware(&self, id: &str) -> Option<String> {
+        let bound = self.session.lock().unwrap().as_ref().filter(|s| s.stable_id() == id).map(|s| s.airplay_firmware());
+        bound.unwrap_or_else(|| self.find_airplay_renderer(id).and_then(|r| r.firmware))
+    }
+
+    /// Put into the speaker's record what the bound AirPlay session has
+    /// shown, each fact once per session (see `airplay::record`): a way that
+    /// failed (the speaker refused the buffered stream at its SETUP or at
+    /// every anchor; a speaker that keeps its own clock while a realtime
+    /// session times its audio on a clock that doesn't work for it), and
+    /// the session's way coming up, which clears a failure noted for it,
+    /// never what a person said. Nothing a session shows says the speaker
+    /// plays: only a person says that ([`Self::record_heard`]). The engine
+    /// calls this as it watches the session, before it acts on the
+    /// session's end, so a reconnect after a refused anchor already finds
+    /// it in the record.
+    pub(crate) fn learn_from_airplay_session(&self) {
+        use crate::airplay::evidence::BufferedRefusal;
+        use crate::airplay::record::{self, AirPlayWay, WayFailure};
+        enum Fact {
+            Failed(AirPlayWay, WayFailure),
+            CameUp(AirPlayWay),
+        }
+        let number = self.session_number();
+        let (id, firmware, facts) = {
+            let mut evidence = self.airplay_evidence.lock().unwrap();
+            let Some(b) = evidence.as_mut().filter(|b| b.number == number && b.own) else { return };
+            let ev = b.probe.read();
+            let mut facts = Vec::new();
+            if REMEMBER_BUFFERED_REFUSAL && !b.noted.buffered_refused {
+                if let Some(why) = ev.buffered_refused {
+                    b.noted.buffered_refused = true;
+                    let why = match why {
+                        BufferedRefusal::Setup => WayFailure::BufferedSetupRefused,
+                        BufferedRefusal::Anchor => WayFailure::BufferedAnchorRefused,
+                    };
+                    facts.push(Fact::Failed(AirPlayWay::AIRPLAY2_BUFFERED, why));
+                }
+            }
+            // A way that came up in this session isn't said to fail later in
+            // it; one that failed and then came up is cleared.
+            if ev.way_failed() && !b.noted.failed && !b.noted.came_up {
+                b.noted.failed = true;
+                facts.push(Fact::Failed(ev.way, WayFailure::KeepsItsOwnClock));
+            }
+            if ev.came_up() && !b.noted.came_up {
+                b.noted.came_up = true;
+                facts.push(Fact::CameUp(ev.way));
+            }
+            if facts.is_empty() {
+                return;
+            }
+            (b.id.clone(), b.firmware.clone(), facts)
+        };
+        let at = record::now_secs();
+        let mut uc = self.user_config.lock().unwrap();
+        let entry = uc.speaker_settings.entry(id.clone()).or_default();
+        let mut changed = false;
+        for fact in facts {
+            changed |= match fact {
+                Fact::Failed(way, why) => {
+                    let noted = record::note_failed(&mut entry.airplay_ways, way, firmware.as_deref(), why, at);
+                    if noted {
+                        info!("AirPlay: {id}: {way:?} failed ({why:?}); noted in its record");
+                    }
+                    noted
+                }
+                Fact::CameUp(way) => record::note_came_up(&mut entry.airplay_ways, way),
+            };
+        }
+        let empty = entry.is_default();
+        if empty {
+            uc.speaker_settings.remove(&id);
+        }
+        if changed {
+            uc.save();
+        }
+    }
+
+    /// How a connect to `renderer` goes: AirPlay 2 first when it requires
+    /// it, when it is an Apple TV or a HomePod that offers it
+    /// ([`AirPlayRenderer::airplay2_first`]), or when it is one a person
+    /// said AirPlay 1 stays silent on ([`AIRPLAY2_FIRST_AFTER_SILENT_AIRPLAY1`]);
+    /// the realtime stream on every delay with `prefer_realtime_airplay`,
+    /// or when its record says it refused the buffered stream lately
+    /// ([`REMEMBER_BUFFERED_REFUSAL`]); and what a HomePod reported it needs
+    /// when it last played. Nothing stored for a speaker is used with a
+    /// newcomer.
+    pub(crate) fn airplay_route(&self, renderer: &AirPlayRenderer) -> AirPlayRoute {
+        use crate::airplay::record::{self, find, AirPlayWay};
+        // Before the settings' lock: the need has a lock of its own.
+        let homepod_need_ms = self.delay.need(&renderer.stable_id());
+        let sonos_twin = self.discovery.as_ref().is_some_and(|d| {
+            let renderers = d.renderers();
+            let mut at = renderers.iter().filter(|r| r.ip == renderer.ip);
+            let first = at.next();
+            renderer.can_fold_with_upnp(first.is_some() && at.next().is_none()) && first.is_some_and(|r| r.is_sonos())
+        });
+        let family = if sonos_twin { crate::delay::Family::Sonos } else { crate::delay::engine::airplay_family(renderer) };
+        let uc = self.user_config.lock().unwrap();
+        let ways = uc
+            .speaker_settings
+            .get(&renderer.stable_id())
+            .filter(|_| !renderer.is_newcomer())
+            .map(|s| s.airplay_ways.as_slice())
+            .unwrap_or_default();
+        let firmware = renderer.firmware.as_deref();
+        let silent = |way| find(ways, way).is_some_and(|w| w.silent_on(firmware));
+        let airplay1_silent = AIRPLAY2_FIRST_AFTER_SILENT_AIRPLAY1
+            && (renderer.is_apple_tv() || renderer.is_homepod())
+            && silent(AirPlayWay::AIRPLAY1)
+            && !silent(AirPlayWay::AIRPLAY2_REALTIME);
+        // Only the buffered stream's own refusals count, and only while
+        // recent (a date ahead of the clock by as much counts as old).
+        let now = record::now_secs();
+        let buffered_refused = find(ways, AirPlayWay::AIRPLAY2_BUFFERED)
+            .and_then(|w| w.failure_on(firmware))
+            .is_some_and(|f| f.why.is_buffered_refusal() && f.at.abs_diff(now) < BUFFERED_REFUSAL_KEPT_FOR.as_secs());
+        AirPlayRoute {
+            family,
+            airplay2_first: renderer.airplay2_first() || airplay1_silent,
+            prefer_realtime: uc.prefer_realtime_airplay || crate::delay::engine::default_realtime(renderer, &uc),
+            buffered_refused: REMEMBER_BUFFERED_REFUSAL && buffered_refused,
+            homepod_need_ms,
+        }
+    }
+
     /// True if any speaker (any transport) is currently bound.
     pub fn is_speaker_bound(&self) -> bool {
         self.session.lock().unwrap().is_some()
@@ -2867,6 +3269,16 @@ impl App {
 
     /// Friendly name of an in-flight background connect, if any.
     pub fn connecting_to(&self) -> Option<String> {
+        if let Some(view) = self.engine_view() {
+            // A cancelled worker can still be unwinding a socket. Settings
+            // and the web page follow the same attempt as the tray.
+            let state = &view.scene.situation;
+            let speaker = state.picking.as_ref().map(|pick| &pick.speaker).or_else(|| {
+                matches!(state.doing, crate::model::situation::Doing::Connecting | crate::model::situation::Doing::Trying)
+                    .then(|| state.place_speaker()).flatten()
+            });
+            return speaker.map(|id| view.scene.speaker_name(id));
+        }
         self.connecting.lock().unwrap().clone()
     }
 
@@ -2895,7 +3307,9 @@ impl App {
 
     /// Record that the user picked a speaker (see `user_picks`).
     pub(crate) fn note_user_pick(&self) -> u64 {
-        self.user_picks.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
+        let picks = self.user_picks.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        self.dismiss_sendspin_prompt_before(picks);
+        picks
     }
 
     /// How many times the person chose where the sound plays.
@@ -3022,18 +3436,14 @@ impl App {
                         std::thread::sleep(Duration::from_millis(100));
                     }
 
-                    if !app.song_titles_for_playing() {
-                        // Reset so re-enabling re-sends the current track.
-                        last_sent = None;
-                        continue;
-                    }
-
                     // Grab a detached metadata handle (RAOP only) under a
                     // brief session lock, then release it — the network send
                     // below must NOT hold the session mutex (the GUI polls
                     // it every repaint; a slow send would freeze the UI).
-                    let handle = app.session.lock().unwrap().as_ref().and_then(|s| s.metadata_handle());
-                    let Some(handle) = handle else {
+                    let receiver = app.session.lock().unwrap().as_ref().and_then(|s| {
+                        s.metadata_handle().map(|handle| (s.stable_id(), handle))
+                    });
+                    let Some((_, handle)) = receiver.filter(|(id, _)| app.song_titles_for(id)) else {
                         last_sent = None;
                         continue;
                     };
@@ -3189,7 +3599,7 @@ impl App {
     /// The engine's connect `gen` to `id` ended.
     pub(crate) fn engine_connect_ended(&self, id: &str, gen: u64, result: Result<(), String>) {
         let mut connects = self.engine_connects.lock().unwrap();
-        if connects.by_id.get(id).is_some_and(|(g, _)| *g == gen) {
+        if connects.by_id.get(id).is_some_and(|(g, result)| *g == gen && result.is_none()) {
             connects.by_id.insert(id.to_string(), (gen, Some(result)));
             self.engine_connect_ended.notify_all();
         }
@@ -3320,16 +3730,23 @@ impl App {
         // active-row highlighting track reality.
         let manual = self.find_manual_speaker(id);
         let asking = crate::engine::cancel::asking_speaker();
+        // Verify remembered listeners before bringing up a push sender. A
+        // slow OS lookup must neither hold the session lock nor start audio
+        // that a later choice cannot yet stop.
+        let mut listeners = None;
+        let mut prepare = |key: &str| listeners = Some(self.session_listeners(key, Vec::new()));
         let started = if id == crate::sendspin_app::MA_OUTPUT_ID {
+            prepare(id);
             let device = self.wait_for_release(id, None)?;
             (self.start_ma_output()?, device)
         } else if crate::sendspin_app::is_sendspin_id(id) {
+            prepare(id);
             let device = self.wait_for_release(id, None)?;
             (self.start_sendspin_player(id, interactive)?, device)
         } else if let Some(m) = manual.as_ref().filter(|m| m.kind == ManualKind::Upnp) {
             self.start_upnp_manual(m)?
         } else if id.starts_with("airplay:") {
-            match self.start_airplay(id, manual.as_ref()) {
+            match self.start_airplay_from(id, manual.as_ref(), &self.hub, prepare) {
                 Ok(s) => s,
                 Err(SelectFailure::Msg(m)) => return Err(m),
                 Err(SelectFailure::NeedsPin { id: pid, name, reason, details }) => {
@@ -3348,7 +3765,7 @@ impl App {
                     // don't make the receiver display one — the message
                     // says where to do it instead.
                     if interactive {
-                        if crate::engine::cancel::binding().is_some() && pid == id {
+                        if crate::engine::cancel::binding().is_some() {
                             self.pair_for_job(pid, name)?;
                             return self.select_speaker_opts(id, false, user_choice);
                         }
@@ -3361,12 +3778,16 @@ impl App {
             self.start_upnp(id)?
         };
         drop(asking);
-        self.bind_selected_session(started)
+        self.bind_selected_session(started, listeners)
     }
 
-    fn bind_selected_session(self: &Arc<Self>, (new_session, _device): (ActiveSession, DeviceUse)) -> Result<(), String> {
+    fn bind_selected_session(self: &Arc<Self>, (new_session, _device): (ActiveSession, DeviceUse), mut listeners: Option<SessionListeners>) -> Result<(), String> {
         let actual_id = new_session.stable_id();
         let is_newcomer = new_session.is_newcomer();
+        if let Some(grant) = &mut listeners {
+            let ip = new_session.ip();
+            if !ip.is_unspecified() { grant.peers.push(ip); }
+        }
 
         let mut guard = self.session.lock().unwrap();
         // A newer choice superseded this connect while it ran: what it set
@@ -3404,7 +3825,7 @@ impl App {
         }
         // Checked under the session lock: Disable flips the flag before it
         // takes the session, so either it sees ours or we see its flag.
-        if !self.streaming_enabled.load(Ordering::Acquire) {
+        if self.is_shutting_down() || !self.streaming_enabled.load(Ordering::Acquire) {
             drop(guard);
             info!("streaming was disabled while connecting to {}; not binding", actual_id);
             new_session.stop();
@@ -3436,7 +3857,7 @@ impl App {
         if let ActiveSession::Sendspin(s) = &new_session {
             s.inherit_local_mute(self.vsync.is_muted());
         }
-        let session_number = self.bind_session(&mut guard, new_session);
+        let session_number = self.bind_session(&mut guard, new_session, listeners);
         // CRITICAL: drop the session-mutex guard before calling any
         // method that re-locks it. std::sync::Mutex is NOT re-entrant
         // — methods further down also call `self.session.lock()`, and
@@ -3522,15 +3943,31 @@ impl App {
     /// dropped rather than sent to this one, and nothing sent to the old
     /// one is taken for an echo from this one. Returns the new session's
     /// number (see [`SpeakerControl`]).
-    fn bind_session(&self, guard: &mut std::sync::MutexGuard<'_, Option<ActiveSession>>, session: ActiveSession) -> u64 {
-        let push = !matches!(session, ActiveSession::Upnp(_));
-        *self.push_grant.lock().unwrap() = push.then(|| {
-            let ip = session.ip();
-            let peers = if ip.is_unspecified() { Vec::new() } else { vec![ip] };
-            self.grant_session(&session.stable_id(), peers)
+    fn bind_session(&self, guard: &mut std::sync::MutexGuard<'_, Option<ActiveSession>>, session: ActiveSession, listeners: Option<SessionListeners>) -> u64 {
+        *self.push_grant.lock().unwrap() = listeners.map(|l| {
+            self.allow_again(session.ip().into());
+            self.issue_session_grant(l)
         });
+        let evidence = session.evidence_probe().map(|probe| {
+            let id = session.stable_id();
+            BoundEvidence {
+                own: !session.is_newcomer() && !crate::airplay::discovery::is_instance_id(&id),
+                id,
+                number: 0,
+                firmware: session.airplay_firmware(),
+                probe,
+                noted: Noted::default(),
+            }
+        });
+        *self.delay_check.lock().unwrap() = Default::default();
         **guard = Some(session);
         let number = self.speaker_control.session_bound();
+        // An AirPlay session replaces the last one's evidence; any other kind
+        // leaves it readable for its speaker.
+        if let Some(mut evidence) = evidence {
+            evidence.number = number;
+            *self.airplay_evidence.lock().unwrap() = Some(evidence);
+        }
         if let Some(job) = crate::engine::cancel::binding() {
             job.number.store(number, Ordering::Release);
         }
@@ -3554,6 +3991,7 @@ impl App {
         let Some(new_r) = discovery.find_by_id(id) else {
             return Err(format!("no UPnP speaker with id {:?}", id));
         };
+        self.allow_picked_room(&new_r);
         // Sonos: the discovery list can be minutes stale, and streaming
         // to a zone that has since been grouped would silently rip it
         // out of its group. Re-check topology from the device itself and
@@ -3598,7 +4036,7 @@ impl App {
         let local_ip = self.local_ip_toward(r.ip).map_err(|e| e.to_string())?;
         let (stream_base, callback_url) = local_urls(local_ip, self.stream_port());
         let offer = self.stream_offer(&r, settings_id, stream_base);
-        let (name, ip, peers) = (r.display_name(), r.ip, r.stream_peers());
+        let (name, ip, peers) = (r.room_name().to_owned(), r.ip, r.own_addresses().collect());
         struct ClearDetail<'a>(&'a Mutex<Option<String>>);
         impl Drop for ClearDetail<'_> {
             fn drop(&mut self) {
@@ -3684,6 +4122,7 @@ impl App {
     /// the session keeps the manual id.
     fn start_upnp_manual(&self, m: &ManualSpeaker) -> Result<(ActiveSession, DeviceUse), String> {
         let r = self.describe_manual(m)?;
+        self.allow_picked_room(&r);
         let own_udn = r.udn.clone();
         // A Sonos that's grouped streams via its coordinator, as for a
         // discovered one; the coordinator is looked up in discovery. Its
@@ -3732,20 +4171,14 @@ impl App {
 
     /// AirPlay session to a discovered receiver (`manual` None) or to one
     /// added by address, which is resolved and probed first.
-    fn start_airplay(
-        &self,
-        id: &str,
-        manual: Option<&ManualSpeaker>,
-    ) -> Result<(ActiveSession, DeviceUse), SelectFailure> {
-        self.start_airplay_from(id, manual, &self.hub)
-    }
-
-    /// [`Self::start_airplay`], the session taking its sound from `hub`.
+    /// Prepare the grant for the identity of the path actually tried,
+    /// including a sibling record. A test chime has no listeners to grant.
     fn start_airplay_from(
         &self,
         id: &str,
         manual: Option<&ManualSpeaker>,
         hub: &crate::http_server::StreamHub,
+        mut prepare: impl FnMut(&str),
     ) -> Result<(ActiveSession, DeviceUse), SelectFailure> {
         let (renderer, discovery) = match manual {
             Some(m) => (self.resolve_manual_airplay(m).map_err(SelectFailure::Msg)?, None),
@@ -3805,9 +4238,10 @@ impl App {
 
         let mut errors: Vec<String> = Vec::new();
         // If an AP2 path wants PIN pairing, surface it (typed) only after
-        // every path has failed — most Apple TVs also expose a legacy RAOP
-        // path that just works, and a working device must never be
-        // interrupted with a pairing prompt.
+        // every path has failed — an Apple TV that asks for a PIN over
+        // AirPlay 2 may still take the AirPlay 1 attempt after it (Apple
+        // TVs before tvOS 27 are reported to), and a working device must
+        // never be interrupted with a pairing prompt.
         let mut pin_target: Option<(String, String, PinReason)> = None;
         for (transport, r) in attempts {
             // A newer choice superseded this connect: no further attempt.
@@ -3821,6 +4255,7 @@ impl App {
             info!("AirPlay: attempting {} to {}", label, r.friendly_name);
             let name = r.friendly_name.clone();
             let id = r.stable_id();
+            prepare(&id);
             let device = self.wait_for_release(&id, None).map_err(SelectFailure::Msg)?;
             match self.start_airplay_one(transport, r, local_ip, hub) {
                 Ok(session) => return Ok((session, device)),
@@ -3869,9 +4304,10 @@ impl App {
     }
 
     /// Ordered list of AirPlay paths to try for a selected device, best
-    /// first. Receivers that advertise PTP / transient pairing (HomePod,
-    /// Sonos) are tried over AirPlay 2 first; legacy receivers over RAOP
-    /// first. The other path is always appended as a fallback, and an
+    /// first. Receivers that require AirPlay 2, Apple TVs and HomePods that
+    /// offer it, and speakers a person found silent over AirPlay 1 are
+    /// tried over AirPlay 2 first (see [`Self::airplay_route`]); others over
+    /// RAOP first. The other path is always appended as a fallback, and an
     /// AirPlay 2 sibling at the same IP is used when the `_raop` and
     /// `_airplay` records didn't merge into one entry.
     /// `discovery` is None for a manually added receiver, which is never
@@ -3907,15 +4343,17 @@ impl App {
         };
         let raop = renderer.supports_legacy_raop();
 
-        // Prefer AirPlay 2 only for receivers that genuinely REQUIRE it
-        // (HomePods, AP2-only devices). Packet-capture verified: iTunes
-        // streams to a current-firmware Sonos via classic RAOP (auth-setup
-        // opener, realtime UDP, NTP timing) — advertising PTP/buffered
-        // does NOT mean the receiver wants them from third-party senders.
-        let ap2_centric = renderer.requires_airplay2()
+        // AirPlay 2 first for receivers that require it (HomePods, AP2-only
+        // devices), for Apple TVs that offer it, and where the speaker's
+        // record says so; AirPlay 1 first for everything else.
+        // Packet-capture verified: iTunes streams to a current-firmware
+        // Sonos via classic RAOP (auth-setup opener, realtime UDP, NTP
+        // timing) — advertising PTP/buffered does NOT mean the receiver
+        // wants them from third-party senders.
+        let ap2_centric = self.airplay_route(renderer).airplay2_first
             || ap2
                 .as_ref()
-                .map(|r| r.requires_airplay2())
+                .map(|r| r.airplay2_first())
                 .unwrap_or(false)
             || (ap2.is_some() && !raop);
 
@@ -3939,6 +4377,26 @@ impl App {
         out
     }
 
+    pub(crate) fn homepod_clock_observer(&self, renderer: &AirPlayRenderer) -> Option<crate::airplay::evidence::ClockObserver> {
+        let id = renderer.stable_id();
+        if !crate::airplay::ap2_ptp::REMEMBER_HOMEPOD_CLOCK_MODE || renderer.is_newcomer() ||
+            crate::airplay::discovery::is_instance_id(&id) {
+            return None;
+        }
+        let settings = self.user_config.clone();
+        Some(Arc::new(move |event| {
+            let mut config = settings.lock().unwrap();
+            let speaker = config.speaker_settings.entry(id.clone()).or_default();
+            let changed = event.record(speaker);
+            if speaker.is_default() {
+                config.speaker_settings.remove(&id);
+            }
+            if changed {
+                config.save();
+            }
+        }))
+    }
+
     /// Start a single AirPlay path (one entry from [`airplay_attempts`]).
     fn start_airplay_one(
         &self,
@@ -3947,7 +4405,7 @@ impl App {
         local_ip: IpAddr,
         hub: &crate::http_server::StreamHub,
     ) -> Result<ActiveSession, AttemptError> {
-        let start_volume = self.airplay_start_volume(&renderer.stable_id());
+        let (start_volume, adopt_volume_up_to) = self.airplay_start_volume(&renderer.stable_id());
         match transport {
             Transport::RaopLegacy => {
                 let samples_rx = hub.subscribe();
@@ -3956,7 +4414,8 @@ impl App {
                 // password typed for it, once.
                 let stored = !renderer.is_newcomer();
                 let (password, entered) = self.airplay_password_for(&renderer);
-                let latency_ms = self.delay_for_airplay(&renderer).latency_ms;
+                let delay = self.delay_for_airplay(&renderer);
+                let latency_ms = delay.latency_ms;
                 let (mfi_encryption, uncompressed_alac, opener_hint) = {
                     let uc = self.user_config.lock().unwrap();
                     (
@@ -3980,10 +4439,14 @@ impl App {
                 let notice = |detail: &str| self.record_error(format!("{}{} — {}", STILL_CONNECTING_PREFIX, name, detail));
                 let session = AirPlaySession::start_with_notices(
                     AirPlaySessionConfig {
+                        family: self.airplay_route(&renderer).family,
+                        loss_history: self.delay.loss_history.clone(),
+                        legacy_sync_depth: delay.legacy_sync_depth,
                         renderer,
                         routes,
                         samples_rx,
                         initial_volume: Some(start_volume),
+                        adopt_volume_up_to,
                         timeouts: crate::airplay::session::RaopTimeouts::STANDARD,
                         mfi_encryption,
                         uncompressed_alac,
@@ -4009,6 +4472,7 @@ impl App {
                     }
                 }
                 let session = session.map_err(|e| AttemptError::Other(format!("{:#}", e)))?;
+                self.delay.note_raop_minimum(&stable_id, session.receiver_min_ms());
                 // Up: RECORD answered, any password accepted.
                 if let Some(d) = self.airplay_discovery.as_deref() {
                     d.note_session(&session.renderer);
@@ -4020,10 +4484,20 @@ impl App {
                 // Nothing stored for a speaker goes to a newcomer.
                 let own = !renderer.is_newcomer();
                 let delay = self.delay_for_airplay(&renderer);
-                let (prefer_realtime, stored) = {
+                // The speaker's record keeps it off the buffered stream it
+                // couldn't take (see REMEMBER_BUFFERED_REFUSAL).
+                let route = self.airplay_route(&renderer);
+                let buffered_refused_before = route.buffered_refused;
+                let (stored, preferred_clock) = {
                     let uc = self.user_config.lock().unwrap();
-                    (uc.prefer_realtime_airplay, uc.airplay_pairings.get(&stable_id).filter(|_| own).cloned())
+                    (
+                        uc.airplay_pairings.get(&stable_id).filter(|_| own).cloned(),
+                        uc.speaker_settings.get(&stable_id).filter(|_| own).and_then(|s| s.airplay_clock_mode),
+                    )
                 };
+                let preferred_clock = crate::airplay::evidence::next_homepod_clock(
+                    if own { None } else { self.airplay_evidence(&stable_id) }, preferred_clock,
+                );
                 // Parsed before anything is dialled: a damaged entry is the
                 // config's fault, not a refusal from the receiver.
                 let stored_pairing = match stored.as_ref().map(StoredPairing::parse).transpose() {
@@ -4034,21 +4508,35 @@ impl App {
                     }
                 };
                 let addr = renderer.ip;
+                let clock_observer = self.homepod_clock_observer(&renderer);
                 let samples_rx = hub.subscribe();
                 match AirPlay2Session::start(AirPlay2SessionConfig {
+                    family: route.family,
+                    prior_need_ms: self.delay.need(&stable_id),
+                    loss_history: self.delay.loss_history.clone(),
+                    legacy_sync_depth: delay.legacy_sync_depth,
                     renderer,
                     local_ip,
                     samples_rx,
                     initial_volume: Some(start_volume),
-                    prefer_realtime,
+                    adopt_volume_up_to,
+                    prefer_realtime: route.prefer_realtime,
                     latency_ms: delay.latency_ms,
                     stored_pairing,
                     homepod_realtime: delay.homepod_realtime,
                     homepod_latency_ms: delay.homepod_latency_ms,
+                    buffered_refused_before,
+                    preferred_clock,
+                    clock_observer,
                 }) {
                     Ok(session) => {
                         if let Some(d) = self.airplay_discovery.as_deref() {
                             d.note_session(&session.renderer);
+                        }
+                        // What the HomePods said they need sets their floor
+                        // on the connects after this one.
+                        if let Some(need) = session.need_for_next_session() {
+                            self.delay.note_need(&stable_id, need);
                         }
                         Ok(ActiveSession::AirPlay2(session))
                     }
@@ -4061,11 +4549,22 @@ impl App {
     fn pair_for_job(self: &Arc<Self>, id: String, name: String) -> Result<(), String> {
         check_job()?;
         let (paired, result) = std::sync::mpsc::channel();
-        self.begin_pin_pairing(id, name, Some(paired));
+        let job = crate::engine::cancel::binding();
+        let phase = job.as_ref().and_then(|j| j.pairing.as_ref());
+        if let Some(report) = phase { report(true); }
+        let end = Instant::now() + Duration::from_millis(crate::engine::place::numbers::PICK_CODE_MS);
+        let cancelled = self.begin_pin_pairing(id, name, Some(paired)).ok_or(CODE_WINDOW_CLOSED)?;
         loop {
             check_job()?;
+            if cancelled.load(Ordering::Acquire) || self.is_shutting_down() || Instant::now() >= end {
+                cancelled.store(true, Ordering::Release);
+                return Err(CODE_WINDOW_CLOSED.into());
+            }
             match result.recv_timeout(Duration::from_millis(100)) {
-                Ok(()) => return check_job(),
+                Ok(()) => {
+                    if let Some(report) = phase { report(false); }
+                    return check_job();
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(CODE_WINDOW_CLOSED.into()),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             }
@@ -4086,22 +4585,23 @@ impl App {
     /// been reaped by the receiver. On success the credentials are stored
     /// and we reconnect, which pair-verifies and streams.
     ///
-    /// A switch or test chime from the window can ask the person for the PIN.
+    /// A local speaker pick or a test chime from the window can ask for the PIN.
     ///
     /// [`submit_pin`]: App::submit_pin
-    fn begin_pin_pairing(self: &Arc<Self>, id: String, name: String, paired: Option<std::sync::mpsc::Sender<()>>) {
+    fn begin_pin_pairing(self: &Arc<Self>, id: String, name: String, paired: Option<std::sync::mpsc::Sender<()>>) -> Option<Arc<AtomicBool>> {
         let picks_seen = self.user_pick_count();
         let cancelled = Arc::new(AtomicBool::new(false));
         // Reserve the single ceremony slot; holding it also blocks
         // re-selects of this device (see select_speaker_opts).
         {
             let mut slot = self.pin_ceremony.lock().unwrap();
-            if crate::engine::cancel::cancelled() { return; }
+            if crate::engine::cancel::cancelled() { return None; }
             if let Some(existing) = slot.as_ref() {
-                if existing.id == id { return; }
+                if existing.id == id && !existing.ended() { return None; }
                 existing.cancelled.store(true, Ordering::Release);
             }
             *slot = Some(PinCeremonyState {
+                job: crate::engine::cancel::binding(),
                 id: id.clone(),
                 name: name.clone(),
                 stage: PinStage::Starting,
@@ -4113,16 +4613,17 @@ impl App {
 
         let Some(renderer) = self.find_airplay_renderer(&id) else {
             self.record_error(format!("Can't pair {} — it's no longer discovered.", name));
-            return;
+            return None;
         };
         let local_ip = match self.local_ip_toward(renderer.ip) {
             Ok(ip) => ip,
             Err(e) => {
                 self.record_error(format!("Can't pair {}: {}", name, e));
-                return;
+                return None;
             }
         };
 
+        let cancellation = cancelled.clone();
         let job = crate::engine::cancel::binding();
         let app = self.clone();
         std::thread::Builder::new()
@@ -4269,7 +4770,7 @@ impl App {
                     }
                 }
             })
-            .ok();
+            .ok().map(|_| cancellation)
     }
 
     pub(crate) fn play_after_pairing(self: &Arc<Self>, id: &str, picks_seen: u64) {
@@ -4403,6 +4904,7 @@ impl App {
             .lock()
             .unwrap()
             .as_ref()
+            .filter(|s| !s.ended())
             .map(|s| (s.id.clone(), s.name.clone()))
     }
 
@@ -4413,7 +4915,7 @@ impl App {
     pub fn pending_pin_pairing(&self) -> Option<(String, String)> {
         let guard = self.pin_ceremony.lock().unwrap();
         match guard.as_ref() {
-            Some(s) if matches!(s.stage, PinStage::AwaitingPin { .. }) => {
+            Some(s) if !s.ended() && matches!(s.stage, PinStage::AwaitingPin { .. }) => {
                 Some((s.id.clone(), s.name.clone()))
             }
             _ => None,
@@ -4424,7 +4926,7 @@ impl App {
         use crate::settings::port::{CodeAsk, CodeStage};
         let slot = self.pin_ceremony.lock().unwrap();
         let state = slot.as_ref()?;
-        if state.cancelled.load(Ordering::Acquire) { return None; }
+        if state.ended() { return None; }
         let (stage, seconds_left) = match &state.stage {
             PinStage::Starting => (CodeStage::Starting, None),
             PinStage::Pairing => (CodeStage::Checking, None),
@@ -4455,7 +4957,7 @@ impl App {
     /// Give the pairing waiting for its code `answer`.
     fn answer_pin(&self, id: &str, answer: PinAnswer) -> bool {
         let mut guard = self.pin_ceremony.lock().unwrap();
-        let Some(state) = guard.as_mut().filter(|s| s.id == id && !s.cancelled.load(Ordering::Acquire)) else {
+        let Some(state) = guard.as_mut().filter(|s| s.id == id && !s.ended()) else {
             return false;
         };
         let next = match answer {
@@ -4525,17 +5027,33 @@ impl App {
         self.session.lock().unwrap().as_ref().is_some_and(ActiveSession::has_volume_control)
     }
 
-    /// The level an AirPlay session starts the speaker at: the current
-    /// one, so a reconnect or a switch keeps what the window and Windows
-    /// show, else a default.
-    /// The level an AirPlay speaker starts at: the one last used with it,
-    /// 25 the first time. Never louder: its own level can't be read.
-    fn airplay_start_volume(&self, id: &str) -> u32 {
+    /// App starting level and, when there is no newer app choice, the
+    /// maximum at which to adopt a level the receiver reports.
+    fn airplay_start_volume(&self, id: &str) -> (u32, Option<u32>) {
+        let cfg = self.user_config.lock().unwrap();
+        let settings = cfg.speaker_settings.get(id);
+        let job = crate::engine::cancel::binding();
+        let speaker = job.as_ref()
+            .filter(|_| !crate::airplay::discovery::is_instance_id(id))
+            .map(|job| job.speaker.clone())
+            .unwrap_or_else(|| crate::model::SpeakerId::new(id));
+        let limit = settings.and_then(|s| s.volume_limit)
+            .or_else(|| cfg.speaker_settings.get(speaker.as_str()).and_then(|s| s.volume_limit)).unwrap_or(100);
         if let Some(level) = crate::engine::cancel::welcome_level() {
-            return u32::from(level.min(self.volume_limit(id).unwrap_or(100)));
+            return (u32::from(level.min(limit)), None);
         }
-        let s = self.speaker_settings(id);
-        start_level(s.level, s.level_at, unix_seconds(), self.volume_limit(id)) as u32
+        let mut level = settings.and_then(|s| s.level);
+        let mut at = settings.and_then(|s| s.level_at);
+        if let Some(kept) = cfg.sound_place.as_ref().and_then(|place| place.levels.get(&speaker)) {
+            let kept_at = (kept.at.0.max(0) as u64) / 1000;
+            if at.is_none_or(|saved_at| kept_at >= saved_at) {
+                level = Some(kept.level);
+                at = Some(kept_at);
+            }
+        }
+        let now = unix_seconds();
+        let recent = level.is_some() && at.is_some_and(|at| now.saturating_sub(at) <= LEVEL_KEPT_FOR.as_secs());
+        (start_level(level, at, now, Some(limit)) as u32, (!recent).then_some(u32::from(limit)))
     }
 
     /// A fixed-volume player starts at full scale until the app has a level for it.
@@ -4582,7 +5100,19 @@ impl App {
     /// The speaker reported its level or mute (a Sonos event): Windows'
     /// slider follows, by whichever way the app moves it, unless this is
     /// the echo of the app's own change.
+    /// A level a speaker reported in an event: it moves Windows' slider
+    /// only when it came on the bound session's own volume subscription
+    /// (see [`Self::note_transport`]); a speaker played before, whose
+    /// subscription ends a moment after a switch, doesn't move it.
     pub fn speaker_reported_level(&self, volume: Option<u32>, mute: Option<bool>) {
+        if let Some((sid, from)) = crate::gena::delivery() {
+            let ours = matches!(self.session.lock().unwrap().as_ref(),
+                Some(ActiveSession::Upnp(s)) if s.gena.sid().as_deref() == Some(sid.as_str()));
+            if !ours {
+                debug!("volume event from {from} on a subscription of no session bound now: ignored");
+                return;
+            }
+        }
         if let Some((mb, muted)) = self.vsync.speaker_event(volume, mute) {
             push_windows_level(&self.windows_volume, crate::volume_sync::millibels_to_sonos(mb), muted);
         }
@@ -4636,6 +5166,7 @@ impl App {
     /// adapter choice, plus the monitor that pauses / resumes them as that
     /// adapter goes down and comes back.
     pub fn start_discovery(self: &Arc<Self>, ssdp_interval: Duration) {
+        self.search_restarted();
         let adapters = discovery_net::list_adapters();
         let resolved = self.resolve_scope(&adapters);
         info!("discovery: {:?}", resolved);
@@ -4764,13 +5295,22 @@ impl App {
         let _serial = self.scope_apply.lock().unwrap();
         let adapters = discovery_net::list_adapters();
         let new = self.resolve_scope(&adapters);
-        *self.adapters_cache.lock().unwrap() = adapters;
+        let active = |list: &[NetAdapter]| list.iter().filter_map(|a| Some((a.key.clone(), a.usable_ipv4()?))).collect::<Vec<_>>();
+        let mut cache = self.adapters_cache.lock().unwrap();
+        let networks_changed = new == Resolved::All && active(&cache) != active(&adapters);
+        *cache = adapters;
+        drop(cache);
         let old = std::mem::replace(&mut *self.discovery_scope.lock().unwrap(), new.clone());
-        if old == new {
+        let changed_network = std::mem::take(&mut self.search_status.lock().unwrap().network_changed);
+        if old == new && !networks_changed {
+            if changed_network && !matches!(new, Resolved::Paused { .. }) {
+                self.trigger_rescan();
+            }
             self.retry_failed_airplay_discovery(&new);
             self.retry_failed_sendspin_discovery();
             return;
         }
+        self.search_restarted();
         match &new {
             Resolved::All => info!("discovery: searching on every adapter"),
             Resolved::Active { name, ip } => info!("discovery: searching on {} ({})", name, ip),
@@ -4779,17 +5319,17 @@ impl App {
             }
         }
         if let Some(ctl) = self.mdns.lock().unwrap().as_ref() {
-            match ctl.apply(&new) {
+            match ctl.search(&new, true) {
                 Ok(()) => *self.discovery_error.lock().unwrap() = None,
                 Err(e) => self.note_discovery_failure(&e),
             }
         }
-        self.sync_sendspin_discovery();
+        self.search_sendspin(true);
         if let Some(d) = self.discovery.as_ref() {
             d.clear();
         }
         if !matches!(new, Resolved::Paused { .. }) {
-            self.trigger_rescan();
+            self.request_scan(false);
         }
     }
 
@@ -4828,6 +5368,7 @@ impl App {
             if uc.discovery_adapter == choice {
                 return;
             }
+            self.search_restarted();
             uc.discovery_adapter = choice;
             uc.save();
         }
@@ -4838,18 +5379,39 @@ impl App {
             .ok();
     }
 
-    /// Fire a one-shot SSDP M-SEARCH on the same interface the periodic
-    /// loop uses. Runs on a detached thread because `discover_once`
-    /// blocks for ~3 s waiting for responses; the GUI button doesn't
-    /// want to freeze. Results land in `DiscoveryState::replace` and
-    /// are picked up by the next `speaker_view()` call.
+    pub(crate) fn search_restarted(&self) -> Instant {
+        self.search_status.lock().unwrap().restart()
+    }
+
+    pub(crate) fn discovery_network_changed(&self) {
+        let mut status = self.search_status.lock().unwrap();
+        status.restart();
+        status.network_changed = true;
+    }
+
+    pub(crate) fn search_failed(&self, started: Instant, reason: String) {
+        let mut status = self.search_status.lock().unwrap();
+        if status.started == started {
+            status.error = Some(reason);
+        }
+    }
+
+    pub(crate) fn speaker_search_enabled(&self) -> bool {
+        self.discovery.is_some() || self.airplay_discovery.is_some() || self.sendspin_search_enabled()
+    }
+
+    /// Refresh every enabled speaker search on the selected network.
     pub fn trigger_rescan(self: &Arc<Self>) {
-        let Some(discovery) = self.discovery.clone() else {
-            warn!("trigger_rescan: discovery disabled");
+        self.request_scan(true);
+    }
+
+    fn request_scan(self: &Arc<Self>, refresh_browsers: bool) {
+        let discovery = self.discovery.clone();
+        if discovery.is_none() && (!refresh_browsers || !self.speaker_search_enabled()) {
             return;
-        };
-        // Skip if a scan is already running — the user can hammer the
-        // button but we don't need two scans racing.
+        }
+        if refresh_browsers { self.rescan_browsers.store(true, Ordering::Release); }
+        // Only one scan can publish results at a time.
         if self.rescan_in_flight.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -4859,47 +5421,65 @@ impl App {
             if let Resolved::Paused { name } = &*self.discovery_scope.lock().unwrap() {
                 self.record_error(format!(
                     "Speaker search is paused: the network adapter \"{}\" is unavailable. \
-                     It resumes when the adapter is back; \"Look for speakers on\" under \
+                     It resumes when the adapter is back; \"Search for speakers on\" under \
                      \"Speaker missing?\" chooses another.",
                     name
                 ));
             }
             return;
         };
+        let started = self.search_restarted();
         let app = self.clone();
         let spawned = std::thread::Builder::new()
             .name("stream-to-speaker-rescan".to_string())
             .spawn(move || {
-                match crate::ssdp::discover_once(Duration::from_secs(3), iface, discovery.memory()) {
-                    // Searched the old network; the scope moved meanwhile.
-                    Ok(_) if app.ssdp_scope() != scope => {}
-                    Ok(found) => {
-                        let n = found.len();
-                        info!("manual rescan: {} renderer(s) found", n);
-                        discovery.replace(found);
-                        app.follow_topology();
-                        let now = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs() as i64)
-                            .unwrap_or(0);
-                        app.last_rescan_count.store(n, Ordering::Release);
-                        app.last_rescan_finished_unix.store(now, Ordering::Release);
+                if app.rescan_browsers.swap(false, Ordering::AcqRel) {
+                    let _serial = app.scope_apply.lock().unwrap();
+                    let scope = app.current_discovery_scope();
+                    if let Some(ctl) = app.mdns.lock().unwrap().as_ref() {
+                        match ctl.search(&scope, true) {
+                            Ok(()) => *app.discovery_error.lock().unwrap() = None,
+                            Err(e) => app.note_discovery_failure(&e),
+                        }
                     }
-                    Err(e) => {
-                        // A failed scan is not "no speakers found" —
-                        // surface it as an error banner instead of the
-                        // scan-complete label.
-                        app.record_error(format!("Couldn't scan for speakers: {}", e));
+                    app.search_sendspin(true);
+                }
+                if let Some(discovery) = discovery {
+                    match crate::ssdp::discover_once(Duration::from_secs(3), iface, discovery.memory()) {
+                        // Searched the old network; the scope moved meanwhile.
+                        Ok(_) if app.ssdp_scope() != scope || app.search_status.lock().unwrap().started != started => {}
+                        Ok(found) => {
+                            let n = found.len();
+                            info!("manual rescan: {} renderer(s) found", n);
+                            discovery.replace(found);
+                            app.follow_topology();
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs() as i64)
+                                .unwrap_or(0);
+                            app.last_rescan_count.store(n, Ordering::Release);
+                            app.last_rescan_finished_unix.store(now, Ordering::Release);
+                        }
+                        Err(e) => {
+                            // A failed scan is not "no speakers found" —
+                            // surface it as an error banner instead of the
+                            // scan-complete label.
+                            app.search_failed(started, e.to_string());
+                        }
                     }
                 }
                 app.rescan_in_flight.store(false, Ordering::Release);
+                let pending = app.rescan_browsers.load(Ordering::Acquire) || app.search_status.lock().unwrap().started != started;
+                if pending && !app.is_shutting_down() && app.ssdp_scope().iface().is_some() {
+                    app.trigger_rescan();
+                }
             });
         if let Err(e) = spawned {
             // If the thread never started, nothing will clear the
             // in-flight flag — reset it here or every later rescan
             // would no-op at the swap guard above.
             self.rescan_in_flight.store(false, Ordering::Release);
-            self.record_error(format!("Couldn't start speaker scan: {}", e));
+            self.search_failed(started, e.to_string());
         }
     }
 
@@ -5040,8 +5620,8 @@ impl App {
         self.web_access.is_enabled()
     }
 
-    /// Turn the web page and the JSON API on or off. On needs the secret
-    /// their link carries: the stored one, or one made now and saved.
+    /// Turn the phone page and its controls on or off. Enabling them needs
+    /// the key in the link: the stored one, or one made now and saved.
     pub fn set_web_ui_enabled(&self, enabled: bool) -> Result<(), String> {
         if enabled {
             self.load_or_make_web_secret()?;
@@ -5050,6 +5630,54 @@ impl App {
             info!("web UI: {}", if enabled { "enabled" } else { "disabled" });
         }
         Ok(())
+    }
+
+    /// *Control from your phone*, the person's switch: the web UI turned on
+    /// or off now and the choice saved. Turning it off takes effect at
+    /// once, saved or not; one that couldn't be saved is listed for saving
+    /// again (see [`Self::unsaved_closures`]).
+    pub fn set_phone_enabled(&self, on: bool) -> Result<(), String> {
+        self.set_web_ui_enabled(on)?;
+        let mut cfg = self.user_config.lock().unwrap();
+        cfg.phone_enabled = on;
+        let saved = cfg.try_save();
+        self.note_closing(Closing::Phone, !on, saved);
+        Ok(())
+    }
+
+    /// `closed`: access of the kind `what` closed just now, and whether
+    /// that was saved; else it opened again, and nothing of it waits.
+    fn note_closing(&self, what: Closing, closed: bool, saved: Result<(), String>) {
+        let mut pending = self.unsaved_closures.lock().unwrap();
+        match saved {
+            Err(e) if closed => {
+                warn!("couldn't save closing {what:?}: {e}; it opens again at the next start unless saved");
+                pending.insert(what);
+            }
+            _ => {
+                pending.remove(&what);
+            }
+        }
+    }
+
+    /// Access closed in this run that the settings file still holds open:
+    /// until a save goes through, the next start opens it again. None once
+    /// any save has gone through, which holds the settings as they are now.
+    pub(crate) fn unsaved_closures(&self) -> std::collections::BTreeSet<Closing> {
+        let healthy = self.user_config.lock().unwrap().save_health().problem().is_none();
+        let mut pending = self.unsaved_closures.lock().unwrap();
+        if healthy { pending.clear(); }
+        pending.clone()
+    }
+
+    /// Save the settings as they are now, for a change that couldn't be
+    /// saved before (*Save again*).
+    pub fn save_settings_again(&self) -> Result<(), String> {
+        let saved = self.user_config.lock().unwrap().try_save();
+        if let Err(e) = &saved {
+            warn!("the settings couldn't be saved again: {e}");
+        }
+        saved
     }
 
     /// The web UI's link, `http://<this PC>:<port>/r/<key>/`, while it is
@@ -5124,9 +5752,16 @@ impl App {
     }
 
     /// What this start did to the phone's link and the scripts key because
-    /// the port changed, if anything.
+    /// the port changed, if anything. A move that couldn't be saved counts
+    /// as saved once any save has gone through since: the settings in
+    /// memory hold the new port and keys, so that save wrote them too.
     pub fn link_move(&self) -> Option<LinkMove> {
-        self.link_move.lock().unwrap().clone()
+        let healthy = self.user_config.lock().unwrap().save_health().problem().is_none();
+        let mut moved = self.link_move.lock().unwrap();
+        if let Some(m) = moved.as_mut().filter(|m| !m.saved && healthy) {
+            m.saved = true;
+        }
+        moved.clone()
     }
 
     /// A separate bearer key for scripts. Rotating it never invalidates a phone link.
@@ -5151,7 +5786,7 @@ impl App {
         Ok(())
     }
 
-    /// Replace the web UI's secret: the current link and API key stop
+    /// Replace the web UI's secret: the current phone link and its controls stop
     /// working with their next request. The new secret takes effect only
     /// once config.json holds it: one only this run knew would be undone
     /// by the next start, which brings back the link the user meant to
@@ -5325,8 +5960,9 @@ impl App {
             .as_deref()
             .filter(|id| id.starts_with("airplay:"))
             .map(|id| self.airplay_latency_ms_for(id));
+        let searching = self.speaker_search_enabled();
         let discovery = match &*self.discovery_scope.lock().unwrap() {
-            _ if self.config.no_discovery && self.airplay_discovery.is_none() => {
+            _ if !searching => {
                 "off".to_string()
             }
             Resolved::All => match self.config.ssdp_iface {
@@ -5396,6 +6032,11 @@ impl App {
     // -------------------------------------------------------------------
     // Per-speaker settings
     // -------------------------------------------------------------------
+
+    pub(crate) fn song_titles_for(&self, id: &str) -> bool {
+        let config = self.user_config.lock().unwrap();
+        config.speaker_settings.get(id).and_then(|s| s.song_titles).unwrap_or(config.forward_now_playing)
+    }
 
     pub fn speaker_settings(&self, id: &str) -> SpeakerSettings {
         self.user_config
@@ -5636,15 +6277,14 @@ impl App {
     /// for the speaker. Called once the window or the headless loop has
     /// ended, after [`App::request_shutdown`].
     pub fn shut_down(self: &Arc<Self>) {
-        self.shut_down_within(QUIT_CONNECT_WAIT, QUIT_TEARDOWN_WAIT);
+        self.shut_down_within(QUIT_TEARDOWN_WAIT);
     }
 
-    /// [`App::shut_down`] waiting at most `connect_wait` for a connect in
-    /// flight and `teardown_wait` for the speaker to answer; a second
-    /// Ctrl+C ([`App::quit_without_waiting`]) ends both waits.
-    pub(crate) fn shut_down_within(self: &Arc<Self>, connect_wait: Duration, teardown_wait: Duration) {
-        self.shut_down_with(connect_wait, teardown_wait, |app, done_tx| {
+    /// Give a bound speaker at most `teardown_wait` to stop.
+    pub(crate) fn shut_down_within(self: &Arc<Self>, teardown_wait: Duration) {
+        self.shut_down_with(teardown_wait, |app, done_tx| {
             std::thread::Builder::new().name("stream-to-speaker-quit".into()).spawn(move || {
+                app.save_airplay_loss();
                 app.stop_sendspin();
                 let s = app.session.lock().unwrap().take().map(|s| app.releasing(s, None));
                 if let Some(s) = s { s.stop(); }
@@ -5655,7 +6295,6 @@ impl App {
 
     fn shut_down_with(
         self: &Arc<Self>,
-        connect_wait: Duration,
         teardown_wait: Duration,
         spawn: impl FnOnce(Arc<Self>, crossbeam_channel::Sender<()>) -> std::io::Result<std::thread::JoinHandle<()>>,
     ) {
@@ -5664,10 +6303,6 @@ impl App {
         // it set up instead of leaving the speaker with an abandoned
         // session. Not saved: the next start streams as usual.
         self.streaming_enabled.store(false, Ordering::Release);
-        let end = Instant::now() + connect_wait;
-        while self.connecting_to().is_some() && Instant::now() < end && !self.quitting_now() {
-            std::thread::sleep(Duration::from_millis(20));
-        }
         info!("shutdown: tearing down active session");
         let (done_tx, done) = crossbeam_channel::bounded::<()>(1);
         let spawned = spawn(self.clone(), done_tx);
@@ -5715,16 +6350,31 @@ impl App {
     /// refuses from one that was tried and didn't happen. `id` is a
     /// speaker's, or This PC's ([`crate::model::phone::THIS_PC_ID`]).
     pub(crate) fn switch_from_remote(self: &Arc<Self>, id: &str) -> Result<(), Declined> {
+        self.switch_from_remote_surface(id, crate::model::Surface::Api)
+    }
+
+    pub(crate) fn switch_from_remote_surface(self: &Arc<Self>, id: &str, from: crate::model::Surface) -> Result<(), Declined> {
         if self.is_shutting_down() {
             return Err(Declined::Refused(format!("{} is quitting: no speaker can be chosen now.", PRODUCT_NAME)));
         }
         if id == crate::model::phone::THIS_PC_ID {
             return self.command_and_wait(
-                crate::model::Surface::Api,
+                from,
                 crate::model::Command::Switch { place: crate::model::Place::ThisPc, way: None },
             );
         }
-        self.switch_from(crate::model::Surface::Api, id)
+        // The stream server answers before the rules for where the sound
+        // plays have started: until they have, a pick from the network
+        // waits for them, so it is asked what any pick is asked (a
+        // confirmation the window must give first, among others).
+        if self.command_sink.get().is_none() {
+            return Err(Declined::Failed(format!("{PRODUCT_NAME} is still starting. Try again in a moment.")));
+        }
+        if let Some(output) = id.strip_prefix(crate::model::phone::OUTPUT_PREFIX) {
+            return self.command_and_wait(from,
+                crate::model::Command::SwitchOutput(crate::model::PcOutputId::new(output)));
+        }
+        self.switch_from(from, id)
     }
 
     /// Send `cmd` to the engine from `from` and wait for its answer: `Ok`
@@ -5762,6 +6412,7 @@ impl App {
 
     pub fn request_shutdown_from(&self, from: crate::model::Surface) {
         if self.update_install.begin_quit(&self.shutdown) {
+            self.streaming_enabled.store(false, Ordering::Release);
             if let Some(hook) = self.on_quit.get() {
                 hook(from);
             }
@@ -5813,13 +6464,14 @@ impl App {
     }
 
     /// Connect to `id` and make it what plays, for the engine, on the
-    /// calling thread. A pick in the app's own window may ask for a secret.
-    pub(crate) fn engine_connect(self: &Arc<Self>, id: &str, window: bool) -> Result<(), String> {
+    /// calling thread. A local pick may ask for a secret. Only a window
+    /// pick may use a receiver with a conflicting identity.
+    pub(crate) fn engine_connect(self: &Arc<Self>, id: &str, interactive: bool, window: bool) -> Result<(), String> {
         *self.connecting.lock().unwrap() = Some(self.speaker_name(id).unwrap_or_else(|| id.to_string()));
         // A connect that was left behind can end after the next one's
         // password was typed: that one is not this connect's to forget.
         let typed = self.typed_passwords.load(Ordering::Acquire);
-        let result = self.select_speaker_opts(id, window, window);
+        let result = self.select_speaker_opts(id, interactive, window);
         self.forget_typed_password_before(id, typed);
         *self.connecting.lock().unwrap() = None;
         self.clear_connecting_notice();
@@ -5831,13 +6483,30 @@ impl App {
         self.airplay_asked_password.lock().unwrap().contains(id)
     }
 
-    /// A transport event from the bound UPnP speaker (the NOTIFY route).
+    /// A transport event (the NOTIFY route), with the subscription it came
+    /// on: the HTTP server checked that it is one of the app's own live
+    /// subscriptions, from the unit it was made with (see
+    /// `gena::delivering`). The engine takes it as the bound session's only
+    /// when it came on that session's own transport subscription, so that an
+    /// event of the speaker played before a switch is never taken for the
+    /// one played after it. Outside a NOTIFY (the app's own tests) it is the
+    /// bound session's.
     pub fn note_transport(&self, change: crate::gena::TransportChange) {
-        *self.transport_change.lock().unwrap() = Some(change);
+        let sid = crate::gena::delivery().map(|(sid, _)| sid);
+        *self.transport_change.lock().unwrap() = Some((sid, change));
     }
 
-    pub(crate) fn take_transport_change(&self) -> Option<crate::gena::TransportChange> {
+    /// The last transport event, with the subscription it came on.
+    pub(crate) fn take_transport_change(&self) -> Option<(Option<String>, crate::gena::TransportChange)> {
         self.transport_change.lock().unwrap().take()
+    }
+
+    /// The transport subscription of the bound UPnP session, while it has one.
+    pub(crate) fn bound_transport_sid(&self) -> Option<String> {
+        match self.session.lock().unwrap().as_ref() {
+            Some(ActiveSession::Upnp(s)) => s.transport.as_ref().and_then(|t| t.sid()),
+            _ => None,
+        }
     }
 
     /// A topology event (the NOTIFY route). It counts only as the event of
@@ -5860,13 +6529,13 @@ impl App {
         }
         let playing = match self.session.lock().unwrap().as_ref() {
             Some(ActiveSession::Upnp(s)) if s.topology.as_ref().and_then(|t| t.sid()).as_deref() == Some(sid.as_str()) => {
-                s.renderer.udn.as_deref().map(|u| u.trim_start_matches("uuid:").to_string())
+                s.renderer.udn.as_deref().map(|u| (u.trim_start_matches("uuid:").to_string(), self.session_number()))
             }
             _ => None,
         };
         let changed = {
             let mut watch = self.topology_watch.lock().unwrap();
-            match watch.system_for(&sid, playing.as_deref(), &groups) {
+            match watch.system_for(&sid, playing.as_ref().map(|(uuid, _)| uuid.as_str()), &groups) {
                 Ok(system) => system.is_some_and(|i| watch.heard(i, &groups)),
                 Err(()) => {
                     debug!("topology event from {} for another Sonos system, or on no subscription of its own: ignored", from);
@@ -5874,9 +6543,8 @@ impl App {
                 }
             }
         };
-        if playing.is_some() {
-            self.follow_playing_group(&groups);
-            *self.topology.lock().unwrap() = Some(groups);
+        if let Some((_, number)) = playing {
+            self.follow_playing_group(number, &groups);
         }
         if changed {
             self.search_for_group_change();
@@ -5886,22 +6554,27 @@ impl App {
     /// The playing Sonos room's group as the Sonos app changed it, from the
     /// room's own subscription: its rooms (Windows' name for the output
     /// follows) and the route its volume takes, with the volume events
-    /// that follow that route. The addresses admitted for its stream stay
-    /// those it named when it connected.
-    fn follow_playing_group(self: &Arc<Self>, groups: &[crate::sonos::ZoneGroup]) {
-        let number = self.session_number();
-        let (resubscribe, name) = {
+    /// that follow that route. A room's stream grant lasts for this session.
+    fn follow_playing_group(self: &Arc<Self>, number: u64, groups: &[crate::sonos::ZoneGroup]) {
+        let (followed, resubscribe, name) = {
             let mut guard = self.session.lock().unwrap();
             let Some(ActiveSession::Upnp(s)) = guard.as_mut() else { return };
             let Some(uuid) = s.renderer.udn.as_deref().map(|u| u.trim_start_matches("uuid:").to_string()) else { return };
-            let Some(group) = groups.iter().find(|g| g.coordinator_uuid == uuid) else { return };
-            let events = s.renderer.volume_event_url().to_string();
-            if !crate::sonos::follow_group(&mut s.renderer, group) {
-                return;
+            if self.session_number() != number { return; }
+            *self.topology.lock().unwrap() = Some(groups.to_vec());
+            let Some(group) = groups.iter().find(|g| g.coordinator_uuid == uuid || g.members.iter().any(|m| m.uuid == uuid)) else { return };
+            if let Some(grant) = &mut s.stream_grant {
+                grant.include_rooms(&crate::sonos::room_addresses(group));
             }
+            if group.coordinator_uuid != uuid { return; }
+            let events = s.renderer.volume_event_url().to_string();
+            let followed = crate::sonos::follow_group(&mut s.renderer, group);
             let now = s.renderer.volume_event_url().to_string();
-            ((now != events).then(|| (s.gena.clone(), now)), s.renderer.display_name())
+            (followed, (now != events).then(|| (s.gena.clone(), now)), s.renderer.display_name())
         };
+        if !followed {
+            return;
+        }
         info!("Sonos: this PC's sound plays on {}", name);
         #[cfg(windows)]
         crate::endpoint_name::update_endpoint_name(Some(&name));
@@ -5953,7 +6626,7 @@ impl App {
         for r in list.iter_mut() {
             let unit = r.udn.as_deref().map(|u| u.trim_start_matches("uuid:").to_string());
             if let Some(g) = groups.iter().find(|g| Some(&g.coordinator_uuid) == unit.as_ref()) {
-                crate::sonos::follow_group(r, g);
+                crate::sonos::name_members(r, g);
             }
         }
         if !list.iter().any(|r| r.stable_id() == id) {
@@ -5968,8 +6641,8 @@ impl App {
     /// its transport plays the address this PC gave the room. Nothing is
     /// sent to either room. The new session listens to `to`'s volume,
     /// transport and group events, and what may fetch the stream is
-    /// `to`'s, as a pick of `to` would grant it: its addresses, its
-    /// group's and the devices allowed for it. The old room's grant and
+    /// the rooms already admitted plus the new group and devices allowed
+    /// for its coordinator. The old room's grant and
     /// subscriptions end once the new session is bound, so the stream is
     /// never refused in between. The id of the room it moved to, if it
     /// did.
@@ -6011,11 +6684,12 @@ impl App {
         let transport = to.av_transport_event_url.as_deref().and_then(subscribe);
         let topology = to.zone_group_topology_control_url.as_deref().and_then(crate::sonos::topology_event_url).and_then(|url| subscribe(&url));
         let id = to.stable_id();
-        let grant = self.grant_session(&id, to.stream_peers());
         let old = {
             let mut guard = self.session.lock().unwrap();
             match guard.take() {
                 Some(ActiveSession::Upnp(mut old)) if self.session_number() == number => {
+                    let mut grant = self.grant_session(&id, to.stream_peers());
+                    if let Some(before) = &old.stream_grant { grant.continue_from(before); }
                     let session = RendererSession {
                         renderer: to,
                         gena,
@@ -6028,9 +6702,8 @@ impl App {
                         stream_given_at: old.stream_given_at,
                         played_at: old.played_at,
                     };
-                    self.bind_session(&mut guard, ActiveSession::Upnp(session));
-                    // The room that played, out of the group now, may no
-                    // longer fetch the stream.
+                    self.bind_session(&mut guard, ActiveSession::Upnp(session), None);
+                    // Its rooms are now covered by the replacement grant.
                     drop(old.stream_grant.take());
                     old
                 }
@@ -6076,7 +6749,7 @@ impl App {
             }
             app.topology_watch.lock().unwrap().search_starts(Instant::now());
             if !app.is_shutting_down() {
-                app.trigger_rescan();
+                app.request_scan(false);
             }
         });
         if spawned.is_err() {
@@ -6311,6 +6984,26 @@ impl App {
         Some(TakenOff::Stopped)
     }
 
+    /// Play the current transport only if this binding still owns its URI.
+    /// A speaker that holds another source now (someone started something
+    /// else there while this PC's stream was paused) is left as it is.
+    pub(crate) fn play_held_stream(&self, number: u64) -> HeldStream {
+        let (avt, uri) = {
+            let guard = self.session.lock().unwrap();
+            let Some(ActiveSession::Upnp(r)) = guard.as_ref().filter(|_| self.session_number() == number) else { return HeldStream::NotPlayed };
+            (r.renderer.av_transport_control_url.clone(), r.stream_uri.clone())
+        };
+        let _asking = crate::engine::cancel::asking_speaker();
+        let Ok((current, title)) = upnp::get_media_info(&avt) else { return HeldStream::NotPlayed };
+        if current != uri && !current.trim().is_empty() && !same_origin(&current, &uri) {
+            return HeldStream::OtherSource { who: title.as_deref().and_then(upnp::other_pc_in_title) };
+        }
+        if current != uri || crate::engine::cancel::cancelled() || self.session_number() != number {
+            return HeldStream::NotPlayed;
+        }
+        if upnp::play(&avt).is_ok() { HeldStream::Played } else { HeldStream::NotPlayed }
+    }
+
     /// Give the bound UPnP speaker its stream again from the start: the
     /// same address with its metadata, then Play, so that nothing it held
     /// from before (a long pause, the stream taken off) plays first.
@@ -6372,6 +7065,7 @@ impl App {
 
     /// Record the release while the session lock still identifies the binding.
     pub(crate) fn releasing(&self, mut session: ActiveSession, speaker: Option<crate::model::SpeakerId>) -> ReleasingSession {
+        *self.delay_check.lock().unwrap() = Default::default();
         match &mut session {
             ActiveSession::Upnp(s) => { s.stream_grant.take(); }
             _ => { self.push_grant.lock().unwrap().take(); }
@@ -6389,6 +7083,8 @@ impl App {
             let number = job.number.load(Ordering::Acquire);
             if number != 0 && number == self.session_number() { guard.take().map(|s| self.releasing(s, Some(job.speaker.clone()))) } else { None }
         };
+        self.stream_gate.revoke_cancelled_setups();
+        self.prune_stream_clients();
         match session {
             Some(session) => (true, self.release_taken(session, true, Box::new(|| {}))),
             None => (false, None),
@@ -6433,6 +7129,7 @@ impl App {
         let app = self.clone();
         let stop = move |cell: &Mutex<Option<(ReleasingSession, Box<dyn FnOnce() + Send>)>>| {
             let Some((ReleasingSession { session, device }, then)) = cell.lock().unwrap().take() else { return };
+            let airplay = matches!(&session, ActiveSession::AirPlay(_) | ActiveSession::AirPlay2(_));
             match session {
                 ActiveSession::Upnp(s) if !tell_speaker => unsubscribe_all(&s),
                 other if tell_speaker => {
@@ -6446,6 +7143,7 @@ impl App {
                 }
                 other => other.stop(),
             }
+            if airplay { app.save_airplay_loss(); }
             drop(device);
             then();
         };
@@ -6466,8 +7164,92 @@ impl App {
     }
 
     // -------------------------------------------------------------------
-    // Test sound, refused devices, Lab, Music Assistant's level, limits
+    // Test sound, refused devices, advanced settings, Music Assistant's level, limits
     // -------------------------------------------------------------------
+
+    pub(crate) fn start_delay_check(&self, connection: u64, way: crate::model::situation::WayChoice, shown_ms: u32) -> Option<crate::delay::check::Check> {
+        use crate::delay::check::{Check, Setting};
+        let status = self.delay_status()?;
+        use crate::model::situation::WayChoice;
+        let selected = match status.kind {
+            crate::delay::Kind::Upnp | crate::delay::Kind::Sendspin | crate::delay::Kind::MusicAssistant => WayChoice::Native,
+            _ if status.choice == Some(crate::delay::DelayChoice::Steady) => WayChoice::AirPlaySteady,
+            _ => WayChoice::AirPlayShort,
+        };
+        if status.progress != crate::delay::Progress::Done || way != selected { return None; }
+        let guard = self.session.lock().unwrap();
+        let session = guard.as_ref().filter(|s| self.session_number() == connection && s.stable_id() == status.id)?;
+        let setting = Setting { route: session.delay_route(), own_ms: status.figure.own_ms,
+            floor_ms: status.figure.floor_ms, change_ms: status.change_ms };
+        let check = Check::new(status.id, connection, way, setting, shown_ms);
+        self.delay_check.lock().unwrap().active = Arc::downgrade(&check.audio);
+        Some(check)
+    }
+
+    pub(crate) fn finish_delay_check(&self, check: &crate::delay::check::Check, heard: crate::airplay::record::Heard) -> bool {
+        use crate::delay::check::{Measurement, Route};
+        {
+            let mut slot = self.delay_check.lock().unwrap();
+            if !slot.active.ptr_eq(&Arc::downgrade(&check.audio)) { return false; }
+            slot.active = Default::default();
+            if !check.audio.lock().unwrap().playing(Instant::now()) { return false; }
+        }
+        let Some(status) = self.delay_status().filter(|s| s.id == check.id && s.change_ms == check.setting.change_ms
+            && s.progress == crate::delay::Progress::Done) else { return false };
+        let measured = (heard == crate::airplay::record::Heard::Plays)
+            .then(|| Measurement { setting: check.setting, ms: check.delay_ms() });
+        {
+            let guard = self.session.lock().unwrap();
+            let Some(session) = guard.as_ref() else { return false };
+            if self.session_number() != check.connection || session.delay_route() != check.setting.route { return false; }
+            if let Some(m) = measured {
+                if m.adjusted(None, status.figure.own_ms, status.figure.floor_ms, status.change_ms).is_none() { return false; }
+                if crate::airplay::discovery::is_instance_id(&check.id) {
+                    self.delay_check.lock().unwrap().temporary = Some((check.way, m));
+                }
+            }
+        }
+        let realtime = check.way == crate::model::situation::WayChoice::AirPlayShort;
+        if let Route::AirPlay(way) = check.setting.route {
+            if heard == crate::airplay::record::Heard::Plays || realtime {
+                self.record_airplay_answer(&check.id, Some(way), realtime, heard);
+            }
+        }
+        if let Some(m) = measured.filter(|_| !crate::airplay::discovery::is_instance_id(&check.id)) {
+            let mut cfg = self.user_config.lock().unwrap();
+            cfg.speaker_settings.entry(check.id.clone()).or_default().checked_delay.insert(check.way, m);
+            cfg.save();
+        }
+        true
+    }
+
+    pub(crate) fn checked_delay_ms(&self, status: &crate::delay::DelayStatus, way: crate::model::situation::WayChoice, selected: bool) -> Option<u32> {
+        let measurement = if crate::airplay::discovery::is_instance_id(&status.id) {
+            self.delay_check.lock().unwrap().temporary.filter(|(w, _)| *w == way).map(|(_, m)| m)
+        } else {
+            self.user_config.lock().unwrap().speaker_settings.get(&status.id)?.checked_delay.get(&way).copied()
+        }?;
+        let route = if selected {
+            self.session.lock().unwrap().as_ref().filter(|s| s.stable_id() == status.id).map(|s| s.delay_route())
+        } else { None };
+        if crate::airplay::discovery::is_instance_id(&status.id) && route.is_none() { return None; }
+        measurement.adjusted(route, status.figure.own_ms, status.figure.floor_ms, status.change_ms)
+    }
+
+    pub(crate) fn ticks_playing(&self) -> bool {
+        self.delay_check.lock().unwrap().active.upgrade()
+            .is_some_and(|audio| audio.lock().unwrap().playing(Instant::now()))
+    }
+
+    /// Replace just this packet. Return whether the original PC sound was
+    /// audible so the normal playback indicator still describes its source.
+    pub(crate) fn replace_with_ticks(&self, samples: &mut [i16], ingress: Instant) -> Option<bool> {
+        let slot = self.delay_check.lock().unwrap();
+        let audio = slot.active.upgrade()?;
+        let mut audio = audio.lock().unwrap();
+        let source_heard = crate::silence::has_sound(samples);
+        audio.replace(samples, ingress, Instant::now()).then_some(source_heard)
+    }
 
     /// Play the test sound on whatever plays now: two short notes mixed
     /// into the stream.
@@ -6540,7 +7322,7 @@ impl App {
     /// and then lets go. A speaker that plays something else is left
     /// alone (it gets the chime only once a person confirmed that it may
     /// stop what plays there). Runs on the caller's thread: network I/O.
-    pub(crate) fn chime_beside(self: &Arc<Self>, id: &str, confirmed: bool, level: Option<u8>, in_window: bool) -> Result<(), String> {
+    pub(crate) fn chime_beside(self: &Arc<Self>, id: &str, confirmed: bool, level: Option<u8>, in_window: bool, gen: u64) -> Result<(), String> {
         check_job()?;
         let _asking = crate::engine::cancel::asking_speaker();
         let name = self.speaker_name(id).unwrap_or_else(|| id.to_string());
@@ -6555,7 +7337,7 @@ impl App {
         if let Some((speaker, r)) = upnp {
             let _device = self.wait_for_release(&speaker, Some(&r))?;
             let local = self.local_ip_toward(r.ip)?;
-            let uri = format!("http://{}{}", SocketAddr::new(local, self.stream_port()), CHIME_PATH);
+            let uri = format!("http://{}{}?play={gen}", SocketAddr::new(local, self.stream_port()), CHIME_PATH);
             let didl = chime_didl(&uri);
             let avt = &r.av_transport_control_url;
             self.set_chime_level(&speaker, level, &VolumeControl::upnp(&r), || match r.group_volume_control_url() {
@@ -6566,6 +7348,7 @@ impl App {
             upnp::set_av_transport_uri(avt, &uri, &didl, &upnp::TRANSPORT).map_err(|e| format!("{e:#}"))?;
             check_job()?;
             upnp::play(avt).map_err(|e| format!("{e:#}"))?;
+            self.hub.chime_evidence(gen, crate::http_server::ChimeEvidence::Play { accepted: Instant::now(), ip: r.ip });
             info!("test chime on {name} beside the place");
             return Ok(());
         }
@@ -6574,7 +7357,8 @@ impl App {
             return Err(format!("{name} can't play a test chime"));
         }
         let hub = crate::http_server::StreamHub::new();
-        let (session, _device) = chime_airplay(in_window, || self.start_airplay_from(id, manual.as_ref(), &hub),
+        let realtime_choice = self.delay_status_of(id).choice != Some(crate::delay::DelayChoice::Steady);
+        let (session, _device) = chime_airplay(in_window, || self.start_airplay_from(id, manual.as_ref(), &hub, |_| {}),
             |id, name| self.pair_for_job(id, name))?;
         if let Err(e) = check_job() {
             session.silence();
@@ -6613,22 +7397,58 @@ impl App {
             session.silence();
             return Err(e);
         }
+        if let Some(probe) = session.evidence_probe() {
+            self.hub.chime_evidence(gen, crate::http_server::ChimeEvidence::AirPlay {
+                reached: session.reached(), ip: session.ip(), way: probe.read().way,
+                realtime_choice: realtime_choice && probe.read().way.stream == crate::airplay::record::Stream::Realtime,
+            });
+        }
         session.stop();
         check_job()?;
         info!("test chime on {name} beside the place");
         Ok(())
     }
 
-    fn note_refused(&self, address: Peer, offer: Option<u64>) {
-        let owner = self.stream_gate.offered_by(offer);
-        let (speaker, session) = owner.map_or((None, 0), |(s, n)| (Some(s), n));
+    /// A discovery report can name a possible group member in a refusal.
+    /// Only the playing room’s own subscription can extend its live grant.
+    pub(crate) fn reported_member(&self, key: &str, address: Peer) -> bool {
+        if address.scope != 0 { return false; }
+        let listed = self.discovery.as_ref().and_then(|d| d.find_by_id(key));
+        let session = self.session.lock().unwrap();
+        let playing = match session.as_ref() {
+            Some(s @ ActiveSession::Upnp(room)) if s.stable_id() == key => Some(&room.renderer),
+            _ => None,
+        };
+        listed.as_ref().into_iter().chain(playing).filter_map(|r| r.reported_members.as_ref())
+            .max_by_key(|(at, _)| at).is_some_and(|(_, members)| members.iter().any(|ip| canonical_ip(*ip) == address.ip))
+    }
+
+    /// Note a refused request beside the connection whose stream it asked
+    /// for. One that asked while no speaker played is offered the sound for
+    /// this run; one that can't be put beside any speaker (an address no
+    /// connection is known to have given, or none while two connections
+    /// were live) is offered nothing: allowing it beside every speaker on
+    /// a guess would give it more than it asked for.
+    fn note_listener(&self, address: Peer, offer: Option<u64>, playing: bool) {
+        let (speaker, session) = match self.stream_gate.offered_by(offer) {
+            crate::stream_gate::Offer::By(s, n) => (Some(s), n),
+            crate::stream_gate::Offer::NoSpeaker => (None, 0),
+            crate::stream_gate::Offer::Unknown => {
+                debug!("stream: refused {address}, which asked beside no connection this app knows");
+                return;
+            }
+        };
+        if playing && self.hidden_listeners.lock().unwrap().contains(&address) { return; }
         let name = (address.scope == 0).then(|| self.speaker_name_at(address.ip)).flatten().unwrap_or_else(|| address.to_string());
         let identity = self.device_identity(address);
-        let mut list = self.refused.lock().unwrap();
+        let mut list = self.listeners.lock().unwrap();
         let at = std::time::SystemTime::now();
         list.retain(|r| r.address != address || r.speaker != speaker || r.session == session);
         if let Some(row) = list.iter_mut().find(|r| r.address == address && r.session == session && r.speaker == speaker) {
             if row.identity.known() && identity.known() && row.identity != identity { row.hidden = false; }
+            // A retry under Always block it must preserve the note that
+            // offers to undo that choice, including where Undo returns.
+            if row.previous_choice.is_none() { row.playing = playing; }
             row.at = at;
             row.name = name;
             row.identity = identity;
@@ -6642,13 +7462,13 @@ impl App {
                 }
             }
             if list.len() < REFUSALS_KEPT {
-                list.push(RefusedDevice { speaker, session, address, name, at, identity, hidden: false, allowed_any: false });
+                list.push(ListeningRequest { speaker, session, address, name, at, identity, hidden: false, playing, previous_choice: None, stopped: false });
             }
         }
     }
 
-    pub fn recently_refused(&self) -> Vec<RefusedDevice> {
-        self.refused.lock().unwrap().clone()
+    pub fn listening_requests(&self) -> Vec<ListeningRequest> {
+        self.listeners.lock().unwrap().clone()
     }
 
     pub(crate) fn listening_connection(&self) -> Option<(String, u64)> {
@@ -6666,7 +7486,7 @@ impl App {
     #[cfg(test)]
     pub(crate) fn backdate_refusal(&self, address: IpAddr, by: Duration) {
         let address = canonical_ip(address);
-        for r in self.refused.lock().unwrap().iter_mut().filter(|r| r.address == address.into()) {
+        for r in self.listeners.lock().unwrap().iter_mut().filter(|r| r.address == address.into()) {
             r.at -= by;
         }
     }
@@ -6701,9 +7521,15 @@ impl App {
         }
     }
 
-    /// Recheck remembered identities on admission and on the open stream's
-    /// regular gate check. A new owner of the same address must ask again.
-    fn refresh_listener(&self, peer: Peer) {
+    /// Recheck remembered identities on admission (`new_request`) and on
+    /// the open stream's regular gate check. A new request is let in only
+    /// once the device is seen again at the address (see
+    /// [`DeviceIdentity::confirmed_by`]); a stream that is open goes on
+    /// until something shows another device there. A new owner of the same
+    /// address must ask again.
+    ///
+    /// [`DeviceIdentity::confirmed_by`]: crate::user_config::DeviceIdentity::confirmed_by
+    fn refresh_listener(&self, peer: Peer, new_request: bool) {
         let saved = |uc: &UserConfig| uc.allowed_devices.values().any(|list| list.iter().any(|d| d.address == peer));
         if !saved(&self.user_config.lock().unwrap()) {
             return;
@@ -6716,9 +7542,9 @@ impl App {
         let uc = self.user_config.lock().unwrap();
         for (speaker, list) in &uc.allowed_devices {
             if let Some(device) = list.iter().find(|d| d.address == peer) {
-                if device.identity.matches(&now) {
+                if device.identity.confirmed_by(&now) {
                     self.stream_gate.allow_beside(speaker, peer);
-                } else {
+                } else if new_request || !device.identity.matches(&now) {
                     self.stream_gate.stop_allowing_beside(speaker, peer);
                 }
             }
@@ -6728,19 +7554,36 @@ impl App {
     pub fn allow_for(&self, speaker: &str, address: impl Into<Peer>, name: Option<String>) {
         let address = address.into();
         let identity = self.device_identity(address);
-        self.allow_identified(speaker, address, name, identity);
+        let remember = !speaker.is_empty() && identity.known();
+        self.allow_identified(speaker, address, name, identity, remember);
     }
 
-    pub(crate) fn allow_refused(&self, row: &RefusedDevice) -> bool {
-        let identity = self.device_identity(row.address);
-        if row.identity.known() && !row.identity.matches(&identity) { return false; }
+    /// Allow the device a refusal line offered it for, for as long as that
+    /// line said (`until_close`: until this app closes; else whenever its
+    /// speaker plays). When what is known about the device changed since,
+    /// so that the line would offer something else now, nothing is allowed
+    /// and the line is offered again as it reads now; one where another
+    /// device has the address now allows nothing. Whether it was allowed.
+    pub(crate) fn allow_refused(&self, row: &ListeningRequest, until_close: bool) -> bool {
+        let now = self.device_identity(row.address);
+        let Some(identity) = row.identity.merged(&now) else { return false };
+        let speaker = row.speaker.as_deref().unwrap_or_default();
+        if !speaker.is_empty() && until_close == identity.known() {
+            let mut list = self.listeners.lock().unwrap();
+            if let Some(r) = list.iter_mut().find(|r| r.address == row.address && r.speaker == row.speaker && r.session == row.session) {
+                r.identity = identity;
+                r.hidden = false;
+            }
+            return false;
+        }
         let name = (row.name != row.address.to_string()).then(|| row.name.clone());
-        self.allow_identified(row.speaker.as_deref().unwrap_or_default(), row.address, name, identity);
+        self.allow_identified(speaker, row.address, name, identity, !speaker.is_empty() && !until_close);
         true
     }
 
-    fn allow_identified(&self, speaker: &str, address: Peer, name: Option<String>, identity: crate::user_config::DeviceIdentity) {
-        let remember = !speaker.is_empty() && identity.known();
+    /// Allow `address` beside `speaker`: saved when `remember`, else for
+    /// this run.
+    fn allow_identified(&self, speaker: &str, address: Peer, name: Option<String>, identity: crate::user_config::DeviceIdentity, remember: bool) {
         let device = crate::user_config::AllowedDevice { address, name, identity };
         let key = (speaker.to_owned(), address);
         let mut uc = self.user_config.lock().unwrap();
@@ -6826,7 +7669,7 @@ impl App {
         let mut devices = Vec::new();
         for (s, list) in saved {
             for d in list.into_iter().filter(|d| d.identity.known()) {
-                let scope = if d.identity.matches(&self.device_identity(d.address)) { Remembered } else { AwaitingIdentity };
+                let scope = if d.identity.confirmed_by(&self.device_identity(d.address)) { Remembered } else { AwaitingIdentity };
                 devices.push((s.clone(), d, scope));
             }
         }
@@ -6841,70 +7684,148 @@ impl App {
         self.allowances().into_iter().filter(|(s, _, scope)| s == speaker && *scope != crate::user_config::ListeningScope::AwaitingIdentity).map(|(_,d,_)| d).collect()
     }
 
+    /// The grant for a session of `speaker` (its id): its own addresses
+    /// `peers`, and the devices allowed for that speaker by any way of
+    /// reaching it that Settings lists with it (its UPnP and its AirPlay
+    /// entry), a remembered one only once it is seen again at its address.
     fn grant_session(&self, speaker: &str, peers: Vec<IpAddr>) -> Grant {
+        self.issue_session_grant(self.session_listeners(speaker, peers))
+    }
+
+    #[cfg(test)]
+    fn push_listeners(&self, session: &ActiveSession) -> Option<SessionListeners> {
+        if matches!(session, ActiveSession::Upnp(_)) { return None; }
+        let ip = session.ip();
+        let peers = if ip.is_unspecified() { Vec::new() } else { vec![ip] };
+        Some(self.session_listeners(&session.stable_id(), peers))
+    }
+
+    fn session_listeners(&self, speaker: &str, peers: Vec<IpAddr>) -> SessionListeners {
+        let ways = crate::engine::facts::ways_of(self, speaker);
+        let (saved, temporary): (Vec<_>, Vec<_>) = {
+            let uc = self.user_config.lock().unwrap();
+            let of = |map: &std::collections::HashMap<String, Vec<crate::user_config::AllowedDevice>>| {
+                ways.iter().flat_map(|w| map.get(w).into_iter().flatten().cloned()).collect::<Vec<_>>()
+            };
+            (of(&uc.allowed_devices), of(&uc.temporary_devices))
+        };
+        // Who is at an address is asked without the settings locked.
+        let saved = saved.into_iter().filter(|d| d.identity.confirmed_by(&self.device_identity(d.address)));
+        let allowed: Vec<Peer> = saved.chain(temporary).map(|d| d.address).collect();
+        SessionListeners { ways, peers, allowed }
+    }
+
+    fn issue_session_grant(&self, listeners: SessionListeners) -> Grant {
+        let SessionListeners { ways, peers, allowed } = listeners;
+        // Taken back meanwhile: not let in.
         let uc = self.user_config.lock().unwrap();
-        let saved = uc.allowed_devices.get(speaker).into_iter().flatten()
-            .filter(|d| d.identity.matches(&self.device_identity(d.address)));
-        let temporary = uc.temporary_devices.get(speaker).into_iter().flatten();
-        self.stream_gate.issue(Some(speaker.to_owned()), peers, saved.chain(temporary).map(|d| d.address))
+        let still = |a: &Peer| ways.iter().any(|w| {
+            uc.allowed_devices.get(w).into_iter().chain(uc.temporary_devices.get(w)).flatten().any(|d| d.address == *a)
+        });
+        let allowed: Vec<Peer> = allowed.into_iter().filter(still).collect();
+        let cancelled = crate::engine::cancel::binding().map(|job| job.cancelled.clone());
+        self.stream_gate.issue_for(Some(ways[0].clone()), ways[1..].to_vec(), peers, allowed, cancelled)
     }
 
     pub fn allow_device(&self, address: IpAddr) { self.allow_for("", address, self.speaker_name_at(address)); }
 
-    pub(crate) fn speaker_is_fetching(&self, speaker: &str) -> bool {
+    /// One observation of the bound renderer and the HTTP readers. A changed
+    /// session cannot provide evidence for the connection shown in the panel.
+    pub(crate) fn upnp_reception(&self, connection: u64) -> Option<UpnpReception> {
+        let bound = self.session.lock().unwrap();
+        let ActiveSession::Upnp(room) = bound.as_ref()? else { return None };
+        if self.session_number() != connection { return None; }
+        let listeners = self.hub.listeners();
+        if listeners.iter().any(|p| p.scope == 0 && room.renderer.own_addresses().any(|ip| canonical_ip(ip) == p.ip)) {
+            let coordinator = room.renderer.is_group().then(|| room.renderer.room_name().to_owned());
+            return Some(UpnpReception::Renderer { coordinator });
+        }
+        drop(bound);
+        Some(match listeners.into_iter().find(|p| !p.ip.is_loopback()) {
+            Some(peer) => {
+                let name = (peer.scope == 0).then(|| self.speaker_name_at(peer.ip)).flatten().unwrap_or_else(|| peer.to_string());
+                UpnpReception::Other(name)
+            }
+            None => UpnpReception::NoReader,
+        })
+    }
+
+    /// The reconnect policy keeps an admitted companion's existing stream alive.
+    pub(crate) fn session_has_reader(&self, speaker: &str) -> bool {
         self.hub.listeners().into_iter().any(|peer| self.stream_gate.peer_allowed_for(speaker, peer))
     }
 
     pub(crate) fn listening_notice(&self, place: &crate::model::SpeakerId, key: &str, session: u64) -> Option<crate::model::facts::ListeningNotice> {
+        self.listening_notices(place, key, session).into_iter().next()
+    }
+
+    pub(crate) fn listening_notices(&self, place: &crate::model::SpeakerId, key: &str, session: u64) -> Vec<crate::model::facts::ListeningNotice> {
         use crate::user_config::ListeningScope;
-        let any = !self.is_privacy_mode();
-        let (first, waiting, ambiguous) = {
-            let rows = self.refused.lock().unwrap();
-            let mut pending = rows.iter().filter(|r| r.session == session && !r.hidden && r.speaker.as_deref() == Some(key));
-            let first = pending.next()?;
-            if any && !first.allowed_any { return None; }
-            let ambiguous = rows.iter().any(|other| other.address != first.address && other.name == first.name);
-            let waiting: Vec<_> = pending.map(|r| r.address).collect();
-            (first.clone(), waiting, ambiguous)
-        };
-        let allowed: Vec<_> = self.allowances().into_iter()
-            .filter(|(speaker, _, scope)| speaker == key && *scope != ListeningScope::AwaitingIdentity)
-            .collect();
-        let permission = allowed.iter().find(|(_,device,_)| device.address == first.address);
-        let more = waiting.iter().filter(|address| !allowed.iter().any(|(_,d,_)| d.address == **address)).count();
-        Some(crate::model::facts::ListeningNotice {
-            speaker: place.clone(), session, address: first.address,
-            name: (first.name != first.address.to_string()).then_some(first.name),
-            allowed: permission.is_some(), any,
-            temporary: permission.map_or(!first.identity.known(), |(_,_,scope)| *scope == ListeningScope::UntilClose),
-            more: if any { 0 } else { more }, ambiguous,
-        })
+        use crate::model::facts::{ListeningNotice, ListeningState::*};
+        let rows = self.listening_requests();
+        if rows.is_empty() { return Vec::new(); }
+        let mode = self.listening_mode();
+        let allowed = self.allowances();
+        let mut notices = Vec::new();
+        let readers = self.hub.listeners();
+        for row in rows.iter().filter(|r| r.session == session && !r.hidden && r.speaker.as_deref() == Some(key)) {
+            let permission = allowed.iter().find(|(s, d, scope)| s == key && d.address == row.address && *scope != ListeningScope::AwaitingIdentity);
+            let state = if row.stopped { Blocked }
+                else if row.previous_choice.is_some() && mode == ListeningMode::AlwaysAllow { AllAllowed }
+                else if row.previous_choice.is_some() && mode == ListeningMode::AlwaysBlock { OthersBlocked }
+                else if mode == ListeningMode::AlwaysAllow { continue }
+                else if permission.is_some() { if row.playing { AllowedWhilePlaying } else { Allowed } }
+                else if self.stream_gate.grants_peer(row.address) { continue }
+                else if row.playing && mode == ListeningMode::TellMe { Playing }
+                else if !row.playing && mode == ListeningMode::AlwaysBlock { Refused }
+                else { continue };
+            notices.push(ListeningNotice {
+                reading: readers.contains(&row.address),
+                part_of: self.reported_member(key, row.address), speaker: place.clone(), session, address: row.address,
+                name: (row.name != row.address.to_string()).then(|| row.name.clone()), state,
+                temporary: permission.map_or(!row.identity.known(), |(_,_,scope)| *scope == ListeningScope::UntilClose),
+                more: 0, ambiguous: rows.iter().any(|other| other.address != row.address && other.name == row.name),
+            });
+        }
+        let more = notices.iter().skip(1).filter(|n| matches!(n.state, Playing | Refused)).count();
+        if let Some(first) = notices.first_mut() { first.more = more; }
+        notices
     }
 
     pub(crate) fn listening_action(&self, session: u64, address: Peer, action: crate::model::command::ListeningAction) -> bool {
         use crate::model::command::ListeningAction::*;
         let Some((speaker, current)) = self.listening_connection() else { return false };
         if current != session { return false; }
-        let row = {
-            let mut list = self.refused.lock().unwrap();
-            let Some(row) = list.iter_mut().find(|r| r.session == session && r.address == address && !r.hidden) else { return false };
-            match action {
-                Hide => { row.hidden = true; return true; }
-                AllowAny => row.allowed_any = true,
-                UndoAny if row.allowed_any => row.allowed_any = false,
-                UndoAny => return false,
-                _ => {}
-            }
-            row.clone()
-        };
+        let Some(row) = self.listening_requests().into_iter().find(|r| r.session == session && r.address == address && !r.hidden) else { return false };
+        let mode = self.listening_mode();
+        let mut previous = None;
         match action {
-            Allow if self.is_privacy_mode() => {
-                if !self.allow_refused(&row) { return false; }
+            Hide => {
+                if row.playing { self.hidden_listeners.lock().unwrap().insert(address); }
+            }
+            Stop if row.playing && mode == ListeningMode::TellMe && !self.stream_gate.grants_peer(address) => self.stop_listener(&row),
+            UndoStop if row.stopped => self.allow_again(address),
+            Allow { until_close } if mode != ListeningMode::AlwaysAllow && !row.stopped => {
+                if !self.allow_refused(&row, until_close) { return false; }
             }
             UndoAllow => self.stop_allowing(&speaker, address),
-            AllowAny => self.set_privacy_mode(false),
-            UndoAny => self.set_privacy_mode(true),
+            AllowAny | BlockOthers => {
+                previous = Some(PreviousChoice(self.user_config.lock().unwrap().listening_choice()));
+                self.set_listening_mode(if action == AllowAny { ListeningMode::AlwaysAllow } else { ListeningMode::AlwaysBlock });
+            }
+            UndoAny => {
+                let Some(previous) = row.previous_choice else { return false };
+                self.apply_listening_choice(previous.0);
+            }
             _ => return false,
+        }
+        if let Some(r) = self.listeners.lock().unwrap().iter_mut().find(|r| r.session == session && r.address == address) {
+            match action {
+                Hide => r.hidden = true,
+                Stop => r.stopped = true,
+                AllowAny | BlockOthers => r.previous_choice = previous,
+                _ => {}
+            }
         }
         true
     }
@@ -6914,7 +7835,7 @@ impl App {
         let upnp = self.discovery.as_ref().and_then(|d| {
             let rooms = d.renderers();
             rooms.iter()
-                .find(|r| canonical_ip(r.ip) == peer || r.host_addrs.iter().any(|ip| canonical_ip(*ip) == peer))
+                .find(|r| r.own_addresses().any(|ip| canonical_ip(ip) == peer))
                 .map(|r| r.room_name().to_owned())
                 .or_else(|| rooms.iter().flat_map(|r| &r.hidden_devices).find(|(ip, _)| canonical_ip(*ip) == peer).map(|(_, name)| name.clone()))
         });
@@ -6923,32 +7844,6 @@ impl App {
                 .as_ref()
                 .and_then(|d| d.renderers().into_iter().find(|r| canonical_ip(r.ip) == peer).map(|r| r.friendly_name))
         }).or_else(|| self.sendspin_discovery()?.renderers().into_iter().find(|r| r.ip == peer).map(|r| r.friendly_name))
-    }
-
-    /// Whether any Lab setting is away from its usual value.
-    pub fn lab_on(&self) -> bool {
-        let uc = self.user_config.lock().unwrap();
-        self.rate_fudge_ppm.load(Ordering::Relaxed) != 0
-            || self.silence_pace_ms.load(Ordering::Relaxed) != 10
-            || self.latency_adjust_step_frames.load(Ordering::Relaxed) != 4
-            || uc.delay_at_once
-            || uc.prefer_realtime_airplay
-            || uc.airplay_mfi_encryption
-            || uc.airplay_uncompressed_alac
-    }
-
-    /// Every Lab setting back to its usual value.
-    pub fn turn_off_lab(&self) {
-        self.rate_fudge_ppm.store(0, Ordering::Relaxed);
-        self.silence_pace_ms.store(10, Ordering::Relaxed);
-        self.latency_adjust_step_frames.store(4, Ordering::Relaxed);
-        self.delay.catch_up().set_at_once(false);
-        let mut uc = self.user_config.lock().unwrap();
-        uc.delay_at_once = false;
-        uc.prefer_realtime_airplay = false;
-        uc.airplay_mfi_encryption = false;
-        uc.airplay_uncompressed_alac = false;
-        uc.save();
     }
 
     /// The level this PC sends to Music Assistant (0–100).
@@ -7835,6 +8730,8 @@ mod tests {
         }));
         assert_eq!(app.select_speaker_from_remote(THIS_PC_ID), Ok(()));
         assert_eq!(commands.try_recv().unwrap(), (Surface::Api, Command::Switch { place: Place::ThisPc, way: None }));
+        assert_eq!(app.select_speaker_from_remote("pc-output:Headphones"), Ok(()));
+        assert_eq!(commands.try_recv().unwrap(), (Surface::Api, Command::SwitchOutput(crate::model::PcOutputId::new("Headphones"))));
         refuse.store(true, Ordering::SeqCst);
         let refused = app.select_speaker_from_remote(THIS_PC_ID).unwrap_err();
         assert!(refused.contains("no speaker delay to change"), "{refused}");
@@ -7864,6 +8761,46 @@ mod tests {
             assert_eq!(prompted, window);
             assert_eq!(attempts, if window && !close { 2 } else { 1 });
             assert_eq!(result, if !window { Err("Office needs its code".into()) } else if close { Err(CODE_WINDOW_CLOSED.into()) } else { Ok(()) });
+        }
+    }
+
+    #[test]
+    fn a_tray_or_panel_pick_can_open_and_leave_while_the_tv_shows_a_code() {
+        use crate::airplay::{discovery::AIRPLAY_SERVICE, fake_raop::{Answer, FakeRaop, Reply}};
+        use crate::model::{command::Open, Command, Place, Port, SpeakerId, Surface};
+        use crate::settings::{port::CodeStage, real::AppSettings, Act, SettingsPort};
+
+        for from in [Surface::Tray, Surface::Panel] {
+            let receiver = FakeRaop::start(|_| Answer::Reply(Reply::ok()));
+            let lan = crate::discovery_net::LanTargets::from_networks([("192.168.1.10".parse().unwrap(), 24)]);
+            let (app, discovery) = airplay_test_app_with(Arc::new(AirPlayDiscoveryState::with_lan(lan.with_fakes_on_loopback())));
+            let txt = &[("deviceid", "B8:E9:37:35:AC:11"), ("model", "AppleTV6,2"), ("features", "0x445F8A00,0x1C340")][..];
+            discovery.ingest_for_tests(AIRPLAY_SERVICE, &mdns_sd::ServiceInfo::new(
+                AIRPLAY_SERVICE, "TV", "tv.local.", "127.0.0.1", receiver.port(), txt).unwrap());
+            // A pairing that needs replacing goes through the same PIN ceremony as
+            // a first pairing. The scripted receiver answers /pair-pin-start.
+            let mut old = some_pairing("tv");
+            old.controller_seed_hex = "invalid".into();
+            app.user_config.lock().unwrap().airplay_pairings.insert(KITCHEN.into(), old);
+            let engine = crate::engine::Engine::start(app.clone(), crate::platform::fake::FakePlatform::new().platform()).unwrap();
+            let port = AppSettings::new(app.clone());
+            let (opened, pages) = crossbeam_channel::unbounded();
+            engine.on_open(Box::new(move |page| { opened.send(page).unwrap(); }));
+            for leave in [Command::CancelSwitch, Command::StayOnThisPc, Command::Quit] {
+                engine.send(from, Command::Switch { place: Place::Speaker(SpeakerId::new(KITCHEN)), way: None });
+                assert!(eventually(|| app.pairing_code_ask().is_some_and(|ask| ask.stage == CodeStage::Showing)),
+                    "{from:?} did not show the TV's code: {:?}", engine.snapshot().scene.situation.pick_failed);
+                assert!(receiver.requests().iter().any(|q| q.uri == "/pair-pin-start"));
+                engine.send(from, Command::Open(Open::Panel));
+                assert_eq!(pages.recv_timeout(Duration::from_secs(1)), Ok(Open::Panel));
+                if leave == Command::CancelSwitch {
+                    port.act(Act::CancelPairing(KITCHEN.into()));
+                } else {
+                    engine.send(from, leave).wait(Duration::from_secs(1)).unwrap().result.unwrap();
+                }
+                assert!(eventually(|| engine.snapshot().scene.situation.picking.is_none() && app.pairing_code_ask().is_none()));
+                assert!(!app.is_speaker_bound());
+            }
         }
     }
 
@@ -7964,6 +8901,7 @@ mod tests {
         let app = test_app();
         let (answers, rx) = crossbeam_channel::bounded(1);
         *app.pin_ceremony.lock().unwrap() = Some(PinCeremonyState {
+            job: None,
             id: "kitchen".into(), name: "Kitchen".into(), code_try: None,
             cancelled: Arc::new(AtomicBool::new(false)),
             stage: PinStage::AwaitingPin { answers, expires: Instant::now() + Duration::from_secs(90) },
@@ -7994,6 +8932,92 @@ mod tests {
         drop(session);
         app.mix_test_sound(&mut samples, 2);
         assert!(samples.iter().any(|s| *s != 0));
+    }
+
+    #[test]
+    fn delay_check_replaces_pc_audio_at_the_hub_until_the_page_closes() {
+        use crate::model::situation::WayChoice;
+        let app = test_app();
+        bind(&app, upnp_session(""));
+        let run = app.start_delay_check(app.session_number(), WayChoice::Native, 200).unwrap();
+        let receiver = app.hub.subscribe();
+        let audio = app.clone();
+        let worker = std::thread::spawn(move || {
+            let source = || -> anyhow::Result<Box<dyn crate::audio_source::AudioSource>> {
+                Ok(Box::new(crate::sine_source::SineSource::new()))
+            };
+            crate::audio_loop::run(audio, source().unwrap(), Box::new(source)).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let peak = || {
+            let frame = receiver.recv_deadline(deadline).unwrap();
+            frame.0.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs()).max().unwrap()
+        };
+        // A full-level tick after quiet. The 440 Hz test source peaks at 8191.
+        loop {
+            let n = peak();
+            if n == 10000 { break; }
+            assert!(n <= 4, "captured sound in the quiet lead-in: {n}");
+        }
+        drop(run);
+        while peak() <= 4 {}
+        assert!((8100..=8192).contains(&peak()), "the speaker gets the source again");
+        app.request_shutdown();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn delay_check_belongs_to_one_live_connection_and_adjustment() {
+        use crate::model::situation::WayChoice;
+        let app = test_app();
+        bind(&app, upnp_session(""));
+        let begin = || app.start_delay_check(app.session_number(), WayChoice::Native, 200).unwrap();
+        let next_packet = || {
+            let mut pc = [1000; 4];
+            let replaced = app.replace_with_ticks(&mut pc, Instant::now()).is_some();
+            assert_eq!(pc, if replaced { [0; 4] } else { [1000; 4] });
+            replaced
+        };
+        let closed = begin();
+        assert!(next_packet());
+        drop(closed);
+        assert!(!next_packet());
+
+        let mut expired = begin();
+        // Date the last change three minutes ago, without waiting in the test.
+        expired.set_delay(210, Instant::now() - crate::delay::check::IDLE_LIMIT);
+        assert!(!next_packet());
+        assert!(!app.finish_delay_check(&expired, crate::airplay::record::Heard::Plays));
+
+        let stale = begin();
+        bind(&app, upnp_session(""));
+        assert!(!next_packet());
+        let silent = begin();
+        assert!(app.finish_delay_check(&silent, crate::airplay::record::Heard::Silent));
+        assert!(!next_packet());
+        assert!(app.speaker_settings(&silent.id).checked_delay.is_empty());
+        let mut current = begin();
+        current.set_delay(260, Instant::now());
+        assert!(!app.finish_delay_check(&stale, crate::airplay::record::Heard::Plays));
+        assert!(next_packet());
+        assert!(app.finish_delay_check(&current, crate::airplay::record::Heard::Plays));
+        assert!(!next_packet());
+        let saved = app.speaker_settings(&current.id).checked_delay;
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[&WayChoice::Native].ms, 260);
+        assert_eq!(saved[&WayChoice::Native].setting, current.setting);
+
+        assert_eq!(app.checked_delay_ms(&app.delay_status().unwrap(), WayChoice::Native, true), Some(260));
+        assert!(app.start_delay_check(app.session_number(), WayChoice::AirPlayShort, 300).is_none());
+        let changed = begin();
+        app.change_delay(Some(&current.id), crate::delay::Request::Add(25)).unwrap();
+        assert!(!app.finish_delay_check(&changed, crate::airplay::record::Heard::Plays));
+        assert_eq!(app.speaker_settings(&current.id).checked_delay, saved);
+        assert_eq!(app.checked_delay_ms(&app.delay_status().unwrap(), WayChoice::Native, true), Some(285));
+        let mut other = upnp_session("");
+        if let ActiveSession::Upnp(s) = &mut other { s.profile = StreamProfile::L16; }
+        bind(&app, other);
+        assert_eq!(app.checked_delay_ms(&app.delay_status().unwrap(), WayChoice::Native, true), None);
     }
 
     #[test]
@@ -8038,11 +9062,28 @@ mod tests {
         assert_eq!(pick_ssdp_iface(None, "10.0.0.5"), Some("10.0.0.5".parse().unwrap()));
     }
 
+    #[test]
+    fn a_different_network_on_the_same_address_starts_one_new_search() {
+        let config = AppConfig { ssdp_iface: Some(Ipv4Addr::LOCALHOST), ..App::test_config() };
+        let app = App::with_settings(config, UserConfig::in_memory(), Some(DiscoveryState::new()), None);
+        *app.adapters_cache.lock().unwrap() = discovery_net::list_adapters();
+        app.discovery_network_changed();
+        let requested = {
+            let mut status = app.search_status.lock().unwrap();
+            status.started -= Duration::from_secs(1);
+            status.started
+        };
+        app.refresh_discovery_scope();
+        let searching = app.search_status.lock().unwrap().started;
+        assert!(searching > requested);
+        app.refresh_discovery_scope();
+        assert_eq!(app.search_status.lock().unwrap().started, searching);
+    }
 
     /// [`App::for_tests`] with privacy mode on.
     fn test_app() -> Arc<App> {
         let app = App::for_tests();
-        app.set_privacy_mode(true);
+        app.set_listening_mode(ListeningMode::AlwaysBlock);
         app
     }
 
@@ -8165,8 +9206,32 @@ mod tests {
 
     /// Bind `session` the way selecting a speaker does.
     fn bind(app: &App, session: ActiveSession) {
+        let listeners = app.push_listeners(&session);
         let mut guard = app.session.lock().unwrap();
-        app.bind_session(&mut guard, session);
+        app.bind_session(&mut guard, session, listeners);
+    }
+
+    #[test]
+    fn truth_only_the_bound_renderers_addresses_confirm_its_reception() {
+        for (octet, own) in [(1, true), (2, true), (3, false), (4, false), (5, false)] {
+            let app = App::for_tests();
+            let addr = |n| IpAddr::from([192, 0, 2, n]);
+            let ActiveSession::Upnp(mut room) = upnp_session("") else { unreachable!() };
+            room.renderer.ip = addr(1);
+            room.renderer.host_addrs = vec![addr(2)];
+            if octet == 2 { room.renderer.group_members.push("Den".into()); }
+            room.renderer.group_member_addrs = vec![addr(3)];
+            room.stream_grant = Some(app.grant_session("uuid:kitchen", room.renderer.stream_peers()));
+            app.stream_gate.allow_beside("uuid:kitchen", addr(4));
+            bind(&app, ActiveSession::Upnp(room));
+            let _reader = app.hub.subscribe_from(addr(octet));
+            let connection = app.session_number();
+            let reception = app.upnp_reception(connection);
+            assert_eq!(matches!(reception, Some(UpnpReception::Renderer { .. })), own, "reader {octet}");
+            assert_eq!(matches!(&reception, Some(UpnpReception::Renderer { coordinator: Some(name) }) if name == "Kitchen"), octet == 2);
+            assert_eq!(matches!(reception, Some(UpnpReception::Other(_))), !own);
+            assert_eq!(app.upnp_reception(connection + 1), None);
+        }
     }
 
     fn upnp_session(control_url: &str) -> ActiveSession {
@@ -8191,6 +9256,7 @@ mod tests {
                 group_member_addrs: Vec::new(),
                 group_member_ids: Vec::new(),
                 confirmed_members: Vec::new(),
+                reported_members: None,
                 hidden_devices: Vec::new(),
                 host_addrs: vec![ip],
                 model_name: None,
@@ -8415,7 +9481,7 @@ mod tests {
     /// plays this PC's stream, the session moves there, with the new room's
     /// events and none of the old room's, and with privacy on, the new
     /// room, its group and the device allowed for it may fetch the stream
-    /// while the room that left may not. When it plays something else,
+    /// and the room that left keeps access. When it plays something else,
     /// the session stays as it was.
     #[test]
     fn the_session_moves_to_the_room_that_leads_the_group_only_on_its_word() {
@@ -8450,7 +9516,7 @@ mod tests {
             s.stream_uri = STREAM.into();
             s.stream_grant = Some(app.grant_session("uuid:RINCON_L", s.renderer.stream_peers()));
             bind(&app, ActiveSession::Upnp(s));
-            app.stream_gate.set_privacy(true);
+            app.stream_gate.set_mode(ListeningMode::AlwaysBlock);
             let allowed = crate::user_config::AllowedDevice { identity: Default::default(), address: at(77).into(), name: None };
             app.user_config.lock().unwrap().temporary_devices.insert("uuid:RINCON_K".into(), vec![allowed]);
             let number = app.session_number();
@@ -8463,7 +9529,15 @@ mod tests {
                 av_transport_event_url: Some(kitchen.url("/AVTransport/Event")),
                 ..sonos_on(&kitchen)
             };
+            app.allow_for("uuid:RINCON_L", at(78), None);
+            let companion = app.hub.subscribe_from(at(78));
             let moved = app.move_session_to(number, to);
+            app.prune_stream_clients();
+            publish(&app);
+            assert!(companion.try_recv().is_ok(), "a coordinator handoff never cuts a companion’s stream");
+            assert!(app.stream_gate.allows(at(78)));
+            app.stop_allowing("uuid:RINCON_L", at(78));
+            assert!(!app.stream_gate.allows(at(78)), "the original permission is still revocable");
             let may_fetch = |n: u8| app.stream_gate.check(at(n)).is_ok();
             let guard = app.session.lock().unwrap();
             let Some(ActiveSession::Upnp(now)) = guard.as_ref() else { panic!("a UPnP session") };
@@ -8473,7 +9547,7 @@ mod tests {
                 assert_eq!(now.renderer.udn.as_deref(), Some("uuid:RINCON_K"));
                 assert_eq!(now.stream_uri, STREAM);
                 assert!(may_fetch(21) && may_fetch(22) && may_fetch(77), "Kitchen, its group and its allowed device may fetch");
-                assert!(!may_fetch(20), "Living Room, out of the group, may not");
+                assert!(may_fetch(20), "Living Room keeps playing");
                 assert!(now.transport.is_some() && now.topology.is_some());
                 assert_eq!(subscribed_to_kitchen, 3, "volume, transport and group events");
                 drop(guard);
@@ -8520,10 +9594,12 @@ mod tests {
             ..sonos_on(&fake)
         };
         s.topology = Some(topology);
+        s.stream_grant = Some(app.grant_session("uuid:RINCON_K", vec![s.renderer.ip]));
+        app.set_listening_mode(ListeningMode::AlwaysBlock);
         bind(&app, ActiveSession::Upnp(s));
         let joined = crate::sonos::parse_zone_group_state(
             r#"<ZoneGroups><ZoneGroup Coordinator="RINCON_K"><ZoneGroupMember UUID="RINCON_K" ZoneName="Kitchen"/>
-<ZoneGroupMember UUID="RINCON_B" ZoneName="Bedroom"/></ZoneGroup></ZoneGroups>"#,
+<ZoneGroupMember UUID="RINCON_B" ZoneName="Bedroom" Location="http://192.0.2.21:1400/desc.xml"/></ZoneGroup></ZoneGroups>"#,
         );
         let group_volume = |app: &App| {
             let guard = app.session.lock().unwrap();
@@ -8532,9 +9608,11 @@ mod tests {
         let name = |app: &App| app.session.lock().unwrap().as_ref().map(|s| s.friendly_name());
         let here: IpAddr = "127.0.0.1".parse().unwrap();
         crate::gena::delivering("uuid:another-subscription", here, || app.note_topology(joined.clone()));
+        assert!(!app.stream_gate.allows(ip("192.0.2.21")));
         assert!(!group_volume(&app));
         assert_eq!(name(&app).as_deref(), Some("Kitchen"));
         crate::gena::delivering("uuid:room-topology", here, || app.note_topology(joined.clone()));
+        assert!(app.stream_gate.allows(ip("192.0.2.21")));
         assert!(group_volume(&app));
         assert_eq!(name(&app).as_deref(), Some("Kitchen + Bedroom"));
     }
@@ -9220,7 +10298,7 @@ mod tests {
         app.vsync.driver_changed(50);
         let number = {
             let mut guard = app.session.lock().unwrap();
-            app.bind_session(&mut guard, upnp_session(&url))
+            app.bind_session(&mut guard, upnp_session(&url), None)
         };
         app.speaker_level_on_connect(number, 20);
         assert_eq!(app.current_volume(), Some(20));
@@ -9236,9 +10314,10 @@ mod tests {
     /// and show the level it reports as it starts, if any.
     fn connect_with_level(app: &App, session: ActiveSession) {
         let level = session.level_on_connect();
+        let listeners = app.push_listeners(&session);
         let number = {
             let mut guard = app.session.lock().unwrap();
-            app.bind_session(&mut guard, session)
+            app.bind_session(&mut guard, session, listeners)
         };
         if let Some(level) = level {
             app.speaker_level_on_connect(number, level);
@@ -9302,37 +10381,48 @@ mod tests {
     }
 
     #[test]
-    fn privacy_off_allows_everyone() {
+    fn always_allow_admits_another_device_while_a_speaker_plays() {
         let app = test_app();
-        app.stream_gate.set_privacy(false);
+        let _speaker = app.grant_session("room", vec![]);
+        app.stream_gate.set_mode(ListeningMode::AlwaysAllow);
         assert_eq!(app.check_stream_client(ip("192.168.1.99")), Ok(()));
         assert!(app.current_error().is_none());
     }
 
     #[test]
-    fn this_pc_without_a_driver_serves_no_sound_with_default_settings() {
-        let app = App::for_tests();
-        for address in ["127.0.0.1", "::1", "192.0.2.99"] {
-            assert_eq!(app.check_stream_client(ip(address)), Err(Refusal::NotGranted));
+    fn this_pc_refuses_last_speaker_group_allowed_and_unknown_before_and_after_restart_in_every_mode() {
+        for mode in [ListeningMode::TellMe, ListeningMode::AlwaysAllow, ListeningMode::AlwaysBlock] {
+            let app = App::for_tests();
+            app.set_listening_mode(mode);
+            let addresses = ["192.0.2.20", "192.0.2.21", "192.0.2.30", "192.0.2.99"].map(ip);
+            let [speaker, room, allowed, _] = addresses;
+            let grant = app.grant_session("kitchen", vec![speaker, room]);
+            app.allow_for("kitchen", allowed, None);
+            assert!(addresses[..3].iter().all(|ip| app.check_stream_client(*ip).is_ok()));
+            drop(grant);
+            let cfg = app.user_config.lock().unwrap().clone();
+            let restart = App::with_settings(App::test_config(), cfg, None, None);
+            for pc in [app, restart] {
+                assert!(pc.check_stream_client(ip("127.0.0.1")).is_ok());
+                for address in addresses {
+                    assert_eq!(pc.check_stream_client(address), Err(Refusal::NotGranted));
+                    assert!(!pc.stream_gate.snapshot().allows(address));
+                }
+                assert_eq!(pc.listening_requests().len(), 4);
+                assert!(pc.listening_connection().is_none());
+            }
         }
-        let _speaker = app.grant_session("room", vec![]);
-        assert_eq!(app.check_stream_client(ip("192.168.1.99")), Err(Refusal::NotGranted));
-        assert_eq!(app.check_stream_client(ip("127.0.0.1")), Ok(()));
-        assert_eq!(app.check_stream_client(ip("::1")), Ok(()));
-        // The advertised IP is NOT this test host's address, so it is
-        // not admitted as "this machine" (the proxy/NAT case).
-        assert_eq!(app.check_stream_client(ip("192.168.1.10")), Err(Refusal::NotGranted));
     }
 
     #[test]
     fn the_list_of_refused_devices_has_an_end() {
-        let app = App::for_tests();
+        let app = test_app();
         let _speaker = app.grant_session("room", vec![]);
         for n in 0..(REFUSALS_KEPT as u32 + 20) {
             let asker = IpAddr::from([10, 9, (n / 250) as u8, (n % 250) as u8 + 1]);
             assert_eq!(app.check_stream_client(asker), Err(Refusal::NotGranted));
         }
-        let rows = app.recently_refused();
+        let rows = app.listening_requests();
         assert_eq!(rows.len(), REFUSALS_KEPT);
         // The ones that asked first are the ones listed.
         assert_eq!(rows[0].address, Peer::from(IpAddr::from([10, 9, 0, 1])));
@@ -9344,8 +10434,8 @@ mod tests {
         let peer = ip("192.0.2.70");
         app.streaming_enabled.store(false, Ordering::Release);
         assert!(app.check_stream_client(peer).is_err());
-        let row = app.recently_refused().pop().unwrap();
-        assert!(row.speaker.is_none() && app.allow_refused(&row));
+        let row = app.listening_requests().pop().unwrap();
+        assert!(row.speaker.is_none() && app.allow_refused(&row, true));
         assert!(!app.allowed_for("").is_empty());
         assert!(!app.is_speaker_peer(peer));
         assert!(app.check_stream_client(peer).is_err());
@@ -9368,9 +10458,12 @@ mod tests {
         for (address, token) in [("192.0.2.11", Some(kitchen.id())), ("192.0.2.10", None)] {
             assert!(app.check_listening_peer(ip(address).into(), token).is_err());
         }
-        let rows = app.recently_refused();
+        let rows = app.listening_requests();
         assert_eq!((rows[0].speaker.as_deref(), rows[0].session), (Some("kitchen"), kitchen.id()));
-        assert_eq!(rows[1].speaker, None);
+        // One that named no connection while two were live can't be put
+        // beside either, and isn't offered the sound beside every speaker
+        // as one that asked while none played.
+        assert_eq!(rows.len(), 1);
         drop((old, kitchen));
     }
 
@@ -9386,6 +10479,7 @@ mod tests {
         found.replace(vec![device("uuid:sub", "192.0.2.11")]);
         let start = |config| App::with_settings(App::test_config(), config, Some(found.clone()), None);
         let app = start(UserConfig::at_path(path.clone()));
+        app.set_listening_mode(ListeningMode::AlwaysBlock);
         app.allow_for("kitchen", peer, Some("Sub".into()));
         drop(app);
         let app = start(UserConfig::load_at_path(path.clone()));
@@ -9394,7 +10488,7 @@ mod tests {
         found.replace(vec![device("uuid:guest", "192.0.2.11"), device("uuid:sub", "192.0.2.12")]);
         assert!(app.check_open_stream(peer).is_err());
         assert!(app.check_stream_client(ip("192.0.2.12")).is_err());
-        assert_eq!(app.recently_refused()[0].address, ip("192.0.2.12").into());
+        assert_eq!(app.listening_requests()[0].address, ip("192.0.2.12").into());
         found.replace(vec![device("uuid:sub", "192.0.2.11")]);
         assert!(app.check_stream_client(peer).is_ok());
         std::fs::rename(&folder, dir.join("backup")).unwrap();
@@ -9421,6 +10515,7 @@ mod tests {
         let sub = Renderer::sonos_for_tests("uuid:sub", "Sub", "192.0.2.11");
         discovery.replace(vec![sub.clone()]);
         let app = App::with_settings(App::test_config(), UserConfig::at_path(path.clone()), Some(discovery.clone()), None);
+        app.set_listening_mode(ListeningMode::AlwaysBlock);
         app.allow_for("kitchen", sub.ip, Some("Sub".into()));
         discovery.replace(vec![]);
         app.allow_for("kitchen", sub.ip, None);
@@ -9433,11 +10528,61 @@ mod tests {
     }
 
     #[test]
+    fn opening_and_cancelling_during_a_speakers_neighbour_lookup() {
+        use crate::airplay::{discovery::RAOP_SERVICE, fake_raop::{Answer, FakeRaop}};
+        use crate::model::{command::Open, Command, Place, Port, SpeakerId, Surface};
+        use crate::user_config::{AllowedDevice, DeviceIdentity};
+
+        // Hold the same OS call used to identify a remembered listener on Windows.
+        // The original bind path did this after RECORD. A cancelled lookup
+        // must let the UI act and must leave the receiver silent.
+        static LOOKUP: std::sync::OnceLock<(crossbeam_channel::Sender<()>, crossbeam_channel::Receiver<()>)> = std::sync::OnceLock::new();
+        let (at_lookup, reached) = crossbeam_channel::unbounded();
+        let (resume, wait) = crossbeam_channel::unbounded();
+        LOOKUP.set((at_lookup, wait)).unwrap();
+        for from in [Surface::Tray, Surface::Panel] {
+            let speaker = FakeRaop::start(|_| Answer::Normal);
+            let lan = crate::discovery_net::LanTargets::from_networks([("192.168.1.10".parse().unwrap(), 24)]);
+            let discovery = Arc::new(AirPlayDiscoveryState::with_lan(lan.with_fakes_on_loopback()));
+            let txt = &[("et", "0,1"), ("cn", "0,1")][..];
+            discovery.ingest_for_tests(RAOP_SERVICE, &mdns_sd::ServiceInfo::new(
+                RAOP_SERVICE, "B8E93735AC11@Kitchen", "k.local.", "127.0.0.1", speaker.port(), txt).unwrap());
+            let mut settings = UserConfig::in_memory();
+            settings.allowed_devices.insert(KITCHEN.into(), vec![AllowedDevice { address: ip("192.0.2.77").into(),
+                name: None, identity: DeviceIdentity { hardware: Some("020000000077".into()), ..Default::default() } }]);
+            let app = App::with_neighbour(AppConfig { advertise_ip: None, ..App::test_config() }, settings, None, Some(discovery), |_| {
+                let (at, wait) = LOOKUP.get().unwrap();
+                at.send(()).unwrap();
+                let _ = wait.recv_timeout(Duration::from_secs(8));
+                Some("020000000077".into())
+            });
+            let engine = crate::engine::Engine::start(app.clone(), crate::platform::fake::FakePlatform::new().platform()).unwrap();
+            let (opened, pages) = crossbeam_channel::unbounded();
+            engine.on_open(Box::new(move |page| { opened.send(page).unwrap(); }));
+            let pick = Command::Switch { place: Place::Speaker(SpeakerId::new(KITCHEN)), way: None };
+            engine.send(from, pick);
+            reached.recv_timeout(Duration::from_secs(8)).expect("connection reached listener verification");
+            engine.send(from, Command::Open(Open::Panel));
+            let open = pages.recv_timeout(Duration::from_secs(1));
+            let cancel = engine.send(from, Command::CancelSwitch).wait(Duration::from_secs(1));
+            let connecting = app.connecting_to();
+            resume.send(()).unwrap();
+            assert_eq!(open, Ok(Open::Panel), "{from:?}: Open waited for the neighbour lookup");
+            assert!(cancel.unwrap().snapshot.scene.situation.picking.is_none());
+            assert_eq!(connecting, None, "Settings still shows the cancelled worker");
+            engine.quit();
+            assert!(!app.is_speaker_bound());
+            assert!(speaker.requests().iter().all(|r| r.method != "RECORD"));
+        }
+    }
+
+    #[test]
     fn a_changed_hardware_address_needs_a_new_allow() {
         static OTHER: AtomicBool = AtomicBool::new(false);
         let app = App::with_neighbour(App::test_config(), UserConfig::in_memory(), None, None, |_| {
             Some(if OTHER.load(Ordering::Acquire) { "060504030201" } else { "010203040506" }.into())
         });
+        app.set_listening_mode(ListeningMode::AlwaysBlock);
         let sub = ip("192.0.2.10");
         let _speaker = app.grant_session("room", vec![]);
         app.allow_for("room", sub, None);
@@ -9446,6 +10591,228 @@ mod tests {
         assert!(app.check_stream_client(sub).is_err());
         assert!(app.allowed_for("room").is_empty());
         assert_eq!(app.allowances()[0].2, crate::user_config::ListeningScope::AwaitingIdentity);
+    }
+
+    #[test]
+    fn a_remembered_device_is_let_in_again_only_once_it_is_seen_at_its_address() {
+        use crate::user_config::ListeningScope;
+        let dir = std::env::temp_dir().join(format!("sts-next-holder-{}", std::process::id()));
+        let path = dir.join("config.json");
+        let found = DiscoveryState::new();
+        let sub = ip("192.0.2.11");
+        let seen = || vec![Renderer::sonos_for_tests("uuid:sub", "Sub", "192.0.2.11")];
+        found.replace(seen());
+        let start = |config| App::with_settings(App::test_config(), config, Some(found.clone()), None);
+        let app = start(UserConfig::at_path(path.clone()));
+        app.set_listening_mode(ListeningMode::AlwaysBlock);
+        app.allow_for("kitchen", sub, Some("Sub".into()));
+        assert!(app.user_config.lock().unwrap().allowed_devices.contains_key("kitchen"));
+        drop(app);
+        // While the app was closed, the address went to a device that
+        // discovery has no ID for.
+        found.replace(vec![]);
+        let app = start(UserConfig::load_at_path(path));
+        let _speaker = app.grant_session("kitchen", vec![]);
+        assert_eq!(app.check_stream_client(sub), Err(Refusal::NotGranted));
+        assert_eq!(app.allowances()[0].2, ListeningScope::AwaitingIdentity);
+        assert!(app.allowed_for("kitchen").is_empty());
+        // Seen there again: let in.
+        found.replace(seen());
+        assert_eq!(app.check_stream_client(sub), Ok(()));
+        assert_eq!(app.allowances()[0].2, ListeningScope::Remembered);
+        // Out of the search's sight a moment: the stream it has open goes
+        // on, a new request waits until it is seen again.
+        found.replace(vec![]);
+        assert_eq!(app.check_open_stream(sub), Ok(()));
+        assert_eq!(app.check_stream_client(sub), Err(Refusal::NotGranted));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_room_that_leaves_keeps_its_open_stream_and_can_fetch_until_the_speaker_stops() {
+        let app = test_app();
+        app.stream_gate.set_mode(ListeningMode::AlwaysBlock);
+        let at = |n: u8| IpAddr::from([192, 168, 1, n]);
+        let ActiveSession::Upnp(mut s) = upnp_session("") else { unreachable!() };
+        s.renderer.udn = Some("uuid:RINCON_K".into());
+        (s.renderer.ip, s.renderer.host_addrs) = (at(21), vec![at(21)]);
+        s.renderer.zone_name = Some("Kitchen".into());
+        s.renderer.group_members = vec!["Dining Room".into()];
+        s.renderer.group_member_ids = vec!["uuid:RINCON_D".into()];
+        s.renderer.confirmed_members = vec![(at(22), "uuid:RINCON_D".into())];
+        s.renderer.group_member_addrs = vec![at(22)];
+        s.stream_grant = Some(app.grant_session("uuid:RINCON_K", s.renderer.stream_peers()));
+        bind(&app, ActiveSession::Upnp(s));
+        let may_fetch = |n: u8| app.stream_gate.check(at(n)).is_ok();
+        assert!(may_fetch(21) && may_fetch(22));
+        let member = |uuid: &str, name: &str, n: u8| {
+            format!(r#"<ZoneGroupMember UUID="{uuid}" ZoneName="{name}" Location="http://192.168.1.{n}:1400/xml/device_description.xml"/>"#)
+        };
+        let (kitchen, dining) = (member("RINCON_K", "Kitchen", 21), member("RINCON_D", "Dining Room", 22));
+        let together = format!(r#"<ZoneGroups><ZoneGroup Coordinator="RINCON_K" ID="RINCON_K:1">{kitchen}{dining}</ZoneGroup></ZoneGroups>"#);
+        let apart = format!(r#"<ZoneGroups><ZoneGroup Coordinator="RINCON_K" ID="RINCON_K:2">{kitchen}</ZoneGroup><ZoneGroup Coordinator="RINCON_D" ID="RINCON_D:1">{dining}</ZoneGroup></ZoneGroups>"#);
+        app.follow_playing_group(app.session_number(), &crate::sonos::parse_zone_group_state(&together));
+        assert!(may_fetch(22), "still in the group");
+        let listening = app.hub.subscribe_from(at(22));
+        app.follow_playing_group(app.session_number(), &crate::sonos::parse_zone_group_state(&apart));
+        assert!(may_fetch(22), "Dining Room left the group but can fetch again");
+        assert!(may_fetch(21));
+        publish(&app);
+        assert!(listening.try_recv().is_ok());
+        app.session.lock().unwrap().take();
+        app.prune_stream_clients();
+        assert_cut(&listening, "the speaker stopped");
+        assert!(!may_fetch(21) && !may_fetch(22));
+    }
+
+    /// Allowing a device grants it what the line said: until this app
+    /// closes, or whenever its speaker plays. Identified in between, the
+    /// line is offered again, as it reads now.
+    #[test]
+    fn allowing_lasts_as_long_as_the_line_said_and_a_changed_line_is_offered_again() {
+        let found = DiscoveryState::new();
+        let app = App::with_settings(App::test_config(), UserConfig::in_memory(), Some(found.clone()), None);
+        app.set_listening_mode(ListeningMode::AlwaysBlock);
+        let kitchen = app.grant_session("kitchen", vec![ip("192.0.2.9")]);
+        let (sub, guest) = (ip("192.0.2.11"), ip("192.0.2.12"));
+        for device in [sub, guest] {
+            assert!(app.check_listening_peer(device.into(), Some(kitchen.id())).is_err());
+        }
+        let row = |a: IpAddr| app.listening_requests().into_iter().find(|r| r.address == a.into()).unwrap();
+        assert!(!row(sub).identity.known(), "offered until this app closes");
+        // Discovery identifies it before the click.
+        found.replace(vec![Renderer::sonos_for_tests("uuid:sub", "Sub", "192.0.2.11")]);
+        assert!(!app.allow_refused(&row(sub), true), "the line would say something else now");
+        assert!(row(sub).identity.known(), "offered again as it reads now: whenever Kitchen plays");
+        {
+            let uc = app.user_config.lock().unwrap();
+            assert!(uc.allowed_devices.is_empty() && uc.temporary_devices.is_empty());
+        }
+        assert!(app.check_stream_client(sub).is_err());
+        assert!(app.allow_refused(&row(sub), false));
+        assert!(app.user_config.lock().unwrap().allowed_devices["kitchen"].iter().any(|d| d.address == sub.into()));
+        // Unchanged: until this app closes, as it said, and kept nowhere.
+        assert!(app.allow_refused(&row(guest), true));
+        let uc = app.user_config.lock().unwrap();
+        assert!(uc.temporary_devices["kitchen"].iter().any(|d| d.address == guest.into()));
+        assert!(!uc.allowed_devices["kitchen"].iter().any(|d| d.address == guest.into()));
+        drop(uc);
+        assert!(app.check_stream_client(guest).is_ok());
+        drop(kitchen);
+    }
+
+    #[test]
+    fn a_request_for_an_ended_connection_is_put_beside_its_speaker_not_beside_every_one() {
+        let app = test_app();
+        let den = app.grant_session("den", vec![ip("192.0.2.8")]);
+        let den_id = den.id();
+        drop(den);
+        let kitchen = app.grant_session("kitchen", vec![ip("192.0.2.9")]);
+        assert!(app.check_listening_peer(ip("192.0.2.11").into(), Some(den_id)).is_err());
+        assert!(app.check_listening_peer(ip("192.0.2.12").into(), Some(9_999)).is_err());
+        let rows = app.listening_requests();
+        assert_eq!(rows.len(), 1, "an address no connection gave is offered nothing");
+        assert_eq!((rows[0].speaker.as_deref(), rows[0].session), (Some("den"), den_id));
+        // Allowed from its line: beside Den, not beside whatever plays.
+        assert!(app.allow_refused(&rows[0], true));
+        assert!(app.check_stream_client(ip("192.0.2.11")).is_err(), "Kitchen plays");
+        drop(kitchen);
+        let _den = app.grant_session("den", vec![]);
+        assert!(app.check_stream_client(ip("192.0.2.11")).is_ok());
+    }
+
+    #[test]
+    fn a_device_allowed_by_one_way_to_a_speaker_gets_the_sound_by_the_other() {
+        use mdns_sd::ServiceInfo;
+        let upnp = DiscoveryState::new();
+        upnp.replace(vec![Renderer::sonos_for_tests("uuid:RINCON_K", "Kitchen", "192.168.1.65")]);
+        let airplay = AirPlayDiscoveryState::with_lan(crate::discovery_net::LanTargets::from_networks([("192.168.1.10".parse().unwrap(), 24)]));
+        let raop = crate::airplay::discovery::RAOP_SERVICE;
+        let txt = &[("et", "0,1"), ("cn", "0,1")][..];
+        airplay.ingest_for_tests(raop, &ServiceInfo::new(raop, "B8E93735AC11@Kitchen", "k.local.", "192.168.1.65", 5000, txt).unwrap());
+        let app = App::with_neighbour(App::test_config(), UserConfig::in_memory(), Some(upnp), Some(Arc::new(airplay)), |_| Some("020000000077".into()));
+        app.set_listening_mode(ListeningMode::AlwaysBlock);
+        let ways = crate::engine::facts::ways_of(&app, "uuid:RINCON_K");
+        assert_eq!(ways.len(), 2, "Kitchen by Sonos and by AirPlay: {ways:?}");
+        assert_eq!(crate::engine::facts::ways_of(&app, &ways[1]), [ways[1].clone(), ways[0].clone()]);
+        let device = ip("192.168.1.77");
+        // Allowed while Kitchen played by Sonos, as Settings lists it under Kitchen.
+        app.allow_for("uuid:RINCON_K", device, None);
+        // Kitchen plays by AirPlay now.
+        let airplay_session = app.grant_session(&ways[1], vec![ip("192.168.1.65")]);
+        assert_eq!(app.check_stream_client(device), Ok(()));
+        // Taken back under either id: refused at once.
+        app.stop_allowing("uuid:RINCON_K", device);
+        assert_eq!(app.check_stream_client(device), Err(Refusal::NotGranted));
+        drop(airplay_session);
+    }
+
+    #[test]
+    fn a_script_choosing_a_speaker_before_the_engine_runs_is_told_to_try_again() {
+        use crate::fake_renderer::{FakeRenderer, Reply};
+        let fake = FakeRenderer::start(|_| Reply::ok(""));
+        let found = DiscoveryState::new();
+        let r = Renderer { udn: Some("uuid:den".into()), ..sonos_on(&fake) };
+        found.replace(vec![r.clone()]);
+        let app = App::with_settings(App::test_config(), UserConfig::in_memory(), Some(found), None);
+        let refused = app.switch_from_remote(&r.stable_id());
+        assert!(matches!(&refused, Err(crate::http_server::Declined::Failed(why)) if why.contains("starting")), "{refused:?}");
+        assert!(fake.requests().is_empty(), "nothing was sent to the speaker: {:?}", fake.requests().len());
+        assert!(app.session.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_volume_event_moves_windows_only_on_the_bound_sessions_own_subscription() {
+        use crate::fake_renderer::{FakeRenderer, Reply};
+        let fake = FakeRenderer::start(|req| match req.method.as_str() {
+            "SUBSCRIBE" => Reply::raw("HTTP/1.1 200 OK\r\nSID: uuid:kitchen-volume\r\nTIMEOUT: Second-1800\r\nContent-Length: 0\r\n\r\n".to_string()),
+            _ => Reply::ok(""),
+        });
+        let app = test_app();
+        let ActiveSession::Upnp(mut s) = upnp_session(&fake.url("/RenderingControl/Control")) else { unreachable!() };
+        s.gena = GenaManager::new("http://127.0.0.1:1/gena".into());
+        s.gena.subscribe(&fake.url("/RenderingControl/Event")).unwrap();
+        bind(&app, ActiveSession::Upnp(s));
+        let from: IpAddr = "127.0.0.1".parse().unwrap();
+        let before = app.current_volume();
+        crate::gena::delivering("uuid:an-earlier-speaker", from, || app.speaker_reported_level(Some(43), None));
+        assert_eq!(app.current_volume(), before, "another session's event");
+        crate::gena::delivering("uuid:kitchen-volume", from, || app.speaker_reported_level(Some(43), None));
+        assert_eq!(app.current_volume(), Some(43));
+    }
+
+    #[test]
+    fn closing_access_that_cant_be_saved_is_kept_closed_and_offered_for_saving_again() {
+        let dir = std::env::temp_dir().join(format!("sts-unsaved-closing-{}", std::process::id()));
+        let folder = dir.join("settings");
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("config.json");
+        let mut cfg = UserConfig::at_path(path.clone());
+        cfg.choose_listening_mode(ListeningMode::AlwaysAllow);
+        cfg.phone_enabled = true;
+        cfg.try_save().unwrap();
+        let app = App::with_settings(App::test_config(), UserConfig::load_at_path(path.clone()), None, None);
+        app.set_web_ui_enabled(true).unwrap();
+        assert!(app.listening_mode() != ListeningMode::AlwaysBlock && app.is_web_ui_enabled());
+        // The settings can't be written now.
+        std::fs::rename(&folder, dir.join("aside")).unwrap();
+        std::fs::write(&folder, b"occupied").unwrap();
+        app.set_listening_mode(ListeningMode::AlwaysBlock);
+        app.set_phone_enabled(false).unwrap();
+        // Closed at once, saved or not.
+        assert!((app.listening_mode() == ListeningMode::AlwaysBlock) && !app.is_web_ui_enabled());
+        let pending = app.unsaved_closures();
+        assert!(pending.contains(&Closing::AnyDevice) && pending.contains(&Closing::Phone), "{pending:?}");
+        assert!(app.save_settings_again().is_err());
+        assert_eq!(app.unsaved_closures(), pending, "still waiting");
+        // Writable again: Save again writes it, and nothing waits.
+        std::fs::remove_file(&folder).unwrap();
+        std::fs::rename(dir.join("aside"), &folder).unwrap();
+        app.save_settings_again().unwrap();
+        assert!(app.unsaved_closures().is_empty());
+        let disk = UserConfig::load_at_path(path);
+        assert!(disk.listening_mode() == ListeningMode::AlwaysBlock && !disk.phone_enabled, "the next start keeps them closed");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -9552,6 +10919,44 @@ mod tests {
         assert!(!listed(), "listed while Sendspin is off");
         app.user_config.lock().unwrap().sendspin.enabled = true;
         assert!(listed());
+    }
+
+    #[test]
+    fn reported_search_refreshes_each_enabled_browser_even_without_ssdp() {
+        for ssdp in [false, true] {
+            for airplay in [false, true] {
+                for sendspin in [false, true] {
+                    let cfg = AppConfig { ssdp_iface: Some(std::net::Ipv4Addr::LOCALHOST), ..App::test_config() };
+                    let app = App::with_settings(cfg, UserConfig::in_memory(), ssdp.then(DiscoveryState::new), airplay.then(AirPlayDiscoveryState::new));
+                    let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    for (enabled, slot, name) in [(airplay, &app.mdns, "AirPlay"), (sendspin, &app.sendspin.browse, "Sendspin")] {
+                        if enabled {
+                            let n = starts.clone();
+                            let ctl = MdnsController::stub(name, move || { n.fetch_add(1, Ordering::SeqCst); Ok(()) }, || {});
+                            ctl.apply(&Resolved::All).unwrap();
+                            *slot.lock().unwrap() = Some(ctl);
+                        }
+                    }
+                    app.user_config.lock().unwrap().sendspin.enabled = sendspin;
+                    app.sendspin.discovery_allowed.store(sendspin, Ordering::SeqCst);
+                    use crate::settings::{real::AppSettings, SettingsPort};
+                    assert_eq!(AppSettings::new(app.clone()).speakers().networks.is_some(), ssdp || airplay || sendspin);
+                    let enabled = starts.load(Ordering::SeqCst);
+                    app.trigger_rescan();
+                    let until = Instant::now() + Duration::from_secs(10);
+                    while app.rescan_in_flight.load(Ordering::Acquire) && Instant::now() < until {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    // The sweep is pinned to the loopback address. Where that
+                    // carries no multicast (Windows) it ends in an error,
+                    // which still shows that it ran.
+                    let error = app.search_status.lock().unwrap().error.clone();
+                    let swept = app.last_rescan_finished_unix.load(Ordering::Acquire) > 0 || error.is_some();
+                    assert_eq!(swept, ssdp, "the network sweep runs exactly when its search is on (error: {error:?})");
+                    assert_eq!(starts.load(Ordering::SeqCst), 2 * enabled, "AirPlay={airplay}, Sendspin={sendspin}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -9718,11 +11123,11 @@ mod tests {
         // refused.
         drop(grant);
         assert_eq!(app.check_open_stream(peer), Err(Refusal::NotGranted));
-        assert!(app.recently_refused().is_empty());
+        assert!(app.listening_requests().is_empty());
         assert_eq!(app.current_error(), None);
         // A device that asks afresh is.
         assert_eq!(app.check_stream_client(peer), Err(Refusal::NotGranted));
-        assert_eq!(app.recently_refused().len(), 1);
+        assert_eq!(app.listening_requests().len(), 1);
     }
 
     #[test]
@@ -9736,7 +11141,7 @@ mod tests {
         let kept = crate::user_config::AllowedDevice { identity: Default::default(), address: sub.into(), name: Some("Kitchen Sub".into()) };
         assert_eq!(app.allowed_for(kitchen), vec![kept.clone()]);
         assert_eq!(app.user_config.lock().unwrap().temporary_devices[kitchen], vec![kept]);
-        assert_eq!(app.recently_refused().len(), 1);
+        assert_eq!(app.listening_requests().len(), 1);
         // Admitted only beside that speaker's session.
         assert!(!app.is_speaker_peer(sub), "no session of Kitchen is live");
         let other = app.grant_session("uuid:den", vec![ip("192.168.1.60")]);
@@ -9805,7 +11210,7 @@ mod tests {
         let app = test_app();
         assert_eq!(app.check_stream_client(ip("192.168.1.99")), Err(Refusal::NotGranted));
         let msg = app.current_error().expect("refusal recorded as a user-visible error");
-        assert!(msg.contains("192.168.1.99"), "{msg}");
+        assert!(msg.starts_with("192.168.1.99 tried to play the stream and wasn’t allowed."), "{msg}");
         assert!(msg.contains("allow this device in Settings"), "{msg}");
         // A repeat within the report interval is refused silently.
         app.dismiss_error();
@@ -9828,7 +11233,7 @@ mod tests {
     fn disabling_streaming_cuts_every_network_listener_in_both_modes() {
         for privacy in [false, true] {
             let app = test_app();
-            app.stream_gate.set_privacy(privacy);
+            app.stream_gate.set_mode(if privacy { ListeningMode::AlwaysBlock } else { ListeningMode::AlwaysAllow });
             // The speaker being played on, as its session's grant admits it.
             let _grant = app.stream_gate.grant([ip("192.168.1.50")]);
             let stranger = app.hub.subscribe_from(ip("192.168.1.99"));
@@ -9862,24 +11267,16 @@ mod tests {
     }
 
     #[test]
-    fn no_discovery_still_serves_the_stream_to_the_network() {
-        // `--no-discovery` serves HTTP only: no speaker is picked, and
-        // players elsewhere on the network fetch the stream themselves.
-        // That relies on streaming starting enabled and staying so until
-        // the user disables it.
+    fn no_discovery_and_no_speaker_keeps_network_readers_out() {
         let app = test_app();
         assert!(app.config.no_discovery && app.discovery.is_none());
-        app.stream_gate.set_privacy(false);
+        app.set_listening_mode(ListeningMode::AlwaysAllow);
         assert!(app.is_streaming_enabled());
-        assert_eq!(app.check_stream_client(ip("192.168.1.99")), Ok(()));
+        assert_eq!(app.check_stream_client(ip("192.168.1.99")), Err(Refusal::NotGranted));
         app.set_streaming_enabled(false).unwrap();
         assert_eq!(app.check_stream_client(ip("192.168.1.99")), Err(Refusal::StreamingOff));
         app.set_streaming_enabled(true).unwrap();
-        assert_eq!(app.check_stream_client(ip("192.168.1.99")), Ok(()));
-        // Private listening requires a picked speaker, including for a local reader.
-        app.stream_gate.set_privacy(true);
         assert_eq!(app.check_stream_client(ip("192.168.1.99")), Err(Refusal::NotGranted));
-        assert_eq!(app.check_stream_client(ip("127.0.0.1")), Err(Refusal::NotGranted));
     }
 
     /// An app run without `--advertise-ip`, its web UI on.
@@ -9931,7 +11328,7 @@ mod tests {
         let (session, got) = unanswering_upnp_session();
         bind(&app, session);
         let started = Instant::now();
-        app.shut_down_within(Duration::from_millis(100), Duration::from_millis(200));
+        app.shut_down_within(Duration::from_millis(200));
         assert!(started.elapsed() < Duration::from_secs(2), "quit took {:?}", started.elapsed());
         let stop = got.recv_timeout(Duration::from_secs(5)).expect("the speaker was never told");
         assert!(stop.contains("#Stop"), "{stop}");
@@ -9947,7 +11344,7 @@ mod tests {
         let (session, _got) = unanswering_upnp_session();
         bind(&app, session);
         let started = Instant::now();
-        app.shut_down_with(Duration::ZERO, Duration::from_millis(100), |_, _| Err(std::io::Error::other("thread refused")));
+        app.shut_down_with(Duration::from_millis(100), |_, _| Err(std::io::Error::other("thread refused")));
         assert!(started.elapsed() < Duration::from_secs(1));
         assert!(!app.is_streaming_enabled());
     }
@@ -9956,7 +11353,7 @@ mod tests {
     fn a_pick_from_the_web_while_quitting_is_refused() {
         let app = test_app();
         app.request_shutdown();
-        app.shut_down_within(Duration::from_millis(10), Duration::from_millis(10));
+        app.shut_down_within(Duration::from_millis(10));
         let refused = app.select_speaker_from_remote("uuid:kitchen").unwrap_err();
         assert!(refused.contains("quitting"), "{refused}");
         // And it didn't turn streaming back on for a session to bind.
@@ -10006,27 +11403,14 @@ mod tests {
     }
 
     #[test]
-    fn quitting_waits_a_moment_for_a_connect_in_flight() {
+    fn quit_finishes_while_the_connection_is_still_in_flight() {
         let app = test_app();
         *app.connecting.lock().unwrap() = Some("Kitchen".into());
-        let finishing = {
-            let app = app.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(50));
-                *app.connecting.lock().unwrap() = None;
-            })
-        };
         let started = Instant::now();
-        app.shut_down_within(Duration::from_secs(30), Duration::from_secs(30));
-        let took = started.elapsed();
-        finishing.join().unwrap();
-        assert!(took >= Duration::from_millis(50), "didn't wait for the connect ({took:?})");
-        assert!(took < Duration::from_secs(5), "waited {took:?}");
-        // One that doesn't finish is waited for only so long.
-        *app.connecting.lock().unwrap() = Some("Kitchen".into());
-        let started = Instant::now();
-        app.shut_down_within(Duration::from_millis(100), Duration::from_secs(30));
-        assert!(started.elapsed() < Duration::from_secs(2), "waited {:?}", started.elapsed());
+        app.shut_down();
+        assert!(started.elapsed() < Duration::from_secs(2), "quit waited for the connection");
+        assert!(app.connecting_to().is_some());
+        assert!(!app.is_streaming_enabled());
     }
 
     #[test]
@@ -10566,6 +11950,45 @@ mod tests {
     }
 
     #[test]
+    fn an_unsaved_port_move_is_said_so_until_a_save_goes_through_and_then_holds() {
+        use crate::http_server::Listening;
+        let dir = std::env::temp_dir().join(format!("sts-port-move-saved-{}", std::process::id()));
+        let settings = dir.join("settings");
+        let aside = dir.join("original");
+        std::fs::create_dir_all(&settings).unwrap();
+        let path = settings.join("config.json");
+        let mut cfg = UserConfig::at_path(path.clone());
+        cfg.phone_enabled = true;
+        cfg.scripts_enabled = true;
+        cfg.web_secret = Some(WebSecret::generate().unwrap().to_hex());
+        cfg.scripts_key = Some(WebSecret::generate().unwrap().to_hex());
+        cfg.stream_port = Some(5901);
+        cfg.try_save().unwrap();
+        let original = UserConfig::load_at_path(path.clone());
+        let start = |cfg| App::with_settings(App::test_config(), cfg, None, None);
+        let app = start(original.clone());
+        std::fs::rename(&settings, &aside).unwrap();
+        std::fs::write(&settings, b"not a directory").unwrap();
+        app.stream_server_started(&Listening { port: 5902, refused: None }).unwrap();
+        assert!(!app.link_move().unwrap().saved);
+        assert!(app.save_settings_again().is_err());
+        assert!(!app.link_move().unwrap().saved, "still not saved");
+        std::fs::remove_file(&settings).unwrap();
+        std::fs::rename(&aside, &settings).unwrap();
+        app.save_settings_again().unwrap();
+        assert!(app.link_move().unwrap().saved);
+        // The file holds the new port and keys: the old ones don't come back
+        // at the next start, even on the old port.
+        let disk = UserConfig::load_at_path(path);
+        assert_eq!(disk.stream_port, Some(5902));
+        let restarted = start(disk);
+        restarted.stream_server_started(&Listening { port: 5901, refused: None }).unwrap();
+        assert!(!restarted.web_access.path_key_ok(original.web_secret.as_ref().unwrap()));
+        assert!(!restarted.web_access.bearer_ok(Some(&format!("Bearer {}", original.scripts_key.as_ref().unwrap()))));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn the_keys_stay_while_the_port_does() {
         use crate::http_server::{Listening, PortRefused};
         let started = |recorded: Option<u16>, listening: Listening| {
@@ -10867,13 +12290,13 @@ mod tests {
         s.level = Some(64);
         s.level_at = Some(unix_seconds() - 600);
         app.set_speaker_settings("airplay:AA", s.clone());
-        assert_eq!(app.airplay_start_volume("airplay:AA"), 64);
+        assert_eq!(app.airplay_start_volume("airplay:AA"), (64, None));
         s.level_at = Some(unix_seconds() - 4 * 3600);
         app.set_speaker_settings("airplay:AA", s.clone());
-        assert_eq!(app.airplay_start_volume("airplay:AA"), 30);
+        assert_eq!(app.airplay_start_volume("airplay:AA"), (30, Some(100)));
         s.volume_limit = Some(20);
         app.set_speaker_settings("airplay:AA", s);
-        assert_eq!(app.airplay_start_volume("airplay:AA"), 20);
+        assert_eq!(app.airplay_start_volume("airplay:AA"), (20, Some(20)));
     }
 
     /// An app with AirPlay discovery, on in-memory settings.
@@ -11137,6 +12560,415 @@ mod tests {
         assert_eq!(attempts, [Transport::RaopLegacy, Transport::AirPlay2]);
     }
 
+    /// Discovery holding one speaker, Den, that offers AirPlay 1 (`et`) and
+    /// AirPlay 2 with PTP and the buffered stream, as model `model`
+    /// announcing `srcvers`.
+    fn den_discovery(model: &str, et: &str, srcvers: &str) -> Arc<AirPlayDiscoveryState> {
+        use mdns_sd::ServiceInfo;
+        let d = AirPlayDiscoveryState::with_lan(crate::discovery_net::LanTargets::from_networks([("192.168.1.10".parse().unwrap(), 24)]));
+        let raop = crate::airplay::discovery::RAOP_SERVICE;
+        let txt = &[("et", et), ("cn", "0,1"), ("vs", srcvers)][..];
+        d.ingest_for_tests(raop, &ServiceInfo::new(raop, "B8E93735AC21@Den", "d.local.", "192.168.1.70", 5000, txt).unwrap());
+        let ap2 = crate::airplay::discovery::AIRPLAY_SERVICE;
+        let ap2_txt = &[
+            ("deviceid", "B8:E9:37:35:AC:21"),
+            ("features", "0x445F8A00,0x1C340"),
+            ("model", model),
+            ("srcvers", srcvers),
+        ][..];
+        d.ingest_for_tests(ap2, &ServiceInfo::new(ap2, "Den", "d.local.", "192.168.1.70", 7000, ap2_txt).unwrap());
+        Arc::new(d)
+    }
+
+    const DEN: &str = "airplay:B8E93735AC21";
+
+    fn order(app: &App, discovery: &AirPlayDiscoveryState) -> Vec<Transport> {
+        let den = discovery.find_by_id(DEN).expect("Den is listed");
+        app.airplay_attempts(&den, Some(discovery)).into_iter().map(|(t, _)| t).collect()
+    }
+
+    /// Apple TVs and HomePods that offer AirPlay 2 are tried over it first,
+    /// by what they announce, with AirPlay 1 after it; another receiver
+    /// keeps AirPlay 1 first. The longer delay of an Apple TV that went
+    /// AirPlay 1 first before stays the realtime stream, as it was over
+    /// AirPlay 1. A newly discovered AP2-only Apple TV also uses type 96.
+    #[test]
+    fn apple_tvs_and_homepods_that_offer_airplay_2_get_it_first() {
+        use crate::airplay::Transport::{AirPlay2, RaopLegacy};
+        use crate::delay::{engine::airplay_kind, Kind};
+        for (model, want) in [("AppleTV11,1", [AirPlay2, RaopLegacy]), ("AudioAccessory5,1", [AirPlay2, RaopLegacy]), ("One", [RaopLegacy, AirPlay2])] {
+            let discovery = den_discovery(model, "0,1", "1005.13.2");
+            let (app, _) = airplay_test_app_with(discovery.clone());
+            assert_eq!(order(&app, &discovery), want, "{model}");
+        }
+        for (et, stored, buffered_on_steady) in [("0,1", false, false), ("4", false, false), ("4", true, true)] {
+            let discovery = den_discovery("AppleTV11,1", et, "1005.13.2");
+            let (app, _) = airplay_test_app_with(discovery.clone());
+            let apple_tv = discovery.find_by_id(DEN).unwrap();
+            if stored {
+                app.user_config.lock().unwrap().speaker_settings.entry(DEN.into()).or_default().delay_choice = Some(crate::delay::DelayChoice::Steady);
+            }
+            assert_eq!(
+                airplay_kind(&apple_tv, &app.airplay_route(&apple_tv)),
+                Kind::AirPlay { buffered_on_steady, family: crate::delay::Family::AppleTv },
+                "et={et}"
+            );
+        }
+    }
+
+    /// What a person says of AirPlay 1 on a speaker other than an Apple TV
+    /// or a HomePod doesn't change its order or its longer delay's stream:
+    /// a Sonos stays on AirPlay 1 first.
+    #[test]
+    fn a_person_finding_airplay_1_silent_leaves_other_speakers_order_alone() {
+        use crate::airplay::record::{AirPlayWay, Heard};
+        use crate::airplay::Transport::{AirPlay2, RaopLegacy};
+        use crate::delay::{engine::airplay_kind, Kind};
+        let discovery = den_discovery("One", "0,1", "366.0");
+        let (app, _) = airplay_test_app_with(discovery.clone());
+        let den = discovery.find_by_id(DEN).unwrap();
+        app.record_heard(DEN, AirPlayWay::AIRPLAY1, Heard::Silent);
+        assert!(app.airplay_way_record(DEN, AirPlayWay::AIRPLAY1).unwrap().silent_on(den.firmware.as_deref()));
+        assert_eq!(order(&app, &discovery), [RaopLegacy, AirPlay2]);
+        assert_eq!(airplay_kind(&den, &app.airplay_route(&den)), Kind::AirPlay { buffered_on_steady: false, family: crate::delay::Family::Sonos });
+    }
+
+    /// An Apple TV a person found silent over AirPlay 1 has AirPlay 2 first
+    /// by its record, on the firmware it announced then, unless they said
+    /// the same of AirPlay 2. While APPLE_DEVICES_AIRPLAY2_FIRST puts every
+    /// Apple TV that offers AirPlay 2 first anyway, that shows only on one
+    /// whose own announcement doesn't.
+    #[test]
+    fn an_apple_tv_a_person_found_silent_over_airplay_1_has_airplay_2_first_by_its_record() {
+        use crate::airplay::record::{AirPlayWay, Heard};
+        let discovery = den_discovery("AppleTV3,2", "0,1", "366.0");
+        let (app, _) = airplay_test_app_with(discovery.clone());
+        let mut apple_tv = discovery.find_by_id(DEN).unwrap();
+        apple_tv.features = Some(crate::airplay::discovery::FEAT_AUDIO);
+        assert!(!apple_tv.airplay2_first() && !app.airplay_route(&apple_tv).airplay2_first);
+        app.record_heard(DEN, AirPlayWay::AIRPLAY1, Heard::Silent);
+        assert!(app.airplay_route(&apple_tv).airplay2_first);
+        app.record_heard(DEN, AirPlayWay::AIRPLAY2_REALTIME, Heard::Silent);
+        assert!(!app.airplay_route(&apple_tv).airplay2_first, "silent both ways");
+        app.record_heard(DEN, AirPlayWay::AIRPLAY2_REALTIME, Heard::Plays);
+        assert!(app.airplay_route(&apple_tv).airplay2_first);
+        // The speaker announces another firmware: what was said was about
+        // the one before.
+        apple_tv.firmware = Some("airplay=377.0".into());
+        assert!(!app.airplay_route(&apple_tv).airplay2_first);
+    }
+
+    /// What a person says they hear is kept for the speaker and the way,
+    /// with its date and the firmware the speaker announces; what they say
+    /// next replaces it. Nothing is kept under a newcomer's id.
+    #[test]
+    fn what_a_person_says_they_hear_is_kept_per_speaker_and_way() {
+        use crate::airplay::record::{AirPlayWay, Heard};
+        let discovery = den_discovery("One", "0,1", "366.0");
+        let (app, _) = airplay_test_app_with(discovery);
+        assert_eq!(app.airplay_way_record(DEN, AirPlayWay::AIRPLAY2_REALTIME), None);
+        let before = crate::airplay::record::now_secs();
+        app.record_heard(DEN, AirPlayWay::AIRPLAY2_REALTIME, Heard::Silent);
+        let heard = app.airplay_way_record(DEN, AirPlayWay::AIRPLAY2_REALTIME).unwrap().heard.unwrap();
+        assert_eq!((heard.says, heard.firmware.as_deref()), (Heard::Silent, Some("airplay=366.0")));
+        assert!(heard.at >= before);
+        app.record_heard(DEN, AirPlayWay::AIRPLAY2_REALTIME, Heard::Plays);
+        assert_eq!(app.airplay_way_record(DEN, AirPlayWay::AIRPLAY2_REALTIME).unwrap().heard.map(|h| h.says), Some(Heard::Plays));
+        assert_eq!(app.airplay_way_record(DEN, AirPlayWay::AIRPLAY1), None, "said of one way only");
+        let newcomer = "airplay:B8E93735AC21/b8e93735ac21@den 2._raop._tcp.local.";
+        app.record_heard(newcomer, AirPlayWay::AIRPLAY1, Heard::Silent);
+        assert!(!app.user_config.lock().unwrap().speaker_settings.contains_key(newcomer));
+    }
+
+    /// What the bound session shows goes into its speaker's record, each
+    /// fact once: the buffered stream it refused (and from then on the
+    /// speaker gets the realtime stream on its longer delay), a speaker
+    /// keeping its own clock while the session times its audio on this
+    /// PC's, cleared once the speaker follows this PC's clock. Nothing is
+    /// noted from a session to a newcomer, and nothing says that a speaker
+    /// plays.
+    #[test]
+    fn what_a_session_shows_goes_into_its_speakers_record() {
+        use crate::airplay::ap2_ptp::{PtpMasterClock, PtpTimeline};
+        use crate::airplay::evidence::{AnchorWatch, EvidenceProbe, KEEPS_OWN_CLOCK_AFTER};
+        use crate::airplay::record::{AirPlayWay, WayFailure};
+        use crate::delay::{engine::airplay_kind, Kind};
+        // Over AirPlay 2 only (`et` 4): Steady takes the buffered stream.
+        let discovery = den_discovery("One", "4", "366.0");
+        let (app, _) = airplay_test_app_with(discovery.clone());
+        let den = discovery.find_by_id(DEN).unwrap();
+        let bind_evidence = |probe: EvidenceProbe, own: bool| {
+            *app.airplay_evidence.lock().unwrap() = Some(BoundEvidence {
+                id: DEN.into(),
+                number: app.session_number(),
+                firmware: den.firmware.clone(),
+                own,
+                probe,
+                noted: Noted::default(),
+            });
+        };
+        let failure = |way| app.airplay_way_record(DEN, way).and_then(|w| w.failed).map(|f| f.why);
+        assert_eq!(airplay_kind(&den, &app.airplay_route(&den)), Kind::AirPlay { buffered_on_steady: true, family: crate::delay::Family::Sonos });
+
+        let requests = Arc::new(AtomicU32::new(0));
+        bind_evidence(EvidenceProbe::ntp(AirPlayWay::AIRPLAY2_REALTIME, requests.clone()).buffered_setup_refused(), false);
+        app.learn_from_airplay_session();
+        assert_eq!(failure(AirPlayWay::AIRPLAY2_BUFFERED), None, "a newcomer's session tells nothing");
+
+        bind_evidence(EvidenceProbe::ntp(AirPlayWay::AIRPLAY2_REALTIME, requests.clone()).buffered_setup_refused(), true);
+        app.learn_from_airplay_session();
+        assert_eq!(failure(AirPlayWay::AIRPLAY2_BUFFERED), Some(WayFailure::BufferedSetupRefused));
+        assert!(app.airplay_route(&den).buffered_refused);
+        assert_eq!(airplay_kind(&den, &app.airplay_route(&den)), Kind::AirPlay { buffered_on_steady: false, family: crate::delay::Family::Sonos });
+        // The realtime stream the session went on with comes up: nothing
+        // was noted against it, nothing is written.
+        requests.store(crate::airplay::evidence::NTP_REQUESTS_FOR_FOLLOWING, Ordering::Release);
+        app.learn_from_airplay_session();
+        assert_eq!(app.airplay_way_record(DEN, AirPlayWay::AIRPLAY2_REALTIME), None);
+
+        let watch = AnchorWatch::default();
+        bind_evidence(EvidenceProbe::ntp(AirPlayWay::AIRPLAY2_BUFFERED, requests.clone()).watching_anchor(watch.clone()), true);
+        watch.refused();
+        app.learn_from_airplay_session();
+        assert_eq!(failure(AirPlayWay::AIRPLAY2_BUFFERED), Some(WayFailure::BufferedAnchorRefused));
+
+        // A speaker that keeps its own clock while the session times its
+        // audio on this PC's, until it asks for this PC's.
+        let receiver: IpAddr = "192.168.1.70".parse().unwrap();
+        let since = Instant::now().checked_sub(KEEPS_OWN_CLOCK_AFTER).unwrap();
+        let timeline = PtpTimeline::new(PtpMasterClock::new(), 0x42).served_since(&[receiver], since);
+        timeline.note_receiver_announce(receiver, 0x77);
+        bind_evidence(EvidenceProbe::ptp(AirPlayWay::AIRPLAY2_REALTIME, timeline.clone(), false), true);
+        app.learn_from_airplay_session();
+        assert_eq!(failure(AirPlayWay::AIRPLAY2_REALTIME), Some(WayFailure::KeepsItsOwnClock));
+        timeline.note_receiver_delay_req(receiver);
+        app.learn_from_airplay_session();
+        assert_eq!(failure(AirPlayWay::AIRPLAY2_REALTIME), None, "it follows this PC's clock now");
+        assert_eq!(failure(AirPlayWay::AIRPLAY2_BUFFERED), Some(WayFailure::BufferedAnchorRefused));
+        // Nothing in the record says the speaker plays.
+        let record = app.speaker_settings(DEN).airplay_ways;
+        assert!(record.iter().all(|w| w.heard.is_none()), "{record:?}");
+    }
+
+    /// A test app with Den over AirPlay 2 only (`et` 4, so Steady takes the
+    /// buffered stream), and Den as discovery lists it.
+    fn buffered_den() -> (Arc<App>, AirPlayRenderer) {
+        let discovery = den_discovery("One", "4", "366.0");
+        let (app, _) = airplay_test_app_with(discovery.clone());
+        let den = discovery.find_by_id(DEN).unwrap();
+        (app, den)
+    }
+
+    /// Bind `probe` as the evidence of a session to Den, the app's own
+    /// speaker, under the current session number.
+    fn bind_den_evidence(app: &App, den: &AirPlayRenderer, probe: crate::airplay::evidence::EvidenceProbe) {
+        *app.airplay_evidence.lock().unwrap() = Some(BoundEvidence {
+            id: DEN.into(),
+            number: app.session_number(),
+            firmware: den.firmware.clone(),
+            own: true,
+            probe,
+            noted: Noted::default(),
+        });
+    }
+
+    /// Den's record of the buffered stream: a failure `why`, last seen `at`.
+    fn set_den_buffered_failure(app: &App, den: &AirPlayRenderer, why: crate::airplay::record::WayFailure, at: u64) {
+        use crate::airplay::record::{Failed, Stream, WayRecord};
+        let failed = Some(Failed { why, at, firmware: den.firmware.clone() });
+        app.user_config.lock().unwrap().speaker_settings.entry(DEN.into()).or_default().airplay_ways =
+            vec![WayRecord { transport: Transport::AirPlay2, stream: Stream::Buffered, heard: None, failed }];
+    }
+
+    /// A buffered session whose speaker keeps its own clock, while this PC
+    /// doesn't have that clock yet, is still trying its anchors: nothing is
+    /// noted against the buffered stream.
+    #[test]
+    fn a_buffered_session_whose_speaker_keeps_its_own_clock_notes_nothing() {
+        use crate::airplay::ap2_ptp::{PtpMasterClock, PtpTimeline};
+        use crate::airplay::evidence::{AnchorWatch, EvidenceProbe, KEEPS_OWN_CLOCK_AFTER};
+        use crate::airplay::record::AirPlayWay;
+        let (app, den) = buffered_den();
+        let receiver: IpAddr = "192.168.1.70".parse().unwrap();
+        let since = Instant::now().checked_sub(KEEPS_OWN_CLOCK_AFTER).unwrap();
+        let timeline = PtpTimeline::new(PtpMasterClock::new(), 0x42).served_since(&[receiver], since);
+        timeline.note_receiver_announce(receiver, 0x77);
+        let probe = EvidenceProbe::general_path(AirPlayWay::AIRPLAY2_BUFFERED, timeline, false).watching_anchor(AnchorWatch::default());
+        bind_den_evidence(&app, &den, probe);
+        app.learn_from_airplay_session();
+        assert_eq!(app.airplay_way_record(DEN, AirPlayWay::AIRPLAY2_BUFFERED), None, "its anchors are still being tried");
+        assert!(!app.airplay_route(&den).buffered_refused);
+    }
+
+    /// Only the speaker's refusal of the buffered stream keeps it off that
+    /// stream: another failure under the buffered way doesn't.
+    #[test]
+    fn only_a_refusal_of_the_buffered_stream_keeps_a_speaker_off_it() {
+        use crate::airplay::record::{now_secs, WayFailure};
+        let (app, den) = buffered_den();
+        for (why, kept_off) in [
+            (WayFailure::KeepsItsOwnClock, false),
+            (WayFailure::BufferedSetupRefused, true),
+            (WayFailure::BufferedAnchorRefused, true),
+        ] {
+            set_den_buffered_failure(&app, &den, why, now_secs());
+            assert_eq!(app.airplay_route(&den).buffered_refused, kept_off, "{why:?}");
+        }
+    }
+
+    /// A refusal keeps the speaker off the buffered stream for
+    /// BUFFERED_REFUSAL_KEPT_FOR from when it was last seen; then the
+    /// stream is offered again, and a new refusal counts from then.
+    #[test]
+    fn a_refusal_keeps_a_speaker_off_the_buffered_stream_for_a_while() {
+        use crate::airplay::evidence::{AnchorWatch, EvidenceProbe};
+        use crate::airplay::record::{now_secs, AirPlayWay, WayFailure};
+        let (app, den) = buffered_den();
+        let now = now_secs();
+        let kept_for = BUFFERED_REFUSAL_KEPT_FOR.as_secs();
+        set_den_buffered_failure(&app, &den, WayFailure::BufferedAnchorRefused, now - kept_for + 60);
+        assert!(app.airplay_route(&den).buffered_refused);
+        set_den_buffered_failure(&app, &den, WayFailure::BufferedSetupRefused, now - kept_for - 60);
+        assert!(!app.airplay_route(&den).buffered_refused, "refused too long ago");
+        set_den_buffered_failure(&app, &den, WayFailure::BufferedAnchorRefused, now + kept_for + 60);
+        assert!(!app.airplay_route(&den).buffered_refused, "a date that far ahead of the clock counts as old");
+        // Offered again and refused again: kept again, from now.
+        set_den_buffered_failure(&app, &den, WayFailure::BufferedAnchorRefused, now - kept_for - 60);
+        let watch = AnchorWatch::default();
+        let requests = Arc::new(AtomicU32::new(0));
+        bind_den_evidence(&app, &den, EvidenceProbe::ntp(AirPlayWay::AIRPLAY2_BUFFERED, requests).watching_anchor(watch.clone()));
+        watch.refused();
+        app.learn_from_airplay_session();
+        assert!(app.airplay_route(&den).buffered_refused);
+        let at = app.airplay_way_record(DEN, AirPlayWay::AIRPLAY2_BUFFERED).unwrap().failed.unwrap().at;
+        assert!(at >= now, "{at} < {now}");
+    }
+
+    /// What a person said stays through what the app notes later: a session
+    /// coming up on that way, on a view of the speaker that names more or
+    /// fewer parts of its firmware, or a failure noted on it.
+    #[test]
+    fn what_a_person_said_stays_through_what_sessions_show() {
+        use crate::airplay::evidence::EvidenceProbe;
+        use crate::airplay::record::{AirPlayWay, Heard};
+        let discovery = den_discovery("AudioAccessory5,1", "0,1", "366.0");
+        let (app, _) = airplay_test_app_with(discovery.clone());
+        let den = discovery.find_by_id(DEN).unwrap();
+        app.record_heard(DEN, AirPlayWay::AIRPLAY1, Heard::Silent);
+        let requests = Arc::new(AtomicU32::new(crate::airplay::evidence::NTP_REQUESTS_FOR_FOLLOWING));
+        let richer = den.firmware.clone().map(|f| format!("{f} fw=p20.1"));
+        *app.airplay_evidence.lock().unwrap() = Some(BoundEvidence {
+            id: DEN.into(),
+            number: app.session_number(),
+            firmware: richer.clone(),
+            own: true,
+            probe: EvidenceProbe::ntp(AirPlayWay::AIRPLAY1, requests),
+            noted: Noted::default(),
+        });
+        app.learn_from_airplay_session();
+        let w = app.airplay_way_record(DEN, AirPlayWay::AIRPLAY1).expect("what was said is kept");
+        assert!(w.silent_on(den.firmware.as_deref()) && w.silent_on(richer.as_deref()), "{w:?}");
+        assert!(!w.silent_on(Some("airplay=377.0")));
+    }
+
+    /// Compare the figure with the sync packet on the wire for the RAOP families,
+    /// a stored choice and an explicit Audio-Latency (including zero).
+    #[test]
+    fn an_airplay_1_receivers_default_and_figure_follow_what_it_announces() {
+        use crate::airplay::discovery::RAOP_SERVICE;
+        use crate::airplay::fake_raop::{Answer, FakeRaop, Reply};
+        use crate::delay::{DelayChoice, Family, FigureFrom};
+        const ID: &str = "airplay:0C0000000051";
+        // The latency of the first sync packet that reached `rx`, frames.
+        let asked = |rx: &FakeRaop| -> Option<u32> {
+            let until = Instant::now() + Duration::from_secs(10);
+            loop {
+                let sync = rx.control_datagrams().into_iter().find(|d| d.len() == 20 && d[1] == 0xD4);
+                if let Some(s) = sync {
+                    let at = |i: usize| u32::from_be_bytes(s[i..i + 4].try_into().unwrap());
+                    return Some(at(16).wrapping_sub(at(4)));
+                }
+                if Instant::now() >= until {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let connect = |txt: &[(&str, &str)], stored: Option<SpeakerSettings>, audio_latency: Option<&'static str>| {
+            let rx = FakeRaop::start(move |req| match (req.method.as_str(), audio_latency) {
+                ("RECORD", Some(frames)) => Answer::Reply(Reply::ok().header("Audio-Latency", frames)),
+                _ => Answer::Normal,
+            });
+            let lan = crate::discovery_net::LanTargets::from_networks([("192.168.1.10".parse().unwrap(), 24)]);
+            let discovery = Arc::new(AirPlayDiscoveryState::with_lan(lan.with_fakes_on_loopback()));
+            let info = mdns_sd::ServiceInfo::new(RAOP_SERVICE, "0C0000000051@Desk", "desk.local.", "127.0.0.1", rx.port(), txt).unwrap();
+            discovery.ingest_for_tests(RAOP_SERVICE, &info);
+            let (app, _) = airplay_test_app_with(discovery.clone());
+            if let Some(settings) = stored {
+                app.user_config.lock().unwrap().speaker_settings.insert(ID.into(), settings);
+            }
+            let r = discovery.find_by_id(ID).expect("listed");
+            let family = match crate::delay::engine::airplay_kind(&r, &app.airplay_route(&r)) {
+                crate::delay::Kind::AirPlay { family, .. } => family,
+                other => panic!("{other:?}"),
+            };
+            let session = app.start_airplay_one(Transport::RaopLegacy, r, ip("127.0.0.1"), &app.hub).unwrap_or_else(|_| panic!("refused"));
+            bind(&app, session);
+            app.delay_session_bound();
+            let status = app.delay_status_of(ID);
+            assert_eq!(status.progress, crate::delay::Progress::Done, "the live lead already fits the report");
+            if audio_latency == Some("2205") {
+                assert_eq!(status.figure.with_change(status.change_ms), 100);
+            }
+            let figure = status.figure;
+            let latency = asked(&rx);
+            app.session.lock().unwrap().take().unwrap().stop();
+            (family, latency, figure)
+        };
+        let dock = [("et", "0,1"), ("cn", "0,1"), ("am", "Dock1,1")];
+        let sonos = [("et", "0,4"), ("cn", "0,1"), ("am", "One"), ("ft", "0x445F8A00,0x1C340")];
+        let airport = [("et", "0,1"), ("cn", "0,1"), ("am", "AirPort10,115")];
+        let short = crate::delay::ms_to_frames(crate::delay::SHORT_BASE_MS as i64) as u32;
+        let steady = crate::delay::ms_to_frames(crate::delay::STEADY_BASE_MS as i64) as u32;
+        let figure = |own_ms, floor_ms, from| crate::delay::Figure { own_ms, floor_ms, from };
+        // The receiver plays the sync depth plus its own offset. Old stored
+        // depths keep their heard delay. Fresh choices name the total.
+        assert_eq!(connect(&dock, None, None), (Family::AirPlay1Only, Some(steady), figure(2000, 0, FigureFrom::Asked)));
+        assert_eq!(connect(&sonos, None, None), (Family::Sonos, Some(steady), figure(2000, 200, FigureFrom::Asked)));
+        assert_eq!(connect(&airport, None, None), (Family::OtherApple, Some(steady - 11025), figure(2000, 250, FigureFrom::Asked)));
+        assert_eq!(connect(&dock, Some(SpeakerSettings { delay_choice: Some(DelayChoice::Short), ..Default::default() }), None), (Family::AirPlay1Only, Some(short), figure(300, 0, FigureFrom::Asked)));
+        assert_eq!(connect(&airport, None, Some("0")), (Family::OtherApple, Some(steady), figure(2000, 0, FigureFrom::Asked)));
+        let shairport = [("et", "0,1"), ("cn", "0,1"), ("am", "Shairport Sync")];
+        assert_eq!(connect(&shairport, None, None), (Family::Shairport { airplay2: false }, Some(2205), figure(300, 250, FigureFrom::Asked)));
+        let target_100 = SpeakerSettings { delay_choice: Some(DelayChoice::Short), delay_change_ms: -200,
+            airplay_heard_delay: true, ..Default::default() };
+        assert_eq!(connect(&sonos, Some(target_100.clone()), None), (Family::Sonos, Some(8820), figure(300, 200, FigureFrom::Asked)));
+        assert_eq!(connect(&dock, Some(target_100), Some("2205")), (Family::AirPlay1Only, Some(2205), figure(300, 50, FigureFrom::Asked)));
+        assert_eq!(connect(&dock, None, Some("22050")), (Family::AirPlay1Only, Some(steady - 22050), figure(2000, 500, FigureFrom::Asked)));
+    }
+
+    /// The bound AirPlay session's way and evidence are there to read, and
+    /// the evidence still is once it has ended.
+    #[test]
+    fn the_bound_sessions_way_and_evidence_can_be_read() {
+        use crate::airplay::evidence::ClockContact;
+        use crate::airplay::fake_raop::{Answer, FakeRaop};
+        use crate::airplay::record::AirPlayWay;
+        let rx = FakeRaop::start(|_| Answer::Normal);
+        let (app, _discovery) = airplay_test_app();
+        let r = crate::airplay::raop_transcripts::receiver(&rx, "0D0000000040", &[0, 1]);
+        let id = r.stable_id();
+        assert_eq!((app.airplay_way_now(), app.airplay_evidence(&id)), (None, None));
+        let session = app.start_airplay_one(Transport::RaopLegacy, r, ip("127.0.0.1"), &app.hub).unwrap_or_else(|_| panic!("refused"));
+        bind(&app, session);
+        assert_eq!(app.airplay_way_now(), Some((id.clone(), AirPlayWay::AIRPLAY1)));
+        assert_eq!(app.airplay_evidence(&id).map(|e| e.clock), Some(ClockContact::Neither));
+        let session = app.session.lock().unwrap().take().unwrap();
+        session.stop();
+        assert_eq!(app.airplay_way_now(), None, "nothing is bound");
+        assert_eq!(app.airplay_evidence(&id).map(|e| e.way), Some(AirPlayWay::AIRPLAY1), "the ended session's evidence");
+    }
+
     /// Nothing automatic connects to a newcomer (the drop reconnect and
     /// "connect always" come through here without a person's choice).
     #[test]
@@ -11273,6 +13105,7 @@ mod tests {
                 group: None,
                 pair: None,
                 raop: Default::default(),
+                firmware: None,
             };
             let id = receiver.stable_id();
             app.user_config.lock().unwrap().airplay_pairings.insert(id.clone(), creds.clone());
@@ -11340,8 +13173,10 @@ mod tests {
         assert_eq!(problem, None);
         let notice = notice.unwrap();
         assert!(notice.starts_with("Some settings couldn't be read and were reset or left out: \
-             AirPlay 2 stream."), "{notice}");
-        assert!(app.panel_settings_attention(crate::model::text::Lang::English).1.unwrap().contains("AirPlay 2 stream"));
+             Never use AirPlay 2’s buffered stream."), "{notice}");
+        let load = app.panel_settings_attention(crate::model::text::Lang::English).1.unwrap();
+        assert!(load.text.contains("Never use AirPlay 2’s buffered stream"));
+        assert_eq!(load.open, Some(crate::model::Open::ShowSettingsCopy));
         app.dismiss_settings_notice();
         assert_eq!(app.panel_settings_attention(crate::model::text::Lang::English), (None, None));
         assert_eq!(app.settings_attention(), (None, None));
@@ -11359,7 +13194,9 @@ mod tests {
         let app = App::with_settings(App::test_config(), UserConfig::at_path(folder.join("config.json")), None, None);
         app.set_airplay_password("airplay:aa", "hunter2");
         assert!(app.settings_attention().0.is_some(), "the failure shows");
-        assert!(app.panel_settings_attention(crate::model::text::Lang::English).0.unwrap().contains("keeps trying"));
+        let save = app.panel_settings_attention(crate::model::text::Lang::English).0.unwrap();
+        assert!(save.text.contains("keeps trying"));
+        assert_eq!(save.open, Some(crate::model::Open::SettingsFolder));
         let t0 = Instant::now();
         // Tried at once, on a thread of its own (the window doesn't wait).
         let retry = app.retry_settings_save_if_due(t0).expect("tried at once");

@@ -6,7 +6,8 @@
 //! script what to do, and it records everything it sees: each connection
 //! opened, each request with its exact bytes, and each connection the
 //! client closed. Three UDP sockets stand in for the receiver's audio,
-//! control and timing ports, so a session can stream into it.
+//! control and timing ports, so a session can stream into it; what arrives
+//! on the control port (the sync packets) is kept.
 //!
 //! ```ignore
 //! // Never answer SETUP; answer everything else as a working receiver.
@@ -25,6 +26,9 @@ use std::time::{Duration, Instant};
 
 /// How often blocked reads and accepts look at the stop flag.
 const POLL: Duration = Duration::from_millis(20);
+
+/// Datagrams kept from the control port, at most (the first ones).
+const CONTROL_LOG_CAP: usize = 4096;
 
 /// One request as the receiver read it.
 #[derive(Clone, Debug)]
@@ -220,6 +224,9 @@ pub(crate) struct FakeRaop {
     udp: Vec<JoinHandle<()>>,
     /// Datagrams received on the audio, control and timing ports.
     datagrams: Arc<[AtomicU64; 3]>,
+    /// The datagrams received on the control port (sync packets, resend
+    /// requests), in order, up to [`CONTROL_LOG_CAP`].
+    control: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
 impl FakeRaop {
@@ -241,10 +248,12 @@ impl FakeRaop {
             ports,
         });
         let datagrams: Arc<[AtomicU64; 3]> = Arc::new([AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)]);
+        let control: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
         // One thread drains all three UDP ports.
         let udp = {
             let shared = shared.clone();
             let datagrams = datagrams.clone();
+            let control = control.clone();
             vec![std::thread::spawn(move || {
                 for sock in &sockets {
                     sock.set_nonblocking(true).ok();
@@ -253,8 +262,14 @@ impl FakeRaop {
                 while !shared.stop.load(Ordering::Acquire) {
                     let mut idle = true;
                     for (i, sock) in sockets.iter().enumerate() {
-                        while sock.recv_from(&mut buf).is_ok() {
+                        while let Ok((n, _)) = sock.recv_from(&mut buf) {
                             datagrams[i].fetch_add(1, Ordering::Relaxed);
+                            if i == 1 {
+                                let mut log = control.lock().unwrap_or_else(|e| e.into_inner());
+                                if log.len() < CONTROL_LOG_CAP {
+                                    log.push(buf[..n].to_vec());
+                                }
+                            }
                             idle = false;
                         }
                     }
@@ -292,7 +307,7 @@ impl FakeRaop {
                 }
             })
         };
-        Self { addr, shared, threads, accept: Some(accept), udp, datagrams }
+        Self { addr, shared, threads, accept: Some(accept), udp, datagrams, control }
     }
 
     pub fn port(&self) -> u16 {
@@ -306,6 +321,11 @@ impl FakeRaop {
     /// Datagrams received so far on the audio, control and timing ports.
     pub fn datagrams(&self) -> [u64; 3] {
         [0, 1, 2].map(|i| self.datagrams[i].load(Ordering::Relaxed))
+    }
+
+    /// The datagrams received so far on the control port, in order.
+    pub fn control_datagrams(&self) -> Vec<Vec<u8>> {
+        self.control.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn events(&self) -> Vec<Event> {

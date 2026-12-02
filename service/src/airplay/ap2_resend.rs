@@ -31,6 +31,13 @@ const MIN_RETENTION: Duration = Duration::from_secs(1);
 /// Retention beyond the receiver latency.
 const RETENTION_SLACK: Duration = Duration::from_millis(250);
 
+/// Reserve the receiver's processing time for every deadline-aware repair.
+/// False permits repairs until the playout instant as before.
+pub const RESERVE_RENDER_TIME: bool = true;
+pub fn repair_window(lead: Duration, render: Duration) -> Duration {
+    if RESERVE_RENDER_TIME { lead.saturating_sub(render) } else { lead }
+}
+
 /// Per-slot servicing limits.
 #[derive(Debug, Clone, Copy)]
 pub struct ResendBudget {
@@ -142,6 +149,11 @@ impl Retransmitter {
     fn with_budget(mut self, budget: ResendBudget) -> Self {
         self.budget = budget;
         self
+    }
+
+    pub(super) fn flushed(&mut self) {
+        self.history.entries.clear();
+        self.pending.clear();
     }
 
     pub fn pending_len(&self) -> usize {

@@ -165,11 +165,10 @@ pub struct FrameOutput {
 }
 
 impl FrameOutput {
-    /// Dispatch once all egui passes have finished. Scripted menus open locally.
-    pub fn send_panel(&mut self, port: &dyn crate::model::Port, mut after: impl FnMut(&Command)) {
+    /// Route commands once, after all egui passes for this frame.
+    pub fn route_panel(&mut self, mut route: impl FnMut(crate::model::Surface, Command)) {
         for command in self.passes.commands.drain(..) {
-            port.send(crate::model::Surface::Panel, command.clone());
-            after(&command);
+            route(crate::model::Surface::Panel, command);
         }
     }
 }
@@ -207,6 +206,7 @@ const FALLBACK_HEIGHT: f32 = 480.0;
 pub struct PanelWindow {
     pub state: PanelUi,
     pub cap: Option<f32>,
+    zoom: f32,
     /// The tray icon it opened from, if it did.
     icon: Option<PxRect>,
     phase: Phase,
@@ -242,6 +242,7 @@ impl PanelWindow {
         PanelWindow {
             state,
             cap: None,
+            zoom: 1.0,
             icon,
             phase: Phase::Measuring { last: 0.0, stable: 0, frames: 0 },
             focused: None,
@@ -251,12 +252,15 @@ impl PanelWindow {
     }
 
     pub fn everyday(&mut self, ui: &mut egui::Ui, snap: &crate::model::Snapshot) -> Drawn {
+        super::fit_content(ui, egui::vec2(crate::surface::panel::WIDTH, 0.0), |ui| self.draw_column(ui, snap))
+    }
+
+    fn draw_column(&mut self, ui: &mut egui::Ui, snap: &crate::model::Snapshot) -> Drawn {
         let cap = self.cap.unwrap_or(f32::INFINITY) - 2.0;
-        let (_, minimum, with_notice) = crate::surface::panel::limits(ui, &snap.panel, &self.state);
+        let (_, minimum) = crate::surface::panel::heights(ui, &snap.panel, &self.state);
         let mut out = if minimum > cap + 0.5 {
-            egui::ScrollArea::vertical().id_salt("whole-flyout").max_height(cap)
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                .show(ui, |ui| crate::surface::panel::show(ui, &snap.panel, &mut self.state, with_notice)).inner
+            crate::surface::panel::page_scroll(ui, &snap.panel, &mut self.state, cap)
+                .show(ui, |ui| crate::surface::panel::show(ui, &snap.panel, &mut self.state, f32::INFINITY)).inner
         } else {
             crate::surface::panel::show(ui, &snap.panel, &mut self.state, cap)
         };
@@ -320,10 +324,29 @@ impl PanelWindow {
         // Its × (the small-window form), or anything else that asks the
         // window to close: the shell closes it.
         frame.passes.notice_close(ctx);
-        let (focused, inner_height) = ctx.input(|i| {
+        let (focused, mut inner_height) = ctx.input(|i| {
             let v = i.viewport();
             (v.focused, v.inner_rect.map(|r| r.height()))
         });
+        let zoom = ctx.zoom_factor();
+        if self.zoom != zoom {
+            match self.phase {
+                Phase::Shown { place, had_focus } => {
+                    let height = place.rect.height() as f32 / place.scale;
+                    if let Some(next) = placement::place(&desktop.monitors(), self.icon, (WIDTH, height), zoom)
+                        .filter(|next| desktop.place_panel(next.rect, mode)) {
+                        inner_height = None;
+                        self.cap = Some(next.max_height);
+                        self.phase = Phase::Shown { place: next, had_focus };
+                        self.zoom = zoom;
+                    }
+                }
+                _ => {
+                    self.phase = Phase::Measuring { last: 0.0, stable: 0, frames: 0 };
+                    self.zoom = zoom;
+                }
+            }
+        }
         let drawn = draw(ctx, self);
         if !frame.passes.end(ctx, drawn.esc, drawn.commands, drawn.asks) {
             return;
@@ -381,7 +404,7 @@ impl PanelWindow {
                 return Step::Wait;
             }
             let wanted = if last > 1.0 { last } else { FALLBACK_HEIGHT };
-            let place = placement::place(&desktop.monitors(), self.icon, (WIDTH, wanted)).unwrap_or(Placement {
+            let place = placement::place(&desktop.monitors(), self.icon, (WIDTH, wanted), self.zoom).unwrap_or(Placement {
                 rect: PxRect::new(0, 0, WIDTH as i32, FALLBACK_HEIGHT as i32),
                 scale: 1.0,
                 max_height: FALLBACK_HEIGHT,
@@ -605,9 +628,61 @@ mod tests {
                     });
                 });
             }
-            frame.send_panel(&port, |_| {});
+            frame.route_panel(|from, cmd| { port.send(from, cmd); });
         }
         assert_eq!(port.received(), [(Surface::Panel, samples::to_pc())]);
+    }
+
+    #[test]
+    fn escape_in_the_flyout_and_main_list_cancels_only_the_visible_connection() {
+        use crate::model::{fake::ScriptedEngine, Port, Surface};
+        use crate::settings::{scripted::ScriptedSettings, Dialog};
+        use crate::shell::{content::DialogWindow, main_window::MainWindow, passes::{dialog_pass, DialogEscape, Passes}};
+        use crate::ui::{preview, theme::Mode};
+
+        for flyout in [true, false] {
+            for (sample, dialog_open) in [("pc-connecting-to-kitchen", false), ("pc-connecting-to-kitchen", true), ("kitchen-playing", false)] {
+                let port = ScriptedEngine::new(sample);
+                let snap = port.snapshot();
+                let ctx = preview::context(crate::fonts::definitions(&[], &mut |_| None).0, Mode::Light);
+                let mut panel = PanelWindow::open(None);
+                let mut main = MainWindow::new(None, None);
+                let mut desktop = desktop();
+                let mut escape = DialogEscape::default();
+                for n in 0..4 {
+                    let mut frame = FrameOutput::default();
+                    let mut input = preview::input(egui::vec2(WIDTH, 800.0), 1.0, n as f64 * 0.1);
+                    if n == 3 { input.events.push(key(egui::Key::Escape)); }
+                    let _ = ctx.run(input, |ctx| {
+                        if dialog_open { escape.take_from_parent(ctx); }
+                        if flyout {
+                            panel.pass(ctx, &mut frame, PanelMode::Flyout, &mut desktop, |ctx, panel| {
+                                egui::CentralPanel::default().show(ctx, |ui| panel.everyday(ui, &snap)).inner
+                            });
+                        } else {
+                            let body = egui::CentralPanel::default().show(ctx, |ui| main.draw(ui, &snap, true, 800.0)).inner;
+                            frame.passes.end(ctx, false, body.commands, body.asks);
+                        }
+                    });
+                    frame.route_panel(|from, command| { port.send(from, command); });
+                    let should_close = n == 3 && flyout && sample == "kitchen-playing";
+                    assert_eq!(frame.passes.ends_the_window(), should_close);
+                    assert_eq!(frame.step == Step::Close, should_close);
+                }
+                if dialog_open {
+                    let mut dialog = DialogWindow::new(Dialog::Report(Default::default()), std::sync::Arc::new(ScriptedSettings::new()));
+                    let mut passes = Passes::default();
+                    let _ = ctx.run(preview::input(egui::vec2(840.0, 560.0), 1.0, 0.4), |ctx| {
+                        escape.deliver(ctx);
+                        dialog_pass(ctx, &mut passes, &mut dialog, &snap);
+                    });
+                    assert!(passes.ends_the_window(), "Escape closed the report");
+                }
+                let cancel = sample == "pc-connecting-to-kitchen" && !dialog_open;
+                let expected: Vec<_> = cancel.then_some((Surface::Panel, Command::CancelSwitch)).into_iter().collect();
+                assert_eq!(port.received(), expected);
+            }
+        }
     }
 
     #[test]
@@ -651,7 +726,11 @@ mod tests {
                             .then_some(rect.center())
                     });
                 }
-                if frame == 1 { assert!(at.is_none()); }
+                if frame == 1 {
+                    assert!(at.is_none());
+                    assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                        if t.galley.text() == "Room 15" && s.clip_rect.contains_rect(egui::Rect::from_min_size(t.pos, t.galley.size())))));
+                }
             }
             assert!(commands.contains(&action.command), "{commands:?}");
         }

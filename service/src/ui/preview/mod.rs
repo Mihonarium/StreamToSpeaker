@@ -180,6 +180,18 @@ fn use_windows_line_metrics(font: &mut [u8]) {
     font[hhea + 8..hhea + 10].copy_from_slice(&0i16.to_be_bytes());
 }
 
+/// An example custom contrast theme for rendering without a Windows desktop.
+pub const CONTRAST: super::theme::Contrast = super::theme::Contrast {
+    window: egui::Color32::from_rgb(23, 25, 37),
+    text: egui::Color32::from_rgb(252, 248, 231),
+    disabled: egui::Color32::from_rgb(181, 181, 190),
+    link: egui::Color32::from_rgb(118, 224, 255),
+    highlight: egui::Color32::from_rgb(255, 218, 98),
+    highlight_text: egui::Color32::from_rgb(35, 27, 19),
+    button: egui::Color32::from_rgb(50, 43, 64),
+    button_text: egui::Color32::from_rgb(254, 232, 252),
+};
+
 /// A context set up as a window of the app is: `fonts`, the theme in
 /// `mode`. For tests of layout.
 pub fn context(fonts: FontDefinitions, mode: Mode) -> Context {

@@ -14,7 +14,7 @@ use crate::shell::{Ask, ViewBar, ViewContent};
 use crate::ui::button::Button;
 use crate::ui::text::{Mark, Tone};
 
-use super::parts::{field_line, gap, marked, page_link, sentence, sentence_links, switch_line, thin};
+use super::parts::{field_line, marked, page_link, sentence, sentence_links, switch_line, thin};
 use crate::settings::port::*;
 use crate::settings::widgets::{step, StepMark};
 use crate::settings::words::{self, w};
@@ -22,15 +22,45 @@ use crate::settings::{PageState, SettingsPort};
 
 pub struct MusicAssistantView {
     port: Arc<dyn SettingsPort>,
-    st: PageState,
+    pub(super) st: PageState,
+    pub(super) unpairing: Option<String>,
     /// What a Music Assistant on another network needs, and when it was
     /// last asked for (in the window's seconds).
+    check: super::delay_check::DelayCheck,
     elsewhere: Option<(f64, Option<Elsewhere>)>,
 }
 
 impl MusicAssistantView {
     pub fn new(port: Arc<dyn SettingsPort>) -> Self {
-        MusicAssistantView { port, st: PageState::default(), elsewhere: None }
+        MusicAssistantView { port, check: Default::default(), st: PageState::default(), elsewhere: None, unpairing: None }
+    }
+
+    fn paired_lines(&mut self, ui: &mut Ui, lang: crate::model::text::Lang, v: &MaView) {
+        for (id, name) in &v.paired_with {
+            let duplicate = v.paired_with.iter().any(|(other, label)| other != id && label == name);
+            let label = if duplicate {
+                match &v.connected_at {
+                    Some((peer, address)) if peer == id => w!(lang, SetMaServerAt, server = name, address = &address.to_string()),
+                    _ => w!(lang, SetMaServerId, server = name, id = id),
+                }
+            } else {
+                name.clone()
+            };
+            ui.push_id(id, |ui| {
+                if self.unpairing.as_ref() == Some(id) {
+                    sentence(ui, &w!(lang, SetMaUnpairQuestion, server = &label));
+                    super::parts::buttons(ui, |ui| {
+                        if Button::standard(&w!(lang, SetMaUnpair)).show(ui).clicked() {
+                            self.port.act(Act::Unpair(id.clone()));
+                            self.unpairing = None;
+                        }
+                        if Button::standard(&w!(lang, SetCancel)).show(ui).clicked() { self.unpairing = None; }
+                    });
+                } else if sentence_links(ui, &w!(lang, SetMaPaired, server = &label), &[&w!(lang, SetMaUnpair)]).is_some() {
+                    self.unpairing = Some(id.clone());
+                }
+            });
+        }
     }
 
     /// With what a Music Assistant on another network needs shown
@@ -96,13 +126,20 @@ fn elsewhere_lines(lang: crate::model::text::Lang, e: &Elsewhere) -> Vec<String>
 }
 
 /// Where the set-up stands, in a few words for the bar.
-fn state_words(lang: crate::model::text::Lang, v: &MaView) -> String {
+pub(super) fn state_key(v: &MaView) -> crate::model::text::Key {
+    use crate::model::text::Key::*;
     match v.offer {
-        None | Some(false) => w!(lang, SetMaStateOff),
-        Some(true) if v.paired_with.is_empty() => w!(lang, SetMaStateSettingUp),
-        Some(true) if v.found_by.is_none() => w!(lang, SetMaStateNotConnected),
-        Some(true) => w!(lang, SetMaStateReady),
+        None | Some(false) => SetMaStateOff,
+        Some(true) if v.failed.is_some() => SetMaStateFailed,
+        Some(true) if v.paused && !v.paired_connection && v.paired_with.is_empty() => SetMaPairingPaused,
+        Some(true) if !v.paired_with.is_empty() && v.found_by.is_none() => SetMaStateNotConnected,
+        Some(true) if v.paired_connection && v.played.is_some() => SetMaStateReady,
+        Some(true) => SetMaStateSettingUp,
     }
+}
+
+fn state_words(lang: crate::model::text::Lang, v: &MaView) -> String {
+    words::tr(lang, state_key(v), &[])
 }
 
 impl ViewContent for MusicAssistantView {
@@ -112,10 +149,22 @@ impl ViewContent for MusicAssistantView {
         ViewBar { title: w!(lang, MaName), line: Some(state_words(lang, &v)), button: None }
     }
 
-    fn show(&mut self, ui: &mut Ui, _snap: &Snapshot, ask: &mut dyn FnMut(Ask)) {
+    fn hidden(&mut self) { self.check = Default::default(); }
+
+    fn page_input(&mut self, ui: &Ui) { self.check.page_input(ui); }
+
+    fn show(&mut self, ui: &mut Ui, snap: &Snapshot, ask: &mut dyn FnMut(Ask)) {
         let lang = self.port.lang();
         ui.spacing_mut().item_spacing.y = 8.0;
         let v = self.port.music_assistant();
+        let id = crate::model::SpeakerId::music_assistant();
+        let name = w!(lang, MaName);
+        if let Some(way) = snap.scene.speaker(&id).and_then(|s| s.ways.first()) {
+            if matches!(way.delay.from, crate::model::facts::DelayFrom::Measured(_)) {
+                sentence(ui, &w!(lang, SetMatchedResult, speaker = &name, delay = &crate::model::panel::delay_figure(lang, way.delay)));
+            }
+        }
+        self.check.show(ui, snap, &id, &name, self.port.as_ref(), ask);
         sentence(ui, &w!(lang, SetMaLeadExperimental));
         let Some(offer) = v.offer else {
             marked(ui, Mark::Info, Tone::Secondary, &w!(lang, SetMaOffForRun), &[]);
@@ -134,31 +183,24 @@ impl ViewContent for MusicAssistantView {
         if v.paused && marked(ui, Mark::Warning, Tone::Primary, &w!(lang, SetMaPausedBoth), &[&w!(lang, SetMaAllowAgain)]).is_some() {
             self.port.act(Act::AllowPairingAgain);
         }
-        thin(ui);
-        let pc = v.appears_as.as_str();
+        let pairing_paused = state_key(&v) == crate::model::text::Key::SetMaPairingPaused;
+        if !pairing_paused { thin(ui); }
+        let pc = v.previous_name.as_deref().unwrap_or(&v.appears_as);
         let connected = v.found_by.is_some();
         let paired = !v.paired_with.is_empty();
-        let played = v.played.is_some();
-        let port = self.port.clone();
-        let paired_lines = |ui: &mut Ui| {
-            for server in &v.paired_with {
-                if sentence_links(ui, &w!(lang, SetMaPaired, server = server), &[&w!(lang, SetMaUnpair)]).is_some() {
-                    port.act(Act::Unpair(server.clone()));
-                }
-            }
-        };
-        if paired && !connected {
+        let played = v.paired_connection && v.played.is_some();
+        if v.failed.is_some() {
+            sentence(ui, &w!(lang, SetMaRetryOffer));
+            self.paired_lines(ui, lang, &v);
+        } else if paired && !connected {
             // Set up earlier and not connected now. The steps would show a
             // later one done under an earlier one that isn't, so the view
-            // says what holds in plain lines. A failure to start is said
-            // above and is the reason then.
-            if v.failed.is_none() {
-                sentence(ui, &w!(lang, SetMaNotConnected));
-            }
+            // says what holds in plain lines.
+            sentence(ui, &w!(lang, SetMaNotConnected));
             public_network(ui, lang, &v, ask);
             self.elsewhere_part(ui, lang);
-            paired_lines(ui);
-        } else {
+            self.paired_lines(ui, lang, &v);
+        } else if !pairing_paused {
             let mark = |done: bool, current: bool| {
                 if done {
                     StepMark::Done
@@ -169,33 +211,35 @@ impl ViewContent for MusicAssistantView {
                 }
             };
             step(ui, 1, mark(connected, !connected), &w!(lang, SetMaStep1), |ui| match &v.found_by {
-                Some((server, Some(at))) => {
-                    sentence(ui, &w!(lang, SetMaFoundAt, server = server, address = at, pc = pc));
-                    if Button::standard(&w!(lang, SetOpenMa)).icon(crate::ui::icon::Icon::External).show(ui).clicked() {
-                        port.act(Act::OpenMusicAssistant);
-                    }
-                }
-                Some((server, None)) => sentence(ui, &w!(lang, SetMaFound, server = server, pc = pc)),
+                Some(server) => sentence(ui, &w!(lang, SetMaFound, server = server, pc = pc)),
                 None => {
                     sentence(ui, &w!(lang, SetMaStep1Line, pc = pc));
                     public_network(ui, lang, &v, ask);
                     self.elsewhere_part(ui, lang);
                 }
             });
-            step(ui, 2, mark(paired, connected && !paired), &w!(lang, SetMaStep2), |ui| {
-                if paired {
-                    paired_lines(ui);
-                } else {
-                    sentence(ui, &w!(lang, SetMaStep2Line, pc = pc));
+            step(ui, 2, mark(v.paired_connection, connected && !v.paired_connection), &w!(lang, SetMaStep2), |ui| {
+                if paired { self.paired_lines(ui, lang, &v); }
+                if !v.paired_connection && !v.paused {
+                    let how = w!(lang, SetMaStep2Line, pc = pc);
                     if let Some((code, left)) = &v.code {
+                        sentence(ui, &format!("{how} {}", w!(lang, SetMaTypeCode)));
                         code_box(ui, lang, &mut self.st, code, *left);
+                    } else {
+                        sentence(ui, &how);
                     }
                 }
             });
-            step(ui, 3, mark(played, connected && paired && !played), &w!(lang, SetMaStep3), |ui| match v.played {
+            step(ui, 3, mark(played, v.paired_connection && !played), &w!(lang, SetMaStep3), |ui| match v.played.filter(|_| v.paired_connection) {
                 Some(Some(d)) => sentence(ui, &w!(lang, SetMaPlayedOn, date = &words::date(lang, d))),
                 Some(None) => sentence(ui, &w!(lang, SetMaPlayed)),
-                None => sentence(ui, &w!(lang, SetMaStep3Line, pc = pc)),
+                None if v.paired_connection && v.picked => sentence(ui, &w!(lang, SetMaPickedWaiting)),
+                None => {
+                    sentence(ui, &w!(lang, SetMaStep3Line, pc = pc));
+                    if v.paired_connection && Button::standard(&w!(lang, SetMaPickHere)).show(ui).clicked() {
+                        ask(Ask::Command(crate::model::Command::Switch { place: crate::model::state::Place::MusicAssistant, way: None }));
+                    }
+                }
             });
             if connected && paired && played {
                 sentence(ui, &w!(lang, SetMaAllDone));
@@ -207,16 +251,16 @@ impl ViewContent for MusicAssistantView {
                 self.port.act(Act::AppearsAs(n));
             }
         }
+        if v.previous_name.is_some() { sentence(ui, &w!(lang, SetMaRenameWhen)); }
         sentence(ui, &w!(lang, SetMaDelayLine));
         if let Some(token) = &v.token {
-            gap(ui);
+            thin(ui);
             sentence(ui, &w!(lang, SetMaTokenLine));
-            let shown = if self.st.token_shown { token.clone() } else { mask(token) };
-            crate::settings::widgets::mono(ui, &shown);
+            if self.st.token_shown { crate::settings::widgets::mono(ui, token); }
             super::parts::buttons(ui, |ui| {
                 crate::settings::widgets::copy_button(ui, &mut self.st, "ma-token", &w!(lang, SetCopyToken), &w!(lang, SetCopied), token);
-                let label = if self.st.token_shown { w!(lang, SetHide) } else { w!(lang, SetShow) };
-                if Button::standard(&label).accessible_name(w!(lang, SetShowToken)).show(ui).clicked() {
+                let label = if self.st.token_shown { w!(lang, SetHideToken) } else { w!(lang, SetShowToken) };
+                if Button::standard(&label).show(ui).clicked() {
                     self.st.token_shown = !self.st.token_shown;
                 }
             });
@@ -224,8 +268,7 @@ impl ViewContent for MusicAssistantView {
     }
 
     fn holds_unused_text(&self) -> bool {
-        let shown = self.port.music_assistant().appears_as;
-        self.st.typing.get("appears-as").is_some_and(|t| t.trim() != shown)
+        self.st.has_edit("appears-as")
     }
 }
 
@@ -258,12 +301,6 @@ fn code_box(ui: &mut Ui, lang: crate::model::text::Lang, st: &mut PageState, cod
             }
         });
     });
-}
-
-/// `SP:0 •••• •••• ••••`.
-fn mask(token: &str) -> String {
-    let head: String = token.chars().take(4).collect();
-    format!("{head} •••• •••• ••••")
 }
 
 #[cfg(test)]

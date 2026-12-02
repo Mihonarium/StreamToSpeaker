@@ -51,14 +51,14 @@ pub enum Command {
     HideFromList(SpeakerId),
     /// A click on the note about a particular device and connection.
     Listening { session: u64, address: crate::stream_gate::Peer, action: ListeningAction },
-    /// Every Lab setting back to its default (the notice line's link).
-    TurnOffLab,
     /// Dismiss the displayed notice. Closing the donation line is permanent.
     DismissNotice(NoticeKind),
     /// The version shown beside the close button when the person pressed it.
     HideUpdate(String),
     /// A visible panel displayed the donation line.
     DonationShown,
+    SearchAgain,
+    SearchAllNetworks,
     /// Open a window, page or dialog, ours or Windows'.
     Open(Open),
     /// The panel was opened or closed (notifications wait while it is open;
@@ -88,6 +88,7 @@ pub enum Command {
     SwitchOutput(PcOutputId),
     /// *Try Kitchen again*: a switch to that speaker, tried once.
     TryAgain(SpeakerId),
+    PlayOnSpeaker(SpeakerId),
     /// *Cancel* while a switch connects: the sound stays where it is.
     CancelSwitch,
     /// The answer to the confirmation that shows (*Switch to Kitchen* or
@@ -98,9 +99,14 @@ pub enum Command {
     CloseNote,
     /// The × of a pop-up by the clock: only the pop-up goes.
     ClosePopup,
+    PopupPointed { seq: u64, inside: bool },
     /// A way or base delay chosen in the delay block or a row's menu: for
     /// the place's speaker a switch to that way, for another speaker the
     /// way its next switch uses.
+    UseBufferedOffer(SpeakerId),
+    BackToBuffered(SpeakerId),
+    HeardAirPlay { speaker: SpeakerId, connection: u64 },
+    ResetCarriedDelay(SpeakerId),
     ChooseWay { speaker: SpeakerId, way: WayChoice },
     /// *Play a test chime*: a chime on that speaker only, whatever the
     /// place. `confirmed` when the person already answered the speaker's
@@ -135,7 +141,7 @@ pub enum FirstRunAction {
     ChimeVolume(u8),
     /// *I heard it*: the speaker becomes the place.
     Heard,
-    /// *Use Kitchen without checking*: the speaker becomes the place.
+    /// *Use Kitchen anyway*: the speaker becomes the place.
     UseWithoutChecking,
     /// *I didn't hear it*: the playback check opens; first run stays on
     /// step 2.
@@ -173,16 +179,18 @@ pub enum VolumeOwner {
     MusicAssistant,
 }
 
+/// What a notice about a refused device asks. `Allow` carries what the
+/// notice said allowing does: for `until_close`, until this app closes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ListeningAction { Allow, AllowAny, UndoAllow, UndoAny, Hide }
+pub enum ListeningAction { Allow { until_close: bool }, AllowAny, BlockOthers, Stop, UndoStop, UndoAllow, UndoAny, Hide }
 
 /// The notice line's entries, in precedence order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum NoticeKind {
+    MissedPopup,
     RestartPending,
     AdapterOff,
     RefusedInGroup,
-    LabOn,
     UpdateReady,
     Updated,
     Donation,
@@ -198,16 +206,22 @@ pub enum Open {
     Settings,
     /// A speaker's page in Settings.
     SpeakerSettings(SpeakerId),
+    SpeakerVolumeLimit(SpeakerId),
+    DelayShortcutSettings,
     MusicAssistantSettings,
+    SettingsFolder,
+    ShowSettingsCopy,
     /// How to make Music Assistant start playing this PC's sound.
     MusicAssistantHowTo,
     /// The "Can't hear it?" check, for a speaker when there is one.
     CantHear(Option<SpeakerId>),
     /// The "Can't find your speaker?" check.
-    SpeakerMissing,
+    SpeakerMissing(Option<SpeakerId>),
     AddByAddress,
+    SearchNetworks,
     /// The code or password dialog of a speaker.
     Pair(SpeakerId),
+    WelcomePassword(SpeakerId),
     /// The release notes of the version that runs.
     WhatsNew,
     /// The page with the newer version's installer, as About's *Open the

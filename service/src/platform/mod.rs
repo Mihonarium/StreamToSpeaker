@@ -258,8 +258,15 @@ pub trait Network: Send + Sync {
     fn connections(&self) -> Vec<NetConnection>;
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PopupSettings {
+    pub minimum_seconds: u32,
+    pub quiet_desktop: bool,
+}
+
 /// What the app needs to know about the person's desktop.
 pub trait Desk: Send + Sync {
+    fn popup_settings(&self) -> PopupSettings { PopupSettings::default() }
     /// A screen reader runs.
     fn screen_reader(&self) -> bool;
 }

@@ -635,6 +635,22 @@ function Save-InstallLog([string]$label) {
 # one sound output that is on for "ok", and none for "endpoint-missing".
 function Assert-SetupOutcome($code, [string]$label, [string]$Expect, $Before, [switch]$AppUpdate) {
     $log = Read-Text (Join-Path $LogDir "$label-setup.log")
+    $checkLine = 'Checking the Stream To Speaker sound driver...'
+    $installLine = 'Installing the Stream To Speaker sound driver (sound on this PC may stop for a moment)...'
+    $leftLine = 'the driver is the one already installed: left alone'
+    $checkAt = $log.IndexOf($checkLine)
+    Check ($checkAt -ge 0) "Setup showed '$checkLine'"
+    if ($label -in 'install', 'install-chosen', 'reinstall-setup') {
+        $reason = if ($label -eq 'reinstall-setup') { 'the device has this driver already, and it was asked to be installed again' } else { 'there is no Stream To Speaker device' }
+        $reasonAt = $log.IndexOf("installing the driver: $reason")
+        $installAt = $log.IndexOf($installLine)
+        $stageAt = $log.IndexOf('> pnputil.exe /add-driver')
+        Check ($reasonAt -gt $checkAt -and $installAt -gt $reasonAt -and $stageAt -gt $installAt) "Setup showed '$installLine' when installing the driver: $reason"
+        Check (-not $log.Contains($leftLine)) "Setup did not report leaving the driver alone"
+    } elseif ($label -in 'reinstall-not-again', 'reinstall-not-merged', 'running-app') {
+        Check ($log.IndexOf($leftLine) -gt $checkAt) "Setup reported '$leftLine' after checking"
+        Check (-not $log.Contains($installLine) -and -not $log.Contains('installing the driver: ')) "Setup skipped the installing status and its sound warning"
+    }
     $m = [regex]::Match($log, 'driver-step-result: (\S+) restart=(\d) .*?problem=(\d+)')
     $devs = @(Get-OurDevices)
     $working = $devs.Count -eq 1 -and [int]$devs[0].ConfigManagerErrorCode -eq 0

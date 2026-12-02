@@ -29,6 +29,7 @@ pub struct Button<'a> {
     icon: Option<Icon>,
     enabled: bool,
     default: bool,
+    initial_focus: bool,
     width: Option<f32>,
     text_size: Option<f32>,
     name: Option<String>,
@@ -38,7 +39,7 @@ pub struct Button<'a> {
 
 impl<'a> Button<'a> {
     fn new(text: &'a str, kind: Kind) -> Self {
-        Button { text, kind, small: false, icon: None, enabled: true, default: false, width: None, text_size: None, name: None, max_width: None, grid_padding: None }
+        Button { text, kind, small: false, icon: None, enabled: true, default: false, initial_focus: false, width: None, text_size: None, name: None, max_width: None, grid_padding: None }
     }
 
     pub fn primary(text: &'a str) -> Self {
@@ -112,6 +113,18 @@ impl<'a> Button<'a> {
         self
     }
 
+    pub(crate) fn initial_focus(mut self, focus: bool) -> Self {
+        self.initial_focus = focus;
+        self
+    }
+
+    /// Press the outlined action when Enter has no focused control to activate.
+    pub(crate) fn default_clicked(self, ui: &mut Ui) -> bool {
+        let fallback = self.enabled && ui.is_enabled() && ui.memory(|m| m.focused().is_none())
+            && ui.input_mut(|i| i.focused && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        self.default_action(true).show(ui).clicked() || fallback
+    }
+
     pub fn show(self, ui: &mut Ui) -> Response {
         self.ui(ui)
     }
@@ -154,11 +167,15 @@ impl Widget for Button<'_> {
         let width = self.width.unwrap_or(natural);
         let sense = if self.enabled { Sense::click() } else { Sense::hover() };
         let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), sense);
+        if self.initial_focus && self.enabled {
+            response.request_focus();
+            super::look::set_focus_visible(ui.ctx(), true);
+        }
         let response = if cut { response.on_hover_text(self.text) } else { response };
         let name = self.name.clone().unwrap_or_else(|| self.text.to_owned());
         response.widget_info(|| WidgetInfo::labeled(if link { WidgetType::Link } else { WidgetType::Button }, self.enabled, &name));
         let mut l = look_as(ui, &response, &name);
-        l.enabled = self.enabled;
+        l.enabled = self.enabled && (t.mode.contrast().is_none() || ui.is_enabled());
         if ui.is_rect_visible(rect) {
             let colors = colors(&t, self.kind, l);
             let p = ui.painter();
@@ -208,6 +225,15 @@ struct Colors {
 
 fn colors(t: &Theme, kind: Kind, l: Look) -> Colors {
     let c = &t.c;
+    if let Some(system) = t.mode.contrast() {
+        if kind == Kind::Link {
+            return Colors { fill: None, border: None, text: if l.enabled { system.link } else { system.disabled } };
+        }
+        let (fill, text) = if !l.enabled { (system.button, system.disabled) }
+            else if l.hovered || l.pressed { (system.highlight, system.highlight_text) }
+            else { (system.button, system.button_text) };
+        return Colors { fill: Some(fill), border: Some(system.text), text };
+    }
     if !l.enabled {
         return match kind {
             Kind::Link => Colors { fill: None, border: None, text: c.text_disabled },
@@ -321,7 +347,7 @@ impl<'a> IconButton<'a> {
         if ui.is_rect_visible(rect) {
             let p = ui.painter();
             if l.enabled && (l.hovered || l.pressed) {
-                p.rect_filled(rect, radius::CONTROL, if l.pressed { t.c.pressed } else { t.c.hover });
+                t.hover_plate(p, rect, radius::CONTROL, l.pressed);
             }
             let color = if !self.enabled {
                 t.c.text_disabled

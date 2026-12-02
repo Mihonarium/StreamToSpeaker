@@ -5,7 +5,7 @@ use super::facts::*;
 use super::scene::*;
 use super::situation::*;
 use super::state::{PcOutputId, Place, SpeakerId};
-use super::text::{t, Lang, LocalTime};
+use super::text::{Lang, LocalTime};
 
 pub fn id(name: &str) -> SpeakerId {
     SpeakerId::new(name)
@@ -16,21 +16,22 @@ pub fn kitchen() -> SpeakerId {
 pub fn way(choice: WayChoice, own_ms: u32) -> WaySeen {
     WaySeen {
         way: choice,
-        delay: SpeakerDelay {
-            own_ms,
-            measured: false,
-            change_ms: 0,
-        },
+        delay: SpeakerDelay::asked(own_ms),
+        adjustment_floor_ms: 0,
         range: DelayRange {
             max_removed_ms: 100,
             max_added_ms: 200,
         },
         applies: Applies::Live,
+        offer: None,
     }
 }
 pub fn seen(id: SpeakerId, name: &str) -> SpeakerSeen {
     SpeakerSeen {
+        realtime: Default::default(),
+        carried_delay: false,
         airplay_id: None,
+        needs_airplay_password: false,
         id,
         name: name.into(),
         kind: SpeakerKind::Sonos,
@@ -57,12 +58,15 @@ pub fn scene() -> Scene {
         connection: 1, attempt: None,
         lang: Lang::English,
         start_at_sign_in: true,
+        apps_on_ours: Some(Vec::new()),
         situation: Situation {
+            disconnect_to_speakers: false,
             only_some_apps: false,
             spot: Spot::Speaker(kitchen()),
             pc_output: Some(output.id.clone()),
             away: None,
             doing: Doing::Playing,
+            input_active: true,
             amber: false,
             note: None,
             picking: None,
@@ -78,6 +82,7 @@ pub fn scene() -> Scene {
             confirm_in_panel: None,
             confirm_under_routing: None,
             popups: Popups::default(),
+            window_close_explained: false,
             first_run: None,
         },
         outputs: vec![output],
@@ -204,7 +209,7 @@ pub fn offer(installs_here: bool) -> UpdateOffer {
 fn row_state(s: &mut Scene, id: &SpeakerId, state: RowState) {
     let row = s.situation.speakers.iter_mut().find(|r| r.id == *id).unwrap();
     row.state = state;
-    if matches!(state, RowState::PairWaiting { .. }) {
+    if matches!(state, RowState::PairWaiting { .. } | RowState::CantPlay) {
         row.can_chime = false;
     }
 }
@@ -241,17 +246,113 @@ pub fn named(name: &str) -> Scene {
     }
     match name {
         "pc-plain" => {}
+        "pc-unsupported-airplay" => {
+            let receiver = speaker_mut(&mut s, &k);
+            receiver.name = "Den TV".into();
+            receiver.kind = SpeakerKind::AppleTv;
+            receiver.ways.clear();
+            row_state(&mut s, &k, RowState::CantPlay);
+        }
+        "pc-sound-on-headphones" => {
+            s.situation.doing = Doing::NothingPlaying;
+            s.situation.standing.push(Standing::SoundOnOutput(s.outputs[1].id.clone()));
+        }
+        "kitchen-muted-except-chrome" => {
+            s = named("kitchen-except-an-app");
+            s.volume.place.as_mut().unwrap().muted = true;
+        }
+        "kitchen-no-pc-output" => {
+            s.outputs.clear();
+            s.situation.pc_output = None;
+        }
+        "kitchen-retrying-no-output" => {
+            s = named("kitchen-not-responding-trying");
+            s.outputs.clear();
+            s.situation.pc_output = None;
+        }
+        "pc-connecting-no-output" => {
+            s = named("pc-no-output");
+            s.situation.picking = Some(pick(k.clone()));
+            row_state(&mut s, &k, RowState::Connecting);
+        }
+        "pc-no-output-after-retry" => {
+            s = named("pc-no-output");
+            let n = note(stopped());
+            s.situation.note = Some(n.clone());
+            s.situation.popups.popup = Some(shown(Popup::Note(n)));
+        }
         "pc-welcome-pick" => s.situation.first_run = Some(FirstRunStep::One),
-        "pc-welcome-looking" | "pc-welcome-none-found" => {
+        "pc-welcome-no-speaker-chosen" | "pc-welcome-no-speaker-before-switch" => {
+            s.situation.first_run = Some(if name.ends_with("switch") {
+                FirstRunStep::Two { speaker: k, level: None, limit: 100 }
+            } else { FirstRunStep::One });
+            s.situation.standing.push(Standing::NoSpeakerChosen);
+        }
+        "updated-from-earlier" => {
+            on_pc(&mut s);
+            s.notices.updated_to = Some("0.2.0".into());
+        }
+        "pc-welcome-code" => {
+            s = named("pc-den-needs-code");
+            s.situation.first_run = Some(FirstRunStep::One);
+            s.situation.pick_failed = Some(PickFailed { password_request: None, speaker: id("den"), why: PickWhy::NeedsSecret(super::state::Secret::Code),
+                by: SwitchBy::FirstRun, from: SwitchFrom::Window });
+        }
+        "pc-welcome-password" => {
+            s = named("pc-office-needs-password");
+            s.situation.first_run = Some(FirstRunStep::One);
+            s.situation.pick_failed.as_mut().unwrap().by = SwitchBy::FirstRun;
+        }
+        "pc-welcome-looking" | "pc-welcome-none-found" | "pc-welcome-search-off" | "pc-welcome-wifi-disconnected" => {
             s.situation.first_run = Some(FirstRunStep::One);
             s.situation.speakers.clear();
             s.speakers.clear();
-            s.search.phase = if name.ends_with("looking") { SearchPhase::Looking } else { SearchPhase::NoneFound };
+            s.search.phase = match name {
+                "pc-welcome-looking" => SearchPhase::Looking,
+                "pc-welcome-none-found" => SearchPhase::NoneFound,
+                _ => SearchPhase::Off,
+            };
+            if name.ends_with("disconnected") { s.notices.adapter_off = Some("Wi-Fi".into()); }
         }
         "pc-welcome-busy" => {
             s.situation.first_run = Some(FirstRunStep::One);
             row_state(&mut s, &k, RowState::PlayingElse);
             s.situation.confirm_in_panel = Some(Confirm::ChimeBusy { speaker: k, who: None });
+        }
+        "pc-welcome-retry-busy" | "pc-welcome-retry-failed" => {
+            s = named("pc-welcome-chime");
+            if name.ends_with("busy") {
+                s.situation.confirm_in_panel = Some(Confirm::ChimeBusy { speaker: k, who: None });
+            } else {
+                s.situation.pick_failed = Some(PickFailed { password_request: None, speaker: k, why: PickWhy::NotResponding, by: SwitchBy::FirstRun, from: SwitchFrom::Window });
+            }
+        }
+        "pc-welcome-mixed" => {
+            s = named("pc-music-assistant-not-connected");
+            row_state(&mut s, &SpeakerId::music_assistant(), RowState::Plain);
+            s.situation.first_run = Some(FirstRunStep::One);
+        }
+        "pc-welcome-pair-only" => {
+            s.speakers.retain(|r| r.id == id("bedroom"));
+            row_state(&mut s, &id("bedroom"), RowState::PairWaiting { found: 1, of: 2 });
+            s.search.phase = SearchPhase::NoneFound;
+            s.situation.first_run = Some(FirstRunStep::One);
+        }
+        "pc-pair-only-no-speaker-chosen" => {
+            s = named("pc-welcome-pair-only");
+            s.situation.first_run = None;
+            s.situation.standing.push(Standing::NoSpeakerChosen);
+        }
+        "pc-welcome-connecting" | "pc-welcome-confirm-switch" | "pc-welcome-volume-limit" => {
+            s = named("pc-welcome-chime");
+            if name.ends_with("connecting") {
+                s.situation.picking = Some(Picking { by: SwitchBy::FirstRun, ..pick(k.clone()) });
+                row_state(&mut s, &k, RowState::Connecting);
+            } else if name.ends_with("confirm-switch") {
+                s.situation.confirm_in_panel = Some(Confirm::Busy { speaker: k, way: WayChoice::Native, who: None });
+            } else {
+                s.situation.first_run = Some(FirstRunStep::Two { speaker: k, level: Some(35), limit: 35 });
+            }
         }
         "pc-welcome-chime" => s.situation.first_run = Some(FirstRunStep::Two { speaker: k, level: Some(25), limit: 100 }),
         "kitchen-welcome-done" => s.situation.first_run = Some(FirstRunStep::Three { speaker: k }),
@@ -264,7 +365,8 @@ pub fn named(name: &str) -> Scene {
             s.situation.note = Some(note(Cause::NeedsSecret { speaker: den, secret: super::state::Secret::Code }));
         }
         "pc-office-needs-password" => {
-            s.situation.pick_failed = Some(PickFailed { speaker: id("office"), why: PickWhy::WrongSecret(super::state::Secret::Password), by: SwitchBy::Switch, from: SwitchFrom::Window });
+            speaker_mut(&mut s, &id("office")).needs_airplay_password = true;
+            s.situation.pick_failed = Some(PickFailed { password_request: None, speaker: id("office"), why: PickWhy::WrongSecret(super::state::Secret::Password), by: SwitchBy::Switch, from: SwitchFrom::Window });
         }
         "kitchen-nothing-playing" => s.situation.doing = Doing::NothingPlaying,
         "kitchen-not-responding-trying" => {
@@ -272,7 +374,7 @@ pub fn named(name: &str) -> Scene {
             s.situation.doing = Doing::Trying;
             row_state(&mut s, &k, RowState::NotResponding);
             s.situation.note = Some(Note {
-                ahead: Some(Ahead::InAFewSeconds),
+                ahead: Some(Ahead::Connecting),
                 ..note(stopped())
             });
         }
@@ -308,6 +410,7 @@ pub fn named(name: &str) -> Scene {
             row_state(&mut s, &k, RowState::Connecting);
         }
         "pc-headphones-connected" => {
+            s.situation.disconnect_to_speakers = true;
             s.situation.pc_output = Some(s.outputs[1].id.clone());
             on_pc(&mut s);
             s.situation.note = Some(note(Cause::HeadphonesConnected {
@@ -348,6 +451,57 @@ pub fn named(name: &str) -> Scene {
         "kitchen-least-delay" => {
             let w = &mut speaker_mut(&mut s, &k).ways[0];
             w.delay.change_ms = -(w.range.max_removed_ms as i32);
+        }
+        "airplay-recovery" | "airplay-silence" | "airplay-offer" | "airplay-floor" | "airplay-carried"
+        | "airplay-failed" | "airplay-homepod" | "airplay-three-ways" | "airplay-upnp" | "pc-airplay-failed" => {
+            let sp = speaker_mut(&mut s, &k);
+            use crate::delay;
+            let native = matches!(name, "airplay-three-ways" | "airplay-upnp");
+            let (base, floor, max) = if name == "airplay-upnp" {
+                (delay::SHORT_BASE_MS, delay::AIRPLAY_MIN_MS, delay::SHORT_MAX_MS)
+            } else if native {
+                (delay::SHORT_BASE_MS, delay::SONOS_RAOP_FLOOR_MS, delay::SHORT_MAX_MS)
+            } else {
+                (delay::HOMEPOD_BASE_MS, delay::HOMEPOD_MINI_FLOOR_MS, delay::HOMEPOD_MAX_MS)
+            };
+            let mut short = way(WayChoice::AirPlayShort, base);
+            short.delay.floor_ms = floor;
+            short.adjustment_floor_ms = floor;
+            short.range = DelayRange { max_removed_ms: base - floor, max_added_ms: max - base };
+            short.applies = Applies::Reconnect;
+            if name == "airplay-floor" { short.delay.change_ms = -80; }
+            if name == "airplay-offer" { short.offer = Some(CutOutOffer::Add { ms: 50 }); }
+            if name == "airplay-carried" { short.delay.change_ms = 100; sp.carried_delay = true; }
+            sp.realtime.back_to_buffered = name == "airplay-recovery";
+            sp.realtime.failed = name.ends_with("-failed");
+            let silent = name == "airplay-silence";
+            if silent { sp.realtime.heard = Some(crate::airplay::record::Heard::Silent); }
+            sp.way = if silent || sp.realtime.failed { WayChoice::AirPlaySteady } else { short.way };
+            let mut steady = way(WayChoice::AirPlaySteady, delay::STEADY_BASE_MS);
+            steady.applies = Applies::Fixed;
+            if native {
+                steady.delay.floor_ms = floor;
+                steady.adjustment_floor_ms = floor;
+                steady.range = DelayRange { max_removed_ms: delay::STEADY_BASE_MS - delay::STEADY_MIN_MS,
+                    max_added_ms: delay::STEADY_MAX_MS - delay::STEADY_BASE_MS };
+                steady.applies = Applies::Reconnect;
+            }
+            sp.ways = vec![short, steady];
+            sp.kind = SpeakerKind::HomePod;
+            if name == "airplay-homepod" { sp.name = "HomePod".into(); }
+            if native {
+                sp.kind = if name == "airplay-upnp" { SpeakerKind::Other { maker: None } } else { SpeakerKind::Sonos };
+                let mut native = way(WayChoice::Native, delay::UPNP_OWN_MS);
+                native.delay.change_ms = -50;
+                native.range = DelayRange { max_removed_ms: delay::UPNP_REMOVE_MAX_MS, max_added_ms: delay::UPNP_ADD_MAX_MS };
+                sp.ways.insert(0, native);
+            }
+            let selected = sp.way;
+            s.situation.speakers.iter_mut().find(|r| r.id == k).unwrap().way = selected;
+            if name == "pc-airplay-failed" {
+                s.situation.note = Some(Note { cause: Cause::WayFailed { speaker: k, why: PickWhy::RealtimeFailed },
+                    at: Some(LocalTime::new(8, 2)), ahead: None, available_again: false });
+            }
         }
         "kitchen-fixed-way" => {
             let sp = speaker_mut(&mut s, &k);
@@ -400,7 +554,7 @@ pub fn named(name: &str) -> Scene {
             s.situation.doing = Doing::NothingPlaying;
             s.situation
                 .standing
-                .push(Standing::OnlySomeApps { none_playing: true });
+                .push(Standing::OnlySomeApps { none_playing: true, apps: vec![] });
         }
         "kitchen-muted" => s.volume.place.as_mut().unwrap().muted = true,
         "kitchen-full-volume" => s.volume.place = Some(Level::at(100)),
@@ -511,14 +665,30 @@ pub fn named(name: &str) -> Scene {
                 _ => {}
             }
         }
-        "listening-refused" | "listening-allowed" | "listening-any" | "listening-unknown" => {
-            let address = if name == "listening-unknown" { "fe80::1234:abcd:5678:90ab%12" } else { "192.168.1.51" };
+        "listening-playing" | "listening-playing-unknown" | "listening-blocked" | "listening-others-blocked" | "listening-refused" | "listening-allowed" | "listening-any" | "listening-unknown" | "listening-part-unnamed" | "listening-unknown-v4" => {
+            let address = if name == "listening-unknown" { "fe80::1234:abcd:5678:90ab%12" } else if name == "listening-unknown-v4" { "192.168.1.34" } else { "192.168.1.51" };
             s.notices.listening = Some(super::facts::ListeningNotice {
+                reading: name.starts_with("listening-playing"),
                 speaker: k, session: 3, address: address.parse().unwrap(),
-                name: (name != "listening-unknown").then(|| "Kitchen Sub".into()),
-                temporary: name == "listening-unknown", any: name == "listening-any", allowed: name == "listening-allowed",
+                part_of: !name.starts_with("listening-unknown"),
+                name: (!name.starts_with("listening-unknown") && name != "listening-part-unnamed" && name != "listening-playing-unknown").then(|| "Kitchen Sub".into()),
+                temporary: name == "listening-unknown", state: {
+                    use super::facts::ListeningState::*;
+                    match name { "listening-any" => AllAllowed, "listening-allowed" => Allowed,
+                        "listening-playing" | "listening-playing-unknown" => Playing, "listening-blocked" => Blocked,
+                        "listening-others-blocked" => OthersBlocked, _ => Refused }
+                },
                 more: usize::from(name == "listening-refused") * 2, ambiguous: false,
             });
+        }
+        "companion-request-popup" => {
+            let popup = Popup::OtherDevicePlaying { reading: false, speaker: k, name: Some("Desk radio".into()), address: "192.0.2.7".parse().unwrap() };
+            s.situation.popups.popup = Some(shown(popup));
+        }
+        "notice-quiet-popup" => {
+            on_pc(&mut s);
+            s.situation.popups.missed = Some(MissedPopup { what: Popup::PlayingOn { speaker: k.clone() },
+                at: LocalTime::new(14, 5), place: Some(k), only_some_apps: false });
         }
         "notice-update" => s.notices.update = Some(offer(false)),
         "notice-update-here" => s.notices.update = Some(offer(true)),
@@ -527,16 +697,25 @@ pub fn named(name: &str) -> Scene {
             row_state(&mut s, &id("garage"), RowState::Plain);
             s.notices.donation_due = true;
         }
-        "notice-settings-save" => s.notices.settings_save = Some(t!(s.lang, NoticeSaveRetry)),
-        "notice-settings-load" => {
+        "notice-settings-save" | "notice-settings-refused" | "notice-settings-disk-full" => {
+            use crate::user_config::{FailKind, SaveProblem};
+            let kind = match name {
+                "notice-settings-refused" => FailKind::Refused,
+                "notice-settings-disk-full" => FailKind::DiskFull,
+                _ => FailKind::Other,
+            };
+            s.notices.settings_save = Some(SaveProblem::Failed { why: String::new(), kind }.panel_notice(s.lang));
+        }
+        "notice-settings-load" | "notice-settings-kept-file" => {
+            let kept = name == "notice-settings-kept-file";
             let n = crate::user_config::LoadNotice {
+                reset_kept_as: kept.then(|| "config.json.original".into()),
                 reset: vec![vec!["speaker_settings".into(), "kitchen".into(), "delay_change_ms".into()],
                             vec!["speaker_settings".into(), "office".into(), "show_as".into()]],
                 ..Default::default()
             };
-            s.notices.settings_load = n.panel_text(s.lang, &|id| Some(s.speaker_name(&SpeakerId::new(id))));
+            s.notices.settings_load = n.panel_text(s.lang, &|id| Some(s.speaker_name(&SpeakerId::new(id)))).map(|text| super::facts::SettingsNotice { text, open: kept.then_some(super::Open::ShowSettingsCopy) });
         }
-        "notice-lab" => s.notices.lab_on = true,
         "notice-not-looking" => {
             on_pc(&mut s);
             s.speakers.clear();
@@ -624,9 +803,10 @@ pub fn named(name: &str) -> Scene {
     }
     // The moments that raise a pop-up by the clock: a speaker becoming
     // available again and headphones being connected raise none.
-    if matches!(name, "pc-kitchen-stopped-responding" | "pc-headphones-disconnected" | "pc-kitchen-didnt-respond" | "pc-long-name-didnt-respond" | "pc-music-assistant-moved") {
+    if matches!(name, "pc-airplay-failed" | "pc-kitchen-stopped-responding" | "pc-headphones-disconnected" | "pc-kitchen-didnt-respond" | "pc-long-name-didnt-respond" | "pc-music-assistant-moved") {
         s.situation.popups.popup = s.situation.note.clone().map(|n| shown(Popup::Note(n)));
     }
+    s.situation.input_active = s.situation.place_speaker().is_some() && matches!(s.situation.doing, Doing::Playing | Doing::Trying | Doing::Connecting);
     if name == "question" {
         s.situation.popups.confirmation = s.situation.confirm_in_panel.clone().map(shown);
     }
@@ -663,9 +843,11 @@ fn apps(name: &str) -> Scene {
         _ => panic!("unknown apps sample {name}"),
     };
     s.situation.only_some_apps = true;
+    s.apps_on_ours = Some(vec!["Music".into()]);
     if s.situation.place_speaker().is_some() {
         s.situation.standing.push(Standing::OnlySomeApps {
             none_playing: s.situation.doing == Doing::NothingPlaying,
+            apps: if name == "apps-panel-playing" { vec!["Music".into()] } else { vec![] },
         });
     }
     s
@@ -688,7 +870,18 @@ macro_rules! with_sample_names {
             "pc-kitchen-stopped-responding",
             "pc-kitchen-available-again",
             "pc-plain",
+            "pc-unsupported-airplay",
+            "pc-sound-on-headphones",
+            "kitchen-muted-except-chrome",
+            "kitchen-no-pc-output",
+            "pc-no-output-after-retry",
+            "kitchen-retrying-no-output",
+            "pc-connecting-no-output",
+            "companion-request-popup",
             "pc-welcome-pick",
+            "pc-welcome-no-speaker-chosen",
+            "pc-welcome-no-speaker-before-switch",
+            "updated-from-earlier",
             "pc-welcome-busy",
             "pc-welcome-looking",
             "pc-welcome-none-found",
@@ -711,6 +904,16 @@ macro_rules! with_sample_names {
             "kitchen-least-delay",
             "kitchen-fixed-way",
             "homepod-steady-only",
+            "airplay-recovery",
+            "airplay-silence",
+            "airplay-offer",
+            "airplay-floor",
+            "airplay-carried",
+            "airplay-failed",
+            "airplay-three-ways",
+            "airplay-upnp",
+            "airplay-homepod",
+            "pc-airplay-failed",
             "kitchen-change-stops-sound",
             "kitchen-away",
             "kitchen-except-an-app",
@@ -750,14 +953,13 @@ macro_rules! with_sample_names {
             "thirty-speakers-on-kitchen",
             "thirty-speakers-connecting-room-7",
             "thirty-speakers-on-room-7",
-            "listening-refused", "listening-allowed", "listening-any", "listening-unknown",
-            "notice-update",
+            "listening-playing", "listening-playing-unknown", "listening-blocked", "listening-others-blocked", "listening-refused", "listening-allowed", "listening-any", "listening-unknown", "listening-part-unnamed", "listening-unknown-v4",
+            "notice-quiet-popup", "notice-update",
             "notice-update-here",
             "notice-updated",
             "notice-donation",
             "notice-settings-save",
-            "notice-settings-load",
-            "notice-lab",
+            "notice-settings-load", "notice-settings-kept-file", "notice-settings-refused", "notice-settings-disk-full",
             "notice-not-looking",
             "notice-not-looking-listed",
             "notice-with-problem",

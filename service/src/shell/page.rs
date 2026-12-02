@@ -87,8 +87,9 @@ pub fn show_view(
     st: &mut ViewState,
     depth: usize,
 ) -> ViewOutput {
+    let popup = ui.memory(|m| m.any_popup_open());
+    view.page_input(ui);
     let mut out = ViewOutput::default();
-    crate::ui::look::follow_input(ui.ctx());
     let t = Theme::of(ui.ctx());
     let width = ui.available_width();
     let origin = ui.cursor().min;
@@ -102,7 +103,7 @@ pub fn show_view(
     // The bar: the title and its line, with the arrow and the button on
     // their middle.
     let bar = view.bar(snap);
-    let has_back = view.has_back();
+    let has_back = view.has_back(snap);
     let mut back = false;
     let mut pressed = false;
     let bar_used = {
@@ -265,7 +266,7 @@ pub fn show_view(
         Sense::hover(),
     );
 
-    out.back = has_back && (back || back_keys(ui));
+    out.back = has_back && (back || !popup && back_keys(ui));
     out.asks = asks;
     out
 }

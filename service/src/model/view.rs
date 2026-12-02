@@ -1,11 +1,43 @@
 //! The current scene and the words shared by all of its surfaces.
 
 use super::by_clock::{self, PopupView, WindowWords};
-use super::panel::{panel, About, DelayHead, Panel, QuestionView};
+use super::panel::{panel, About, Act, DelayHead, Panel, QuestionView};
 use super::scene::Scene;
-use super::situation::Shown;
+use super::situation::{FirstRunStep, Shown};
 use super::state::SpeakerId;
 use super::text::{t, Lang};
+
+/// The existing refusal shown in the app's recent errors, including on This PC.
+pub(crate) fn refused_stream(lang: Lang, device: &str) -> String {
+    t!(lang, ListeningRefusedLog, device = device)
+}
+
+/// A question or connection already in progress for the second welcome step.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum WelcomeOperation {
+    Confirm(QuestionView),
+    Connecting { title: String, cancel: Option<Act> },
+}
+
+impl WelcomeOperation {
+    fn current(scene: &Scene, panel: &Panel) -> Option<Self> {
+        let sit = &scene.situation;
+        let Some(FirstRunStep::Two { speaker, .. }) = &sit.first_run else { return None };
+        if sit.confirm_in_panel.as_ref().is_some_and(|q| q.speaker() == speaker) {
+            if let About::Question(words) = &panel.about { return Some(Self::Confirm(words.clone())); }
+        }
+        let picking = sit.picking.as_ref().filter(|p| &p.speaker == speaker)?;
+        let name = scene.speaker_name(speaker);
+        Some(Self::Connecting {
+            title: t!(scene.lang, ConnectingToSpeaker, speaker = &name),
+            cancel: picking.can_cancel.then(|| super::panel::cancel_connecting(scene.lang, &name)),
+        })
+    }
+
+    pub(crate) fn title(&self) -> &str {
+        match self { Self::Confirm(q) => &q.title, Self::Connecting { title, .. } => title }
+    }
+}
 
 /// Everything the surfaces show now, made from one scene.
 #[derive(Clone, Debug, PartialEq)]
@@ -14,6 +46,7 @@ pub struct View {
     pub lang: Lang,
     pub scene: Scene,
     pub panel: Panel,
+    pub(crate) welcome_operation: Option<WelcomeOperation>,
     pub tray: by_clock::Tray,
     pub popup: Option<Shown<PopupView>>,
     pub confirmation: Option<Shown<QuestionView>>,
@@ -65,6 +98,7 @@ pub fn view(scene: Scene, named: Option<&SpeakerId>, output_missing: bool, versi
     View {
         version,
         lang,
+        welcome_operation: WelcomeOperation::current(&scene, &panel),
         panel,
         tray: by_clock::tray(&scene),
         popup: by_clock::popup(&scene),
@@ -200,7 +234,7 @@ pub fn refusal_text(lang: Lang, refusal: &Refusal, snap: &View) -> String {
         Refusal::MusicAssistantDelay => t!(lang, RefuseMaDelay, status = &snap.status),
         Refusal::FixedOnSteady { speaker } => {
             let name = snap.scene.speaker_name(speaker);
-            match snap.scene.speaker(speaker).and_then(|s| s.adjustable_way().map(|way| s.way_name(lang, way, false))) {
+            match snap.scene.speaker(speaker).and_then(|s| s.adjustable_way().map(|way| s.way_name(lang, way))) {
                 Some(way) => t!(lang, RefuseSteady, speaker = &name, way = &way),
                 None => t!(lang, FixedSpeakerDelay, speaker = &name),
             }

@@ -55,6 +55,7 @@ pub fn world() -> World {
         players: Vec::new(),
         connections: vec![Connection { net: home(), name: Some("HomeNet".into()), kind: ConnKind::WiFi }],
         settings: SettingsWorld::default(),
+        popup_settings: Default::default(),
         screen_reader: false,
         panel_open: false,
         music_assistant_playing: false,

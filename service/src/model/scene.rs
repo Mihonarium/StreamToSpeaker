@@ -3,8 +3,8 @@
 use std::borrow::Cow;
 
 use super::facts::{
-    Applies, DelayRange, DelaySteps, NetworkSeen, NoticeFacts, PcOutput, Progress, SearchFacts, SpeakerDelay,
-    SpeakerKind, VolumeFacts,
+    Applies, CutOutOffer, DelayRange, DelaySteps, NetworkSeen, NoticeFacts, PcOutput, Progress, SearchFacts,
+    SpeakerDelay, SpeakerKind, VolumeFacts,
 };
 use super::situation::{RowState, Situation, Spot, WayChoice};
 use super::state::{PcOutputId, SpeakerId};
@@ -19,6 +19,8 @@ pub struct Scene {
     pub situation: Situation,
     /// The Windows sign-in entry, read while the final welcome page is visible.
     pub start_at_sign_in: bool,
+    /// Apps Windows sees using our output device, while its usual output devices are on the PC.
+    pub apps_on_ours: Option<Vec<String>>,
     /// Windows' enabled outputs, in list order.
     pub outputs: Vec<PcOutput>,
     /// Visible speakers, in list order.
@@ -49,8 +51,11 @@ pub struct SpeakerSeen {
     pub way: WayChoice,
     /// Last AirPlay choice when the speaker offers both.
     pub airplay: Option<WayChoice>,
+    pub realtime: RealtimeSeen,
+    pub carried_delay: bool,
     /// The identity the speaker uses for its AirPlay password.
     pub airplay_id: Option<SpeakerId>,
+    pub needs_airplay_password: bool,
     /// Played on from this PC before.
     pub used_here: bool,
     pub last_used: Option<u64>,
@@ -58,12 +63,23 @@ pub struct SpeakerSeen {
     pub address: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RealtimeSeen {
+    pub heard: Option<crate::airplay::record::Heard>,
+    pub back_to_buffered: bool,
+    pub failed: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WaySeen {
     pub way: WayChoice,
     pub delay: SpeakerDelay,
     pub range: DelayRange,
+    pub adjustment_floor_ms: u32,
     pub applies: Applies,
+    /// What the app offers after the sound cut out on this way, until it is
+    /// taken, closed or the delay is changed.
+    pub offer: Option<CutOutOffer>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,8 +96,29 @@ pub enum RepairNow {
     NotApproved,
 }
 
+impl WaySeen {
+    pub(crate) fn setting_range(&self, lang: Lang, speaker: &str) -> String {
+        let (min, max) = self.shown_bounds();
+        t!(lang, SetDelayRange, speaker = speaker, min = min, max = max)
+    }
+
+    pub(crate) fn shown_bounds(&self) -> (u32, u32) {
+        let (min, max) = self.bounds();
+        (self.delay.shown_setting(min), self.delay.shown_setting(max))
+    }
+
+    pub fn bounds(&self) -> (u32, u32) {
+        let min = self.delay.own_ms.saturating_sub(self.range.max_removed_ms).max(self.adjustment_floor_ms);
+        (min, self.delay.own_ms.saturating_add(self.range.max_added_ms).max(min))
+    }
+}
+
 impl SpeakerSeen {
-    pub(super) fn display_name(&self, lang: Lang) -> Cow<'_, str> {
+    pub fn offers(&self, way: WayChoice) -> bool {
+        self.ways.iter().any(|w| w.way == way)
+    }
+
+    pub(crate) fn display_name(&self, lang: Lang) -> Cow<'_, str> {
         if self.id.is_music_assistant() {
             Cow::Owned(t!(lang, MaName))
         } else {
@@ -130,7 +167,7 @@ impl SpeakerSeen {
 
 impl RowState {
     pub(crate) fn grey(self) -> bool {
-        matches!(self, Self::NotFound | Self::RepairFirst | Self::PairWaiting { .. })
+        matches!(self, Self::NotFound | Self::CantPlay | Self::RepairFirst | Self::PairWaiting { .. })
     }
 }
 
@@ -174,21 +211,21 @@ impl Scene {
             t!(self.lang, MaName)
         } else {
             self.speaker(id)
-                .map(|s| s.name.clone())
+                .map(|s| s.row_name(self))
                 .or_else(|| self.unlisted.iter().find(|(k, _)| k == id).map(|(_, name)| name.clone()))
                 .unwrap_or_else(|| t!(self.lang, KindSpeaker))
         }
     }
 
     /// The place in the middle of a sentence.
-    pub(super) fn place_name(&self) -> String {
+    pub(crate) fn place_name(&self) -> String {
         match &self.situation.spot {
             Spot::ThisPc(_) => t!(self.lang, ThisPcInSentence),
             Spot::Speaker(id) => self.speaker_name(id),
         }
     }
 
-    pub(super) fn output(&self, id: Option<&PcOutputId>) -> Option<&PcOutput> {
+    pub(crate) fn output(&self, id: Option<&PcOutputId>) -> Option<&PcOutput> {
         id.and_then(|id| self.outputs.iter().find(|output| &output.id == id))
     }
 

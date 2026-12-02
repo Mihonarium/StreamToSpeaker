@@ -22,11 +22,7 @@ pub(super) fn draw(
     let reserved = output
         .as_ref()
         .map_or(0.0, |s| width(ui, s, t.font(BODY)).min(OUTPUT_MIN));
-    let n = one(
-        ui,
-        job(&p.name, t.strong(TITLE), t.c.text),
-        RIGHT - LEFT - reserved,
-    );
+    let n = speaker_name(ui, &p.name, t.strong(TITLE), t.c.text, RIGHT - LEFT - reserved);
     let name_box = rect(origin, LEFT, TITLE_TOP, RIGHT - LEFT, TITLE_LINE);
     if let Some(s) = output {
         let x = LEFT + n.size().x.ceil();
@@ -39,6 +35,9 @@ pub(super) fn draw(
             g,
         );
     }
+    let title = ui.interact(name_box, ui.id().with("place-name"), egui::Sense::hover());
+    title.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &p.name));
+    if n.text() != p.name { title.on_hover_text(&p.name); }
     paint(ui, name_box, n);
     let center = origin + vec2(ICON, STATE_TOP + BODY_LINE / 2.0);
     match p.state.sign {
@@ -48,12 +47,15 @@ pub(super) fn draw(
         s => {
             let live = s == Sign::Bars;
             if ui.is_rect_visible(square(center, GLYPH)) {
-                let time = if live { animate(ui) as f32 } else { 0.0 };
+                let moving = live && ui.style().animation_time > 0.0;
+                let time = if moving { animate(ui) as f32 } else { 0.0 };
                 let mut heights = [(0.67, 0.17), (0.91, 0.0), (0.79, 0.43), (1.07, 0.2)].map(
                     |(period, phase)| {
-                        if live {
+                        if moving {
                             (GAP + INSET * ((time / period + phase) * std::f32::consts::TAU).sin())
                                 .round()
+                        } else if live {
+                            GAP + phase * 12.0
                         } else {
                             BAR
                         }
@@ -76,7 +78,7 @@ pub(super) fn draw(
                         if live {
                             t.c.live
                         } else {
-                            t.c.text_secondary.gamma_multiply(0.45)
+                            t.faded(t.c.text_secondary, 0.45)
                         },
                     );
                 }
@@ -126,10 +128,7 @@ fn volume(
     let enabled = !v.dimmed && v.owner.is_some();
     let cy = VOLUME_TOP + HIT / 2.0;
     let mute = square(origin + vec2(ICON, cy), HIT);
-    let resp = inside(ui, mute, |u| {
-        if !enabled {
-            u.disable();
-        }
+    let resp = inside(ui, mute, |ui| crate::ui::enabled_ui(ui, enabled, |u| {
         IconButton::new(
             if v.muted { Icon::Mute } else { Icon::Volume },
             &v.mute_spoken,
@@ -137,7 +136,7 @@ fn volume(
         .size(HIT, SMALL_LINE)
         .enabled(enabled)
         .show(u)
-    });
+    }));
     let cmd = v.owner.clone().map(|owner| Command::SetMuted {
         owner,
         muted: !v.muted,
@@ -158,17 +157,15 @@ fn volume(
     });
     let level = state.pending.as_ref().map_or(v.level, |p| p.1);
     let mut slider = Slider::new(level.into(), 0.0..=100.0, &v.spoken)
+        .tip(v.tip.as_deref())
         .faint(v.muted || !enabled)
         .flyout();
     if let Some(limit) = v.limit {
         slider = slider.tick(limit.into()).max_allowed(limit.into());
     }
-    let set = inside(ui, track, |u| {
-        if !enabled {
-            u.disable();
-        }
+    let set = inside(ui, track, |ui| crate::ui::enabled_ui(ui, enabled, |u| {
         u.push_id(&v.owner, |ui| slider.show(ui)).inner
-    });
+    }));
     if let (Some(owner), Some(level)) = (&v.owner, set.filter(|_| enabled)) {
         let level = level as u8;
         state.pending = Some((owner.clone(), level));

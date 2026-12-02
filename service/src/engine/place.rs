@@ -85,6 +85,10 @@ enum Stream {
 
 #[derive(Clone, Debug, PartialEq)]
 struct Tries {
+    /// Deadline for the whole retry sequence, including any unanswered attempt.
+    until_ms: u64,
+    /// AirPlay media loss has its own waits, measured from each failed attempt.
+    send_backoff: Option<&'static [u64]>,
     since_ms: u64,
     /// Tries started so far.
     started: usize,
@@ -96,10 +100,36 @@ struct Tries {
     at: LocalTime,
 }
 
+impl Tries {
+    fn next_due(&self) -> Option<u64> {
+        if let Some(delays) = self.send_backoff {
+            if self.job.is_some() { return None; }
+            return delays.get(self.started).map(|delay| self.since_ms + delay);
+        }
+        Some(self.since_ms + TRIES_AT_MS.get(self.started).copied().unwrap_or(TRIES_DURING_PLAY_MS))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct PickDeadline {
+    until_ms: u64,
+    awaiting_code: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Chiming {
+    job: Job,
+    by: SwitchBy,
+    from: SwitchFrom,
+    deadline: PickDeadline,
+}
+
 /// A person's switch on its way.
 #[derive(Clone, Debug, PartialEq)]
 struct Switching {
     gen: u64,
+    deadline: PickDeadline,
+    resuming: bool,
     welcome_level: Option<u8>,
     speaker: SpeakerId,
     way: WayChoice,
@@ -134,15 +164,16 @@ struct Confirming {
 struct Asker {
     from: SwitchFrom,
     in_window: bool,
+    tray_pick: bool,
 }
 
 impl Asker {
     fn of(surface: Surface) -> Asker {
-        Asker { from: switch_from(surface), in_window: in_app_window(surface) }
+        Asker { from: switch_from(surface), in_window: in_app_window(surface), tray_pick: surface == Surface::Tray }
     }
 
     /// The app's device chosen in Windows' list.
-    const WINDOWS_LIST: Asker = Asker { from: SwitchFrom::WindowsList, in_window: false };
+    const WINDOWS_LIST: Asker = Asker { from: SwitchFrom::WindowsList, in_window: false, tray_pick: false };
 }
 
 /// The note, with when it arose.
@@ -246,12 +277,15 @@ pub struct Core {
     /// The players that a pause pressed on the speaker stopped and nobody
     /// touched since: play pressed on the speaker starts them.
     passed_pause: Vec<PlayerId>,
-    /// The speaker was paused with its own controls while sound that no
-    /// player's pause stops went on.
+    /// The place's speaker was paused with its own controls while this
+    /// PC's sound played there, and hasn't played since: until it plays
+    /// again or its stream ends. Whether a player on this PC is paused is
+    /// another fact (`passed_pause`).
     paused_at_speaker: bool,
     seq: u64,
     /// What shows by the clock, and until when.
-    popup: Option<(Shown<Popup>, u64)>,
+    popup: Option<(Shown<Popup>, popups::Timer)>,
+    missed_popup: Option<crate::model::situation::MissedPopup>,
     /// Sound started after a break: a speaker that plays it says so by the
     /// clock.
     after_break: bool,
@@ -303,7 +337,7 @@ pub struct Core {
     window_close_explained: bool,
     /// A chime on its way: its job, its speaker, and whether the app's own
     /// windows asked for it.
-    chime: Option<(Job, SwitchBy, SwitchFrom)>,
+    chime: Option<Chiming>,
     gen: u64,
     panel_open: bool,
     device_missing: bool,
@@ -330,6 +364,7 @@ impl Core {
     /// The core as it was kept, at `now`. The note stands across a restart;
     /// what was on its way ends with the app.
     pub fn new(kept: Kept, now: Clock) -> Core {
+        let first_run_done = kept.first_run_done || kept.named.is_some();
         let mut recs: BTreeMap<SpeakerId, Rec> = BTreeMap::new();
         for (id, at) in &kept.disconnected {
             recs.entry(id.clone()).or_default().may_be_in_use = Some(*at);
@@ -357,6 +392,7 @@ impl Core {
             paused_at_speaker: false,
             seq: 0,
             popup: None,
+            missed_popup: None,
             after_break: false,
             joined: None,
             recs,
@@ -387,8 +423,8 @@ impl Core {
             vpn: None,
             other_net: None,
             start_look: None,
-            first_run: if kept.first_run_done { FirstRun::Off } else { FirstRun::One },
-            first_run_done: kept.first_run_done,
+            first_run: if first_run_done { FirstRun::Off } else { FirstRun::One },
+            first_run_done,
             window_close_explained: kept.window_close_explained,
             chime: None,
             gen: 0,
@@ -587,6 +623,8 @@ impl Core {
     /// something to do (it may be called more often).
     pub fn next_due(&self) -> Option<u64> {
         let mut due: Vec<u64> = Vec::new();
+        due.extend(self.switch.as_ref().map(|s| s.deadline.until_ms));
+        due.extend(self.chime.as_ref().map(|c| c.deadline.until_ms));
         match &self.stream {
             Stream::ShortWait { since_ms } | Stream::ShortOnPc { since_ms } => due.push(since_ms + SHORT_SOUND_MS),
             Stream::WaitNet { since_ms: from_ms, until_ms } | Stream::Connecting { asked_ms: from_ms, until_ms, .. } => {
@@ -595,8 +633,8 @@ impl Core {
                 due.push(from_ms + SLOW_CONNECT_NOTE_MS);
             }
             Stream::Trying(t) => {
-                due.push(t.since_ms + TRIES_AT_MS.get(t.started).copied().unwrap_or(TRIES_DURING_PLAY_MS));
-                due.push(t.since_ms + TRIES_DURING_PLAY_MS);
+                due.push(t.until_ms);
+                due.extend(t.next_due());
             }
             Stream::On { since_wall } => {
                 let quiet_from = self.last_real_wall.map_or(*since_wall, |r| r.max(*since_wall));
@@ -608,7 +646,7 @@ impl Core {
             let quiet_from = self.quiet_from();
             due.push(self.mono_at(quiet_from.plus_ms(SWITCH_BACK_AFTER_WALL_MS)));
         }
-        if let Some((_, until)) = &self.popup {
+        if let Some((_, popups::Timer::Until(until))) = &self.popup {
             due.push(*until);
         }
         if let Some(c) = &self.confirm {
@@ -642,6 +680,7 @@ impl Core {
     /// Before handling a call: the time, the panel, the app's device.
     fn begin(&mut self, w: &World, panel_open: bool, now: Clock, out: &mut Vec<Do>) {
         self.now = now;
+        self.expire_picks(w, now, out);
         if matches!(self.repair_playback, RepairPlayback::Helper { until, .. } if now.mono_ms >= until) {
             self.repair_playback = RepairPlayback::WhenFinished;
         }
@@ -692,7 +731,7 @@ impl Core {
             out.push(Do::Save);
         }
         self.sync_pass_through(w, out);
-        self.expire_popups(now);
+        self.expire_popups(w, now);
         // One save at most, at the end.
         let saves = out.iter().filter(|d| matches!(d, Do::Save)).count();
         if saves > 1 {
@@ -723,6 +762,11 @@ impl Core {
                 Some(_) => app_window,
                 None => true,
             },
+            // The status offers it to the phone page and to scripts alike
+            // (TECHNICAL.md: `/api/act` does what a button in the status
+            // does): what it does is play the place's own paused speaker.
+            Command::PlayOnSpeaker(_) => app_window || matches!(from, Surface::Phone | Surface::Api),
+            Command::PopupPointed { .. } => from == Surface::Notification,
             Command::CloseNote | Command::ClosePopup => app_window || from == Surface::Notification,
             Command::FirstRunAction(_)
             | Command::RepairOutput
@@ -746,10 +790,7 @@ impl Core {
             Command::PlayWhenListed { speaker, .. } => self.switch_request(speaker.clone(), None, SwitchBy::Switch, who, false, w, now, out),
             Command::Switch { place, way } => match place.speaker() {
                 Some(k) => self.switch_request(k, *way, SwitchBy::Switch, who, false, w, now, out),
-                None => {
-                    self.switch_to_pc(None, w, now, out);
-                    Ok(Effect::Done)
-                }
+                None => self.switch_to_pc(None, w, now, out),
             },
             Command::RepairOutput => {
                 if w.can_repair && !w.our_device && !w.output_turned_off && !self.recovery.repairing() {
@@ -771,20 +812,29 @@ impl Core {
                 }
                 Ok(Effect::Done)
             }
-            Command::StayOnThisPc => {
-                self.switch_to_pc(None, w, now, out);
-                Ok(Effect::Done)
-            }
+            Command::StayOnThisPc => self.switch_to_pc(None, w, now, out),
             Command::PlayTakingOver(k) => self.switch_request(k.clone(), None, SwitchBy::Switch, who, true, w, now, out),
             Command::SwitchOutput(o) => {
-                self.switch_to_pc(Some(o.clone()), w, now, out);
-                Ok(Effect::Done)
+                if !w.outputs.iter().any(|output| &output.id == o) {
+                    return Err(Refusal::ControlChanged);
+                }
+                self.switch_to_pc(Some(o.clone()), w, now, out)
+            }
+            Command::PlayOnSpeaker(k) => {
+                if !self.paused_at_speaker || self.place.as_ref() != Some(k) { return Err(Refusal::ControlChanged); }
+                self.switch_request(k.clone(), None, SwitchBy::TryAgain, who, false, w, now, out)
             }
             Command::TryAgain(k) => self.switch_request(k.clone(), None, SwitchBy::TryAgain, who, false, w, now, out),
             Command::CancelSwitch => {
-                // The attempt is dropped; nothing else changes.
                 if self.cancel_while_connecting {
-                    self.cancel_switch(w, out);
+                    self.cancel_chime(out);
+                    if self.switch.is_none() && matches!(self.stream, Stream::Connecting { .. } | Stream::Trying(_) | Stream::WaitNet { .. }) {
+                        // A stale Cancel during an automatic retry can no longer
+                        // return to this PC if its last output has disconnected.
+                        if self.pc_target(w).is_some() { self.switch_to_pc(None, w, now, out)?; }
+                    } else {
+                        self.cancel_switch(w, out);
+                    }
                 }
                 Ok(Effect::Done)
             }
@@ -835,6 +885,10 @@ impl Core {
                         out.push(Do::Save);
                     }
                 }
+                Ok(Effect::Done)
+            }
+            Command::PopupPointed { seq, inside } => {
+                self.point_popup(*seq, *inside, now);
                 Ok(Effect::Done)
             }
             Command::ClosePopup => {
@@ -957,7 +1011,7 @@ impl Core {
                 }
             }
             Stream::Released if self.switch.is_none() => self.connect_place(w, now, out),
-            Stream::OnPc if !self.sent_to_speaker(now) => self.stream = Stream::Off,
+            Stream::OnPc if !self.input_active(now) => self.stream = Stream::Off,
             Stream::WaitNet { until_ms, .. } if t >= until_ms => self.connect_place(w, now, out),
             Stream::Connecting { gen, until_ms, .. } if t >= until_ms => {
                 out.push(Do::Supersede(gen));
@@ -1085,8 +1139,8 @@ impl Core {
 
     /// Sound is arriving at the app's device, for the place's speaker: real
     /// sound, or sound that has only just begun.
-    fn sent_to_speaker(&self, now: Clock) -> bool {
-        self.detector.real_on(&OutputRef::Ours, now.mono_ms) || self.detector.audible_on(&OutputRef::Ours)
+    fn input_active(&self, now: Clock) -> bool {
+        self.detector.active_on(&OutputRef::Ours, now.mono_ms)
     }
 
     fn rec(&mut self, id: &SpeakerId) -> &mut Rec {

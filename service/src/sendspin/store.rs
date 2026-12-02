@@ -149,6 +149,14 @@ impl SendspinConfig {
         }
     }
 
+    pub fn forget_server(&mut self, id: &str) -> bool {
+        let count = self.server_pairings.len();
+        self.server_pairings.retain(|p| p.server_id != id);
+        if count == self.server_pairings.len() { return false; }
+        if self.server_pairings.is_empty() { self.source_played_unix = None; }
+        true
+    }
+
     pub fn remove_server_pairing_by_psk_id(&mut self, psk_id: &str) -> bool {
         let before = self.server_pairings.len();
         self.server_pairings.retain(|r| {
@@ -156,6 +164,7 @@ impl SendspinConfig {
                 .map(|k| super::keys::psk_id(&k) != psk_id)
                 .unwrap_or(false)
         });
+        if before != 0 && self.server_pairings.is_empty() { self.source_played_unix = None; }
         before != self.server_pairings.len()
     }
 

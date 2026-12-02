@@ -69,6 +69,7 @@ pub struct SpeakerFacts {
     /// Played on from this PC before.
     pub used_here: bool,
     pub hidden: bool,
+    pub advertises_password: bool,
     /// The same speaker reached another way (a Sonos speaker by its own
     /// protocol and by AirPlay): the two are listed next to each other.
     pub twin: Option<SpeakerId>,
@@ -97,19 +98,81 @@ pub enum SpeakerKind {
 /// The speaker's delay as rows show it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpeakerDelay {
-    /// The speaker's own delay with nothing removed or added, in ms:
-    /// estimated, or derived from a sync check when `measured`.
+    /// The speaker's own delay with nothing removed or added, in ms: what
+    /// it plays at as far as the app knows, what its receiver adds to what
+    /// is asked included (see `from`).
     pub own_ms: u32,
-    pub measured: bool,
     /// What the person removed (negative) or added, in ms; the target when
     /// a change is still being applied.
     pub change_ms: i32,
+    /// The least it plays at whatever is removed, in ms: the floor its
+    /// receiver imposes (with what the receiver adds); 0 for none.
+    pub floor_ms: u32,
+    /// What the figure rests on.
+    pub from: DelayFrom,
+}
+
+/// What a speaker's delay figure rests on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DelayFrom {
+    /// What this PC asks the speaker for, with what its receiver is known
+    /// to add: an estimate.
+    #[default]
+    Asked,
+    /// What the speaker reported about itself: a latency of its own at or
+    /// above what this PC asks for, or a Sendspin speaker's own buffer.
+    Reported,
+    /// Listening estimate at the current adjustment.
+    Measured(u32),
 }
 
 impl SpeakerDelay {
-    pub(crate) fn total_ms(self) -> i64 {
-        (i64::from(self.own_ms) + i64::from(self.change_ms)).max(0)
+    /// A delay of `own_ms` that rests on what is asked, with nothing
+    /// removed or added and no floor.
+    pub fn asked(own_ms: u32) -> Self {
+        SpeakerDelay { own_ms, change_ms: 0, floor_ms: 0, from: DelayFrom::Asked }
     }
+
+    /// The delay with the change, never below the floor.
+    pub(crate) fn total_ms(self) -> i64 {
+        i64::from(crate::delay::Figure::adjusted(self.own_ms, self.floor_ms, self.change_ms))
+    }
+
+    /// The number on the speaker page and in both exact editors.
+    pub(crate) fn shown_ms(self) -> u32 {
+        match self.from {
+            DelayFrom::Measured(ms) => ms,
+            _ => self.total_ms() as u32,
+        }
+    }
+
+    /// Distance from the adjustable setting to the listening estimate.
+    fn listening_offset(self) -> i64 {
+        match self.from {
+            DelayFrom::Measured(ms) => i64::from(ms) - i64::from(self.own_ms) - i64::from(self.change_ms),
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn shown_setting(self, setting: u32) -> u32 {
+        (i64::from(setting) + self.listening_offset()).clamp(0, u32::MAX.into()) as u32
+    }
+
+    pub(crate) fn exact_step(self, shown: u32) -> DelayStep {
+        let change = i64::from(shown) - self.listening_offset() - i64::from(self.own_ms);
+        DelayStep::SetTotal(change.clamp(i32::MIN.into(), i32::MAX.into()) as i32)
+    }
+}
+
+/// What the app offers on a way of playing to a speaker after the sound
+/// cut out there (it never changes a delay itself), until the offer is
+/// taken or closed (`Command::DelayOffer`) or the delay is changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CutOutOffer {
+    /// Add this much delay back, in ms.
+    Add { ms: u32 },
+    /// An AirPlay speaker on its short delay: switch to its steadier way.
+    UseSteady,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,8 +180,7 @@ pub enum Presence {
     Found,
     /// Remembered, not found right now.
     NotFound,
-    /// Found, but this app can't play to it (left out of the panel; its
-    /// page in Settings says why).
+    /// Announced, with no supported transport.
     CantPlay,
     /// A stereo pair with `found` of its `of` HomePods present: it can't
     /// play until they all are.
@@ -129,6 +191,7 @@ pub enum Presence {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SearchFacts {
     pub phase: SearchPhase,
+    pub searching: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -151,8 +214,6 @@ pub struct NoticeFacts {
     /// The network adapter the app is set to look for speakers on isn't
     /// connected, so the app isn't looking: the adapter's name.
     pub adapter_off: Option<String>,
-    /// A Lab setting differs from its default.
-    pub lab_on: bool,
     /// A newer version is on offer and its line isn't hidden.
     pub update: Option<UpdateOffer>,
     /// The version the app was updated to, until its line is closed or its
@@ -161,19 +222,30 @@ pub struct NoticeFacts {
     /// The line about donations is due: two weeks after the app first
     /// played on a speaker, then at most once a month.
     pub donation_due: bool,
-    pub settings_save: Option<String>,
-    pub settings_load: Option<String>,
+    pub settings_save: Option<SettingsNotice>,
+    pub settings_load: Option<SettingsNotice>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsNotice {
+    pub text: String,
+    pub open: Option<super::command::Open>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ListeningState { Playing, Refused, Allowed, AllowedWhilePlaying, Blocked, AllAllowed, OthersBlocked }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListeningNotice {
+    /// The device has an open stream reader. Admission alone can also produce a notice.
+    pub reading: bool,
+    pub part_of: bool,
     pub speaker: SpeakerId,
     pub session: u64,
     pub address: crate::stream_gate::Peer,
     pub name: Option<String>,
     pub temporary: bool,
-    pub allowed: bool,
-    pub any: bool,
+    pub state: ListeningState,
     pub more: usize,
     pub ambiguous: bool,
 }
@@ -287,7 +359,7 @@ pub enum DelayNote {
     ChoiceSwitched { other_kept_ms: i32 },
 }
 
-/// The delay buttons' step sizes (25 and 100 unless the Lab changed them).
+/// The delay buttons' step sizes (usually 25 and 100).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DelaySteps {
     pub small_ms: u32,

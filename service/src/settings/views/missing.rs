@@ -1,8 +1,4 @@
-//! *Speaker missing?*: when a speaker shows up, where the app is looking,
-//! adding a speaker by its address (the result in place), the networks to
-//! look on, Sendspin speakers, the speakers hidden from the list and the
-//! ones found that this app can't play to; at the bottom *Check step by
-//! step*.
+//! Finding a missing speaker, from network and visibility checks to adding its address.
 
 use std::sync::Arc;
 
@@ -32,12 +28,14 @@ pub struct MissingView {
     /// description address.
     by_hand: bool,
     airplay: bool,
-    port_typed: String,
+    pub(super) port_typed: String,
     description: String,
     /// The name of the speaker last added, for the line that says so.
-    added: Option<String>,
+    pub(super) added: Option<String>,
     /// Put the keyboard in the address field (opened to add a speaker).
     focus_address: bool,
+    focus_networks: bool,
+    target: Option<crate::model::SpeakerId>,
 }
 
 impl MissingView {
@@ -54,12 +52,24 @@ impl MissingView {
             description: String::new(),
             added: None,
             focus_address: false,
+            focus_networks: false,
+            target: None,
         }
+    }
+
+    pub fn for_target(mut self, target: Option<crate::model::SpeakerId>) -> Self {
+        self.target = target;
+        self
     }
 
     /// Opened to add a speaker by its address: the keyboard in its field.
     pub fn to_add(mut self) -> Self {
         self.focus_address = true;
+        self
+    }
+
+    pub fn to_networks(mut self) -> Self {
+        self.focus_networks = true;
         self
     }
 
@@ -88,48 +98,68 @@ impl ViewContent for MissingView {
         ViewBar { title: w!(self.port.lang(), SpeakerMissing), ..Default::default() }
     }
 
-    fn show(&mut self, ui: &mut Ui, snap: &Snapshot, _ask: &mut dyn FnMut(Ask)) {
+    fn show(&mut self, ui: &mut Ui, snap: &Snapshot, ask: &mut dyn FnMut(Ask)) {
         let lang = self.port.lang();
         ui.spacing_mut().item_spacing.y = 8.0;
         let v = self.port.speakers();
-        sentence(ui, &w!(lang, SetShowsUpWhen));
-        pairs_waiting(ui, lang, snap);
-        // Where the app looks.
-        if let Some(n) = &v.networks {
-            let looking = looking_words(lang, n);
-            let again = w!(lang, SetSearchAgain);
-            if control_line(ui, &looking, None, |ui| Button::standard(&again).show(ui).clicked()) {
-                self.port.act(Act::SearchAgain);
-            }
-        }
-        self.address_part(ui, lang);
-        // The networks to look on.
-        if let Some(n) = &v.networks {
-            if n.pinned.is_none() {
-                let label = w!(lang, SetLookOn);
-                let mut options = vec![w!(lang, SetAllNetworks)];
-                options.extend(n.adapters.iter().map(|a| a.name.clone()));
-                let chosen = match &n.chosen {
-                    None => 0,
-                    Some(key) => n.adapters.iter().position(|a| &a.key == key).map(|i| i + 1).unwrap_or_else(|| {
-                        let name = match &n.looking { Looking::AdapterOff { adapter } => adapter, _ => key };
-                        options.push(name.clone());
-                        options.len() - 1
-                    }),
-                };
-                let refs: Vec<&str> = options.iter().map(String::as_str).collect();
-                if let Some(i) = super::parts::drop_line(ui, "look-on", &label, None, &refs, chosen) {
-                    self.port.act(Act::LookOn(if i == 0 { None } else { n.adapters.get(i - 1).map(|a| a.key.clone()) }));
+        if let Some(id) = &self.target {
+            let name = snap.scene.speaker_name(id);
+            let place = crate::model::Place::of_speaker(id);
+            let row = snap.panel.list.rows.iter().find(|r| r.place == place);
+            let state = row.map(|r| r.state).or_else(|| v.speakers.iter().chain(&v.hidden)
+                .find(|r| r.id == id.as_str() && r.presence == Presence::CantPlay).map(|_| RowState::CantPlay));
+            match state {
+                Some(RowState::PairWaiting { found, of }) => pair_waiting(ui, lang, &name, found, of),
+                Some(RowState::CantPlay) => {
+                    check_line(ui, Mark2::Warning, &w!(lang, SpeakerCantPlay, speaker = &name), Some(&w!(lang, SetUnsupportedAirPlay)), |_| ());
+                }
+                None | Some(RowState::NotFound) => {
+                    let details = self.port.speaker(id.as_str());
+                    let last_seen = details.as_ref().and_then(|s| match s.row.presence {
+                        Presence::NotFound { last_seen } => last_seen,
+                        _ => None,
+                    });
+                    let manual = details.filter(|v| v.row.added_by_address).and_then(|v| v.details.address);
+                    let (title, line) = match manual {
+                        Some(address) => (w!(lang, SetMissingByAddress, speaker = &name, address = &address), w!(lang, SetMissingByAddressLine)),
+                        None => (w!(lang, SetMissingNotFound, speaker = &name), w!(lang, SetMissingNotFoundLine)),
+                    };
+                    check_line(ui, Mark2::Warning, &title, Some(&line), |ui| {
+                        if let Some(when) = last_seen {
+                            sentence(ui, &w!(lang, SetMissingLastFound, when = &words::seen(lang, when)));
+                        }
+                    });
+                }
+                Some(RowState::NotResponding) => {
+                    check_line(ui, Mark2::Warning, &w!(lang, SetMissingNotResponding, speaker = &name), None, |ui| {
+                        if Button::standard(&w!(lang, TrySpeakerAgain, speaker = &name)).max_width(ui.available_width()).show(ui).clicked() {
+                            ask(Ask::Command(crate::model::Command::TryAgain(id.clone())));
+                        }
+                    });
+                }
+                Some(_) => {
+                    check_line(ui, Mark2::Good, &w!(lang, SetMissingFoundAgain, speaker = &name), None, |ui| {
+                        if let Some(cmd @ crate::model::Command::Switch { .. }) = row.and_then(|r| r.command.as_ref()) {
+                            if Button::standard(&w!(lang, SwitchToSpeaker, speaker = &name)).max_width(ui.available_width()).show(ui).clicked() {
+                                ask(Ask::Command(cmd.clone()));
+                            }
+                        }
+                    });
                 }
             }
         }
-        if let Some(on) = v.sendspin {
-            let label = w!(lang, SetLookSendspin);
-            let under = format!("{} {}", w!(lang, SetExperimentalCap), w!(lang, SetSendspinLine));
-            let switched = control_line(ui, &label, Some(&under), |ui| crate::ui::inputs::Switch::new(on, &label).without_words().show(ui));
-            if let Some(on) = switched {
-                self.port.act(Act::SendspinSpeakers(on));
+        for row in &snap.panel.list.rows {
+            if let RowState::PairWaiting { found, of } = row.state {
+                if !self.target.as_ref().is_some_and(|id| row.place == crate::model::Place::of_speaker(id)) {
+                    pair_waiting(ui, lang, &row.name, found, of);
+                }
             }
+        }
+        if self.target.is_none() { sentence(ui, &w!(lang, SetShowsUpWhen)); }
+        if snap.scene.search.phase == crate::model::facts::SearchPhase::Off {
+            sentence(ui, &w!(lang, SetFindSearchOff));
+        } else {
+            self.search(ui, snap, &v, ask);
         }
         // Hidden ones, and ones this app can't play to.
         if !v.hidden.is_empty() {
@@ -146,34 +176,40 @@ impl ViewContent for MissingView {
                 }
             }
         }
-        let cant: Vec<&SpeakerRow> = v.speakers.iter().chain(v.hidden.iter()).filter(|r| r.cant_play.is_some()).collect();
+        let cant: Vec<&SpeakerRow> = v.speakers.iter().chain(v.hidden.iter()).filter(|r| r.presence == Presence::CantPlay && self.target.as_ref().is_none_or(|id| id.as_str() != r.id)).collect();
         if !cant.is_empty() {
             thin(ui);
             sentence(ui, &w!(lang, SetCantPlayHeading));
             for r in cant {
-                let why = match r.cant_play {
-                    Some(CantPlay::AirPlayOff) | None => w!(lang, SetCantPlayFixShort),
-                };
+                let why = w!(lang, SetUnsupportedAirPlay);
                 let line = w!(lang, SetKindStatus, kind = &words::kind_short(lang, &r.kind), status = &why);
                 control_line(ui, &r.name, Some(&line), |_| ());
             }
         }
-        gap(ui);
-        let _ = plain;
-    }
-
-    fn has_links(&self, _snap: &Snapshot) -> bool {
-        true
-    }
-
-    fn links(&mut self, ui: &mut Ui, _snap: &Snapshot, ask: &mut dyn FnMut(Ask)) {
-        if Button::link(&w!(self.port.lang(), SetCheckStepByStep)).show(ui).clicked() {
-            ask(Ask::View(Box::new(CheckView::new(self.port.clone()))));
+        thin(ui);
+        plain(ui, &w!(lang, SetOtherKinds));
+        sentence(ui, &w!(lang, KindsBluetooth));
+        super::parts::open_sound_settings(ui, lang, ask);
+        sentence(ui, &w!(lang, KindsCast));
+        if let Some(on) = v.sendspin {
+            let label = w!(lang, SetUseSendspin);
+            let under = format!("{} {}", w!(lang, SetExperimentalCap), w!(lang, SetSendspinLine));
+            let switched = control_line(ui, &label, Some(&under), |ui| crate::ui::inputs::Switch::new(on, &label).without_words().show(ui));
+            if let Some(on) = switched {
+                self.port.act(Act::SendspinSpeakers(on));
+            }
+            sentence(ui, &w!(lang, SetMissingViaMa));
+            if Button::link(&w!(lang, SetMissingViaMaLink)).show(ui).clicked() {
+                ask(Ask::Open(crate::model::Open::MusicAssistantSettings));
+            }
         }
+        thin(ui);
+        self.address_part(ui, lang);
     }
 
     fn holds_unused_text(&self) -> bool {
-        !self.address.trim().is_empty() && self.added.is_none()
+        [&self.address, &self.port_typed, &self.description].iter().any(|field| !field.is_empty())
+            && !(self.added.is_some() && matches!(self.port.probe(), Probe::Added))
     }
 }
 
@@ -193,15 +229,17 @@ impl MissingView {
                 .size()
                 .x
                 + 34.0;
-            let field_w = (ui.available_width() - button_w - 8.0).max(80.0);
+            let field_w = if self.by_hand { ui.available_width() } else { (ui.available_width() - button_w - 8.0).max(80.0) };
             let r = TextField::new(&mut self.address, &w!(lang, SetAddress)).hint(&w!(lang, SetAddressHint)).width(field_w).show(ui);
+            if r.changed() { self.added = None; self.adding = false; }
             if std::mem::take(&mut self.focus_address) {
                 r.request_focus();
                 r.scroll_to_me(Some(egui::Align::Center));
             }
-            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            if crate::ui::inputs::submitted(&r) {
                 go = true;
             }
+            if self.by_hand { return; }
             let checking = matches!(probe, Probe::Checking { .. });
             // At the right edge, whatever its width turns out to be.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -210,7 +248,19 @@ impl MissingView {
                 }
             });
         });
-        if go && !self.address.trim().is_empty() {
+        if self.by_hand {
+            if Button::link(&w!(lang, SetFindDetailsLink)).show(ui).clicked() {
+                self.by_hand = false;
+            } else {
+                self.by_hand_fields(ui, lang, go);
+                if let Some(name) = self.added.as_ref().filter(|_| matches!(probe, Probe::Added)) {
+                    marked(ui, Mark::Done, Tone::Secondary, &w!(lang, SetAddedNamed, speaker = name), &[]);
+                }
+                if let Probe::Invalid(why) = &probe { marked(ui, Mark::Error, Tone::Red, why, &[]); }
+            }
+            return;
+        }
+        if go && !self.address.trim().is_empty() && !matches!(probe, Probe::Checking { .. }) {
             self.adding = true;
             self.way = None;
             self.added = None;
@@ -235,12 +285,11 @@ impl MissingView {
             }
             Probe::Idle => {}
         }
-        if !self.by_hand {
-            if Button::link(&w!(lang, SetByHandLink)).text_size(crate::ui::theme::size::SECONDARY).show(ui).clicked() {
-                self.by_hand = true;
-            }
-        } else {
-            self.by_hand_fields(ui, lang);
+        if Button::link(&w!(lang, SetByHandLink)).text_size(crate::ui::theme::size::SECONDARY).show(ui).clicked() {
+            self.by_hand = true;
+            self.adding = false;
+            self.added = None;
+            self.port.act(Act::ResetProbe);
         }
     }
 
@@ -253,19 +302,23 @@ impl MissingView {
                 self.added = Some(first.name.clone());
                 self.port.act(Act::AddFound { way: first.way, name: first.name.clone() });
             }
-            let line = w!(lang, SetFoundLine, kind = &words::kind_short(lang, &first.kind), address = address, delay = &words::about(lang, first.delay_ms));
+            let line = w!(lang, SetFoundLine, kind = &words::kind_short(lang, &first.kind), address = address, delay = &words::estimated_delay(lang, first.delay_ms));
             marked(ui, Mark::Done, Tone::Secondary, &w!(lang, SetFoundNamed, speaker = &first.name), &[]);
             sentence(ui, &line);
             return;
         }
         plain(ui, &w!(lang, SetFoundTwoWaysNamed, speaker = &first.name));
         let way = self.way.unwrap_or(first.way);
-        for f in ways {
+        let selected = ways.iter().position(|f| f.way == way).unwrap_or(0);
+        let group = crate::ui::inputs::RadioGroup::new(ui, "found-ways", selected, ways.len(), true);
+        for (index, f) in ways.iter().enumerate() {
             let label = match f.way {
-                Way::Upnp => w!(lang, SetWayRecommended, way = &words::kind_short(lang, &f.kind)),
+                Way::Upnp if ways.iter().filter(|w| w.way != f.way).all(|w| f.delay_ms < w.delay_ms) =>
+                    w!(lang, SetWayLessDelay, way = &f.kind.native_connection(lang)),
+                Way::Upnp => f.kind.native_connection(lang),
                 Way::AirPlay => w!(lang, SetWayPlain, way = &w!(lang, KindAirPlay)),
             };
-            if Choice::new(f.way == way, &label).description(&words::about(lang, f.delay_ms)).show(ui) {
+            if Choice::new(f.way == way, &label).description(&words::estimated_delay(lang, f.delay_ms)).clicked(ui, Some((&group, index))) {
                 self.way = Some(f.way);
             }
         }
@@ -281,30 +334,36 @@ impl MissingView {
 
     /// The details by hand: AirPlay or UPnP, the port or the description
     /// address, *Add*.
-    fn by_hand_fields(&mut self, ui: &mut Ui, lang: crate::model::text::Lang) {
+    fn by_hand_fields(&mut self, ui: &mut Ui, lang: crate::model::text::Lang, enter: bool) {
         gap(ui);
         let label = w!(lang, SetConnectsBy);
         let options = [w!(lang, KindAirPlay), w!(lang, SetUpnpKind)];
         let refs: Vec<&str> = options.iter().map(String::as_str).collect();
-        if let Some(i) = super::parts::drop_line(ui, "by-hand-kind", &label, None, &refs, if self.airplay { 0 } else { 1 }) {
+        if let Some(i) = super::parts::drop_line(ui, "by-hand-kind", &label, Some(&w!(lang, SetConnectionHint)), &refs, if self.airplay { 0 } else { 1 }) {
             self.airplay = i == 0;
         }
-        if self.airplay {
+        let detail = if self.airplay {
             let p = w!(lang, SetPort);
             plain(ui, &p);
-            let _ = TextField::new(&mut self.port_typed, &p).hint("7000").show(ui);
+            let response = TextField::new(&mut self.port_typed, &p).show(ui);
+            sentence(ui, &w!(lang, SetPortHint));
+            response
         } else {
             let d = w!(lang, SetDescriptionAddress);
             plain(ui, &d);
-            let _ = TextField::new(&mut self.description, &d).show(ui);
-        }
+            let response = TextField::new(&mut self.description, &d).show(ui);
+            sentence(ui, &w!(lang, SetDescriptionHint));
+            response
+        };
+        if detail.changed() { self.added = None; }
+        let enter = enter || crate::ui::inputs::submitted(&detail);
         let ready = if self.airplay { !self.address.trim().is_empty() } else { !self.description.trim().is_empty() };
-        if Button::standard(&w!(lang, SetAddButton)).enabled(ready).show(ui).clicked() {
-            self.added = Some(self.address.trim().to_string());
+        if Button::standard(&w!(lang, SetAddButton)).enabled(ready).show(ui).clicked() || (enter && ready) {
+            self.added = Some(if self.airplay { &self.address } else { &self.description }.trim().to_string());
             self.port.act(Act::AddByHand {
                 airplay: self.airplay,
                 host: self.address.trim().to_string(),
-                port: self.port_typed.trim().parse().ok(),
+                port: self.port_typed.trim().to_owned(),
                 description: self.description.trim().to_string(),
                 name: String::new(),
             });
@@ -314,13 +373,9 @@ impl MissingView {
 
 /// Each HomePod pair that waits for one of its HomePods, as its row says:
 /// what that is and what to do, before the rest of the page.
-fn pairs_waiting(ui: &mut Ui, lang: crate::model::text::Lang, snap: &Snapshot) {
-    for row in &snap.panel.list.rows {
-        if let RowState::PairWaiting { found, of } = row.state {
-            let title = w!(lang, SetPairWaiting, speaker = &row.name, found = found, of = of);
-            check_line(ui, Mark2::Info, &title, Some(&w!(lang, SetPairWaitingLine, speaker = &row.name)), |_| ());
-        }
-    }
+fn pair_waiting(ui: &mut Ui, lang: crate::model::Lang, name: &str, found: u8, of: u8) {
+    let title = w!(lang, SetPairWaiting, speaker = name, found = found, of = of);
+    check_line(ui, Mark2::Info, &title, Some(&w!(lang, SetPairWaitingLine, speaker = name)), |_| ());
 }
 
 /// *Looking on Wi-Fi “HomeNet”*: where the app looks, without a count.
@@ -349,71 +404,101 @@ fn looking_words(lang: crate::model::text::Lang, n: &Networks) -> String {
     }
 }
 
-/// *Check step by step*: each line says only what was checked.
-pub struct CheckView {
-    port: Arc<dyn SettingsPort>,
-}
-
-impl CheckView {
-    pub fn new(port: Arc<dyn SettingsPort>) -> Self {
-        CheckView { port }
+fn network_place(lang: crate::model::Lang, place: &NetworkPlace) -> String {
+    match &place.network {
+        Some(net) => w!(lang, SetNetworkNamed, adapter = &place.adapter, network = net, address = &place.address),
+        None => w!(lang, SetNetworkPlain, adapter = &place.adapter, address = &place.address),
     }
 }
 
-impl ViewContent for CheckView {
-    fn bar(&self, _snap: &Snapshot) -> ViewBar {
-        ViewBar { title: w!(self.port.lang(), SetCheckStepByStep), ..Default::default() }
+pub(super) fn network_warning(ui: &mut Ui, port: &dyn SettingsPort, ask: &mut dyn FnMut(Ask), line: &FindLine) {
+    let lang = port.lang();
+    match line {
+        FindLine::Vpn { vpn, only } => {
+            check_line(ui, Mark2::Warning, &w!(lang, SetFindVpn, network = &network_place(lang, vpn)), Some(&w!(lang, SetFindVpnLine, adapter = &only.name)), |ui| {
+                if Button::standard(&w!(lang, SetLookOnlyOn, adapter = &only.name)).show(ui).clicked() {
+                    port.act(Act::LookOnlyOn(only.key.clone()));
+                }
+            })
+        }
+        FindLine::Profile { network, private: false } => {
+            check_line(ui, Mark2::Warning, &w!(lang, SetFindPublic, network = network), Some(&w!(lang, SetFindPublicLine)), |ui| {
+                if Button::standard(&w!(lang, SetOpenNetworkSettings)).show(ui).clicked() {
+                    ask(Ask::Open(crate::model::command::Open::NetworkSettings));
+                }
+            })
+        }
+        _ => {}
     }
+}
 
-    fn show(&mut self, ui: &mut Ui, snap: &Snapshot, ask: &mut dyn FnMut(Ask)) {
+impl MissingView {
+    fn search(&mut self, ui: &mut Ui, snap: &Snapshot, v: &SpeakersView, ask: &mut dyn FnMut(Ask)) {
         let lang = self.port.lang();
-        ui.spacing_mut().item_spacing.y = 8.0;
-        if snap.scene.search.phase == crate::model::facts::SearchPhase::Off {
-            check_line(ui, Mark2::Info, &w!(lang, SetFindSearchOff), None, |_| ());
-            return;
+        // Where the app looks.
+        if let Some(n) = &v.networks {
+            let looking = looking_words(lang, n);
+            match &n.looking {
+                Looking::AdapterOff { .. } if n.pinned.is_none() => {
+                    if control_line(ui, &looking, None, |ui| Button::standard(&w!(lang, SetLookEverywhere)).show(ui).clicked()) {
+                        self.port.act(Act::LookOn(None));
+                    }
+                }
+                Looking::On(places) if !places.is_empty() => {
+                    let searching = snap.scene.search.searching;
+                    if control_line(ui, &looking, None, |ui| Button::standard(&w!(lang, SetSearchAgain)).enabled(!searching).show(ui).clicked()) {
+                        self.port.act(Act::SearchAgain);
+                    }
+                    if searching {
+                        marked(ui, Mark::Busy, Tone::Secondary, &w!(lang, Searching), &[]);
+                    }
+                }
+                _ => sentence(ui, &looking),
+            }
+        } else if snap.scene.search.searching {
+            marked(ui, Mark::Busy, Tone::Secondary, &w!(lang, Searching), &[]);
+        }
+        let names: Vec<_> = snap.panel.list.rows.iter().map(|row| row.name.as_str()).collect();
+        sentence(ui, &if names.is_empty() { w!(lang, NoSpeakersListed) } else { w!(lang, SetInListNow, list = &names.join(", ")) });
+        // The networks to look on.
+        if let Some(n) = &v.networks {
+            if n.pinned.is_none() {
+                if std::mem::take(&mut self.focus_networks) {
+                    ui.scroll_to_cursor(Some(egui::Align::Center));
+                }
+                let label = w!(lang, SetLookOn);
+                let mut options = vec![w!(lang, SetAllNetworks)];
+                options.extend(n.adapters.iter().map(|a| a.name.clone()));
+                let chosen = match &n.chosen {
+                    None => 0,
+                    Some(key) => n.adapters.iter().position(|a| &a.key == key).map(|i| i + 1).unwrap_or_else(|| {
+                        let name = match &n.looking { Looking::AdapterOff { adapter } => adapter, _ => key };
+                        options.push(name.clone());
+                        options.len() - 1
+                    }),
+                };
+                let refs: Vec<&str> = options.iter().map(String::as_str).collect();
+                if let Some(i) = super::parts::drop_line(ui, "look-on", &label, None, &refs, chosen) {
+                    self.port.act(Act::LookOn(if i == 0 { None } else { n.adapters.get(i - 1).map(|a| a.key.clone()) }));
+                }
+            }
         }
         let c = self.port.discovery_check();
-        let place = |p: &NetworkPlace| match &p.network {
-            Some(net) => w!(lang, SetNetworkNamed, adapter = &p.adapter, network = net, address = &p.address),
-            None => w!(lang, SetNetworkPlain, adapter = &p.adapter, address = &p.address),
-        };
         for line in &c.lines {
             match line {
-                FindLine::LookingOn { place: p, .. } => check_line(ui, Mark2::Good, &w!(lang, SetFindLooking, network = &place(p)), None, |_| ()),
-                FindLine::Vpn { vpn, only } => {
-                    check_line(ui, Mark2::Warning, &w!(lang, SetFindVpn, network = &place(vpn)), Some(&w!(lang, SetFindVpnLine, adapter = &only.name)), |ui| {
-                        if Button::standard(&w!(lang, SetLookOnlyOn, adapter = &only.name)).show(ui).clicked() {
-                            self.port.act(Act::LookOnlyOn(only.key.clone()));
-                        }
-                    })
-                }
+                FindLine::AdapterOff { .. } => {} // The adapter and recovery action are shown above.
+                FindLine::LookingOn { place: p, .. } => check_line(ui, Mark2::Good, &w!(lang, SetFindLooking, network = &network_place(lang, p)), None, |_| ()),
+                FindLine::Vpn { .. } | FindLine::Profile { private: false, .. } => network_warning(ui, self.port.as_ref(), ask, line),
                 FindLine::Profile { network, private: true } => check_line(ui, Mark2::Good, &w!(lang, SetFindPrivate, network = network), None, |_| ()),
-                // A caution: the app doesn't read Windows Firewall, which
-                // is stricter on a public network.
-                FindLine::Profile { network, private: false } => {
-                    check_line(ui, Mark2::Warning, &w!(lang, SetFindPublic, network = network), Some(&w!(lang, SetFindPublicLine)), |ui| {
-                        if Button::standard(&w!(lang, SetOpenNetworkSettings)).show(ui).clicked() {
-                            ask(Ask::Open(crate::model::command::Open::NetworkSettings));
-                        }
-                    })
-                }
                 FindLine::AirPlaySearchFailed => {
                     check_line(ui, Mark2::Warning, &w!(lang, SetFindAirPlayFailed), Some(&w!(lang, SetFindAirPlayFailedLine)), |_| ())
                 }
                 FindLine::SendspinSearchFailed => {
                     check_line(ui, Mark2::Warning, &w!(lang, SetFindSendspinFailed), Some(&w!(lang, SetFindKeepsTrying)), |_| ())
                 }
-                FindLine::AdapterOff { adapter } => check_line(ui, Mark2::Bad, &w!(lang, SetNotLookingOff, adapter = adapter), None, |ui| {
-                    if Button::standard(&w!(lang, SetLookEverywhere)).show(ui).clicked() {
-                        self.port.act(Act::LookOn(None));
-                    }
-                }),
                 FindLine::Failed { adapter, why } => check_line(ui, Mark2::Bad, &w!(lang, SetFindFailed, adapter = adapter), Some(why), |_| ()),
             }
         }
-        check_line(ui, Mark2::Info, &w!(lang, SetFindSameNetwork), Some(&w!(lang, SetFindSameNetworkLine)), |_| ());
-        if Button::standard(&w!(lang, SetSearchAgain)).show(ui).clicked() {
-            self.port.act(Act::SearchAgain);
-        }
+        sentence(ui, &w!(lang, SetFindSameNetworkLine));
     }
 }

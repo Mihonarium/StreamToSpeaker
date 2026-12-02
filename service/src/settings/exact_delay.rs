@@ -7,13 +7,19 @@ use egui::{text::{CCursor, CCursorRange}, Key, Modifiers, Ui};
 pub(super) struct ExactDelay {
     digits: String,
     initial_ms: i64,
+    corrected: Option<u32>,
     select_on_open: bool,
 }
 
 impl ExactDelay {
     pub fn new(delay: SpeakerDelay) -> Self {
-        let initial_ms = delay.total_ms();
-        Self { digits: initial_ms.to_string(), initial_ms, select_on_open: true }
+        let initial_ms = i64::from(delay.shown_ms());
+        Self { digits: initial_ms.to_string(), initial_ms, corrected: None, select_on_open: true }
+    }
+
+    pub(super) fn show_nearest(&mut self, nearest: u32) {
+        self.corrected = Some(nearest);
+        self.digits = nearest.to_string();
     }
 
     pub fn has_edit(&self) -> bool {
@@ -21,11 +27,12 @@ impl ExactDelay {
     }
 
     /// Returns whether to close and the change to send, if any.
-    pub fn show(&mut self, ui: &mut Ui, lang: Lang, own_ms: u32) -> (bool, Option<DelayStep>) {
+    pub fn show(&mut self, ui: &mut Ui, lang: Lang, speaker: &str, way: &crate::model::scene::WaySeen) -> (bool, Option<DelayStep>) {
         if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             return (true, None);
         }
-        ui.horizontal(|ui| {
+        let (min, max) = way.shown_bounds();
+        let result = ui.horizontal(|ui| {
             let label = w!(lang, DelayLabel);
             let theme = Theme::of(ui.ctx());
             let font = theme.font(size::BODY);
@@ -42,15 +49,28 @@ impl ExactDelay {
             }
             ui.label(egui::RichText::new(w!(lang, MsUnit)).font(font).color(theme.c.text));
             let value = self.digits.trim().parse::<i64>().ok();
+            if field.changed() { self.corrected = None; }
+            let allowed = value.filter(|ms| (i64::from(min)..=i64::from(max)).contains(ms));
             let set = Button::standard(&w!(lang, SetDelayValue)).text_size(size::BODY)
-                .enabled(value.is_some()).show(ui).clicked();
-            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                .enabled(allowed.is_some()).show(ui).clicked();
+            let enter = crate::ui::inputs::submitted(&field);
             let close = IconButton::new(Icon::Close, &w!(lang, Close)).show(ui).clicked();
-            let step = value.filter(|_| set || enter).map(|ms| {
-                let change = ms.saturating_sub(i64::from(own_ms)).clamp(i32::MIN.into(), i32::MAX.into());
-                DelayStep::SetTotal(change as i32)
-            });
+            let step = allowed.filter(|_| set || enter).map(|ms| way.delay.exact_step(ms as u32));
+            if let Some(ms) = value.filter(|_| allowed.is_none() && field.lost_focus()) {
+                let nearest = ms.clamp(min.into(), max.into()) as u32;
+                self.show_nearest(nearest);
+            }
             (close || step.is_some(), step)
-        }).inner
+        }).inner;
+        let outside = self.digits.trim().parse::<i64>().ok().filter(|ms| !(i64::from(min)..=i64::from(max)).contains(ms));
+        let nearest = outside.map(|ms| ms.clamp(min.into(), max.into()) as u32).or(self.corrected);
+        let theme = Theme::of(ui.ctx());
+        if let Some(ms) = nearest {
+            let detail = if ms == min { crate::model::panel::lower_limit(lang, speaker, way) }
+                else { w!(lang, SetNearestDelay, speaker = speaker, ms = ms) };
+            ui.label(egui::RichText::new(detail).color(theme.c.amber));
+        }
+        ui.label(egui::RichText::new(way.setting_range(lang, speaker)).color(theme.c.text_secondary));
+        result
     }
 }

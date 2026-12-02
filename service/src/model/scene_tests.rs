@@ -1,7 +1,7 @@
 //! Examples of the situation-based surfaces, including their shared word checks.
 
 use super::by_clock;
-use super::command::{Command, DelayStep, Open, Refusal, VolumeOwner};
+use super::command::{Command, DelayStep, NoticeKind, Open, Refusal, VolumeOwner};
 use super::facts::*;
 use super::panel::*;
 use super::scene::*;
@@ -44,13 +44,21 @@ fn view(s: &Scene) -> Panel {
         if lower.contains("pause") {
             let paused = s.situation.standing.iter().find_map(|v| match v {
                 Standing::PausedAtSpeaker { speaker } => {
-                    Some(format!("{} was paused", s.speaker_name(speaker)))
+                    Some(format!("{} is paused", s.speaker_name(speaker)))
                 }
                 _ => None,
             });
-            assert!(paused.is_some() && (Some(words) == paused.as_deref() || words == "Paused on the speaker" ||
+            // A player its pause stopped, while the speaker plays again.
+            let player = s.situation.standing.iter().find_map(|v| match v {
+                Standing::PausedPlayer { app, .. } => Some(format!("{app} is paused on this PC")),
+                _ => None,
+            });
+            let said_of_player = player.as_ref().is_some_and(|line| {
+                words == line || words == format!("Stream To Speaker – {} · {line}", p.place.name)
+            });
+            assert!(said_of_player || (paused.is_some() && (Some(words) == paused.as_deref() || words == "Paused on the speaker" ||
                 words == format!("Stream To Speaker – {} · Paused on the speaker", p.place.name) ||
-                words == "It was paused with its own buttons or app, so this PC’s sound isn’t heard."), "{words}");
+                words == "It was paused with its own buttons or app, so this PC’s sound isn’t heard there.")), "{words}");
         }
     };
     let optional = |word: &Option<String>| {
@@ -98,7 +106,7 @@ fn view(s: &Scene) -> Panel {
     }
     match &p.about {
         About::Empty => (),
-        About::Line { text, link } => {
+        About::Line { text, link } | About::Search(SearchLine { text, link, .. }) => {
             check(text);
             action(link);
         }
@@ -156,7 +164,7 @@ fn view(s: &Scene) -> Panel {
         check(&entry.label);
     }
     let w = by_clock::window_words(s);
-    check(&w.strip);
+    if let Some(strip) = &w.strip { check(strip); }
     check(&w.title);
     check(&w.sentence);
     check_act(&w.quit, &check);
@@ -223,22 +231,22 @@ fn first_delay(doing: Doing, state: &str, sign: Sign, dimmed: bool) {
     assert_eq!(
         d.head,
         DelayHead::One(Figured {
-            before: "Kitchen is ".into(),
+            before: "Kitchen’s delay is ".into(),
             figure: "about 150 ms".into(),
-            after: " behind the picture.".into()
+            after: ".".into()
         })
     );
     for (r, remove) in d.rows.iter().zip([true, false]) {
         assert_eq!(r.enabled, !dimmed);
         let (question, verb) = if remove {
-            ("Sound behind the picture?", "Remove")
+            ("Sound lags the video?", "Less delay")
         } else {
-            ("Sound breaking up?", "Add")
+            ("Sound cutting out?", "More delay")
         };
         assert_eq!((r.question.as_str(), r.verb.as_str()), (question, verb));
         for (button, ms) in [(&r.small, 25), (&r.large, 100)] {
             assert_eq!(button.label, format!("{ms} ms"));
-            assert_eq!(button.spoken.as_ref().unwrap(), &format!("{verb} {ms} ms"));
+            assert_eq!(button.spoken.as_ref().unwrap(), &format!("{ms} ms {}", verb.to_lowercase()));
             let step = if remove {
                 DelayStep::Remove(ms)
             } else {
@@ -291,6 +299,8 @@ fn a_pair_with_a_speaker_missing_says_it_cant_play_yet() {
     assert_eq!(drawn.text.as_deref(), Some("1 of 2 found · can’t play yet"));
     assert_eq!(drawn.spoken, "Bedroom, 1 of 2 found, can’t play yet");
     assert!(drawn.grey && drawn.command.is_none());
+    assert_eq!(drawn.tooltip.as_deref(), Some("Bedroom needs both HomePods to play. This PC has found 1 of 2."));
+    assert_button(drawn.link.as_ref(), Some(("Why?", Command::Open(Open::SpeakerMissing(Some(pair))))));
     view(&s);
 }
 
@@ -322,7 +332,7 @@ fn seconds_ahead(doing: Doing, cause: Cause) {
     let mut s = scene();
     s.situation.doing = doing;
     s.situation.note = Some(Note {
-        ahead: Some(Ahead::InAFewSeconds),
+        ahead: Some(Ahead::Connecting),
         ..note(cause)
     });
     assert_note(
@@ -334,7 +344,7 @@ fn seconds_ahead(doing: Doing, cause: Cause) {
         ),
         Mark::Warn,
         "Kitchen isn’t responding",
-        "The sound moves to this PC in a few seconds.",
+        "Trying again. If that doesn’t work, the sound moves to this PC.",
         Some(("Switch to this PC now", to_pc())),
         false,
     );
@@ -431,7 +441,7 @@ fn speaker_away_while_quiet() {
         moment(&s, "Kitchen", "Not found", Sign::Warn),
         Mark::Warn,
         "Kitchen can’t be found",
-        "Sound that starts now plays on this PC.",
+        "If Kitchen still can’t play when sound starts, the sound plays on this PC.",
         Some(("Switch to this PC", to_pc())),
         true,
     );
@@ -512,7 +522,7 @@ fn headphones_connected() {
         moment(&s, "This PC", "Playing", Sign::Bars),
         Mark::Info,
         "Headphones connected",
-        "The sound moved here from Kitchen. When they disconnect, it plays on this PC’s speakers.",
+        "The sound moved here from Kitchen.",
         Some(("Switch to Kitchen", switch_to(kitchen()))),
         true,
     );
@@ -578,7 +588,7 @@ fn pc_without_an_output() {
 fn pc_whose_output_windows_cant_play_on_says_so_under_the_outputs_name_and_keeps_its_list() {
     let mut s = pc();
     s.situation.doing = Doing::OutputWontPlay;
-    moment(&s, "This PC", "Windows can’t play on this output. Still trying.", Sign::Warn);
+    moment(&s, "This PC", "This output isn’t playing. Still trying.", Sign::Warn);
     assert_eq!(view(&s).place.output, Some(s.output_label(&s.outputs[0])));
     // An output that left the list meanwhile is nothing to play on.
     s.outputs.clear();
@@ -668,7 +678,7 @@ fn every_cause_and_form_has_the_rules_button_mark_and_close() {
         for (ahead, available_again) in [
             (None, false),
             (None, true),
-            (Some(Ahead::InAFewSeconds), false),
+            (Some(Ahead::Connecting), false),
             (Some(Ahead::WhenSoundStarts), false),
         ] {
             for at in [None, Some(LocalTime::new(21, 14))] {
@@ -680,7 +690,7 @@ fn every_cause_and_form_has_the_rules_button_mark_and_close() {
                 };
                 let mut s = if ahead.is_none() { pc() } else { scene() };
                 s.situation.doing = match ahead {
-                    Some(Ahead::InAFewSeconds) => Doing::Trying,
+                    Some(Ahead::Connecting) => Doing::Trying,
                     Some(Ahead::WhenSoundStarts) => Doing::NothingPlaying,
                     None => Doing::Playing,
                 };
@@ -704,7 +714,7 @@ fn every_cause_and_form_has_the_rules_button_mark_and_close() {
                     NoteButton::TryAgain(id) => ("Try Kitchen again", Command::TryAgain(id)),
                     NoteButton::SwitchTo(id) => ("Switch to Kitchen", switch_to(id)),
                     NoteButton::SwitchToThisPc => (
-                        if ahead == Some(Ahead::InAFewSeconds) {
+                        if ahead == Some(Ahead::Connecting) {
                             "Switch to this PC now"
                         } else {
                             "Switch to this PC"
@@ -728,32 +738,20 @@ fn every_cause_and_form_has_the_rules_button_mark_and_close() {
                 if let Some(a) = ahead {
                     assert_eq!(
                         v.sentence,
-                        if a == Ahead::InAFewSeconds {
-                            "The sound moves to this PC in a few seconds."
+                        if a == Ahead::Connecting {
+                            "Trying again. If that doesn’t work, the sound moves to this PC."
+                        } else if matches!(cause, Cause::Disconnected { .. }) {
+                            "Another device may be using Kitchen, so the next sound plays on this PC."
                         } else {
-                            "Sound that starts now plays on this PC."
+                            "If Kitchen still can’t play when sound starts, the sound plays on this PC."
                         }
                     );
                 }
                 if let Some(p) = by_clock::popup(&s) {
-                    let own = available_again
-                        || matches!(
-                            cause,
-                            HeadphonesGone { .. }
-                                | HeadphonesConnected { .. }
-                                | PlayingAtStart { .. }
-                                | SwitchedAfterQuiet { .. }
-                                | DidntGetReady { .. }
-                        );
                     assert_eq!(p.what.title, v.title);
-                    assert_eq!(
-                        p.what.sentence.as_deref(),
-                        Some(if own {
-                            v.sentence.as_str()
-                        } else {
-                            "The sound is on this PC."
-                        })
-                    );
+                    let current = !available_again && !matches!(cause, HeadphonesGone { .. } | HeadphonesConnected { .. }
+                        | PlayingAtStart { .. } | SwitchedAfterQuiet { .. } | DidntGetReady { .. } | OtherNetwork { .. });
+                    assert_eq!(p.what.sentence.as_deref(), Some(if current { "The sound is on this PC." } else { &v.sentence }));
                     assert_eq!(p.what.button, v.button);
                     assert_eq!(p.what.close.command, Command::ClosePopup);
                 }
@@ -788,7 +786,7 @@ fn status_lines_follow_precedence_and_link_to_the_right_page() {
             vec![app.clone()],
             None,
             Sign::Bars,
-            "Playing, except Chrome",
+            "Playing · Chrome on this PC",
             Some(("Why?", Open::CantHear(Some(k.clone())))),
         ),
         (
@@ -803,19 +801,23 @@ fn status_lines_follow_precedence_and_link_to_the_right_page() {
             Doing::Playing,
             vec![Standing::OnlySomeApps {
                 none_playing: false,
+                apps: vec![],
             }],
             None,
             Sign::Bars,
-            "Playing · only chosen apps",
+            "Playing · only selected apps",
             None,
         ),
+        (Doing::Playing, vec![Standing::OnlySomeApps { none_playing: false, apps: vec!["Music".into()] }], None, Sign::Bars, "Playing · Music", None),
+        (Doing::Playing, vec![Standing::OnlySomeApps { none_playing: false, apps: vec!["Music".into(), "Radio".into()] }], None, Sign::Bars, "Playing · Music and Radio", None),
+        (Doing::Playing, vec![Standing::OnlySomeApps { none_playing: false, apps: vec!["Music".into(), "Radio".into(), "Video".into()] }], None, Sign::Bars, "Playing · only selected apps", None),
         (
             Doing::NothingPlaying,
-            vec![Standing::OnlySomeApps { none_playing: true }],
+            vec![Standing::OnlySomeApps { none_playing: true, apps: vec![] }],
             None,
             Sign::Still,
-            "Only chosen apps play here",
-            Some(("Choose apps…", Open::VolumeMixer)),
+            "Selected apps are quiet",
+            Some(("Select apps in Windows…", Open::VolumeMixer)),
         ),
         (
             Doing::Playing,
@@ -825,7 +827,7 @@ fn status_lines_follow_precedence_and_link_to_the_right_page() {
             ],
             None,
             Sign::Warn,
-            "Can’t read this PC’s sound",
+            "Can’t get this PC’s sound",
             None,
         ),
         (
@@ -903,12 +905,12 @@ fn status_lines_follow_precedence_and_link_to_the_right_page() {
             let mut s = scene();
             s.situation.doing = doing;
             s.situation.note = Some(Note {
-                ahead: Some(Ahead::InAFewSeconds),
+                ahead: Some(Ahead::Connecting),
                 ..note(cause)
             });
             let l = view(&s).place.state;
             assert_eq!((l.sign, l.text.as_str()), (Sign::SpinnerWarn, text));
-            assert!(l.link.is_none());
+            assert_button(l.link.as_ref(), Some(("Cancel", Command::CancelSwitch)));
         }
     }
 }
@@ -916,27 +918,27 @@ fn status_lines_follow_precedence_and_link_to_the_right_page() {
 #[test]
 fn lasting_notes_and_repairs() {
     for (state, mark, title, body, button) in [
-        (RepairNow::Unavailable, Mark::Warn, "The app’s sound output is missing", "Turn Stream To Speaker back on in Windows’ sound settings, or install the app again.", Some(("Open Windows’ sound settings", Command::Open(Open::SoundSettings)))),
-        (RepairNow::NotAsked, Mark::Warn, "The app’s sound output is missing", "The sound stays on this PC. Repair puts it back; it needs administrator approval.", Some(("Repair", Command::RepairOutput))),
-        (RepairNow::TurnedOff, Mark::Warn, "Stream To Speaker is turned off in Windows", "Repair turns it back on.", Some(("Repair", Command::TurnOnOutput))),
-        (RepairNow::TurnOnFailed, Mark::Warn, "Stream To Speaker is turned off in Windows", "Windows didn’t turn it back on. Turn it on in Windows’ sound settings.", Some(("Open Windows’ sound settings", Command::Open(Open::SoundSettings)))),
-        (RepairNow::Running, Mark::Busy, "Repairing the app’s sound output…", "The sound stays on this PC meanwhile.", None),
-        (RepairNow::DidntWork, Mark::Warn, "Repair didn’t work: the app’s sound output is still missing", "Restarting Windows may help; if not, report the problem.", Some(("Report a problem", Command::Open(Open::ReportProblem)))),
-        (RepairNow::FilesChanged, Mark::Warn, "Repair didn’t work: the app’s sound output is still missing", "Some of the app’s files have changed since Setup installed them. Run Setup again.", Some(("Open the download page", Command::Open(Open::DownloadPage)))),
-        (RepairNow::NoRecord, Mark::Warn, "Repair didn’t work: the app’s sound output is still missing", "This copy was installed without Setup, or by an older one. Run the current Setup.", Some(("Open the download page", Command::Open(Open::DownloadPage)))),
+        (RepairNow::Unavailable, Mark::Warn, "The Stream To Speaker output device is missing", "Turn it back on in Windows’ sound settings, or reinstall the app.", Some(("Open Windows’ sound settings", Command::Open(Open::SoundSettings)))),
+        (RepairNow::NotAsked, Mark::Warn, "The Stream To Speaker output device is missing", "The sound stays on this PC. Repair puts it back; it needs administrator approval.", Some(("Repair", Command::RepairOutput))),
+        (RepairNow::TurnedOff, Mark::Warn, "The Stream To Speaker output device is turned off in Windows", "Repair turns it back on.", Some(("Repair", Command::TurnOnOutput))),
+        (RepairNow::TurnOnFailed, Mark::Warn, "The Stream To Speaker output device is turned off in Windows", "Windows didn’t turn it back on. Turn it on in Windows’ sound settings.", Some(("Open Windows’ sound settings", Command::Open(Open::SoundSettings)))),
+        (RepairNow::Running, Mark::Busy, "Repairing the Stream To Speaker output device…", "The sound stays on this PC meanwhile.", None),
+        (RepairNow::DidntWork, Mark::Warn, "Repair didn’t work: the Stream To Speaker output device is still missing", "Restarting the PC may help; if not, report the problem.", Some(("Report a problem", Command::Open(Open::ReportProblem)))),
+        (RepairNow::FilesChanged, Mark::Warn, "Repair didn’t work: the Stream To Speaker output device is still missing", "Some of the app’s files have changed since Setup installed them. Run Setup again.", Some(("Open the download page", Command::Open(Open::DownloadPage)))),
+        (RepairNow::NoRecord, Mark::Warn, "Repair didn’t work: the Stream To Speaker output device is still missing", "This copy was installed without Setup, or by an older one. Run the current Setup.", Some(("Open the download page", Command::Open(Open::DownloadPage)))),
         (RepairNow::NotApproved, Mark::Warn, "Repair needs administrator approval, and it wasn’t given", "The sound stays on this PC.", Some(("Repair", Command::RepairOutput))),
-        (RepairNow::Worked, Mark::Info, "The app’s sound output is back", "You can switch to a speaker again.", None),
+        (RepairNow::Worked, Mark::Info, "The Stream To Speaker output device is back", "You can switch to a speaker again.", None),
     ] {
         let mut s = pc(); s.repair = state;
         if state != RepairNow::Worked { s.situation.standing.push(Standing::OutputMissing); }
         assert_note(view(&s).about, mark, title, body, button, false);
     }
     for (condition, mark, title, body, button) in [
-        (Standing::WindowsDidntSwitch { speaker: kitchen() }, Mark::Warn, "Windows didn’t switch to Kitchen", "Try again, or choose the Stream To Speaker output in Windows’ sound settings.", ("Open Windows’ sound settings", Command::Open(Open::SoundSettings))),
-        (Standing::MusicAssistantNotStarted, Mark::Warn, "Music Assistant hasn’t started playing", "Start this PC’s sound in Music Assistant, or set Music Assistant to start it by itself.", ("How to start it", Command::Open(Open::MusicAssistantHowTo))),
+        (Standing::WindowsDidntSwitch { speaker: kitchen() }, Mark::Warn, "Windows didn’t switch its sound output to Kitchen", "Try again, or choose the Stream To Speaker output device in Windows’ sound settings.", ("Open Windows’ sound settings", Command::Open(Open::SoundSettings))),
+        (Standing::MusicAssistantNotStarted, Mark::Warn, "Music Assistant hasn’t started playing", "In Music Assistant, play this PC’s line-in, or set Music Assistant to play it automatically.", ("How to start it", Command::Open(Open::MusicAssistantHowTo))),
         (Standing::MusicAssistantNotConnected, Mark::Warn, "Music Assistant isn’t connected", "This PC’s sound isn’t heard until it connects.", ("How to connect it", Command::Open(Open::MusicAssistantSettings))),
-        (Standing::PausedAtSpeaker { speaker: kitchen() }, Mark::Warn, "Kitchen was paused", "It was paused with its own buttons or app, so this PC’s sound isn’t heard.", ("Switch to this PC", to_pc())),
-        (Standing::CantReadSound { speaker: kitchen() }, Mark::Warn, "Stream To Speaker can’t read this PC’s sound", "It keeps trying. Kitchen is silent meanwhile.", ("Switch to this PC", to_pc())),
+        (Standing::PausedAtSpeaker { speaker: kitchen() }, Mark::Warn, "Kitchen is paused", "It was paused with its own buttons or app, so this PC’s sound isn’t heard there.", ("Play on Kitchen", Command::PlayOnSpeaker(kitchen()))),
+        (Standing::CantReadSound { speaker: kitchen() }, Mark::Warn, "Stream To Speaker can’t get this PC’s sound", "It keeps trying. Kitchen is silent meanwhile.", ("Switch to this PC", to_pc())),
         (Standing::CallOn { speaker: kitchen() }, Mark::Info, "A microphone is in use", "If this is a call, you will hear the other person late on Kitchen.", ("Switch to this PC", to_pc())),
     ] {
         let mut s = scene(); s.situation.standing.push(condition); assert_note(view(&s).about, mark, title, body, Some(button), false);
@@ -944,7 +946,7 @@ fn lasting_notes_and_repairs() {
     // The app's own trouble is said before what the speaker does.
     let mut s = scene();
     s.situation.standing = vec![Standing::PausedAtSpeaker { speaker: kitchen() }, Standing::CantReadSound { speaker: kitchen() }];
-    assert_note(view(&s).about, Mark::Warn, "Stream To Speaker can’t read this PC’s sound", "It keeps trying. Kitchen is silent meanwhile.", Some(("Switch to this PC", to_pc())), false);
+    assert_note(view(&s).about, Mark::Warn, "Stream To Speaker can’t get this PC’s sound", "It keeps trying. Kitchen is silent meanwhile.", Some(("Switch to this PC", to_pc())), false);
 }
 
 #[test]
@@ -969,16 +971,16 @@ fn part_three_chooses_one_thing_in_order() {
         About::Note(v) => v.title,
         v => panic!("{v:?}"),
     };
-    assert_eq!(title(&s), "The app’s sound output is missing");
+    assert_eq!(title(&s), "The Stream To Speaker output device is missing");
     s.situation.standing.pop();
     assert_eq!(title(&s), "Kitchen stopped responding");
     s.situation.note = None;
     assert!(matches!(view(&s).about, About::Line { link: Some(_), .. }));
     s.situation.picking = None;
     for expected in [
-        "Windows didn’t switch to Kitchen",
+        "Windows didn’t switch its sound output to Kitchen",
         "Music Assistant hasn’t started playing",
-        "Kitchen was paused",
+        "Kitchen is paused",
         "A microphone is in use",
     ] {
         assert_eq!(title(&s), expected);
@@ -1001,27 +1003,81 @@ fn way_lines(s: &Scene) -> Vec<WayLine> {
         label,
         format!(
             "How this PC sends sound to {}",
-            s.speaker_name(&s.speakers[0].id)
+            s.speaker_name(s.situation.place_speaker().unwrap())
         )
     );
     lines
 }
+#[test]
+fn airplay_controls_say_what_the_listener_can_do() {
+    let make = |name| delay(super::panel::panel(&super::samples::named(name)).about);
+    let d = make("airplay-recovery");
+    let (prefix, action) = d.recovery.unwrap();
+    assert_eq!((prefix.as_str(), action.label.as_str()), ("No sound?", "Back to Buffered"));
+    assert_eq!(action.spoken.as_deref(), Some("Back to AirPlay · Buffered"));
+    let d = make("airplay-offer");
+    assert_eq!(d.line.as_deref(), Some("Kitchen’s sound keeps cutting out."));
+    assert_eq!(d.offer.unwrap().label, "Switch Kitchen to AirPlay · Buffered");
+    let mut connecting = super::samples::named("airplay-offer");
+    connecting.situation.doing = Doing::Connecting;
+    let panel = super::panel::panel(&connecting);
+    assert_eq!((panel.place.state.text.as_str(), panel.place.state.sign), ("Connecting…", Sign::Spinner));
+    let controls = delay(panel.about);
+    assert!(controls.dimmed && controls.offer.is_none() && controls.line.is_none());
+    let d = make("airplay-floor");
+    assert_eq!(d.line.as_deref(), Some("Kitchen can’t play with less delay than 0.12 s."));
+    assert!(!d.rows[0].enabled && d.rows[1].enabled);
+    for (sample, words) in [("airplay-silence", "Played nothing on Kitchen last time"),
+        ("airplay-failed", "Didn’t start on Kitchen last time")] {
+        let DelayHead::Ways { lines, .. } = make(sample).head else { panic!() };
+        assert_eq!(lines[0].history, [words]);
+        assert!(lines[0].command.is_some());
+    }
+}
+
+#[test]
+fn every_offered_way_names_its_connection() {
+    let real = "AirPlay · Real time";
+    let buffered = "AirPlay · Buffered";
+    for (kind, native) in [
+        (SpeakerKind::Sonos, "Sonos"),
+        (SpeakerKind::Other { maker: Some("Denon".into()) }, "Denon"),
+        (SpeakerKind::Other { maker: None }, "UPnP"),
+        (SpeakerKind::Other { maker: Some("  ".into()) }, "UPnP"),
+    ] {
+        let mut scene = named("airplay-upnp");
+        scene.speakers.iter_mut().find(|s| s.id == kitchen()).unwrap().kind = kind;
+        let lines = way_lines(&scene);
+        assert_eq!(lines.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), [native, real, buffered]);
+        for line in lines { assert!(line.spoken.starts_with(&format!("{} · about ", line.name))); }
+    }
+    let names = |id| {
+        let About::Delay(d) = view(&named(id)).about else { panic!("expected delay") };
+        let DelayHead::Ways { lines, .. } = d.head else { panic!("expected choices") };
+        lines.into_iter().map(|line| line.name).collect::<Vec<_>>()
+    };
+    assert_eq!(names("airplay-homepod"), [real, buffered]);
+    assert_eq!(names("homepod-steady-only"), [buffered]);
+    assert!(matches!(delay(view(&scene()).about).head, DelayHead::One(_)));
+}
+
 #[test]
 fn figures_ways_and_a_press() {
     use WayChoice::*;
     let mut s = scene();
     for (own_ms, change_ms, measured, expected) in [
         (149, 0, false, "about 149 ms"),
-        (1975, 0, false, "about 1.98 s"),
+        (1975, 0, false, "about 1.975 s"),
         (2000, 0, false, "about 2 s"),
-        (2000, 0, true, "2 s"),
-        (150, 0, true, "150 ms"),
-        (1, -25, true, "0 ms"),
+        (2000, 0, true, "about 2.00 s"),
+        (150, 0, true, "about 0.15 s"),
+        (1, -25, true, "about 0.00 s"),
     ] {
         s.speakers[0].ways[0].delay = SpeakerDelay {
             own_ms,
-            measured,
             change_ms,
+            floor_ms: 0,
+            from: if measured { DelayFrom::Measured(own_ms.saturating_add_signed(change_ms)) } else { DelayFrom::Asked },
         };
         let DelayHead::One(f) = delay(view(&s).about).head else {
             panic!()
@@ -1033,16 +1089,22 @@ fn figures_ways_and_a_press() {
         way(AirPlayShort, 500),
         way(AirPlaySteady, 2000),
     ];
+    for (from, expected) in [(DelayFrom::Asked, "about 0.135 s"), (DelayFrom::Reported, "about 0.135 s"),
+        (DelayFrom::Measured(135), "about 0.135 s")] {
+        s.speakers[0].ways[1].delay = SpeakerDelay { own_ms: 135, floor_ms: 0, change_ms: 0, from };
+        assert_eq!(way_lines(&s)[1].gives.figure, expected);
+    }
+    s.speakers[0].ways[1].delay = SpeakerDelay::asked(500);
     let lines = way_lines(&s);
-    assert_eq!(lines.len(), 2);
-    assert_eq!(lines[0].spoken, "Sonos · about 150 ms behind the picture");
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0].spoken, "Sonos · about 0.15 s delay");
     assert!(lines[0].chosen && lines[0].command.is_none());
     assert_eq!(
-        lines[1].spoken,
-        "AirPlay · about 2 s behind, but breaks up less"
+        lines[2].spoken,
+        "AirPlay · Buffered · about 2 s delay · cuts out less"
     );
     assert_eq!(
-        lines[1].command,
+        lines[2].command,
         Some(Command::ChooseWay {
             speaker: kitchen(),
             way: AirPlaySteady
@@ -1057,15 +1119,9 @@ fn figures_ways_and_a_press() {
     let current = &mut s.speakers[0].ways[0];
     current.delay.change_ms =
         super::facts::press(current.range, current.delay.change_ms, step).after_ms;
-    assert_eq!(way_lines(&s)[0].gives.figure, "about 125 ms");
+    assert_eq!(way_lines(&s)[0].gives.figure, "about 0.125 s");
     s.speakers[0].airplay = Some(AirPlayShort);
     assert_eq!(way_lines(&s)[1].way, AirPlayShort);
-    s.speakers[0].kind = SpeakerKind::Other {
-        maker: Some("Denon".into()),
-    };
-    assert_eq!(way_lines(&s)[0].name, "Denon");
-    s.speakers[0].kind = SpeakerKind::Other { maker: None };
-    assert_eq!(way_lines(&s)[0].name, "Directly");
     s.situation.picking = Some(Picking {
         way: AirPlayShort,
         by: SwitchBy::Way,
@@ -1073,7 +1129,7 @@ fn figures_ways_and_a_press() {
     });
     let lines = way_lines(&s);
     assert!(lines.iter().all(|l| l.command.is_none()));
-    assert_eq!(lines[1].spoken, "AirPlay · Connecting…");
+    assert_eq!(lines[1].spoken, "AirPlay · Real time · Connecting…");
     assert_button(
         lines[1].connecting.as_ref(),
         Some(("Cancel", Command::CancelSwitch)),
@@ -1084,8 +1140,8 @@ fn figures_ways_and_a_press() {
     s.speakers[0].ways.remove(0);
     s.speakers[0].way = AirPlaySteady;
     let lines = way_lines(&s);
-    assert_eq!(lines[0].name, "Less delay");
-    assert_eq!(lines[1].name, "Steadier");
+    assert_eq!(lines[0].name, "AirPlay · Real time");
+    assert_eq!(lines[1].name, "AirPlay · Buffered");
     assert!(lines[1].chosen);
 }
 
@@ -1097,7 +1153,7 @@ fn delay_limits_fixed_progress_and_dimmed_states() {
             -100,
             false,
             true,
-            "Kitchen can’t play with less delay than this.",
+            "Kitchen can’t play with less delay than 50 ms.",
         ),
         (
             200,
@@ -1137,14 +1193,14 @@ fn delay_limits_fixed_progress_and_dimmed_states() {
     let homepod = super::samples::named("homepod-steady-only");
     let fixed = delay(view(&homepod).about);
     assert!(fixed.rows.iter().all(|r| !r.enabled));
-    assert_eq!(fixed.line.as_deref(), Some("HomePod’s delay can’t be changed."));
+    assert_eq!(fixed.line.as_deref(), Some("HomePod’s delay can’t be changed. For videos, choose a speaker with less delay."));
     // Both Short and Sonos can change the delay. Only the first should be suggested.
     let mut three = s.clone();
     three.speakers[0].ways.insert(0, way(WayChoice::AirPlayShort, 125));
-    assert!(refusal(&three, &kitchen()).contains("Choose “Less delay”"));
+    assert!(refusal(&three, &kitchen()).contains("Choose “AirPlay · Real time”"));
     let d = delay(view(&three).about);
-    assert_eq!(d.line.as_deref(), Some("To change the delay, choose Less delay above."));
-    assert!(way_lines(&three).iter().any(|l| l.name == "Less delay" && l.command == Some(Command::ChooseWay {
+    assert_eq!(d.line.as_deref(), Some("To change the delay, choose AirPlay · Real time above."));
+    assert!(way_lines(&three).iter().any(|l| l.name == "AirPlay · Real time" && l.command == Some(Command::ChooseWay {
         speaker: kitchen(), way: WayChoice::AirPlayShort,
     })));
     for (progress, expected) in [
@@ -1167,6 +1223,18 @@ fn delay_limits_fixed_progress_and_dimmed_states() {
         assert!(d.dimmed && d.rows.iter().all(|r| !r.enabled));
         assert!(way_lines(&s).iter().all(|l| l.command.is_none()));
     }
+}
+
+#[test]
+fn a_paused_speaker_and_a_paused_player_are_each_said_as_what_they_are() {
+    let kitchen = crate::model::samples::kitchen();
+    let mut s = named("kitchen-playing");
+    s.situation.standing.push(Standing::PausedAtSpeaker { speaker: kitchen.clone() });
+    s.situation.standing.push(Standing::PausedPlayer { speaker: kitchen.clone(), app: "Spotify".into() });
+    assert_eq!(view(&s).place.state.text, "Paused on the speaker");
+    // The speaker plays again; the player its pause stopped doesn't yet.
+    s.situation.standing.retain(|v| !matches!(v, Standing::PausedAtSpeaker { .. }));
+    assert_eq!(view(&s).place.state.text, "Spotify is paused on this PC");
 }
 
 #[test]
@@ -1273,6 +1341,7 @@ fn rows_show_the_state_and_its_actions() {
             true,
             true,
         ),
+        (RowState::CantPlay, Some("Can’t play"), "This PC found Kitchen but can’t play to it.", None, true, true),
         (
             RowState::PlayingElse,
             Some("Playing something else"),
@@ -1291,8 +1360,8 @@ fn rows_show_the_state_and_its_actions() {
         ),
         (
             RowState::RepairFirst,
-            Some("Repair first"),
-            "Kitchen, repair first",
+            Some("App needs repair"),
+            "Kitchen, can’t play, app needs repair",
             None,
             false,
             true,
@@ -1305,15 +1374,20 @@ fn rows_show_the_state_and_its_actions() {
             (word, spoken, mark, grey)
         );
         assert_eq!(r.command, (!grey).then(|| switch_to(kitchen())));
-        assert_eq!(r.tooltip.as_deref(), (!grey).then_some("Switch to Kitchen"));
+        assert_eq!(r.tooltip.as_deref(), Some(match state {
+            RowState::RepairFirst => "Kitchen can be picked once the Stream To Speaker output device is repaired.",
+            RowState::CantPlay => "This PC found Kitchen but can’t play to it.",
+            RowState::NotFound => "Kitchen hasn’t been found on this network. It can be picked when it’s found again.",
+            _ => "Switch to Kitchen",
+        }));
         assert_button(
             r.link.as_ref(),
-            why.then_some(("Why?", Command::Open(Open::SpeakerMissing))),
+            why.then_some(("Why?", Command::Open(if state == RowState::NotResponding { Open::CantHear(Some(kitchen())) } else { Open::SpeakerMissing(Some(kitchen())) }))),
         );
         if why {
             assert_eq!(
                 r.link.as_ref().unwrap().spoken.as_deref(),
-                Some("Why? Opens “Speaker missing?” for Kitchen")
+                Some(if state == RowState::NotResponding { "Why? Opens “Can’t hear it?” for Kitchen" } else { "Why? Opens “Speaker missing?” for Kitchen" })
             );
         }
         assert_button(
@@ -1333,7 +1407,7 @@ fn rows_show_the_state_and_its_actions() {
     s.speakers[0].way = WayChoice::AirPlaySteady;
     assert_eq!(
         view(&s).list.rows[0].tooltip.as_deref(),
-        Some("Switch to Kitchen by AirPlay")
+        Some("Play on Kitchen with AirPlay · Buffered")
     );
     s.situation.spot = Spot::Speaker(kitchen());
     assert!(view(&s).list.rows[0].command.is_none());
@@ -1355,6 +1429,7 @@ fn every_speaker_has_its_row_in_one_order_and_search() {
     let rows = view(&s).list.rows;
     assert_eq!(rows[0].name, "Kitchen (192.168.1.7)");
     assert_eq!(rows[1].name, "Kitchen (192.168.1.8)");
+    assert_eq!(s.speaker_name(&kitchen()), rows[0].name);
     let menu = by_clock::tray(&s).menu;
     let at = menu.iter().position(|e| e.label == rows[0].name).unwrap();
     assert_eq!(menu[at + 1].label, rows[1].name);
@@ -1389,17 +1464,15 @@ fn every_speaker_has_its_row_in_one_order_and_search() {
     s.situation.picking = None;
     on_pc(&mut s);
     s.search.phase = SearchPhase::Looking;
-    let search = view(&s).list.search.unwrap();
+    assert!(view(&s).list.search.is_none());
+    let About::Search(search) = view(&s).about else { panic!("missing search status") };
     assert!(search.spinner && search.link.is_none());
-    assert_eq!(search.text, "Looking for speakers…");
+    assert_eq!(search.text, "Searching for speakers…");
     s.search.phase = SearchPhase::NoneFound;
-    let search = view(&s).list.search.unwrap();
-    assert!(!search.spinner);
-    assert_eq!(search.text, "No speakers found on the network.");
-    assert_button(
-        search.link.as_ref(),
-        Some(("Why?", Command::Open(Open::SpeakerMissing))),
-    );
+    assert!(view(&s).list.search.is_none());
+    let About::Note(note) = view(&s).about else { panic!("missing search result"); };
+    assert_eq!(note.title, "No network speakers in the list yet.");
+    assert_button(note.button.as_ref(), Some(("Search again", Command::SearchAgain)));
     s.speakers.push(seen(kitchen(), "Kitchen"));
     assert!(view(&s).list.search.is_none());
 }
@@ -1411,7 +1484,6 @@ fn the_notice_line_says_one_thing_in_order() {
     s.notices = NoticeFacts {
         listening: None,
         adapter_off: Some("Wi-Fi".into()),
-        lab_on: true,
         update: Some(offer(false)),
         updated_to: Some("0.2.0".into()),
         donation_due: true,
@@ -1419,9 +1491,8 @@ fn the_notice_line_says_one_thing_in_order() {
     };
     use super::command::NoticeKind as K;
     for (kind, text, link, close) in [
-        (K::AdapterOff, "Not looking for speakers: Wi-Fi isn’t connected.", ("Choose where to look", Command::Open(Open::SpeakerMissing)), None),
-        (K::UpdateReady, "Version 0.2.1 is available.", ("Open the download page", Command::Open(Open::DownloadPage)), Some("Hide for a week")),
-        (K::LabOn, "Lab settings are on.", ("Reset everything in Lab", Command::TurnOffLab), None),
+        (K::AdapterOff, "You chose to search only on Wi-Fi. It isn’t connected.", ("Search all networks", Command::SearchAllNetworks), None),
+        (K::UpdateReady, "Version 0.2.1 is available.", ("Open the download page", Command::Open(Open::DownloadPage)), None),
         (K::Updated, "Updated to 0.2.0.", ("What’s new", Command::Open(Open::WhatsNew)), Some("Close")),
         (K::Donation, "Stream To Speaker is free. Donations pay for signing its sound driver.", ("Donate", Command::Open(Open::Donate)), Some("Don’t ask me to donate again")),
     ] {
@@ -1429,29 +1500,50 @@ fn the_notice_line_says_one_thing_in_order() {
         let n = view(&s).notice.unwrap();
         assert_eq!((n.kind, n.text.as_str()), (kind, text));
         assert_button(n.link.as_ref(), Some(link));
-        assert_button(n.close.as_ref(), close.map(|label| (label, if kind == K::UpdateReady { Command::HideUpdate("0.2.1".into()) } else { Command::DismissNotice(kind) })));
+        assert_button(n.close.as_ref(), close.map(|label| (label, Command::DismissNotice(kind))));
+        if kind == K::UpdateReady {
+            assert_button(n.other_links.first(), Some(("Remind me next week", Command::HideUpdate("0.2.1".into()))));
+        }
         match kind {
-            K::AdapterOff => s.notices.adapter_off = None,
-            K::LabOn => s.notices.lab_on = false,
+            K::AdapterOff => { assert_eq!(n.other_links[0].command, Command::Open(Open::SearchNetworks)); s.notices.adapter_off = None; }
             K::UpdateReady => s.notices.update = None,
             K::Updated => s.notices.updated_to = None,
             _ => s.notices.donation_due = false,
         }
     }
     assert_eq!(view(&s).notice, None);
-    // Where the app installs the update itself, the link does that, as
-    // About's button does.
+    for (sample, action, close) in [
+        ("notice-settings-kept-file", Some(("Show the file", Command::Open(Open::ShowSettingsCopy))), false),
+        ("notice-settings-load", None, true),
+        ("notice-settings-refused", Some(("Open the settings folder", Command::Open(Open::SettingsFolder))), false),
+        ("notice-settings-disk-full", None, false),
+    ] {
+        let n = view(&named(sample)).notice.unwrap();
+        assert_button(n.link.as_ref(), action);
+        assert_eq!(n.close.is_some(), close);
+    }
+    // The panel starts the offered update and names the sound it will interrupt.
     s.notices.update = Some(offer(true));
-    assert_button(view(&s).notice.unwrap().link.as_ref(), Some(("Update now", Command::Open(Open::Update("0.2.1".into())))));
     let notice = view(&s).notice.unwrap();
-    assert!(notice.text.starts_with("Version 0.2.1 is available. Update now downloads Setup"));
+    assert_button(notice.link.as_ref(), Some(("Update now", Command::Open(Open::Update("0.2.1".into())))));
+    assert_eq!(notice.text, "Version 0.2.1 is available. Kitchen plays nothing from this PC while Setup installs the update.");
+    assert_button(notice.other_links.first(), Some(("Remind me next week", Command::HideUpdate("0.2.1".into()))));
+    on_pc(&mut s);
+    s.notices.update.as_mut().unwrap().progress = crate::update_install::Progress::Ready { version: "0.2.1".into() };
+    let notice = view(&s).notice.unwrap();
+    assert_button(notice.link.as_ref(), Some(("Install", Command::Open(Open::InstallUpdate))));
+    assert_eq!(notice.text, "Version 0.2.1 is ready to install. Sound on this PC may stop briefly while Setup installs the update.");
+    s.notices.update.as_mut().unwrap().stopped = Some(crate::update_install::Stop::SetupCancelled);
+    let notice = view(&s).notice.unwrap();
+    assert_eq!(notice.text, "Version 0.2.1 is ready to install. Sound on this PC may stop briefly while Setup installs the update. Setup was cancelled, so nothing was installed.");
+    s.notices.update.as_mut().unwrap().stopped = None;
     s.notices.update.as_mut().unwrap().progress = crate::update_install::Progress::Starting { version: "0.2.1".into() };
     let notice = view(&s).notice.unwrap();
     assert_eq!(notice.text, "Starting Setup for version 0.2.1…");
     assert_button(notice.link.as_ref(), Some(("Cancel", Command::Open(Open::CancelUpdate))));
     s.notices.update.as_mut().unwrap().progress = crate::update_install::Progress::SetupOpen { version: "0.2.1".into() };
     let notice = view(&s).notice.unwrap();
-    assert!(notice.text.starts_with("Setup for version 0.2.1 is running."));
+    assert_eq!(notice.text, "Setup for version 0.2.1 is running. Sound on this PC may stop briefly while Setup installs the update.");
     assert!(notice.link.is_none() && notice.close.is_none());
 
 }
@@ -1491,7 +1583,7 @@ fn the_donation_line_waits_while_a_problem_shows_and_during_first_run() {
 fn while_the_app_isnt_looking_the_list_claims_no_search_and_it_is_said_once() {
     use super::command::NoticeKind as K;
     let mut s = named("none-found");
-    assert!(view(&s).list.search.is_some());
+    assert!(matches!(view(&s).about, About::Note(_)));
     s.notices.adapter_off = Some("Wi-Fi".into());
     s.notices.donation_due = true;
     // Nothing listed: the line under the list says why, and the notice
@@ -1499,8 +1591,8 @@ fn while_the_app_isnt_looking_the_list_claims_no_search_and_it_is_said_once() {
     let p = view(&s);
     assert_eq!(p.list.search, None);
     let About::Line { text, link } = &p.about else { panic!("{:?}", p.about) };
-    assert_eq!(text, "Not looking for speakers: Wi-Fi isn’t connected.");
-    assert_button(link.as_ref(), Some(("Choose where to look", Command::Open(Open::SpeakerMissing))));
+    assert_eq!(text, "You chose to search only on Wi-Fi. It isn’t connected.");
+    assert_button(link.as_ref(), Some(("Search all networks", Command::SearchAllNetworks)));
     assert_eq!(p.notice, None);
     // With speakers listed (added by address, say), the notice line says it.
     let mut s = named("pc-plain");
@@ -1528,8 +1620,7 @@ fn an_output_goes_by_its_own_name_until_another_output_shares_it() {
     assert_eq!(names(&s), ["Speakers (Realtek Audio)", "Headphones", "Speakers (USB Audio)"]);
     assert_eq!(view(&s).place.output.as_deref(), Some("Speakers (Realtek Audio)"));
     assert_eq!(view(&s).list.this_pc.output, "Speakers (Realtek Audio)");
-    // The full name is what hovering shows.
-    assert_eq!(view(&s).list.this_pc.outputs[1].tooltip, "Headphones (Realtek Audio)");
+    assert_eq!(view(&s).list.this_pc.outputs[1].tooltip, "Play on this PC using Headphones (Realtek Audio)");
     // An output Windows gives no name of its own goes by the full one.
     s.outputs[1].name.clear();
     assert_eq!(names(&s)[1], "Headphones (Realtek Audio)");
@@ -1547,6 +1638,7 @@ fn outputs_and_volume_belong_to_the_place() {
         ),
         ("Speakers", 0, false)
     );
+    assert_eq!(p.list.this_pc.spoken, "This PC, Speakers");
     assert_eq!(p.list.this_pc.command, Some(to_pc()));
     assert_eq!(p.list.this_pc.tooltip.as_deref(), Some("Switch to this PC"));
     let v = p.place.volume.unwrap();
@@ -1555,6 +1647,10 @@ fn outputs_and_volume_belong_to_the_place() {
     assert_eq!(v.mute_spoken, "Mute Kitchen");
     assert_eq!(v.number, "35");
     s.outputs.push(output("Headphones", OutputKind::Headphones));
+    let outputs = view(&s).list.this_pc.outputs;
+    assert!(outputs.iter().all(|row| !row.marked));
+    assert_eq!(outputs[0].spoken, "This PC: Speakers");
+    assert_eq!(outputs[0].tooltip, "Play on this PC using Speakers (Realtek Audio)");
     on_pc(&mut s);
     assert_eq!(view(&s).list.this_pc.outputs.len(), 2);
     s.volume.pc = Some(Level {
@@ -1569,7 +1665,8 @@ fn outputs_and_volume_belong_to_the_place() {
     assert!(row.outputs[0].marked && !row.outputs[1].marked);
     for (row, output) in row.outputs.iter().zip(&s.outputs) {
         assert_eq!(row.name, output.name);
-        assert_eq!(row.tooltip, output.friendly);
+        assert_eq!(row.tooltip, if row.marked { output.friendly.clone() } else { format!("Play on this PC using {}", output.friendly) });
+        assert_eq!(row.spoken, format!("This PC: {}", output.name));
         assert_eq!(row.command, Command::SwitchOutput(output.id.clone()));
     }
     let v = p.place.volume.unwrap();
@@ -1588,6 +1685,7 @@ fn outputs_and_volume_belong_to_the_place() {
     s.situation.spot = Spot::Speaker(ma.clone());
     let p = view(&s);
     assert_eq!(p.place.name, "Music Assistant");
+    assert_eq!(p.place.volume.as_ref().unwrap().spoken, "Level this PC sends to Music Assistant");
     assert_eq!(
         p.place.volume.unwrap().owner,
         Some(VolumeOwner::MusicAssistant)
@@ -1617,7 +1715,7 @@ fn outputs_and_volume_belong_to_the_place() {
             ("Can’t hear it?".into(), Command::Open(Open::CantHear(None))),
             (
                 "Speaker missing?".into(),
-                Command::Open(Open::SpeakerMissing)
+                Command::Open(Open::SpeakerMissing(None))
             ),
             ("Settings".into(), Command::Open(Open::Settings))
         ]
@@ -1633,7 +1731,7 @@ fn no_speaker_chosen_names_the_list_in_the_panel_and_the_icon_in_the_popup() {
     let About::Note(note) = view(&scene).about else { panic!("expected the panel note") };
     assert_eq!(note.title, popup.title);
     assert_eq!(note.sentence, "The sound is still on this PC. Choose a speaker in the list.");
-    assert_eq!(popup.sentence.as_deref(), Some("The sound is still on this PC. Click the app’s icon by the clock to choose a speaker."));
+    assert_eq!(popup.sentence.as_deref(), Some("The sound is still on this PC. Click the app’s icon in the system tray to choose a speaker."));
     assert_eq!(note.close.unwrap().command, Command::CloseNote);
 }
 
@@ -1641,11 +1739,16 @@ fn no_speaker_chosen_names_the_list_in_the_panel_and_the_icon_in_the_popup() {
 fn popup_words_and_actions() {
     let mut s = scene();
     assert!(by_clock::popup(&s).is_none());
+    s.speakers[0].ways.push(way(WayChoice::AirPlaySteady, 2000));
     for (popup, title, sentence, button) in [
         (Popup::PlayingOn { speaker: kitchen() }, "Playing on Kitchen", None, Some(("Switch to this PC", to_pc()))),
+        (Popup::OtherDevicePlaying { reading: true, speaker: kitchen(), name: Some("Office".into()), address: "192.0.2.7".parse().unwrap() }, "Office is playing the stream too", Some("You picked Kitchen. Open Stream To Speaker to stop it or allow it."), None),
         (Popup::AlsoPlayingIn { room: "Bedroom".into() }, "Now also playing in Bedroom", Some("Bedroom was grouped with Kitchen in the Sonos app."), None),
         (Popup::DidntGetReady { speaker: kitchen(), why: PickWhy::Refused }, "Kitchen refused the connection", Some("The sound is still on Kitchen."), None),
-        (Popup::NoSpeakerChosen, "No speaker chosen", Some("The sound is still on Kitchen. Click the app’s icon by the clock to choose a speaker."), None),
+        (Popup::DidntGetReady { speaker: kitchen(), why: PickWhy::RealtimeFailed }, "AirPlay · Real time couldn’t start on Kitchen",
+            Some("The sound is still on Kitchen."), Some(("Play on Kitchen with AirPlay · Buffered",
+            Command::Switch { place: Place::of_speaker(&kitchen()), way: Some(WayChoice::AirPlaySteady) }))),
+        (Popup::NoSpeakerChosen, "No speaker chosen", Some("The sound is still on Kitchen. Click the app’s icon in the system tray to choose a speaker."), None),
         (Popup::CallOn { speaker: kitchen() }, "A microphone is in use", Some("If this is a call, you will hear the other person late on Kitchen."), Some(("Switch to this PC", to_pc()))),
     ] {
         s.situation.popups.popup = Some(shown(popup)); view(&s);
@@ -1724,34 +1827,41 @@ fn tray_and_window_words() {
             "Room 1",
             "Room 2",
             "Room 3",
+            "Room 4",
             "Room 5",
+            "Room 6",
             "Room 7",
             "Room 8",
             "Room 9",
             "Settings",
-            "Quit, and play the sound on this PC"
+            "Quit (sound returns to this PC)"
         ]
     );
     assert_eq!(tray.menu.iter().filter(|e| e.checked).count(), 1);
     assert!(tray.menu[3].checked);
+    assert_eq!(tray.menu[10].status.as_deref(), Some("Not found"));
+    assert_eq!(tray.menu[10].command, None);
+    assert!(!tray.menu[10].enabled);
     assert_eq!(tray.menu[0].command, None);
     assert_eq!(tray.menu[1].command, Some(Command::Open(Open::Panel)));
     assert_eq!(tray.menu[2].command, Some(to_pc()));
     assert_eq!(tray.menu[3].command, None);
     assert_eq!(tray.menu[4].command, Some(switch_to(id("Room 0"))));
-    assert_eq!(tray.menu[11].command, Some(switch_to(id("Room 9"))));
-    assert_eq!(tray.menu[12].command, Some(Command::Open(Open::Settings)));
-    assert_eq!(tray.menu[13].command, Some(Command::Quit));
+    assert_eq!(tray.menu[13].command, Some(switch_to(id("Room 9"))));
+    assert_eq!(tray.menu[14].command, Some(Command::Open(Open::Settings)));
+    assert_eq!(tray.menu[15].command, Some(Command::Quit));
     let w = by_clock::window_words(&s);
-    assert_eq!(w.strip, "Closing this window doesn’t stop the sound. This icon by the clock opens the same controls.");
+    assert_eq!(w.strip.as_deref().unwrap(), "Closing this window keeps the sound playing. Click the app’s icon to open the controls.");
+    s.situation.window_close_explained = true;
+    assert!(by_clock::window_words(&s).strip.is_none());
     assert_eq!(w.title, "The app is still running");
     assert_eq!(
         w.sentence,
-        "Its icon is by the clock, or under the ^ arrow there."
+        "Look for the app’s icon in the system tray on the taskbar or under its ^ arrow (Show hidden icons)."
     );
     assert_button(
         Some(&w.quit),
-        Some(("Quit, and play the sound on this PC", Command::Quit)),
+        Some(("Quit (sound returns to this PC)", Command::Quit)),
     );
     on_pc(&mut s);
     s.speakers.truncate(1);
@@ -1764,7 +1874,7 @@ fn tray_and_window_words() {
     assert_eq!(tray.menu.last().unwrap().label, "Quit");
     assert_button(
         Some(&by_clock::window_words(&s).quit),
-        Some(("Quit the app", Command::Quit)),
+        Some(("Quit", Command::Quit)),
     );
 }
 
@@ -1773,27 +1883,156 @@ fn tray_and_window_words() {
 fn notes_follow_the_apps_sent_to_the_speaker() {
     let mut s = pc();
     s.situation.only_some_apps = true;
+    assert_eq!(by_clock::tray(&s).menu.last().unwrap().label, "Quit, leaving selected apps silent");
+    assert_button(Some(&by_clock::window_words(&s).quit), Some(("Quit, leaving selected apps silent", Command::Quit)));
     let mut connecting = named("pc-connecting-to-kitchen");
     connecting.situation.only_some_apps = true;
     assert!(matches!(panel(&connecting).about, About::Line { text, .. } if text == "Connecting to Kitchen…"));
     let mut n = note(stopped());
     for (ahead, words) in [
-        (Some(Ahead::InAFewSeconds), "The sound from your chosen apps moves to this PC in a few seconds."),
-        (Some(Ahead::WhenSoundStarts), "Your chosen apps will play on this PC when they make sound."),
-        (None, "The sound from your chosen apps moved to this PC at 21:14."),
+        (Some(Ahead::Connecting), "Trying again. If that doesn’t work, the sound from your selected apps moves to this PC."),
+        (Some(Ahead::WhenSoundStarts), "If Kitchen still can’t play when your selected apps make sound, they play on this PC."),
+        (None, "The sound from your selected apps moved to this PC at 21:14."),
     ] {
         n.ahead = ahead;
         assert_eq!(super::notes::note(&s, &n).sentence, words);
     }
+    let unplugged = Note { ahead: Some(Ahead::WhenSoundStarts), cause: Cause::Disconnected { speaker: kitchen() }, ..n.clone() };
+    assert_eq!(super::notes::note(&s, &unplugged).sentence, "Another device may be using Kitchen, so your selected apps play on this PC when they make sound.");
     s.situation.popups.popup = Some(shown(Popup::Note(n.clone())));
-    assert_eq!(by_clock::popup(&s).unwrap().what.sentence.as_deref(), Some("Your chosen apps now play on this PC."));
+    assert_eq!(by_clock::popup(&s).unwrap().what.sentence.as_deref(), Some("Your selected apps now play on this PC."));
     s.situation.popups.popup = Some(shown(Popup::DidntGetReady { speaker: kitchen(), why: PickWhy::Refused }));
-    assert_eq!(by_clock::popup(&s).unwrap().what.sentence.as_deref(), Some("The apps you choose play on this PC."));
+    assert_eq!(by_clock::popup(&s).unwrap().what.sentence.as_deref(), Some("Selected apps play on this PC."));
     n.available_again = true;
-    assert_eq!(super::notes::note(&s, &n).sentence, "The apps you choose play on this PC.");
+    assert_eq!(super::notes::note(&s, &n).sentence, "Selected apps play on this PC.");
+}
+
+#[test]
+fn muted_and_zero_volume_rest_the_playing_bars() {
+    for mut scene in [scene(), pc()] {
+        let active = "Playing";
+        for (level, text, sign) in [
+            (Some(Level { muted: true, ..Level::at(35) }), format!("{active} · Muted"), Sign::Still),
+            (Some(Level::at(0)), format!("{active} · Volume 0"), Sign::Still),
+            (None, active.to_string(), Sign::Bars),
+        ] {
+            if scene.situation.place_speaker().is_some() { scene.volume.place = level; } else { scene.volume.pc = level; }
+            let state = panel(&scene).place.state;
+            assert_eq!((state.text.as_str(), state.sign), (text.as_str(), sign));
+            assert!(by_clock::tray(&scene).tooltip.ends_with(&text));
+        }
+    }
+}
+
+#[test]
+fn other_devices_notes_and_actions() {
+    for (sample, sentence, actions) in [
+        ("listening-playing", "Kitchen Sub is playing the stream too. You picked Kitchen.\nYou can change this in Settings.",
+            vec!["Stop Kitchen Sub", "Allow Kitchen Sub", "Always allow other devices", "Always block other devices"]),
+        ("listening-playing-unknown", "A device at 192.168.1.51 is playing the stream too. You picked Kitchen.\nYou can change this in Settings.",
+            vec!["Stop it", "Allow this device", "Always allow other devices", "Always block other devices"]),
+        ("listening-allowed", "Kitchen Sub (192.168.1.51) can play the stream whenever Kitchen plays. If it stays silent, try Kitchen again. You can stop allowing it in Kitchen’s settings.", vec!["Undo", "Try Kitchen again"]),
+        ("listening-refused", "Kitchen lists Kitchen Sub (192.168.1.51) as part of its group. It tried to play the stream and wasn’t allowed. Once allowed, it can play the stream whenever Kitchen plays. Allowing all devices applies to every speaker until you change this in Settings.", vec!["Allow Kitchen Sub", "Always allow other devices", "Show 2 more"]),
+        ("listening-blocked", "Kitchen Sub is blocked from playing the stream.", vec!["Undo"]),
+        ("listening-any", "Other devices can play the stream, and the app won’t tell you.", vec!["Undo"]),
+        ("listening-others-blocked", "Only Kitchen, the rooms grouped with it and devices you allow can play the stream.", vec!["Undo"]),
+    ] {
+        let line = panel(&named(sample)).notice.unwrap();
+        assert_eq!(line.text, sentence);
+        assert_eq!(line.link.iter().chain(&line.other_links).map(|a| a.label.as_str()).collect::<Vec<_>>(), actions);
+        assert_eq!(line.close.unwrap().label, "Close");
+    }
+    for (known, sentence) in [
+        (true, "Kitchen Sub (192.168.1.51) can play the stream whenever Kitchen plays."),
+        (false, "The device at 192.168.1.51 can play the stream when Kitchen plays, until this app closes."),
+    ] {
+        let mut scene = named("listening-playing");
+        let r = scene.notices.listening.as_mut().unwrap();
+        r.state = super::facts::ListeningState::AllowedWhilePlaying;
+        r.temporary = !known;
+        if !known { r.name = None; }
+        let line = panel(&scene).notice.unwrap();
+        assert_eq!(line.text, sentence);
+        assert_eq!(line.link.unwrap().label, "Undo");
+    }
+}
+
+#[test]
+fn a_refused_devices_link_only_uses_a_distinct_name() {
+    let mut scene = named("listening-refused");
+    assert!(panel(&named("listening-part-unnamed")).notice.unwrap().text.contains("Kitchen lists the speaker at 192.168.1.51 as part of its group."));
+    assert!(panel(&named("listening-unknown-v4")).notice.unwrap().text.contains("Allow it only if you recognize it as part of Kitchen"));
+    let mut allowed = named("listening-allowed");
+    allowed.notices.listening.as_mut().unwrap().name = None;
+    assert!(panel(&allowed).notice.unwrap().text.starts_with("The device at 192.168.1.51 can play the stream whenever Kitchen plays."));
+    for (name, ambiguous, label) in [
+        (None, false, "Allow this device"),
+        (Some("fe80::1%12"), false, "Allow this device"),
+        (Some("Kitchen"), false, "Allow this device"),
+        (Some("Sub"), true, "Allow this device"),
+        (Some("Kitchen Sub"), false, "Allow Kitchen Sub"),
+    ] {
+        let request = scene.notices.listening.as_mut().unwrap();
+        request.name = name.map(str::to_owned);
+        request.ambiguous = ambiguous;
+        let notice = panel(&scene).notice.unwrap();
+        assert_eq!(notice.link.unwrap().label, label);
+        assert_eq!(notice.other_links[0].label, "Always allow other devices");
+    }
+}
+
+#[test]
+fn a_held_reminder_names_its_original_place_after_a_switch() {
+    let notice = panel(&named("notice-quiet-popup")).notice.unwrap();
+    assert_eq!(notice.text, "Pop-up held at 14:05 · Playing on Kitchen");
+    assert_eq!(notice.close.unwrap().command, Command::DismissNotice(NoticeKind::MissedPopup));
+}
+
+#[test]
+fn words_about_sound_follow_the_available_output_and_reader() {
+    let mut scene = named("pc-headphones-connected");
+    for kind in [OutputKind::Headphones, OutputKind::Display] {
+        scene.outputs[1].kind = kind;
+        for speakers_after in [true, false] {
+            scene.situation.disconnect_to_speakers = speakers_after;
+            let sentence = super::notes::note(&scene, scene.situation.note.as_ref().unwrap()).sentence;
+            assert!(sentence.starts_with("The sound moved here from Kitchen."));
+            assert_eq!(sentence.contains("this PC’s speakers"), speakers_after);
+        }
+    }
+    let mut no_output = named("pc-no-output");
+    no_output.situation.standing.push(Standing::NoSpeakerChosen);
+    let About::Note(note) = panel(&no_output).about else { panic!("missing note") };
+    assert_eq!(note.sentence, "Choose a speaker in the list.");
+    assert_eq!(by_clock::popup_words(&no_output, &Popup::NoSpeakerChosen).sentence.as_deref(),
+        Some("Click the app’s icon in the system tray to choose a speaker."));
+    no_output.situation.standing = vec![Standing::OutputMissing];
+    for state in [RepairNow::NotAsked, RepairNow::Running, RepairNow::NotApproved] {
+        no_output.repair = state;
+        assert!(!super::notes::repair(&no_output).sentence.contains("stays on this PC"));
+    }
+    let mut observer = named("listening-playing");
+    for reading in [false, true] {
+        observer.notices.listening.as_mut().unwrap().reading = reading;
+        let notice = panel(&observer).notice.unwrap();
+        assert_eq!(notice.text.contains("is playing the stream"), reading);
+        assert_eq!(notice.text.contains("asked to play the stream"), !reading);
+        let r = observer.notices.listening.as_ref().unwrap();
+        let popup = by_clock::popup_words(&observer, &Popup::OtherDevicePlaying {
+            reading, speaker: r.speaker.clone(), name: r.name.clone(), address: r.address,
+        });
+        assert_eq!(popup.title.contains("is playing the stream"), reading);
+        assert_eq!(popup.title.contains("asked to play the stream"), !reading);
+    }
 }
 
 pub(super) fn check_all_scenes() {
+    words_about_sound_follow_the_available_output_and_reader();
+    a_held_reminder_names_its_original_place_after_a_switch();
+    the_volume_limit_and_music_assistant_level_have_specific_words();
+    other_devices_notes_and_actions();
+    a_refused_devices_link_only_uses_a_distinct_name();
+    muted_and_zero_volume_rest_the_playing_bars();
     notes_follow_the_apps_sent_to_the_speaker();
     sound_plays_on_kitchen();
     nothing_plays_on_kitchen();
@@ -1884,7 +2123,7 @@ fn a_stale_repair_result_and_a_missing_name() {
     assert_note(
         view(&s).about,
         Mark::Warn,
-        "The app’s sound output is missing",
+        "The Stream To Speaker output device is missing",
         "The sound stays on this PC. Repair puts it back; it needs administrator approval.",
         Some(("Repair", Command::RepairOutput)),
         false,
@@ -1916,7 +2155,6 @@ const NEVER: &[&str] = &[
     "packet",
     "listener",
     "ppm",
-    "upnp",
     "raop",
     "et=4",
     "coordinator",
@@ -1939,7 +2177,7 @@ fn has_address(s: &str) -> bool {
 pub(super) fn check_words_allowing(what: &str, kind: &str, text: &str, twins: &[String]) {
     assert!(!text.trim().is_empty() || kind == "delay button", "{what}: empty {kind}");
     assert!(!text.contains('{') && !text.contains('}'), "{what}: unfilled placeholder in {kind}: {text}");
-    let lower = text.to_lowercase();
+    let lower = text.replace("Buffered", "").to_lowercase();
     for w in NEVER {
         assert!(!lower.contains(w), "{what}: “{w}” in {kind}: {text}");
     }
@@ -1961,6 +2199,14 @@ fn every_pickable_speaker_and_pc_output_has_its_own_tray_command() {
     let menu = by_clock::tray(&s).menu;
     // Several outputs: each is an entry that says it is this PC's, in place
     // of the one "This PC" entry; the one that plays is ticked and does nothing.
+    assert_eq!(menu.iter().filter(|e| e.group_start).map(|e| e.label.as_str()).collect::<Vec<_>>(), [menu[2].label.as_str(), "Settings"]);
+    let mut playing = named("kitchen-playing");
+    playing.outputs.clone_from(&s.outputs);
+    let playing_menu = by_clock::tray(&playing).menu;
+    assert_eq!(playing_menu.iter().filter(|e| e.checked).map(|e| &e.label).collect::<Vec<_>>(), [&playing.speaker_name(&kitchen())]);
+    for (entry, output) in playing_menu[2..].iter().zip(view(&playing).list.this_pc.outputs) {
+        assert_eq!(entry.checked, output.marked);
+    }
     let outputs = &menu[2..2 + s.outputs.len()];
     assert_eq!(outputs.len(), 3);
     assert!(!menu.iter().any(|e| e.label == "This PC"));
@@ -1971,13 +2217,37 @@ fn every_pickable_speaker_and_pc_output_has_its_own_tray_command() {
     }
     assert_eq!(outputs.iter().filter(|e| e.checked).count(), 1);
     let speakers = &menu[2 + s.outputs.len()..menu.len() - 2];
-    let rows: Vec<_> = list.rows.iter().filter(|r| !r.grey).collect();
+    let rows = &list.rows;
     assert_eq!(speakers.len(), rows.len());
     assert_eq!(rows.last().unwrap().place, Place::MusicAssistant);
     let two = list.rows.iter().position(|r| r.name == "Room 2").unwrap();
     let ten = list.rows.iter().position(|r| r.name == "rOOM 10").unwrap();
     assert!(two < ten);
     for (entry,row) in speakers.iter().zip(rows) {
-        assert_eq!((&entry.label, &entry.command), (&row.name, &row.command));
+        assert_eq!((&entry.label, &entry.status, &entry.command), (&row.name, &row.text, &row.command));
+    }
+}
+
+#[test]
+fn the_volume_limit_and_music_assistant_level_have_specific_words() {
+    let mut s = super::samples::named("kitchen-volume-limit");
+    let v = view(&s).place.volume.unwrap();
+    assert_eq!(v.spoken, "Kitchen volume, limited to 60");
+    assert_eq!(v.tip.as_deref(), Some("Kitchen’s volume limit is 60. You can change it in the speaker’s settings."));
+    s.speakers.iter_mut().find(|s| s.id == kitchen()).unwrap().kind = SpeakerKind::SonosGroup;
+    assert_eq!(view(&s).place.volume.unwrap().tip.as_deref(), Some("Kitchen’s volume limit is 60 for the group as a whole. One room can be louder. You can change the limit in the group’s settings."));
+    let v = view(&super::samples::named("music-assistant-playing")).place.volume.unwrap();
+    assert_eq!(v.spoken, "Level this PC sends to Music Assistant");
+    assert_eq!(v.tip.as_ref(), Some(&v.spoken));
+}
+
+#[test]
+fn a_note_only_invites_picking_a_speaker_if_a_speaker_can_be_picked() {
+    for sample in ["pc-plain", "pc-welcome-pair-only", "pc-welcome-none-found", "pc-welcome-search-off"] {
+        let mut scene = named(sample);
+        scene.situation.standing.push(Standing::NoSpeakerChosen);
+        let panel = view(&scene);
+        let About::Note(note) = panel.about else { panic!("missing note for {sample}") };
+        assert_eq!(note.sentence.contains("Choose a speaker in the list."), panel.list.rows.iter().any(|r| r.command.is_some()), "{sample}");
     }
 }

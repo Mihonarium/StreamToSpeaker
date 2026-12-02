@@ -44,6 +44,10 @@
 //!   * End tag:      3 bits
 //!   * Total:    11322 bits = 1415.25 bytes → padded to **1416 bytes**.
 
+/// OwnTone's compressed ALAC default for RAOP and both realtime AP2 paths.
+/// Set true to send the existing 55-bit uncompressed escape on ALAC streams.
+pub(super) const UNCOMPRESSED_ALAC: bool = false;
+
 /// Build a single ALAC frame containing `frames` stereo sample pairs.
 /// `samples_le` is `[L0, R0, L1, R1, ...]` interleaved i16 in host
 /// (little-endian on Windows) order — we re-emit as big-endian inside

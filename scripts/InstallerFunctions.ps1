@@ -352,9 +352,10 @@ function Test-ComposedEndpointName([string]$Name) {
 # visibility change is still pending), the name last. -MakeVisible: turn the
 # endpoint on if it is off (a new or rebuilt endpoint; a kept one stays as
 # the person left it). -Name: the name to give it; without it, only a name
-# Windows made up is replaced.
+# Windows made up is replaced. On a kept device the app may have named
+# the output for the speaker playing on it: keep a nonempty name then.
 function Get-EndpointChanges {
-    param($Endpoint, [bool]$MakeVisible, [string]$Name = '')
+    param($Endpoint, [bool]$MakeVisible, [string]$Name = '', [switch]$KeepComposedName)
     $changes = @()
     if ($MakeVisible -and $Endpoint.State -ne $StsEndpointActive) { $changes += 'Visible' }
     if ((ConvertTo-Number $Endpoint.FormFactor) -ne 1) { $changes += 'FormFactor' }
@@ -362,7 +363,7 @@ function Get-EndpointChanges {
     if ((ConvertTo-Number $Endpoint.EnableByDefault) -ne 0x101) { $changes += 'EnableByDefault' }
     if ($Name) {
         if ($Endpoint.FriendlyName -ne $Name) { $changes += 'Name' }
-    } elseif (Test-ComposedEndpointName $Endpoint.FriendlyName) {
+    } elseif ((-not $KeepComposedName -or [string]::IsNullOrWhiteSpace($Endpoint.FriendlyName)) -and (Test-ComposedEndpointName $Endpoint.FriendlyName)) {
         $changes += 'Name'
     }
     $changes
@@ -844,6 +845,7 @@ function Add-TestCertificate([string]$Path) {
         $store = New-Object System.Security.Cryptography.X509Certificates.X509Store -ArgumentList $storeName, 'LocalMachine'
         $store.Open('ReadWrite')
         try {
+            if ($store.Certificates.Find('FindByThumbprint', $c.Thumbprint, $false).Count) { continue }
             $store.Add($c)
             Write-Step "Trusted the test certificate $($c.Thumbprint) in LocalMachine\$storeName."
         } finally {
@@ -892,14 +894,14 @@ function Remove-TestCertificateFromStores([string]$Thumbprint) {
 # hotel's, the second lets in only addresses on this PC's own subnets
 # (LocalSubnet), so that a speaker in the same room plays and nothing from
 # beyond that network reaches the app. Everyone else on those subnets can
-# reach it too: which of them gets the sound this PC plays is the app's own
-# setting, "Let any device on this network listen".
+# reach it too. The app controls which devices may play the stream with
+# its "When a device you didn't pick plays the stream" setting.
 function Get-FirewallRuleSpec([string]$Program, [switch]$Public) {
     $spec = @{
         Name        = $StsFirewallRuleName
         DisplayName = $StsProductName
         Group       = $StsProductName
-        Description = 'Lets speakers on your private or work network reach Stream To Speaker: they fetch the sound it plays and answer it. Added by its installer, removed when it is uninstalled.'
+        Description = 'Lets speakers on your private or work network reach Stream To Speaker: they fetch its stream and answer it. Added by its installer, removed when it is uninstalled.'
         Direction   = 'Inbound'
         Action      = 'Allow'
         Program     = $Program
@@ -909,7 +911,7 @@ function Get-FirewallRuleSpec([string]$Program, [switch]$Public) {
     if ($Public) {
         $spec.Name = $StsPublicFirewallRuleName
         $spec.DisplayName = "$StsProductName (public networks)"
-        $spec.Description = 'Lets speakers on a public network reach Stream To Speaker from addresses on this PC''s own part of that network only: they fetch the sound it plays and answer it. Added by its installer, removed when it is uninstalled.'
+        $spec.Description = 'Lets speakers on a public network reach Stream To Speaker from addresses on this PC''s own part of that network only: they fetch its stream and answer it. Added by its installer, removed when it is uninstalled.'
         $spec.Profile = 'Public'
         $spec.RemoteAddress = 'LocalSubnet'
     }
@@ -1369,7 +1371,7 @@ $StsEarlierInstallFiles = @(
     'scripts\Uninstall-Driver.ps1', 'scripts\Remove-TestCertificate.ps1', 'scripts\InstallerFunctions.ps1',
     'scripts\Install-Driver.ps1', 'scripts\Set-FirewallRule.ps1', 'scripts\Remove-SignInEntries.ps1',
     'scripts\Find-RunningCopies.ps1', 'scripts\Remove-EarlierInstall.ps1',
-    'logs\install.log')
+    'logs\install.log', 'logs\setup-problem.txt')
 $StsEarlierInstallFolders = @('logs', 'scripts', 'driver')
 # The logs the app's Repair and its installing of the driver again write in
 # the logs folder beside it: one file per run, named after the run.
@@ -1859,6 +1861,7 @@ function New-DriverTools {
 function New-DriverResult([string]$Result, [int]$ExitCode) {
     [pscustomobject]@{
         Result        = $Result
+        ToolCode      = $null
         ExitCode      = $ExitCode
         Problem       = 0
         Restart       = $false
@@ -1921,7 +1924,9 @@ function Invoke-DriverInstall {
         [switch]$SkipTestCertificate,
         [switch]$NoCatalog
     )
+    $progress = @{ Changing = $false }
     $stepArgs = @{
+        Progress = $progress
         PackageDir = $PackageDir; PreviousCertificate = $PreviousCertificate; AllowTestBuild = [bool]$AllowTestBuild
         SkipTestCertificate = [bool]$SkipTestCertificate
         Reinstall = [bool]$Reinstall; Tools = $Tools; DeviceAttempts = $DeviceAttempts; EndpointAttempts = $EndpointAttempts
@@ -1933,6 +1938,9 @@ function Invoke-DriverInstall {
         $result = New-DriverResult 'stage-failed' 20
     } else {
         $result = Invoke-DriverInstallSteps @stepArgs
+        if ($result.Action -eq 'Keep' -and -not $progress.Changing) {
+            Write-Host 'the driver is the one already installed: left alone'
+        }
     }
     if ($NoAppAfterwards -and $result.Result -ne 'test-signing-off') {
         # No copy of the app runs after Setup, so the app's output would play
@@ -1943,8 +1951,17 @@ function Invoke-DriverInstall {
     $result
 }
 
+# Setup reads this line from the running script before the first change.
+function Start-DriverChange($Progress, [string]$Reason) {
+    if (-not $Progress.Changing) {
+        Write-Host "installing the driver: $Reason"
+        $Progress.Changing = $true
+    }
+}
+
 function Invoke-DriverInstallSteps {
     param(
+        [hashtable]$Progress,
         [string]$PackageDir,
         [string]$PreviousCertificate,
         [bool]$AllowTestBuild,
@@ -2012,7 +2029,11 @@ function Invoke-DriverInstallSteps {
     # output's device.
     $rolesByDevice = @{}
     foreach ($d in $devices) {
-        $ids = @($present | Where-Object { $devices.Count -eq 1 -or (Test-EndpointOfDevice $_ $d.InstanceId) } | ForEach-Object { $_.Id })
+        if ($devices.Count -eq 1) {
+            $rolesByDevice[$d.InstanceId] = $rolesBefore
+            break
+        }
+        $ids = @($present | Where-Object { Test-EndpointOfDevice $_ $d.InstanceId } | ForEach-Object { $_.Id })
         $rolesByDevice[$d.InstanceId] = @(if ($ids.Count) { & $Tools.DefaultRoles $ids })
     }
     $preferred = ''
@@ -2034,7 +2055,7 @@ function Invoke-DriverInstallSteps {
     }
     # A device is rebuilt for a missing output only when Windows has no Stream
     # To Speaker output at all, found by name, and its sound services run.
-    $audioRunning = [bool](& $Tools.AudioRunning)
+    $audioRunning = -not $present.Count -and $devices.Count -gt 0 -and (& $Tools.AudioRunning)
     if (-not $present.Count -and $devices.Count) {
         Write-Step "Windows has no Stream To Speaker sound output$(if (-not $audioRunning) { ', and its sound services (Windows Audio, Windows Audio Endpoint Builder) are not running: none can appear until they run' })."
     }
@@ -2045,8 +2066,10 @@ function Invoke-DriverInstallSteps {
 
     # 3. The new package goes into the driver store first; a package Windows
     #    refuses changes nothing.
-    $packagesBefore = @(& $Tools.GetPackages)
     if ($plan.Action -ne 'Keep') {
+        # Only rollback of a newly trusted package needs the inventory before staging.
+        if ($newlyTrusted) { $packagesBefore = @(& $Tools.GetPackages) }
+        Start-DriverChange $Progress $plan.Reason
         $code = & $Tools.Stage $inf
         if ($code -eq 3010) {
             $windowsRestart = $true
@@ -2058,6 +2081,7 @@ function Invoke-DriverInstallSteps {
                 $null = & $Tools.RecordCerts @($recorded | Where-Object { $_ -ne $currentCert })
             }
             $r = New-DriverResult 'stage-failed' 20
+            $r.ToolCode = $code
             $r.KeptBefore = $devices.Count -gt 0
             $r.Action = $plan.Action
             $r.WasDefault = $rolesBefore.Count -gt 0
@@ -2090,10 +2114,11 @@ function Invoke-DriverInstallSteps {
     #    when a change fails, what became of the old device is read back.
     $oldIds = @($devices | ForEach-Object { $_.InstanceId })
     $failed = {
-        param([int]$Problem = 0)
+        param([int]$Problem = 0, $ToolCode = $null)
         $r = New-DriverResult 'device-failed' 21
         $r.Action = $plan.Action
         $r.Problem = $Problem
+        $r.ToolCode = $ToolCode
         $r.KeptBefore = Test-DeviceAsBefore -Before $plan.Device -Now @(& $Tools.GetDevices)
         $r
     }
@@ -2125,7 +2150,7 @@ function Invoke-DriverInstallSteps {
         if ($code -eq 1) { $windowsRestart = $true }
         elseif ($code -ne 0) {
             & $undo
-            return (& $failed)
+            return (& $failed -ToolCode $code)
         }
     } elseif ($plan.Action -eq 'Create') {
         $orphans = @(Select-OrphanedEndpoints $endpoints)
@@ -2138,7 +2163,7 @@ function Invoke-DriverInstallSteps {
         if ($code -eq 1) { $windowsRestart = $true }
         elseif ($code -ne 0) {
             & $undo
-            return (& $failed)
+            return (& $failed -ToolCode $code)
         }
     } elseif ($plan.Action -eq 'Rebuild') {
         $code = & $Tools.CreateDevice $inf
@@ -2146,14 +2171,17 @@ function Invoke-DriverInstallSteps {
         elseif ($code -ne 0) {
             & $removeNew
             & $undo
-            return (& $failed)
+            return (& $failed -ToolCode $code)
         }
     }
 
     # 5. The device as Windows has it now: the new one after a rebuild or a
     #    create, else the one kept.
-    $device = $null
-    for ($i = 1; $i -le $DeviceAttempts; $i++) {
+    $now = $devices
+    $device = $plan.Device
+    $needDeviceCheck = $plan.Action -ne 'Keep' -or $device.ProblemCode -ne 0
+    if ($needDeviceCheck) { $device = $null }
+    for ($i = 1; $needDeviceCheck -and $i -le $DeviceAttempts; $i++) {
         $now = @(& $Tools.GetDevices)
         $candidates = if ($plan.Action -eq 'Rebuild' -or $plan.Action -eq 'Create') {
             @($now | Where-Object { $oldIds -notcontains $_.InstanceId })
@@ -2178,6 +2206,7 @@ function Invoke-DriverInstallSteps {
     # The devices beyond the one kept (and, in a rebuild, the old one) go now.
     $removing = @($plan.RemoveDevices)
     foreach ($x in $removing) {
+        Start-DriverChange $Progress 'removing extra Stream To Speaker devices'
         Write-Step "Removing the device $($x.InstanceId)..."
         $null = & $Tools.RemoveDevice $x.InstanceId
     }
@@ -2186,7 +2215,7 @@ function Invoke-DriverInstallSteps {
         $gone = & $Tools.RemoveEndpoints $endpoints
         if (@($gone.Failed).Count) { Write-Step "  Windows kept $(@($gone.Failed).Count) cached entr$(if (@($gone.Failed).Count -eq 1) { 'y' } else { 'ies' }) of the old output." }
     }
-    $now = @(& $Tools.GetDevices)
+    if ($removing.Count) { $now = @(& $Tools.GetDevices) }
     $extrasLeft = @($now | Where-Object { $_.InstanceId -ne $device.InstanceId }).Count
     Write-Step "Device $($device.InstanceId): $(Get-DeviceProblemText $device.ProblemCode); driver package $($device.InfName)"
     if ($extrasLeft) { Write-Step "$extrasLeft other Stream To Speaker device(s) could not be removed." }
@@ -2249,8 +2278,11 @@ function Invoke-DriverInstallSteps {
     # 8. The sound output: every Stream To Speaker output that is there now,
     #    except one Windows records as another Stream To Speaker device's.
     $otherIds = @($oldIds + @($now | ForEach-Object { $_.InstanceId }) | Select-Object -Unique)
-    $ours = @()
-    for ($i = 1; $i -le $EndpointAttempts; $i++) {
+    # Without a device change, the initial inventory already describes its output.
+    $deviceKept = -not $needDeviceCheck -and -not $removing.Count
+    $ours = @(if ($deviceKept) { $present })
+    $outputChanged = $false
+    for ($i = 1; -not $ours.Count -and $i -le $EndpointAttempts; $i++) {
         $ours = @(Select-DeviceEndpoints -Endpoints @(& $Tools.GetEndpoints) -InstanceId $device.InstanceId -OtherInstanceIds $otherIds)
         if ($ours.Count) {
             if ($i -gt 1) { Write-Step "The sound output appeared after $i tries." }
@@ -2271,9 +2303,15 @@ function Invoke-DriverInstallSteps {
         return $result
     }
     foreach ($ep in $ours) {
-        $changes = @(Get-EndpointChanges -Endpoint $ep -MakeVisible ($plan.Action -ne 'Keep'))
+        $changes = @(Get-EndpointChanges -Endpoint $ep -MakeVisible ($plan.Action -ne 'Keep') -KeepComposedName:$deviceKept)
         Write-Step "Sound output $($ep.Guid) ($(Format-EndpointName $ep.FriendlyName)): $(if ($changes.Count) { 'setting ' + ($changes -join ', ') } else { 'nothing to change' })"
-        if ($changes.Count) { $null = & $Tools.SetEndpoint $ep $changes $StsProductName }
+        if ($changes.Count) {
+            # Writing an output's settings changes neither the driver nor the
+            # device and stops no sound, so it is not announced as installing
+            # the driver. It is in the log (the line above and one per setting).
+            $outputChanged = $true
+            $null = & $Tools.SetEndpoint $ep $changes $StsProductName
+        }
     }
     if ($rolesBefore.Count -and ($removing.Count -or $plan.Action -eq 'Update')) {
         # Removing a device took the roles its output held, and while a
@@ -2286,8 +2324,13 @@ function Invoke-DriverInstallSteps {
             Write-Step ("  Windows plays to it again for role {0}: HRESULT 0x{1:X8}" -f $role, $hr)
         }
     }
-    $after = @(Select-DeviceEndpoints -Endpoints @(& $Tools.GetEndpoints) -InstanceId $device.InstanceId -OtherInstanceIds $otherIds)
-    $rolesAfter = @(if ($after.Count) { & $Tools.DefaultRoles @($after | ForEach-Object { $_.Id }) })
+    if (-not $deviceKept -or $outputChanged -or -not $present.Count) {
+        $after = @(Select-DeviceEndpoints -Endpoints @(& $Tools.GetEndpoints) -InstanceId $device.InstanceId -OtherInstanceIds $otherIds)
+        $rolesAfter = @(if ($after.Count) { & $Tools.DefaultRoles @($after | ForEach-Object { $_.Id }) })
+    } else {
+        $after = $ours
+        $rolesAfter = $rolesBefore
+    }
     $result.IsDefault = $rolesAfter.Count -gt 0
     $lost = @($rolesBefore | Where-Object { $rolesAfter -notcontains $_ })
     if ($lost.Count) { Write-Step "Windows no longer plays to Stream To Speaker for role(s) $($lost -join ', ')." }
@@ -2307,4 +2350,52 @@ function Format-DriverResult($Result) {
         [int]$Result.Problem, [int][bool]$Result.KeptBefore, $(if ($Result.Action) { $Result.Action } else { 'none' }),
         [int]$Result.ExtrasRemoved, [int]$Result.ExtrasLeft, [int][bool]$Result.WasDefault, [int][bool]$Result.IsDefault,
         [int][bool]$Result.SoundMoved, [int][bool]$Result.Reinstalled
+}
+
+# Only fixed outcomes, numbers and flags enter the report. The transcript
+# and Windows' descriptions can include account, computer and speaker names.
+function Save-SetupProblemReport($Result, [string]$LogDirectory, [version]$SetupVersion, [bool]$TestBuild, [bool]$HasCatalog) {
+    $outcomes = @('test-signing-off', 'trust-failed', 'stage-failed', 'device-failed',
+                  'driver-not-started', 'endpoint-missing', 'endpoint-off')
+    if ($outcomes -cnotcontains $Result.Result -or (Test-PathHasLink $LogDirectory)) { return $false }
+    $path = Join-Path $LogDirectory 'setup-problem.txt'
+    $temp = Join-Path $LogDirectory ([IO.Path]::GetRandomFileName())
+    $created = $false
+    try {
+        $lines = @(
+            'Stream To Speaker Setup'
+            "Setup version: $SetupVersion"
+            "Recorded (UTC): $([DateTime]::UtcNow.ToString('u'))"
+            "Windows build: $([Environment]::OSVersion.Version.Build)"
+            "Test build: $TestBuild"
+            "Driver catalog included: $HasCatalog"
+            "Driver step: $($Result.Result)"
+            "Restart requested by driver step: $([bool]$Result.Restart)"
+        )
+        if (@('Keep', 'Create', 'Update', 'Rebuild') -ccontains $Result.Action) { $lines += "Device action: $($Result.Action)" }
+        if ($Result.Problem -ne 0 -or $Result.Result -in 'driver-not-started', 'endpoint-missing', 'endpoint-off') {
+            $lines += "Device Manager problem code: $([int]$Result.Problem)"
+        }
+        if ($Result.Result -in 'stage-failed', 'device-failed') { $lines += "Previous driver kept: $([bool]$Result.KeptBefore)" }
+        if ($null -ne $Result.ToolCode) { $lines += "Driver tool exit code: $([int]$Result.ToolCode)" }
+        $stream = [IO.File]::Open($temp, 'CreateNew', 'Write', 'None')
+        $created = $true
+        try {
+            $bytes = [Text.Encoding]::UTF8.GetBytes(($lines -join "`r`n") + "`r`n")
+            $stream.Write($bytes, 0, $bytes.Length)
+        } finally { $stream.Dispose() }
+        if ([IO.File]::Exists($path)) {
+            if (Test-PathHasLink $path) { return $false }
+            [IO.File]::Replace($temp, $path, [System.Management.Automation.Language.NullString]::Value)
+        } else {
+            [IO.File]::Move($temp, $path)
+        }
+        return $true
+    } catch {
+        return $false
+    } finally {
+        if ($created -and [IO.File]::Exists($temp)) {
+            try { [IO.File]::Delete($temp) } catch { }
+        }
+    }
 }

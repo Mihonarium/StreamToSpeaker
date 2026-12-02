@@ -20,8 +20,8 @@ impl Remote for AppRemote {
         self.0.engine_view().map(|view| phone::status(&view))
     }
 
-    fn select(&self, id: &str) -> Result<(), Declined> {
-        self.0.switch_from_remote(id)
+    fn select(&self, id: &str, from_phone: bool) -> Result<(), Declined> {
+        self.0.switch_from_remote_surface(id, if from_phone { Surface::Phone } else { Surface::Api })
     }
 
     fn volume(&self, place: Option<&str>, level: Option<u8>, muted: Option<bool>) -> Result<(), Declined> {
@@ -43,7 +43,7 @@ impl Remote for AppRemote {
                 }
             },
         };
-        let cmd = delay_command(speaker.clone(), ask);
+        let cmd = delay_command(&view, speaker.clone(), ask)?;
         if let Some(target) = connection {
             if view.scene.situation.place_speaker() != Some(&speaker) || target != phone::delay_connection(&view.scene) {
                 return Err(Declined::Refused(phone::act_gone(view.lang)));
@@ -52,10 +52,12 @@ impl Remote for AppRemote {
         } else { self.0.command_and_wait(Surface::Api, cmd) }
     }
 
-    fn act(&self, act: &str) -> Result<(), Declined> {
+    fn act(&self, act: &str, from_phone: bool) -> Result<(), Declined> {
         let view = self.0.engine_view().ok_or_else(not_running)?;
+        // Sent as what it came from: the engine decides what each may do.
+        let from = if from_phone { Surface::Phone } else { Surface::Api };
         match phone::act(&view, act) {
-            Some(command) => self.0.command_and_wait(Surface::Api, command),
+            Some(command) => self.0.command_and_wait(from, command),
             None => Err(Declined::Refused(phone::act_gone(view.lang))),
         }
     }
@@ -65,13 +67,18 @@ fn not_running() -> Declined {
     Declined::Failed(format!("{} isn't running.", crate::PRODUCT_NAME))
 }
 
-/// The panel's command for what `POST /api/delay` asked of `speaker`.
-fn delay_command(speaker: crate::model::SpeakerId, ask: DelayAsk) -> Command {
-    match ask {
+/// Translate a delay requested by the phone editor or the scripting API.
+fn delay_command(view: &crate::model::Snapshot, speaker: crate::model::SpeakerId, ask: DelayAsk) -> Result<Command, Declined> {
+    Ok(match ask {
         DelayAsk::Step(step) => Command::ChangeDelay { speaker, step },
         DelayAsk::To(ms) => Command::SetDelay { speaker, ms },
+        DelayAsk::Heard(ms) => {
+            let way = view.scene.speaker(&speaker).and_then(|s| s.ways.iter().find(|w| w.way == s.way))
+                .ok_or_else(|| Declined::Refused(phone::act_gone(view.lang)))?;
+            Command::ChangeDelay { speaker, step: way.delay.exact_step(ms) }
+        }
         DelayAsk::Default => Command::UseDefaultDelay(speaker),
-    }
+    })
 }
 
 /// The commands that set the place's volume as asked, for `place` (the
@@ -111,6 +118,33 @@ mod tests {
         view(samples::named(sample), Some(&samples::kitchen()), false, 1)
     }
 
+    /// The paused-speaker button goes to the engine from where it was
+    /// pressed: the phone page as the phone, a script as a script.
+    #[test]
+    fn the_paused_speaker_button_is_sent_from_where_it_was_pressed() {
+        use crate::model::{command::ticket, Effect, Outcome, PortCore, situation::Standing};
+        for (from_phone, surface) in [(true, Surface::Phone), (false, Surface::Api)] {
+            let mut scene = samples::named("kitchen-playing");
+            let kitchen = samples::kitchen();
+            scene.situation.standing.push(Standing::PausedAtSpeaker { speaker: kitchen.clone() });
+            let port = Arc::new(PortCore::new(view(scene, None, false, 1)));
+            let app = App::for_tests();
+            assert!(app.engine_port.set(Arc::downgrade(&port)).is_ok());
+            let snapshot = port.snapshot();
+            app.set_command_sink(Box::new(move |from, cmd| {
+                assert_eq!((from, cmd), (surface, Command::PlayOnSpeaker(kitchen.clone())));
+                let (reply, ticket) = ticket();
+                reply.send(Outcome { result: Ok(Effect::Done), snapshot: snapshot.clone() });
+                ticket
+            }));
+            let page = for_app(app);
+            let buttons = page.status().unwrap().message.unwrap().offers.buttons;
+            assert_eq!(buttons.len(), 1);
+            assert_eq!(buttons[0].label, "Play on Kitchen");
+            page.act(&buttons[0].act, from_phone).unwrap();
+        }
+    }
+
     #[test]
     fn the_volume_goes_to_the_place_the_asker_saw_and_nowhere_else() {
         let v = snapshot("kitchen-playing");
@@ -147,10 +181,10 @@ mod tests {
     fn the_delay_typed_in_and_the_default_are_the_panels_commands() {
         let k = samples::kitchen();
         assert_eq!(
-            delay_command(k.clone(), DelayAsk::Step(DelayStep::Remove(25))),
+            delay_command(&snapshot("kitchen-playing"), k.clone(), DelayAsk::Step(DelayStep::Remove(25))).unwrap(),
             Command::ChangeDelay { speaker: k.clone(), step: DelayStep::Remove(25) }
         );
-        assert_eq!(delay_command(k.clone(), DelayAsk::To(180)), Command::SetDelay { speaker: k.clone(), ms: 180 });
-        assert_eq!(delay_command(k.clone(), DelayAsk::Default), Command::UseDefaultDelay(k));
+        assert_eq!(delay_command(&snapshot("kitchen-playing"), k.clone(), DelayAsk::To(180)).unwrap(), Command::SetDelay { speaker: k.clone(), ms: 180 });
+        assert_eq!(delay_command(&snapshot("kitchen-playing"), k.clone(), DelayAsk::Default).unwrap(), Command::UseDefaultDelay(k));
     }
 }

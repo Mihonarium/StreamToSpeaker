@@ -37,12 +37,17 @@ impl<'a> Switch<'a> {
 
     /// Draw it; the new value when the person flipped it.
     pub fn show(self, ui: &mut Ui) -> Option<bool> {
+        self.show_focused(ui, false)
+    }
+
+    pub(crate) fn show_focused(self, ui: &mut Ui, focus: bool) -> Option<bool> {
         let t = Theme::of(ui.ctx());
         let words = if self.on { "On" } else { "Off" };
         let galley = self.state_words.then(|| ui.painter().layout_no_wrap(words.into(), t.font(size::CONTROL), t.c.text));
         let words_w = galley.as_ref().map_or(0.0, |g| g.size().x + 12.0);
         let sense = if self.enabled { Sense::click() } else { Sense::hover() };
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(words_w + 40.0, 24.0), sense);
+        if focus { resp.request_focus(); resp.scroll_to_me(Some(egui::Align::Center)); }
         resp.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, self.enabled, self.on, self.name));
         let l = look_as(ui, &resp, self.name);
         let p = ui.painter();
@@ -97,6 +102,46 @@ fn titled(ui: &Ui, left: f32, top: f32, width: f32, title: &str, description: Op
     (out, h)
 }
 
+/// The selected radio row owns a group's one Tab stop. The stable ID follows
+/// the selection when the model publishes the result of a keyboard choice.
+pub(crate) struct RadioGroup {
+    id: egui::Id,
+    selected: usize,
+    pub target: Option<usize>,
+}
+
+impl RadioGroup {
+    pub(crate) fn new(ui: &Ui, name: impl std::hash::Hash, selected: usize, count: usize, enabled: bool) -> Self {
+        let id = ui.make_persistent_id(name);
+        let mut target = None;
+        if enabled && count > 1 && ui.memory(|m| m.has_focus(id)) {
+            ui.input_mut(|i| {
+                use egui::{Key::*, Modifiers};
+                if i.consume_key(Modifiers::NONE, ArrowDown) || i.consume_key(Modifiers::NONE, ArrowRight) {
+                    target = Some((selected + 1) % count);
+                } else if i.consume_key(Modifiers::NONE, ArrowUp) || i.consume_key(Modifiers::NONE, ArrowLeft) {
+                    target = Some((selected + count - 1) % count);
+                }
+            });
+        }
+        Self { id, selected, target }
+    }
+
+    pub(crate) fn row(&self, ui: &Ui, rect: Rect, index: usize, enabled: bool) -> egui::Response {
+        let current = index == self.selected;
+        let id = if current { self.id } else { self.id.with(index) };
+        let sense = Sense { click: enabled, drag: false, focusable: enabled && current };
+        let r = ui.interact(rect, id, sense);
+        if r.clicked() { ui.memory_mut(|m| m.request_focus(self.id)); }
+        if enabled && current {
+            ui.memory_mut(|m| m.set_focus_lock_filter(self.id, egui::EventFilter {
+                horizontal_arrows: true, vertical_arrows: true, ..Default::default()
+            }));
+        }
+        r
+    }
+}
+
 /// One of a set of choices (a radio button), with its title and an
 /// optional description under it.
 #[must_use = "call .show(ui)"]
@@ -124,7 +169,13 @@ impl<'a> Choice<'a> {
 
     /// Draw it; true when the person chose it (and it wasn't chosen).
     pub fn show(self, ui: &mut Ui) -> bool {
-        let (rect, l, resp) = mark_row(ui, self.title, self.description, self.enabled, WidgetType::RadioButton, self.selected);
+        let selected = self.selected;
+        self.clicked(ui, None) && !selected
+    }
+
+    /// A click also counts when the person explicitly chooses the displayed default.
+    pub(crate) fn clicked(self, ui: &mut Ui, group: Option<(&RadioGroup, usize)>) -> bool {
+        let (rect, l, resp) = mark_row(ui, self.title, self.description, self.enabled, WidgetType::RadioButton, self.selected, group);
         let t = Theme::of(ui.ctx());
         let p = ui.painter();
         let c = egui::pos2(rect.left() + 9.0, rect.top() + 1.0 + 9.0);
@@ -163,7 +214,7 @@ impl<'a> Choice<'a> {
         if l.focused {
             focus_ring(p, Rect::from_center_size(c, Vec2::splat(18.0)), 9.0, true, &t);
         }
-        self.enabled && !self.selected && resp.clicked()
+        self.enabled && (resp.clicked() || group.is_some_and(|(g, i)| g.target == Some(i)))
     }
 }
 
@@ -192,9 +243,10 @@ impl<'a> Check<'a> {
     }
 
     /// Draw it; the new value when the person ticked or unticked it.
-    pub fn show(self, ui: &mut Ui) -> Option<bool> {
-        let (rect, l, resp) = mark_row(ui, self.title, self.description, self.enabled, WidgetType::Checkbox, self.checked);
+    pub fn show(mut self, ui: &mut Ui) -> Option<bool> {
         let t = Theme::of(ui.ctx());
+        if t.mode.contrast().is_some() { self.enabled &= ui.is_enabled(); }
+        let (rect, l, resp) = mark_row(ui, self.title, self.description, self.enabled, WidgetType::Checkbox, self.checked, None);
         let p = ui.painter();
         let b = Rect::from_min_size(egui::pos2(rect.left(), rect.top() + 1.0), Vec2::splat(18.0));
         if self.checked {
@@ -229,21 +281,35 @@ impl<'a> Check<'a> {
 
 /// A row for a choice or tick box: an 18-point mark at the left, the title
 /// and description beside it; the whole row is clickable.
-fn mark_row(ui: &mut Ui, title: &str, description: Option<&str>, enabled: bool, typ: WidgetType, on: bool) -> (Rect, Look, egui::Response) {
+fn mark_row(ui: &mut Ui, title: &str, description: Option<&str>, enabled: bool, typ: WidgetType, on: bool, group: Option<(&RadioGroup, usize)>) -> (Rect, Look, egui::Response) {
     let width = ui.available_width();
     let text_left = 28.0;
     let probe = ui.cursor().min;
     let (galleys, text_h) = titled(ui, probe.x + text_left, probe.y, width - text_left, title, description, enabled);
     let height = text_h.max(20.0);
     let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), sense);
+    let (rect, resp) = if let Some((g, index)) = group {
+        let (_, rect) = ui.allocate_space(Vec2::new(width, height));
+        (rect, g.row(ui, rect, index, enabled))
+    } else { ui.allocate_exact_size(Vec2::new(width, height), sense) };
     resp.widget_info(|| WidgetInfo::selected(typ, enabled, on, title));
+    if let Some(description) = description {
+        ui.ctx().accesskit_node_builder(resp.id, |node| node.set_description(description));
+    }
     let l = look_as(ui, &resp, title);
     let shift = rect.min - probe;
     for (pos, g, color) in galleys {
         ui.painter().galley(pos + shift, g, color);
     }
     (rect, l, resp)
+}
+
+/// Horizontal space reserved for the chevron and the margins around the value.
+const DROP_DOWN_CHROME: f32 = 46.0;
+
+// Galley::size rounds to whole points. Measure the single painted row before rounding.
+fn value_width(galley: &egui::Galley) -> f32 {
+    galley.rows.first().map_or(0.0, |row| row.rect.width())
 }
 
 /// A drop-down: the chosen value in a box with a chevron; a click opens
@@ -275,16 +341,20 @@ impl<'a> DropDown<'a> {
         self
     }
 
+    pub(crate) fn natural_width(&self, ui: &Ui) -> f32 {
+        let font = Theme::of(ui.ctx()).font(size::CONTROL);
+        let widest = self.options.iter().map(|o| {
+            let g = ui.painter().layout_no_wrap(o.replace(['\r', '\n'], " "), font.clone(), Color32::PLACEHOLDER);
+            value_width(&g)
+        }).fold(0.0, f32::max);
+        widest.ceil() + DROP_DOWN_CHROME
+    }
+
     /// Draw it; the index the person picked, when they picked one.
     pub fn show(self, ui: &mut Ui) -> Option<usize> {
         let t = Theme::of(ui.ctx());
         let font = t.font(size::CONTROL);
-        let widest = self
-            .options
-            .iter()
-            .map(|o| ui.painter().layout_no_wrap((*o).to_owned(), font.clone(), Color32::PLACEHOLDER).size().x)
-            .fold(0.0, f32::max);
-        let width = (widest + 20.0 + 26.0).max(self.min_width).min(ui.available_width());
+        let width = self.natural_width(ui).max(self.min_width).min(ui.available_width());
         let sense = if self.enabled { Sense::click() } else { Sense::hover() };
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, space::BUTTON_HEIGHT), sense);
         let current = self.options.get(self.chosen).copied().unwrap_or("");
@@ -293,7 +363,9 @@ impl<'a> DropDown<'a> {
         let popup = self.id.with("list");
         let open = ui.memory(|m| m.is_popup_open(popup));
         let p = ui.painter();
-        let fill = if !self.enabled {
+        let fill = if let Some(system) = t.mode.contrast() {
+            system.button
+        } else if !self.enabled {
             t.c.control.gamma_multiply(0.4)
         } else if l.pressed || open {
             t.c.control_pressed
@@ -304,10 +376,17 @@ impl<'a> DropDown<'a> {
         };
         p.rect_filled(rect, radius::CONTROL, fill);
         p.rect_stroke(rect.shrink(0.5), radius::CONTROL, Stroke::new(1.0_f32, t.c.control_border));
-        let color = if self.enabled { t.c.text } else { t.c.text_disabled };
-        let g = p.layout(current.to_owned(), font, color, width - 46.0);
+        let color = if self.enabled { t.mode.contrast().map_or(t.c.text, |c| c.button_text) } else { t.c.text_disabled };
+        let mut g = p.layout_no_wrap(current.replace(['\r', '\n'], " "), font, color);
+        let room = (width - DROP_DOWN_CHROME).max(0.0);
+        if value_width(&g) > room {
+            let mut job = (*g.job).clone();
+            job.round_output_size_to_nearest_ui_point = false;
+            job.wrap = egui::text::TextWrapping::truncate_at_width(room.floor());
+            g = ui.fonts(|f| f.layout_job(job));
+        }
         p.galley(egui::pos2(rect.left() + 10.0, rect.center().y - g.size().y / 2.0), g, color);
-        Icon::ChevronDown.paint(p, Rect::from_center_size(egui::pos2(rect.right() - 18.0, rect.center().y), Vec2::splat(16.0)), t.c.text_secondary);
+        Icon::ChevronDown.paint(p, Rect::from_center_size(egui::pos2(rect.right() - 18.0, rect.center().y), Vec2::splat(16.0)), t.mode.contrast().map_or(t.c.text_secondary, |_| color));
         if l.focused {
             focus_ring(p, rect, radius::CONTROL, true, &t);
         }
@@ -329,6 +408,11 @@ impl<'a> DropDown<'a> {
         }
         picked.filter(|i| *i != self.chosen)
     }
+}
+
+/// A single-line editor releases the keyboard when Enter submits its value.
+pub(crate) fn submitted(response: &egui::Response) -> bool {
+    response.lost_focus() && response.ctx.input(|i| i.key_pressed(egui::Key::Enter))
 }
 
 /// A one-line text field.
@@ -389,11 +473,90 @@ impl<'a> TextField<'a> {
             edit = edit.hint_text(egui::RichText::new(h).color(t.c.text_disabled));
         }
         let edit_rect = rect.shrink2(Vec2::new(10.0, 2.0));
-        let resp = super::inside(ui, edit_rect, |ui: &mut Ui| ui.add_sized(edit_rect.size(), edit));
+        let resp = super::inside(ui, edit_rect, |ui: &mut Ui| ui.add_sized(edit_rect.size(), text_edit(edit, self.enabled)));
         resp.widget_info(|| WidgetInfo::labeled(WidgetType::TextEdit, true, self.name));
         let mut l = look_as(ui, &resp, self.name);
         l.enabled = self.enabled;
         ui.painter().set(bg, field_shapes(rect, l, &t));
         resp
+    }
+}
+
+/// Use the window text colour in the field and the highlight text colour
+/// over the portion the person selected.
+pub(crate) fn text_edit(edit: egui::TextEdit<'_>, enabled: bool) -> impl egui::Widget + '_ {
+    move |ui: &mut Ui| {
+        let Some(system) = Theme::of(ui.ctx()).mode.contrast() else {
+            return edit.show(ui).response;
+        };
+        let ink = if enabled && ui.is_enabled() { system.text } else { system.disabled };
+        let out = edit.text_color(ink).show(ui);
+        if let Some(range) = out.cursor_range.filter(|r| out.response.has_focus() && !r.is_empty()) {
+            let [first, last] = range.sorted_cursors().map(|c| c.rcursor);
+            let clip = out.text_clip_rect.intersect(ui.clip_rect());
+            for index in first.row..=last.row {
+                let row = &out.galley.rows[index];
+                let mut rect = row.rect;
+                if index == first.row { rect.min.x = row.x_offset(first.column); }
+                if index == last.row { rect.max.x = row.x_offset(last.column); }
+                let selected = rect.translate(out.galley_pos.to_vec2()).intersect(clip);
+                if selected.is_positive() {
+                    ui.painter().with_clip_rect(selected).galley_with_override_text_color(
+                        out.galley_pos, out.galley.clone(), system.highlight_text,
+                    );
+                }
+            }
+        }
+        out.response
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::{preview, theme::Mode};
+
+    #[test]
+    fn a_checkbox_in_a_disabled_form_uses_the_system_disabled_text() {
+        let c = preview::CONTRAST;
+        let ctx = preview::context(crate::fonts::definitions(&[], &mut |_| None).0, Mode::Contrast(c));
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                crate::ui::enabled_ui(ui, false, |ui| Check::new(true, "Diagnostics").show(ui));
+            });
+        });
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+            if t.galley.text() == "Diagnostics" && t.galley.job.sections[0].format.color == c.disabled)));
+    }
+
+    #[test]
+    fn editable_and_selected_words_use_the_two_system_text_colours() {
+        let c = preview::CONTRAST;
+        let ctx = preview::context(crate::fonts::definitions(&[], &mut |_| None).0, Mode::Contrast(c));
+        let id = egui::Id::new("note");
+        let mut note = String::from("A longer note");
+        let mut frame = || ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.add(text_edit(egui::TextEdit::multiline(&mut note).id(id), true));
+            });
+        });
+        frame();
+        ctx.memory_mut(|m| m.request_focus(id));
+        let mut state = egui::TextEdit::load_state(&ctx, id).unwrap();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(2), egui::text::CCursor::new(8),
+        )));
+        state.store(&ctx, id);
+        let output = frame();
+        let mut text = output.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "A longer note" => Some((t, s.clip_rect)),
+            _ => None,
+        });
+        let (whole, _) = text.next().unwrap();
+        assert_eq!(whole.galley.job.sections[0].format.color, c.text);
+        let (selected, clip) = text.next().unwrap();
+        assert_eq!(selected.override_text_color, Some(c.highlight_text));
+        let row = &whole.galley.rows[0];
+        assert_eq!(clip.x_range(), whole.pos.x + row.x_offset(2)..=whole.pos.x + row.x_offset(8));
     }
 }

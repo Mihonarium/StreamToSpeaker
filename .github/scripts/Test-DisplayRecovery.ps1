@@ -87,13 +87,24 @@ public static class DisplayRig
     [DllImport("user32.dll")]
     public static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
     [DllImport("user32.dll")]
+    public static extern bool GetClientRect(IntPtr hwnd, out RECT rect);
+    [DllImport("user32.dll")]
+    public static extern bool ClientToScreen(IntPtr hwnd, ref Point point);
+    [DllImport("user32.dll")]
+    public static extern IntPtr WindowFromPoint(Point point);
+    [DllImport("user32.dll")]
     public static extern bool PostMessageW(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")]
     public static extern IntPtr SendMessageTimeoutW(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result);
     [DllImport("user32.dll")]
-    public static extern bool SetCursorPos(int x, int y);
+    private static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")]
     public static extern bool LockWorkStation();
+
+    public static bool PointAt(IntPtr hwnd, int x, int y)
+    {
+        return WindowFromPoint(new Point(x, y)) == hwnd && SetCursorPos(x, y);
+    }
 
     // The top-level window of process pid in window class cls titled exactly
     // title, shown or not; zero when it has none. (Called from C#, so no
@@ -203,32 +214,50 @@ function Save-Picture($proc, [string]$name) {
     }
 }
 
-# Whether the window still draws: with the pointer away from it and then on
-# a point of it, what it shows must differ somewhere (a row lights up when
-# pointed at). The window shows nothing that moves by itself (no level
-# meter), so this is the sign that frames are still drawn. A few points and
-# a few tries, for frames refused on purpose in between.
+# Hold the pointer still while a refused frame is retried. Both transitions
+# get longer than the six-second injection cycle.
+function Wait-RowPixels([IntPtr]$hwnd, $patch, [byte[]]$away, [bool]$same) {
+    $point = [Drawing.Point]::new($patch.Left, $patch.Top)
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        Start-Sleep -Milliseconds 200
+        if ([DisplayRig]::WindowFromPoint($point) -ne $hwnd) { return $false }
+        if ([DisplayRig]::Same($away, [DisplayRig]::Grab($patch)) -eq $same) { return $true }
+    } while ($timer.Elapsed.TotalSeconds -lt 8)
+    return $false
+}
+
+# The ordinary window opens on the panel. This PC is its first row. In the
+# 382-point-wide client its centre is 143 points from the top (116 header,
+# 1 rule, 6 inset, half a 40-point row). The notice and footer are below it.
 function Test-Drawing([IntPtr]$hwnd) {
-    for ($try = 1; $try -le 3; $try++) {
-        $r = Get-WindowRect $hwnd
-        if ($null -eq $r) { return $false }
-        $x = [int](($r.Left + $r.Right) / 2)
-        [void][DisplayRig]::SetCursorPos($r.Left - 40, $r.Top - 40)
-        Start-Sleep -Milliseconds 700
-        $away = [DisplayRig]::Grab($r)
-        foreach ($f in 0.25, 0.4, 0.55, 0.7, 0.85) {
-            [void][DisplayRig]::SetCursorPos($x, [int]($r.Top + ($r.Bottom - $r.Top) * $f))
-            Start-Sleep -Milliseconds 700
-            $on = [DisplayRig]::Grab($r)
-            if (-not [DisplayRig]::Same($away, $on)) {
-                [void][DisplayRig]::SetCursorPos($r.Left - 40, $r.Top - 40)
-                return $true
-            }
-        }
-        Start-Sleep -Seconds 2
+    $client = New-Object DisplayRig+RECT
+    $origin = [Drawing.Point]::Empty
+    if (-not [DisplayRig]::GetClientRect($hwnd, [ref]$client) -or
+        -not [DisplayRig]::ClientToScreen($hwnd, [ref]$origin)) { return $false }
+    $rowY = $origin.Y + [int]($client.Right * 143 / 382)
+    $x = $origin.X + [int]($client.Right / 2)
+    $offY = $origin.Y + [int]($client.Right / 4) # empty space in the header
+    # Watch the row fill beside the pointer, inside the client on both moves.
+    $patch = New-Object DisplayRig+RECT
+    $patch.Left = $origin.X + [int]($client.Right / 3)
+    $patch.Right = $patch.Left + 4
+    $patch.Top = $rowY - 2
+    $patch.Bottom = $rowY + 2
+    if ($patch.Bottom -gt $origin.Y + $client.Bottom -or
+        -not [DisplayRig]::PointAt($hwnd, $x, $offY)) { return $false }
+
+    Start-Sleep -Seconds 6 # let the unhovered frame reach the screen first
+    $away = [DisplayRig]::Grab($patch)
+    if (-not [DisplayRig]::PointAt($hwnd, $x, $rowY)) { return $false }
+    try {
+        $changed = Wait-RowPixels $hwnd $patch $away $false
+    } finally {
+        $moved = [DisplayRig]::PointAt($hwnd, $x, $offY)
     }
-    [void][DisplayRig]::SetCursorPos($r.Left - 40, $r.Top - 40)
-    $false
+    $restored = $changed -and $moved -and (Wait-RowPixels $hwnd $patch $away $true)
+    Say "  This PC row ($x,$rowY) changed=$changed restored=$restored"
+    return $restored
 }
 
 # Whether the app got through `$moment`: still running, no panic and no

@@ -28,6 +28,15 @@ pub(crate) fn inside<R>(ui: &mut egui::Ui, rect: egui::Rect, add: impl FnOnce(&m
     add(&mut child)
 }
 
+/// Keep the system's contrast colours in a disabled group of controls.
+pub(crate) fn enabled_ui<R>(ui: &mut egui::Ui, enabled: bool, draw: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    if !enabled && theme::Theme::of(ui.ctx()).mode.contrast().is_some() {
+        ui.scope_builder(egui::UiBuilder::new().disabled(), draw).inner
+    } else {
+        ui.add_enabled_ui(enabled, draw).inner
+    }
+}
+
 /// Every scene the preview can draw. Each surface adds its own here.
 pub fn scenes() -> Vec<preview::Scene> {
     let mut all = Vec::new();

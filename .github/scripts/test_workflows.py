@@ -149,9 +149,9 @@ def step_field(step, key):
     return None
 
 
-def step_with(step, key):
-    """One of a step's `with:` inputs as written (a trailing comment
-    dropped), or None."""
+def step_with(step, key, block="with"):
+    """One of a step's `with:` inputs (or of another of its blocks, such as
+    `env:`) as written (a trailing comment dropped), or None."""
     base = _depth(step[0]) + 2
     in_with, child = False, None
     for k, line in enumerate(step):
@@ -159,7 +159,7 @@ def step_with(step, key):
         if not _content(text):
             continue
         if _depth(text) <= base:
-            in_with, child = _depth(text) == base and text.strip() == "with:", None
+            in_with, child = _depth(text) == base and text.strip() == f"{block}:", None
             continue
         if in_with:
             child = _depth(text) if child is None else child
@@ -201,6 +201,115 @@ def expression(value):
     """`${{ x }}` or `x` as x with its whitespace removed."""
     m = re.fullmatch(r"\$\{\{(.*)\}\}", (value or "").strip())
     return re.sub(r"\s+", "", m.group(1) if m else (value or ""))
+
+
+def job_block(name, job, key):
+    """The content lines of the block under one of a job's keys in
+    .github/workflows/<name> (`permissions:`, a `>-` condition), each
+    stripped, comments dropped."""
+    out, key_depth, inside = [], None, False
+    for j, line in job_lines(name):
+        if j != job or not _content(line):
+            continue
+        key_depth = _depth(line) if key_depth is None else key_depth
+        if _depth(line) <= key_depth:
+            inside = _depth(line) == key_depth and re.match(rf"^\s*{re.escape(key)}\s*:", line) is not None
+        elif inside:
+            out.append(re.sub(r"\s+#.*$", "", line.strip()))
+    return out
+
+
+def job_condition(name, job):
+    """A job's `if:` as one line (a `>-` block joined), or None."""
+    value = job_fields(name)[job].get("if")
+    if value in ("|", "|-", ">", ">-"):
+        return " ".join(job_block(name, job, "if"))
+    return value
+
+
+def needs_of(fields):
+    """The jobs a job's `needs:` names, written `x` or `[x, y]`."""
+    return [n.strip() for n in (fields.get("needs") or "").strip("[] ").split(",") if n.strip()]
+
+
+def conjuncts(expr):
+    """The terms `&&` joins at the top level of an expression whose
+    whitespace is removed (see expression), or None when `||` joins terms
+    there: then no single term has to hold."""
+    terms, depth, quoted, start, i = [], 0, False, 0, 0
+    while i < len(expr):
+        c = expr[i]
+        if c == "'":
+            quoted = not quoted
+        elif not quoted and c in "()":
+            depth += 1 if c == "(" else -1
+        elif not quoted and depth == 0 and expr.startswith("||", i):
+            return None
+        elif not quoted and depth == 0 and expr.startswith("&&", i):
+            terms.append(expr[start:i])
+            start = i = i + 2
+            continue
+        i += 1
+    return terms + [expr[start:]]
+
+
+STATUS_RE = re.compile(r"(?:always|cancelled|failure|success)\(\)")
+
+
+def gated_on(name, root):
+    """The jobs of .github/workflows/<name> that can run only once job
+    `root` has succeeded in the run. A job whose `if:` has no status
+    function (success(), always(), cancelled(), failure()) gets GitHub's
+    default success(): it runs only when every job it needs succeeded (a
+    failed, cancelled or skipped one did not), so it is gated when one of
+    those is. A status function replaces the default; then the job is
+    gated only when its `if:` requires `needs.<job>.result == 'success'` of
+    a gated job it needs, as a term that has to hold on its own (joined by
+    `&&` at the top level)."""
+    fields = job_fields(name)
+    gated, grew = {root}, True
+    while grew:
+        grew = False
+        for job, f in fields.items():
+            cond = expression(job_condition(name, job))
+            terms = conjuncts(cond)
+            if job in gated or terms is None:
+                continue
+            needs = needs_of(f)
+            statuses = STATUS_RE.findall(cond)
+            if not statuses or (statuses == ["success()"] and "success()" in terms):
+                ok = any(n in gated for n in needs)
+            else:
+                ok = any(f"needs.{n}.result=='success'" in terms for n in needs if n in gated)
+            if ok:
+                gated.add(job)
+                grew = True
+    return gated
+
+
+def lifecycle_chains():
+    """The chains of installer-lifecycle.yml's matrix, as written
+    (`chain: [a, b, c]`)."""
+    for job, line in job_lines("installer-lifecycle.yml"):
+        m = re.fullmatch(r"\s+chain:\s*\[(.*)\]", re.sub(r"\s+#.*$", "", line.rstrip()))
+        if job == "lifecycle" and m:
+            return [c.strip() for c in m.group(1).split(",") if c.strip()]
+    return []
+
+
+def step_chain(step):
+    """The chain a step of the lifecycle runs in: None when its `if:` names
+    no chain (it runs in every chain), the chain when it names exactly one
+    as a term that has to hold on its own (`matrix.chain == '<chain>'`,
+    joined by `&&` at the top level) and the matrix nowhere else, and "?"
+    otherwise (two chains, a chain left out, ...)."""
+    cond = expression(step_field(step, "if"))
+    if "matrix." not in cond:
+        return None
+    named = [t for t in (conjuncts(cond) or []) if re.fullmatch(r"matrix\.chain=='[^']+'", t)]
+    if len(named) == 1 and cond.count("matrix.") == 1:
+        return named[0][len("matrix.chain=='"):-1]
+    return "?"
 
 
 @unittest.skipUnless(HAVE_WORKFLOWS, "the workflow files are not checked out next to this script")
@@ -250,6 +359,68 @@ class ReleaseBuild(unittest.TestCase):
         self.assertTrue(m, timeout)
         self.assertGreater(int(m.group(1)), int(m.group(2)))
 
+    def test_the_tests_keep_a_rust_cache_of_their_own_and_none_on_tags(self):
+        # The tests that gate a release are compiled on v* tags with nothing
+        # restored from an entry another run wrote, as the release exe is,
+        # and get the build's time for it. Elsewhere the job keeps an entry
+        # of its own: rust-cache keys on the job's id when no key is given.
+        steps = jobs_steps("build.yml")["test"]
+        caches = [s for s in steps if "Swatinem/rust-cache@" in (step_field(s, "uses") or "")]
+        self.assertEqual(len(caches), 1)
+        self.assertEqual(expression(step_field(caches[0], "if")), NOT_ON_TAGS, step_text(caches[0]))
+        self.assertEqual((step_with(caches[0], "shared-key"), step_with(caches[0], "key")), (None, None))
+        fields = job_fields("build.yml")
+        self.assertEqual(fields["test"]["timeout-minutes"], fields["build"]["timeout-minutes"])
+
+    def test_rust_caches_are_saved_by_runs_on_main_only(self):
+        # Every other run restores main's entries (or, in the workflows that
+        # run on rig branches, saves none at all), so pull requests and
+        # dispatches don't fill the repository's cache budget with entries
+        # of their own.
+        saving = {}
+        for name in sorted(os.listdir(WORKFLOWS_DIR)):
+            if not name.endswith((".yml", ".yaml")):
+                continue
+            for job, steps in jobs_steps(name).items():
+                for s in steps:
+                    if (step_field(s, "uses") or "").startswith("Swatinem/rust-cache@"):
+                        saving[(name, job)] = expression(step_with(s, "save-if"))
+        self.assertEqual({k: v for k, v in saving.items() if k[0] == "build.yml"},
+                         {("build.yml", job): "github.ref=='refs/heads/main'" for job in ("build", "test", "msrv")})
+        self.assertEqual({k: v for k, v in saving.items() if k[0] != "build.yml" and v != "false"}, {})
+
+    def test_only_the_tests_build_without_lto(self):
+        # Nothing the test job builds ships, so it links without LTO; the
+        # exe `build` hands to signing keeps service/Cargo.toml's release
+        # profile: no CARGO_PROFILE_ setting anywhere else in the file.
+        self.assertEqual(job_block("build.yml", "test", "env"), ['CARGO_PROFILE_RELEASE_LTO: "off"'])
+        settings = [(job, line.strip()) for job, line in job_lines("build.yml")
+                    if _content(line) and "CARGO_PROFILE_" in re.sub(r"\s+#.*$", "", line)]
+        self.assertEqual(settings, [("test", 'CARGO_PROFILE_RELEASE_LTO: "off"')])
+        self.assertNotIn("CARGO_PROFILE_", "\n".join(top_block("build.yml", "env")))
+
+    def test_on_a_tag_the_tests_are_built_with_the_versions_the_release_exe_gets(self):
+        # The crate version stamped from the tag the same way, the tag's
+        # version checked against Compute version's pattern first, and the
+        # same STS_RELEASE_VERSION.
+        jobs = jobs_steps("build.yml")
+        build = {step_field(s, "name"): s for s in jobs["build"]}
+        test = {step_field(s, "name"): s for s in jobs["test"]}
+        stamp = "Stamp crate version from the tag (tag builds only)"
+        for steps in (build, test):
+            self.assertEqual(expression(step_field(steps[stamp], "if")), "startsWith(github.ref,'refs/tags/v')")
+        self.assertEqual(step_field(test[stamp], "id"), "ver")
+        rewrite = lambda step: [line for line in step_script(step) if "$re" in line]
+        self.assertEqual(len(rewrite(build[stamp])), 3)
+        self.assertEqual(rewrite(test[stamp]), rewrite(build[stamp]))
+        pattern = lambda step: re.findall(r"-cnotmatch '([^']+)'", "\n".join(step_script(step)))
+        self.assertEqual(len(pattern(build["Compute version"])), 1)
+        self.assertEqual(pattern(test[stamp]), pattern(build["Compute version"]))
+        self.assertIn('$v = $env:GITHUB_REF.Substring("refs/tags/v".Length)', step_script(test[stamp]))
+        run = test["Test service (unit tests + live update-check fetch)"]
+        self.assertEqual(step_with(run, "STS_RELEASE_VERSION", "env"),
+                         step_with(build["Build service (cargo --release)"], "STS_RELEASE_VERSION", "env"))
+
     def test_the_apps_symbols_are_kept_as_an_artifact_and_never_staged_into_setup(self):
         # The release profile writes the app's line tables to a PDB (only
         # while nothing is stripped); the build keeps it as an artifact of
@@ -272,7 +443,7 @@ class ReleaseBuild(unittest.TestCase):
         # The reader the checks in this file rely on sees the jobs, their
         # steps and the steps' inputs.
         jobs = jobs_steps("build.yml")
-        for job in ("build", "sign-service", "package", "sign-release", "publish", "msrv"):
+        for job in ("build", "test", "sign-service", "package", "sign-release", "publish", "msrv"):
             self.assertIn(job, jobs)
         self.assertEqual(jobs["verify-driver"], [])          # calls a workflow: no steps
         names = [step_field(s, "name") for s in jobs["build"]]
@@ -290,6 +461,115 @@ class ReleaseBuild(unittest.TestCase):
         self.assertEqual(fields["build"]["steps"], "")
         self.assertEqual(fields["verify-driver"]["uses"], "./.github/workflows/driver-reproducibility.yml")
         self.assertNotIn("contents", fields["sign-service"])          # under permissions:, not a job key
+
+
+@unittest.skipUnless(HAVE_WORKFLOWS, "the workflow files are not checked out next to this script")
+class ReleaseGate(unittest.TestCase):
+    # The service's tests run in build.yml's `test` job, beside `build`. The
+    # installer and its lifecycle test don't wait for them; the release
+    # chain does: nothing is signed or published unless they passed.
+    NAME = "build.yml"
+    TAGS = "startsWith(github.ref,'refs/tags/v')"
+
+    def condition_terms(self, job):
+        return conjuncts(expression(job_condition(self.NAME, job)))
+
+    def test_the_tests_run_in_a_job_of_their_own_beside_the_build(self):
+        fields = job_fields(self.NAME)
+        test = fields["test"]
+        self.assertEqual(test["runs-on"], fields["build"]["runs-on"])
+        # It runs in every run of the workflow, once, and its result is the
+        # tests' result.
+        self.assertFalse({"if", "needs", "continue-on-error", "strategy"} & set(test), test)
+        self.assertEqual(job_block(self.NAME, "test", "permissions"), ["contents: read"])
+        for job in ("build", "installer-changes", "installer-lifecycle"):
+            self.assertNotIn("test", needs_of(fields[job]), job)
+        jobs = jobs_steps(self.NAME)
+        runs = [(job, step) for job, steps in jobs.items() for step in steps
+                if any(line.startswith("cargo test") for line in step_script(step))]
+        self.assertEqual([job for job, _ in runs], ["test"])
+        step = runs[0][1]
+        self.assertEqual(step_script(step), [
+            "cargo test --release",
+            'if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }',
+            "cargo test --release -- --ignored live_github_fetch live_update_download",
+            'if ($LASTEXITCODE -ne 0) { throw "live update fetch or download failed" }',
+        ])
+        self.assertEqual((step_field(step, "shell"), step_field(step, "working-directory")), ("pwsh", "service"))
+        self.assertIsNone(step_field(step, "if"))
+        for s in jobs["test"]:
+            self.assertIn(step_field(s, "continue-on-error"), (None, "false"), step_text(s))
+
+    def test_nothing_is_signed_or_published_unless_the_tests_passed(self):
+        fields = job_fields(self.NAME)
+        gated = gated_on(self.NAME, "test")
+        chain = {job for job in fields if self.TAGS in (self.condition_terms(job) or [])}
+        self.assertEqual(chain, {"sign-service", "package", "verify-driver", "sign-release", "cleanup", "publish"})
+        self.assertLessEqual(chain, gated)
+        # Wherever such a job sits, one that asks for a signature or may
+        # write to the releases waits for the tests.
+        signs = {job for job, steps in jobs_steps(self.NAME).items() for s in steps
+                 if (step_field(s, "uses") or "").startswith("./.github/actions/request-signing")}
+        writes = {job for job in fields if "contents: write" in job_block(self.NAME, job, "permissions")}
+        self.assertEqual(signs, {"sign-service", "sign-release"})
+        self.assertEqual(writes, {"sign-service", "package", "sign-release", "publish"})
+        self.assertLessEqual(signs | writes, gated)
+        # The chain's first job needs the tests itself, and the jobs that
+        # sign or publish say so in so many words: their gate does not rest
+        # on the conditions of the jobs before them alone.
+        self.assertIn("test", needs_of(fields["sign-service"]))
+        for job in ("sign-service", "sign-release", "publish"):
+            self.assertIn("test", needs_of(fields[job]), job)
+            self.assertIn("needs.test.result=='success'", self.condition_terms(job), job)
+
+    def test_the_gate_reader(self):
+        # GitHub's default success() needs every job in `needs` to have
+        # succeeded; a status function in the condition replaces it, and
+        # then only a result check that has to hold on its own gates.
+        workflow = "\n".join([
+            "jobs:",
+            "  t:",
+            "    runs-on: x",
+            "  plain:",
+            "    needs: [other, t]",
+            "  chained:",
+            "    if: startsWith(github.ref, 'refs/tags/v')",
+            "    needs: plain",
+            "  free:",
+            "    if: ${{ !cancelled() }}",
+            "    needs: [t]",
+            "  checked:",
+            "    if: >-",
+            "      !cancelled() &&",
+            "      needs.t.result == 'success'",
+            "    needs: [t]",
+            "  either:",
+            "    if: always() && (needs.t.result == 'success' || github.event_name == 'push')",
+            "    needs: [t]",
+            "  or:",
+            "    if: needs.t.result == 'success' || always()",
+            "    needs: [t]",
+            "  spelled:",
+            "    if: success() && github.event_name == 'push'",
+            "    needs: t",
+            "  loose:",
+            "    if: success() || failure()",
+            "    needs: [t]",
+            "  after-free:",
+            "    needs: free",
+            "  other:",
+            "    runs-on: x",
+        ]) + "\n"
+        with patch("builtins.open", mock_open(read_data=workflow)):
+            self.assertEqual(gated_on("any.yml", "t"), {"t", "plain", "chained", "checked", "spelled"})
+            self.assertEqual(job_condition("any.yml", "checked"), "!cancelled() && needs.t.result == 'success'")
+            self.assertEqual(needs_of(job_fields("any.yml")["plain"]), ["other", "t"])
+        self.assertEqual(conjuncts("a&&(b||c)&&d=='x&&y'"), ["a", "(b||c)", "d=='x&&y'"])
+        self.assertIsNone(conjuncts("a&&b||c"))
+        # Every `needs:` in build.yml is written on its key's line.
+        for job, f in job_fields(self.NAME).items():
+            if "needs" in f:
+                self.assertTrue(needs_of(f), job)
 
 
 @unittest.skipUnless(HAVE_WORKFLOWS, "the workflow files are not checked out next to this script")
@@ -387,16 +667,113 @@ class InstallerLifecycle(unittest.TestCase):
         steps = jobs_steps("installer-lifecycle.yml")["lifecycle"]
         repair = [step for step in steps if step_field(step, "id") == "repair_output"]
         self.assertEqual(len(repair), 1)
-        condition = step_field(repair[0], "if")
-        if condition is not None:
-            self.assertIn(expression(condition), ("always()", "true"))
+        # It runs whenever its chain runs.
+        chain = step_chain(repair[0])
+        self.assertIn(chain, lifecycle_chains())
+        rest = [t for t in conjuncts(expression(step_field(repair[0], "if"))) if t != f"matrix.chain=='{chain}'"]
+        self.assertLessEqual(set(rest), {"always()", "true"})
         self.assertEqual(step_script(repair[0]), [".github/scripts/Test-InstallerLifecycle.ps1 -Phase repair-output"])
         check = [step for step in steps[steps.index(repair[0]) + 1:]
-                 if expression(step_field(step, "if")) == "always()&&steps.repair_output.outcome=='failure'"]
+                 if expression(step_field(step, "if")) == f"always()&&matrix.chain=='{chain}'&&steps.repair_output.outcome=='failure'"]
         self.assertEqual(len(check), 1)
         self.assertEqual(step_field(check[0], "shell"), "pwsh")
         self.assertIn(step_field(check[0], "continue-on-error"), (None, "false"))
         self.assertRegex("\n".join(step_script(check[0])), r"^throw\s+[^\n]+$")
+
+
+@unittest.skipUnless(HAVE_WORKFLOWS, "the workflow files are not checked out next to this script")
+class InstallerLifecycleChains(unittest.TestCase):
+    # The lifecycle's phases run in chains at once, one runner per chain
+    # from a fresh machine to its last uninstall. What prepares a machine
+    # runs in every chain; every other step in exactly one.
+    NAME = "installer-lifecycle.yml"
+    PREPARATION_IDS = {"src", "pick", "env", "start_audio"}
+    PREPARATION_NAMES = {"Collect logs", "Verdict", "Upload logs"}
+
+    def preparation(self, step):
+        uses = step_field(step, "uses") or ""
+        return (step_field(step, "id") in self.PREPARATION_IDS or step_field(step, "name") in self.PREPARATION_NAMES
+                or uses.startswith(("actions/checkout@", "actions/download-artifact@")))
+
+    @staticmethod
+    def phase(step):
+        m = re.search(r"-Phase ([a-z-]+)", " ".join(step_script(step)))
+        return m.group(1) if m else None
+
+    def chains(self):
+        """Each chain's steps in the order they run."""
+        out = {c: [] for c in lifecycle_chains()}
+        for step in jobs_steps(self.NAME)["lifecycle"]:
+            chain = step_chain(step)
+            for c in ([chain] if chain else list(out)):
+                out.setdefault(c, []).append(step)
+        return out
+
+    def test_every_step_runs_in_exactly_one_chain_or_prepares_every_chains_machine(self):
+        chains = lifecycle_chains()
+        self.assertIn(len(chains), (2, 3))
+        self.assertEqual(len(set(chains)), len(chains))
+        strategy = [line.strip() for job, line in job_lines(self.NAME) if job == "lifecycle"]
+        self.assertIn("fail-fast: false", strategy)
+        self.assertFalse([line for line in strategy if line.startswith("max-parallel")])
+        placed = {}
+        for step in jobs_steps(self.NAME)["lifecycle"]:
+            label = step_field(step, "id") or step_field(step, "name") or step_field(step, "uses")
+            if self.preparation(step):
+                self.assertIsNone(step_chain(step), f"{label} prepares every chain's machine")
+            else:
+                self.assertIn(step_chain(step), chains, f"{label} runs in no chain or in more than one")
+                placed[label] = step_chain(step)
+        self.assertEqual(set(placed.values()), set(chains))
+        # The script's phases are all run, by steps that each run once.
+        with open(os.path.join(GITHUB_DIR, "scripts", "Test-InstallerLifecycle.ps1"), encoding="utf-8") as fh:
+            phases = set(re.findall(r'"([a-z-]+)"', re.search(r"(?s)\[ValidateSet\((.*?)\)\]", fh.read()).group(1)))
+        self.assertEqual({self.phase(s) for s in jobs_steps(self.NAME)["lifecycle"]} - {None}, phases)
+
+    def test_each_chain_keeps_what_its_phases_rely_on(self):
+        # In each chain: the machine is prepared before anything is
+        # installed; a phase that installs starts on a clean machine (the
+        # chain's start or after an uninstall), one that needs the app finds
+        # it installed, and the chain ends with the app uninstalled.
+        installs = {"install", "no-audio", "tasks", "previous"}
+        on_clean = {"refuse-server", "refuse-test-build"}
+        anywhere = {"units", "env", "start-audio", "person-file"}
+        chains = self.chains()
+        for chain, steps in chains.items():
+            with self.subTest(chain=chain):
+                phases = [self.phase(s) for s in steps if self.phase(s)]
+                first = min(i for i, p in enumerate(phases) if p not in anywhere | on_clean)
+                self.assertLess(phases.index("env"), first)
+                self.assertLess(phases.index("start-audio"), first)
+                installed = False
+                for p in phases:
+                    if p in installs or p in on_clean:
+                        self.assertFalse(installed, f"{p} runs on a machine with the app installed")
+                        installed = p in installs
+                    elif p == "uninstall":
+                        self.assertTrue(installed, "uninstall without an install")
+                        installed = False
+                    elif p not in anywhere:
+                        self.assertTrue(installed, f"{p} runs without the app installed")
+                self.assertFalse(installed, "the chain ends with the app installed")
+        where = {step_field(s, "id"): chain for chain, steps in chains.items() for s in steps if step_chain(s)}
+        steps = jobs_steps(self.NAME)["lifecycle"]
+        for s in steps:
+            script = " ".join(step_script(s))
+            # The watched app draws with Mesa, installed before it in its chain.
+            if self.phase(s) in ("running-app", "app-update") or "-Watched" in script:
+                self.assertEqual(where[step_field(s, "id")], where["mesa"])
+                self.assertLess(steps.index(next(x for x in steps if step_field(x, "id") == "mesa")), steps.index(s))
+            # The earlier releases are downloaded in the chain that installs them.
+            if "steps.prev." in (step_field(s, "if") or ""):
+                self.assertEqual(where[step_field(s, "id")], where["prev"], step_field(s, "id"))
+        # A folder of the person's: written, installed in and checked in one chain.
+        folders = {}
+        for s in steps:
+            for folder in re.findall(r"-(?:InstallDir|EarlierDir) '([^']+)'", " ".join(step_script(s))):
+                folders.setdefault(folder, set()).add(step_chain(s))
+        self.assertTrue(folders)
+        self.assertEqual({f: c for f, c in folders.items() if len(c) != 1}, {})
 
 
 @unittest.skipUnless(HAVE_WORKFLOWS, "the workflow files are not checked out next to this script")
@@ -868,6 +1245,27 @@ class DisplayRecoveryWorkflow(unittest.TestCase):
         self.assertNotIn("FindWindowW", script)
         # Stopping and starting the display adapter can't hold the run up.
         self.assertEqual(len(re.findall(r'Invoke-Limited "(?:stopping|starting) it"', script)), 2)
+
+    def test_drawing_requires_the_pc_row_to_change_and_change_back(self):
+        script = self.script()
+        probe = script.split("function Test-Drawing(", 1)[1].split("function Test-App(", 1)[0]
+        # The client starts at (8, 31) in both hosted captures. The PC row
+        # spans y=156..191 in both, though the outer heights are 446 and 546.
+        self.assertIn("ClientToScreen($hwnd, [ref]$origin)", probe)
+        offset = re.search(r"\$rowY = \$origin\.Y \+ \[int\]\(\$client\.Right \* (\d+) / (\d+)\)", probe)
+        self.assertIsNotNone(offset)
+        y = 31 + round(382 * int(offset[1]) / int(offset[2]))
+        self.assertIn(y, range(156, 192))
+        # A frozen row or a one-way change must fail the same drawing gate.
+        self.assertIn("$away = [DisplayRig]::Grab($patch)", probe)
+        self.assertIn("$changed = Wait-RowPixels $hwnd $patch $away $false", probe)
+        self.assertIn("$restored = $changed -and $moved -and (Wait-RowPixels $hwnd $patch $away $true)", probe)
+        self.assertIn("return $restored", probe)
+        poll = script.split("function Wait-RowPixels(", 1)[1].split("function Test-Drawing(", 1)[0]
+        self.assertIn("[DisplayRig]::Same($away, [DisplayRig]::Grab($patch)) -eq $same", poll)
+        timeout = re.search(r"while \(\$timer\.Elapsed\.TotalSeconds -lt (\d+)\)", poll)
+        self.assertIsNotNone(timeout)
+        self.assertGreater(int(timeout[1]), 3.1)  # observed time to the next shown frame
 
     def test_it_keeps_the_evidence_for_fourteen_days_and_writes_a_summary(self):
         uploads = [(step_with(s, "name"), step_with(s, "retention-days"))

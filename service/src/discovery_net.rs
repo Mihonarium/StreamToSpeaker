@@ -463,8 +463,55 @@ impl From<&Resolved> for MdnsScope {
     }
 }
 
+/// Repeat the PTR query on the running daemon. The daemon retains its
+/// interface selection, resolved records and their expiry times.
+pub type RefreshBrowse = Box<dyn Fn() -> anyhow::Result<()> + Send + Sync>;
+
+/// A service has a single event consumer. Browsing the same type again on
+/// mdns-sd issues a fresh query and replaces its event receiver. Drain events
+/// already delivered to the old receiver before taking over the new one.
+pub(crate) fn browse_service(
+    daemon: ServiceDaemon, service: &'static str, require_txt: bool,
+    mut accept: impl FnMut(mdns_sd::ServiceEvent) + Send + 'static,
+) -> anyhow::Result<RefreshBrowse> {
+    let keepalive = daemon.clone();
+    let subscribe = move || daemon.browse_with_txt(service, require_txt);
+    let mut events = subscribe()?;
+    let (replace, replacements) = flume::unbounded();
+    enum Next {
+        Event(Result<mdns_sd::ServiceEvent, flume::RecvError>),
+        Replace(Result<flume::Receiver<mdns_sd::ServiceEvent>, flume::RecvError>),
+    }
+    std::thread::Builder::new().name(format!("mdns-{service}")).spawn(move || {
+        let _daemon = keepalive;
+        loop {
+            match flume::Selector::new().recv(&events, Next::Event).recv(&replacements, Next::Replace).wait() {
+                Next::Event(Ok(event)) => accept(event),
+                Next::Replace(Ok(next)) => {
+                    for event in events.try_iter() { accept(event); }
+                    events = next;
+                }
+                Next::Replace(Err(_)) => {
+                    // A standalone browse has no refresh handle.
+                    for event in events { accept(event); }
+                    break;
+                }
+                Next::Event(Err(_)) => break,
+            }
+        }
+    })?;
+    Ok(Box::new(move || {
+        let events = subscribe()?;
+        if !matches!(events.recv_timeout(Duration::from_secs(3))?, mdns_sd::ServiceEvent::SearchStarted(_)) {
+            anyhow::bail!("mDNS did not start the search for {service}");
+        }
+        replace.send(events)?;
+        Ok(())
+    }))
+}
+
 /// Starts a browse on a daemon; its threads end when the daemon shuts down.
-type BrowseFn = dyn Fn(ServiceDaemon) -> anyhow::Result<()> + Send + Sync;
+type BrowseFn = dyn Fn(ServiceDaemon) -> anyhow::Result<Vec<RefreshBrowse>> + Send + Sync;
 
 /// How a controller browses: on a real mDNS daemon, or (tests) through a
 /// stand-in that opens no sockets.
@@ -476,7 +523,7 @@ enum Browser {
 
 /// A running browse's daemon.
 enum Daemon {
-    Mdns(ServiceDaemon),
+    Mdns(ServiceDaemon, Vec<RefreshBrowse>),
     #[cfg(test)]
     Stub,
 }
@@ -500,7 +547,7 @@ pub struct MdnsController {
 impl MdnsController {
     pub fn new(
         what: &'static str,
-        browse: impl Fn(ServiceDaemon) -> anyhow::Result<()> + Send + Sync + 'static,
+        browse: impl Fn(ServiceDaemon) -> anyhow::Result<Vec<RefreshBrowse>> + Send + Sync + 'static,
         forget: impl Fn() + Send + Sync + 'static,
     ) -> Self {
         Self::with_browser(what, Browser::Mdns(Box::new(browse)), Box::new(forget))
@@ -531,10 +578,22 @@ impl MdnsController {
     /// forget everything while paused, and leave a browse that already
     /// runs on these interfaces alone.
     pub fn apply(&self, scope: &Resolved) -> anyhow::Result<()> {
+        self.search(scope, false)
+    }
+
+    pub(crate) fn search(&self, scope: &Resolved, refresh: bool) -> anyhow::Result<()> {
         let want = MdnsScope::from(scope);
         let mut applied = self.applied.lock().unwrap();
         if applied.as_ref() == Some(&want) {
-            return Ok(());
+            if !refresh { return Ok(()); }
+            let result = match self.daemon.lock().unwrap().as_ref() {
+                Some(Daemon::Mdns(_, queries)) => queries.iter().try_for_each(|query| query()),
+                #[cfg(test)]
+                Some(Daemon::Stub) => match &self.browse { Browser::Stub(query) => query(), _ => unreachable!() },
+                None => Ok(()),
+            };
+            if result.is_err() { *applied = None; }
+            return result;
         }
         let result = match &want {
             MdnsScope::All => self.start(None),
@@ -593,18 +652,15 @@ impl MdnsController {
             }
             browse(daemon.clone())
         })();
-        if let Err(e) = started {
-            let _ = daemon.shutdown();
-            return Err(e);
-        }
-        *self.daemon.lock().unwrap() = Some(Daemon::Mdns(daemon));
+        let queries = started.inspect_err(|_| { let _ = daemon.shutdown(); })?;
+        *self.daemon.lock().unwrap() = Some(Daemon::Mdns(daemon, queries));
         Ok(())
     }
 
     /// Shut the daemon down and forget everything found.
     fn shutdown(&self) {
         let old = self.daemon.lock().unwrap().take();
-        if let Some(Daemon::Mdns(d)) = old {
+        if let Some(Daemon::Mdns(d, _queries)) = old {
             match d.shutdown() {
                 Ok(rx) => {
                     let _ = rx.recv_timeout(Duration::from_secs(1));
@@ -686,7 +742,7 @@ mod tests {
             "test",
             move |_| {
                 b.fetch_add(1, Ordering::SeqCst);
-                Ok(())
+                Ok(vec![])
             },
             move || {
                 f.fetch_add(1, Ordering::SeqCst);

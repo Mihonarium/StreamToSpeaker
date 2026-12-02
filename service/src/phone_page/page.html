@@ -21,7 +21,7 @@
 * { box-sizing: border-box; }
 html { -webkit-text-size-adjust: 100%; }
 body {
-  margin: 0; background: var(--bg); color: var(--text);
+  margin: 0; background: var(--bg); color: var(--text); overflow-wrap: anywhere;
   font: 16px/1.4 "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
 }
 main, .gone, footer { max-width: 480px; margin: 0 auto; }
@@ -98,6 +98,7 @@ button.link {
   min-height: 44px; padding: 0; border: 0; background: transparent; color: var(--accent);
   font-size: 16px; text-decoration: underline; text-underline-offset: 3px; text-align: left;
 }
+#exact-bound { color: var(--warn); }
 .exact-form { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
 .exact-form input {
   width: 5.5em; min-width: 0; height: 44px; padding: 0 10px; border: 1px solid var(--button-line); border-radius: 8px;
@@ -147,6 +148,10 @@ body.offline main { opacity: 0.5; }
 body.offline .sign i, body.offline .sign .ring, body.offline .row.busy .row-state::after { animation: none; }
 .gone { padding: 48px 16px 24px; font-size: 18px; }
 .gone p { margin: 0; }
+.gone .reload {
+  display: inline-flex; align-items: center; min-height: 44px; margin-top: 16px; padding: 0 16px;
+  border: 1px solid var(--button-line); border-radius: 8px; background: var(--button); color: inherit; font-size: 16px; text-decoration: none;
+}
 .error {
   position: fixed; left: 12px; right: 12px; bottom: calc(12px + env(safe-area-inset-bottom)); z-index: 3;
   display: flex; align-items: center; gap: 8px; max-width: 456px; margin: 0 auto; padding: 8px 8px 8px 16px;
@@ -162,6 +167,7 @@ footer { padding: 24px 16px calc(88px + env(safe-area-inset-bottom)); color: var
 </style>
 <script src="app.js" defer></script>
 </head><body{words}>
+<div id="connecting" class="banner" role="status"><p>{connecting}</p></div>
 <div id="offline" class="banner" role="alert" hidden><p id="offline-text"></p><button type="button" id="retry"></button></div>
 <main id="app" hidden>
 <fieldset id="controls">
@@ -177,9 +183,11 @@ footer { padding: 24px 16px calc(88px + env(safe-area-inset-bottom)); color: var
   </section>
   <section id="delay" class="delay" hidden>
     <div id="ways" class="ways" hidden><p id="ways-label" class="ways-label"></p><div id="way-options"></div></div>
+    <div id="recovery" hidden></div>
     <p id="delay-text" class="delay-text"></p>
     <div id="columns" class="columns"></div>
     <p id="delay-line" class="delay-line"></p>
+    <div id="delay-offer" class="offers" hidden></div>
     <div id="exact" hidden>
       <div class="exact-links"><button type="button" id="exact-open" class="link"></button><button type="button" id="exact-default" class="link" hidden></button></div>
       <div id="exact-form" class="exact-form" hidden>
@@ -189,6 +197,7 @@ footer { padding: 24px 16px calc(88px + env(safe-area-inset-bottom)); color: var
         <button type="button" id="exact-set" class="set"></button>
         <button type="button" id="exact-close" class="close">×</button>
       </div>
+      <div id="exact-help" hidden aria-live="polite"><p id="exact-bound"></p><p id="exact-range"></p></div>
     </div>
   </section>
   <section id="message" class="message" hidden><p id="message-title" class="title"></p><p id="message-text"></p><div id="message-offers" class="offers"></div></section>
@@ -196,7 +205,7 @@ footer { padding: 24px 16px calc(88px + env(safe-area-inset-bottom)); color: var
   <div id="search" class="search" hidden><p id="search-text"></p><div id="search-offers" class="offers"></div></div>
 </fieldset>
 </main>
-<section id="gone" class="gone" hidden><p id="gone-text"></p></section>
+<section id="gone" class="gone" role="alert" hidden><p id="gone-text"></p><a id="reload" class="reload" href="./"></a></section>
 <div id="error" class="error" role="alert" hidden><p id="error-text"></p><button type="button" id="error-close">×</button></div>
 <footer>{footer}</footer>
 </body></html>

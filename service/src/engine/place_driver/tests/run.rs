@@ -1,6 +1,6 @@
 use super::*;
 use crate::engine::place_driver::run::{spawn, Outlet};
-use crate::model::command::Open;
+use crate::model::command::{NoticeKind, Open};
 use crate::model::view::View;
 use crate::platform::fake::MONITOR;
 
@@ -97,28 +97,33 @@ impl Running {
 #[test]
 fn only_changed_views_publish_and_commands_answer_with_the_current_arc() {
     let app = App::for_tests();
-    // A Lab setting away from its default, for a command that changes the view.
-    app.user_config.lock().unwrap().delay_at_once = true;
+    app.user_config.lock().unwrap().last_version_seen = Some("0.0.1".into());
     let r = Running::on(app);
     let v = r.views.recv_timeout(WAIT).unwrap();
     assert_eq!(v.version, 1);
-    assert!(v.scene.notices.lab_on);
+    assert!(v.scene.notices.updated_to.is_some());
+    assert!(v.scene.apps_on_ours.is_none());
+    // The first session poll distinguishes "no apps" from "not checked yet".
+    let mut polled = (*v).clone();
+    polled.version += 1;
+    polled.scene.apps_on_ours = Some(Vec::new());
+    assert_eq!(*r.views.recv_timeout(WAIT).unwrap(), polled);
     for _ in 0..4 {
         assert_eq!(r.levels.recv_timeout(WAIT).unwrap(), 0.0);
     }
     assert!(r.views.is_empty());
     r.windows.set_output_on(MONITOR, true);
     let next = r.views.recv_timeout(WAIT).unwrap();
-    assert_eq!(next.version, 2);
+    assert_eq!(next.version, polled.version + 1);
     assert!(next.scene.outputs.iter().any(|o| o.id == output(MONITOR)));
-    let (result, reset) = r.command(Command::TurnOffLab);
+    let (result, reset) = r.command(Command::DismissNotice(NoticeKind::Updated));
     assert_eq!(result, Ok(Effect::Done));
-    assert!(!reset.scene.notices.lab_on);
-    assert_eq!(reset.version, 3);
+    assert!(reset.scene.notices.updated_to.is_none());
+    assert_eq!(reset.version, next.version + 1);
     assert!(Arc::ptr_eq(&reset, &r.views.recv_timeout(WAIT).unwrap()));
     assert!(Arc::ptr_eq(
         &reset,
-        &r.command(Command::TurnOffLab).1
+        &r.command(Command::DismissNotice(NoticeKind::Updated)).1
     ));
     assert_eq!(
         r.command(Command::Open(Open::SoundSettings)).0,
@@ -164,7 +169,7 @@ fn names_and_handback_follow_only_changes_of_their_inputs() {
         })
     );
     // A command that changes none of their inputs prepares nothing.
-    r.command(Command::TurnOffLab).0.unwrap();
+    r.command(Command::DismissNotice(NoticeKind::Updated)).0.unwrap();
     assert_eq!(r.windows.preparations(), 4);
     app.user_config.lock().unwrap().only_some_apps = true;
     r.wait_view(|v| v.scene.situation.only_some_apps);
@@ -233,6 +238,38 @@ fn the_level_and_last_played_follow_the_speaker_that_became_the_place() {
     r.command(Command::Quit).0.unwrap();
     assert_eq!(host.app.speaker_settings(DEN).last_played, Some(stamp));
     r.finish(true);
+}
+
+#[test]
+fn a_silent_renderer_does_not_hold_open_cancel_or_quit() {
+    use crate::model::Port;
+    for from in [Surface::Tray, Surface::Panel] {
+        for leave in [Command::CancelSwitch, Command::Quit] {
+            let (fake, reached, resume) = held_renderer("Play");
+            let host = TestApp::with_speaker(&fake, UserConfig::in_memory());
+            let engine = crate::engine::Engine::start(host.app.clone(), FakePlatform::new().platform()).unwrap();
+            let (opened, pages) = unbounded();
+            engine.on_open(Box::new(move |page| { opened.send(page).unwrap(); }));
+            let pick = Command::Switch { place: Place::Speaker(id()), way: None };
+            engine.send(from, pick.clone());
+            reached.recv_timeout(WAIT).unwrap();
+            engine.send(from, Command::Open(Open::Panel));
+            assert_eq!(pages.recv_timeout(Duration::from_secs(1)), Ok(Open::Panel));
+            let outcome = engine.send(from, leave.clone()).wait(Duration::from_secs(1)).expect("waiting for Play held the command queue");
+            outcome.result.unwrap();
+            assert!(outcome.snapshot.scene.situation.picking.is_none());
+            resume.send(()).unwrap();
+            if leave == Command::CancelSwitch {
+                engine.send(from, pick);
+                let until = Instant::now() + WAIT;
+                while engine.snapshot().scene.situation.place_speaker() != Some(&id()) {
+                    assert!(Instant::now() < until, "the next pick did not play");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                engine.quit();
+            }
+        }
+    }
 }
 
 #[test]
@@ -369,11 +406,11 @@ fn handback_uses_playback_when_the_call_device_leaves() {
     r.windows.set_default(&output(OURS), &[Role::Communications]).unwrap();
     app.user_config.lock().unwrap().calls_back = Some(output(HEADPHONES));
     // Any command: the answer comes after the driver has looked again.
-    r.command(Command::TurnOffLab).0.unwrap();
+    r.command(Command::DismissNotice(NoticeKind::Updated)).0.unwrap();
     let prepared = r.windows.handback().unwrap();
     assert_eq!(prepared.calls, Some(output(HEADPHONES)));
     r.windows.set_output_on(HEADPHONES, false);
-    r.command(Command::TurnOffLab).0.unwrap();
+    r.command(Command::DismissNotice(NoticeKind::Updated)).0.unwrap();
     assert_eq!(r.windows.handback().unwrap().calls, Some(output(SPEAKERS)));
     r.finish(true);
     // Unplugging after preparation leaves the old headset in the plan.

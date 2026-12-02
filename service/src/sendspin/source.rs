@@ -107,6 +107,7 @@ pub struct SourceOptions {
 }
 
 struct Admitted {
+    pc_name: String,
     conn_id: u64,
     rank: u8,
     server_id: String,
@@ -118,6 +119,7 @@ struct Admitted {
 
 struct Shared {
     opts: SourceOptions,
+    name: Mutex<String>,
     /// The listening socket, until `stop` takes it: dropping it there gives
     /// the port back before `stop` returns.
     listener: Mutex<Option<TcpListener>>,
@@ -248,6 +250,7 @@ impl SourceService {
         let port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;
         let shared = Arc::new(Shared {
+            name: Mutex::new(opts.name.clone()),
             opts: opts.clone(),
             listener: Mutex::new(Some(listener)),
             hub,
@@ -281,6 +284,23 @@ impl SourceService {
             port,
             refused,
         })
+    }
+
+    /// The name given in our hello, and the identity and address of its recipient.
+    pub fn connected_names(&self) -> Option<(String, String, std::net::IpAddr)> {
+        self.shared.admitted.lock().unwrap().as_ref().map(|a| (a.pc_name.clone(), a.server_id.clone(), a.peer))
+    }
+
+    /// Update discovery in place. An established session keeps its socket,
+    /// and the next hello carries the new name.
+    pub fn rename(&mut self, name: &str) {
+        *self.shared.name.lock().unwrap() = name.to_string();
+        if self.shared.opts.advertise {
+            match mdns::register_client(&self.shared.opts.name, name, self.port) {
+                Ok(fullname) => self.mdns_fullname = Some(fullname),
+                Err(e) => warn!("couldn't update the Music Assistant discovery name: {e}"),
+            }
+        }
     }
 
     /// The port it listens on: the one asked for, unless another program
@@ -323,7 +343,7 @@ impl SourceService {
     /// The 6-digit code to show while a server is pairing with us: the
     /// code, the server, and when the attempt ends at the latest.
     pub fn pairing_code(&self) -> Option<(String, String, Instant)> {
-        self.shared.code.lock().unwrap().as_ref().map(|(_, c, s, until)| (c.clone(), s.clone(), *until))
+        self.shared.code.lock().unwrap().as_ref().filter(|(_, _, _, until)| *until > Instant::now()).map(|(_, c, s, until)| (c.clone(), s.clone(), *until))
     }
 
     /// Puts a code on display as a pairing attempt does.
@@ -346,6 +366,21 @@ impl SourceService {
             .as_ref()
             .filter(|a| a.category == PskCategory::LongTerm)
             .map(|a| a.peer)
+    }
+
+    /// Forget this server and end its connection while admission is locked.
+    pub fn unpair(&self, id: &str) -> bool {
+        let sh = &self.shared;
+        let mut admitted = sh.admitted.lock().unwrap();
+        sh.store.update(&mut |c| c.forget_server(id));
+        if admitted.as_ref().is_some_and(|a| a.server_id == id) {
+            let a = admitted.take().unwrap();
+            *sh.state.lock().unwrap() = SourceState::Waiting;
+            let _ = a.writer.send_json(&proto::client_goodbye("unpaired"));
+            a.writer.close();
+            return true;
+        }
+        false
     }
 
     /// The pairing token to paste into Music Assistant.
@@ -778,11 +813,13 @@ fn run_connection(sh: &Arc<Shared>, conn_id: u64, r: super::ws::WsReader, w: Arc
     let _alive_guard = AliveGuard(conn.clone());
     let _close_guard = CloseGuard(writer.clone());
 
+    let pc_name = sh.name.lock().unwrap().clone();
+
     // server/hello → client/hello.
     let hello = expect(&events, "server/hello", Duration::from_secs(10))?;
     let mut server_name =
         proto::peer_name(payload(&hello).get("name").and_then(Value::as_str).unwrap_or("Sendspin server"));
-    send_hello(sh, &conn, category == PskCategory::LongTerm)?;
+    send_hello(sh, &conn, category == PskCategory::LongTerm, &pc_name)?;
 
     let mut active_roles: Vec<String> = Vec::new();
     let mut admitted = false;
@@ -837,7 +874,7 @@ fn run_connection(sh: &Arc<Shared>, conn_id: u64, r: super::ws::WsReader, w: Arc
                     if let Some(n) = payload(&value).get("name").and_then(Value::as_str) {
                         server_name = proto::peer_name(n);
                     }
-                    send_hello(sh, &conn, category == PskCategory::LongTerm)?;
+                    send_hello(sh, &conn, category == PskCategory::LongTerm, &pc_name)?;
                 }
                 "server/activate" => {
                     writer.set_rekeying(false);
@@ -851,7 +888,7 @@ fn run_connection(sh: &Arc<Shared>, conn_id: u64, r: super::ws::WsReader, w: Arc
                             return Ok(());
                         }
                         if !admitted {
-                            if !admit(sh, conn_id, &act, category, &server_id, &writer, peer.ip()) {
+                            if !admit(sh, conn_id, &act, category, &server_id, &pc_name, &writer, peer.ip()) {
                                 let _ = writer.send_json(&proto::client_goodbye("concurrent_attempt"));
                                 writer.close();
                                 return Ok(());
@@ -1004,9 +1041,9 @@ impl Drop for AliveGuard {
     }
 }
 
-fn send_hello(sh: &Shared, conn: &Conn, paired: bool) -> Result<()> {
+fn send_hello(sh: &Shared, conn: &Conn, paired: bool, pc_name: &str) -> Result<()> {
     let params = proto::ClientHelloParams {
-        name: &sh.opts.name,
+        name: pc_name,
         product_name: crate::PRODUCT_NAME,
         manufacturer: crate::PRODUCT_NAME,
         software_version: &sh.opts.software_version,
@@ -1095,11 +1132,11 @@ fn may_displace(cur: &Contender<'_>, new: &Contender<'_>, last_playback: Option<
 }
 
 #[allow(clippy::too_many_arguments)]
-fn admit(sh: &Shared, conn_id: u64, act: &Activation, category: PskCategory, server_id: &str, writer: &Arc<ChannelWriter>, peer: std::net::IpAddr) -> bool {
+fn admit(sh: &Shared, conn_id: u64, act: &Activation, category: PskCategory, server_id: &str, pc_name: &str, writer: &Arc<ChannelWriter>, peer: std::net::IpAddr) -> bool {
     let mut adm = sh.admitted.lock().unwrap();
     // Its slot went to a newer connection, which is closing it (see
     // `take_slot`): it takes admission from no one.
-    if !sh.slots.holds(conn_id) {
+    if !sh.slots.holds(conn_id) || (category == PskCategory::LongTerm && !sh.store.snapshot().server_pairings.iter().any(|p| p.server_id == server_id)) {
         return false;
     }
     let new_rank = rank(act);
@@ -1129,6 +1166,7 @@ fn admit(sh: &Shared, conn_id: u64, act: &Activation, category: PskCategory, ser
     }
     let arrived = category == PskCategory::LongTerm && adm.as_ref().map(|a| a.conn_id) != Some(conn_id);
     *adm = Some(Admitted {
+        pc_name: pc_name.into(),
         conn_id,
         rank: new_rank,
         server_id: server_id.to_string(),
@@ -1163,8 +1201,8 @@ fn end_pairing_attempt(sh: &Shared, conn_id: u64) {
 }
 
 fn set_state(sh: &Shared, conn_id: u64, st: SourceState) {
-    let is_current = sh.admitted.lock().unwrap().as_ref().map(|a| a.conn_id) == Some(conn_id);
-    if is_current {
+    let admitted = sh.admitted.lock().unwrap();
+    if admitted.as_ref().is_some_and(|a| a.conn_id == conn_id) {
         *sh.state.lock().unwrap() = st;
     }
 }
@@ -1172,8 +1210,11 @@ fn set_state(sh: &Shared, conn_id: u64, st: SourceState) {
 /// A server started playing this PC's sound: the state says so, and the
 /// time is remembered for the Music Assistant page.
 fn stream_started(sh: &Shared, conn_id: u64, server_name: &str) {
-    sh.store.update(&mut |c: &mut SendspinConfig| c.note_played(unix_now()));
-    set_state(sh, conn_id, SourceState::Connected { server: server_name.to_string(), streaming: true });
+    let admitted = sh.admitted.lock().unwrap();
+    if admitted.as_ref().is_some_and(|a| a.conn_id == conn_id) {
+        sh.store.update(&mut |c| c.note_played(unix_now()));
+        *sh.state.lock().unwrap() = SourceState::Connected { server: server_name.to_string(), streaming: true };
+    }
 }
 
 /// Run one pairing attempt. Returns a follow-up `server/activate` to
@@ -1809,6 +1850,7 @@ mod tests {
     /// The source's shared state, with nothing listening or advertised.
     fn idle_source() -> Shared {
         Shared {
+            name: Mutex::new("Test PC".into()),
             opts: SourceOptions {
                 name: "Test PC".into(),
                 port: 0,
@@ -1845,8 +1887,9 @@ mod tests {
     fn a_connection_that_made_way_is_never_admitted() {
         let sh = idle_source();
         let (writer, _other_end) = loopback_writer();
+        sh.store.update(&mut |c| { c.store_server_pairing(ServerPairing { server_id: "ma".into(), psk: b64url(&[1; 32]), server_name: None, last_used_unix: 0 }); true });
         let playback = act(true, false, Some(vec!["source@v1"]));
-        let admit_conn = |id: u64| admit(&sh, id, &playback, PskCategory::LongTerm, "ma", &writer, addr("192.168.1.20"));
+        let admit_conn = |id: u64| admit(&sh, id, &playback, PskCategory::LongTerm, "ma", "PC", &writer, addr("192.168.1.20"));
         let connect = |id: u64| take_slot(&sh, id, addr(&format!("192.168.1.{id}")), Box::new(|| {})).expect("a slot");
         // Eight connections from eight addresses fill the listener; none
         // is admitted yet.
@@ -1878,6 +1921,7 @@ mod tests {
         psk: [u8; 32],
         answering: Arc<AtomicBool>,
         done: Arc<AtomicBool>,
+        closed: crossbeam_channel::Sender<Option<String>>,
     ) -> std::thread::JoinHandle<()> {
         use super::super::channel::{envelope, Incoming};
         use super::super::handshake::{read_first_frame, server_handshake, FirstFrame};
@@ -1892,10 +1936,15 @@ mod tests {
             let key = ResolvedPsk::new(psk, PskCategory::LongTerm);
             let mut hs = server_handshake(r, w, &raw, &client_id, suite, &server_key, key, wait).unwrap();
             hs.writer.send_json(&envelope("server/hello", json!({ "name": "Test server" }))).unwrap();
+            let mut goodbye = None;
             while let Ok(Incoming::Json { value, .. }) = hs.reader.recv() {
                 let reply = match msg_type(&value) {
                     "client/hello" => {
                         envelope("server/activate", json!({ "activities": ["playback"], "active_roles": ["source@v1"] }))
+                    }
+                    "client/goodbye" => {
+                        goodbye = payload(&value)["reason"].as_str().map(str::to_owned);
+                        continue;
                     }
                     "client/time" if answering.load(Ordering::SeqCst) => envelope(
                         "server/time",
@@ -1911,6 +1960,7 @@ mod tests {
                     break;
                 }
             }
+            let _ = closed.send(goodbye);
             while !done.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -1932,6 +1982,7 @@ mod tests {
         psk: [u8; 32],
         answering: Arc<AtomicBool>,
         done: Arc<AtomicBool>,
+        closed: (crossbeam_channel::Sender<Option<String>>, crossbeam_channel::Receiver<Option<String>>),
         servers: Vec<std::thread::JoinHandle<()>>,
     }
 
@@ -1957,7 +2008,7 @@ mod tests {
             };
             let svc = SourceService::start(opts, StreamHub::new(), Arc::new(store)).unwrap();
             let (answering, done) = (Arc::new(AtomicBool::new(answering)), Arc::new(AtomicBool::new(false)));
-            let mut p = Paired { svc, server_key, psk, answering, done, servers: Vec::new() };
+            let mut p = Paired { svc, server_key, psk, answering, done, closed: crossbeam_channel::unbounded(), servers: Vec::new() };
             p.connect();
             wait_for("the server connects", Duration::from_secs(10), || p.connected());
             p
@@ -1965,7 +2016,7 @@ mod tests {
 
         /// The server connects (again).
         fn connect(&mut self) {
-            self.servers.push(paired_server(self.svc.port(), self.server_key, self.psk, self.answering.clone(), self.done.clone()));
+            self.servers.push(paired_server(self.svc.port(), self.server_key, self.psk, self.answering.clone(), self.done.clone(), self.closed.0.clone()));
         }
 
         fn connected(&self) -> bool {
@@ -2000,6 +2051,45 @@ mod tests {
         let p = Paired::new(false);
         std::thread::sleep(POLL * (SILENT_POLLS + 4));
         assert!(p.connected(), "{:?}", p.svc.state());
+        p.finish();
+    }
+
+    #[test]
+    fn renaming_a_connected_source_keeps_the_same_connection_and_output_selection() {
+        let mut p = Paired::new(true);
+        p.svc.shared.opts.output_selected.store(1, Ordering::SeqCst);
+        let before = p.svc.shared.admitted.lock().unwrap().as_ref().unwrap().conn_id;
+        p.svc.rename("Studio PC");
+        assert_eq!(&*p.svc.shared.name.lock().unwrap(), "Studio PC");
+        assert_eq!(p.svc.shared.admitted.lock().unwrap().as_ref().unwrap().conn_id, before);
+        assert_eq!(p.svc.shared.opts.output_selected.load(Ordering::SeqCst), 1);
+        assert!(p.connected());
+        assert_eq!(p.svc.connected_names().map(|(name, _, _)| name).as_deref(), Some("PC"));
+        p.connect();
+        wait_for("the next connection gets the saved name", Duration::from_secs(10), ||
+            p.svc.connected_names().map(|(name, _, _)| name).as_deref() == Some("Studio PC"));
+        p.finish();
+    }
+
+    #[test]
+    fn unpair_only_ends_the_named_servers_connection() {
+        let p = Paired::new(true);
+        let store = &p.svc.shared.store;
+        store.update(&mut |c| {
+            let mut other = c.server_pairings[0].clone();
+            other.server_id = "other".into();
+            c.store_server_pairing(other);
+            c.note_played(12345);
+            true
+        });
+        assert!(!p.svc.unpair("other"));
+        assert!(p.connected());
+        assert_eq!(store.snapshot().source_played_unix, Some(12345));
+        assert!(p.svc.unpair(&b64url(&x25519_public(&p.server_key))));
+        assert!(!p.connected());
+        assert!(store.snapshot().server_pairings.is_empty());
+        assert_eq!(store.snapshot().source_played_unix, None);
+        assert_eq!(p.closed.1.recv_timeout(Duration::from_secs(5)).unwrap().as_deref(), Some("unpaired"));
         p.finish();
     }
 

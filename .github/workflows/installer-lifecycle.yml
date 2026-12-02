@@ -1,38 +1,48 @@
 name: Installer lifecycle
 
-# Installs, repairs, uninstalls and upgrades the installer on a disposable
-# runner and checks what each step leaves behind (logic and checks in
-# .github/scripts/Test-InstallerLifecycle.ps1):
+# Installs, repairs, uninstalls and upgrades the installer on disposable
+# runners and checks what each step leaves behind (logic and checks in
+# .github/scripts/Test-InstallerLifecycle.ps1). The phases run in three
+# chains at once, each on a runner of its own from a fresh machine to its
+# last uninstall, and each keeps its own state (the machine, state.json)
+# from start to end. A phase relies only on what came before it in its own
+# chain: each chain starts from a clean machine and each install in it
+# follows that start or an uninstall.
 #
-#   the scripts' own tests (Windows PowerShell)
-#   → Setup refuses Windows Server and a test build without test signing,
-#     each before changing anything
-#   → Windows' sound services started, as a PC has them
-#   → fresh install → repair output → repair → the sound driver installed
+#   fresh-install:
+#     fresh install → repair output → repair → the sound driver installed
 #     again on purpose (Setup's task, by hand, the app)
-#   → update while the app runs, here and in another account
-#   → the update the app starts → uninstall over the app and its watcher
-#     (with the test certificate's file gone)
-#   → install and a second run with Windows' sound services stopped
-#     → uninstall
-#   → start at sign-in through /TASKS → uninstall
-#   → install in a folder of the person's that holds a file of theirs, on
-#     another drive where the runner has one, with a space and a letter
-#     beyond ASCII in its path → the app's Repair there → the sound driver
-#     installed again there → update there (no /DIR) → uninstall, which
-#     leaves the person's file
-#   → previous public release → upgrade to this build
-#     (→ to the Microsoft-signed-driver variant, when built) → uninstall
-#   → previous public release in C:\STS [lifecycle], with a file of the
-#     person's and a fake uninstaller planted there → update, which stays
-#     there and runs nothing it finds there → update into Program Files,
-#     which leaves the person's file there → uninstall
-#   → an older release (default v0.1.6) → upgrade → uninstall
+#     → update while the app runs, here and in another account
+#     → the update the app starts → uninstall over the app and its watcher
+#       (with the test certificate's file gone)
+#   setup-choices:
+#     the scripts' own tests (Windows PowerShell)
+#     → Setup refuses Windows Server and a test build without test signing,
+#       each before changing anything
+#     → install and a second run with Windows' sound services stopped
+#       → uninstall
+#     → start at sign-in through /TASKS → uninstall
+#     → install in a folder of the person's that holds a file of theirs, on
+#       another drive where the runner has one, with a space and a letter
+#       beyond ASCII in its path → the app's Repair there → the sound driver
+#       installed again there → update there (no /DIR) → uninstall, which
+#       leaves the person's file
+#   earlier-releases:
+#     previous public release → upgrade to this build
+#       (→ to the Microsoft-signed-driver variant, when built) → uninstall
+#     → previous public release in C:\STS [lifecycle], with a file of the
+#       person's and a fake uninstaller planted there → update, which stays
+#       there and runs nothing it finds there → update into Program Files,
+#       which leaves the person's file there → uninstall
+#     → an older release (default v0.1.6) → upgrade → uninstall
 #
-# A user-data sentinel in %APPDATA%\StreamToSpeaker must survive all of it:
-# uninstall deliberately leaves user data in place. This build's
-# Install-Driver.ps1 must log into the install directory, never into the
-# user's profile.
+# Each chain's machine is prepared the same way first: the runner's state
+# is reported and a user-data sentinel is written in
+# %APPDATA%\StreamToSpeaker, which must survive the whole chain (uninstall
+# deliberately leaves user data in place), and Windows' sound services are
+# started, as a PC has them. Every other step runs in one chain only
+# (test_workflows.py checks it). This build's Install-Driver.ps1 must log
+# into the install directory, never into the user's profile.
 #
 # Hosted runners run Windows Server and start Windows with test signing on,
 # so the test-signed driver loads here; they come with Windows' sound
@@ -42,8 +52,9 @@ name: Installer lifecycle
 # have what the result says: one working device with a sound output.
 # Everything else the installer controls is required too (files, Apps &
 # Features entry, shortcuts, certificate trust, driver store, the firewall
-# rule, start at sign-in). Every phase runs even after one failed; the
-# Verdict step fails the job if any did.
+# rule, start at sign-in). Every phase of a chain runs even after one
+# failed; each chain's Verdict step fails its job if any did, and a failed
+# chain stops no other.
 #
 # After removal and again after disabling, repair-output checks that the
 # device is enabled with its installed problem code. The disabled instance
@@ -99,6 +110,12 @@ env:
 
 jobs:
   lifecycle:
+    # One runner per chain (see the top of this file); one chain's failure
+    # cancels none of the others.
+    strategy:
+      fail-fast: false
+      matrix:
+        chain: [fresh-install, setup-choices, earlier-releases]
     # Same image as the build, so the installer meets the OS it was built
     # alongside.
     runs-on: windows-2022
@@ -228,6 +245,7 @@ jobs:
       # sidecar, when published, must match the download.
       - name: Download earlier releases' installers
         id: prev
+        if: matrix.chain == 'earlier-releases'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -287,6 +305,7 @@ jobs:
       # phase did.
       - name: The scripts' own tests (Windows PowerShell)
         id: units
+        if: matrix.chain == 'setup-choices'
         continue-on-error: true
         shell: pwsh
         run: .github/scripts/Test-InstallerLifecycle.ps1 -Phase units
@@ -299,6 +318,7 @@ jobs:
 
       - name: Setup refuses Windows Server
         id: refuse_server
+        if: matrix.chain == 'setup-choices'
         continue-on-error: true
         shell: pwsh
         run: >
@@ -307,6 +327,7 @@ jobs:
 
       - name: Setup refuses a test build on a PC without test signing
         id: refuse_test_build
+        if: matrix.chain == 'setup-choices'
         continue-on-error: true
         shell: pwsh
         run: >
@@ -321,8 +342,10 @@ jobs:
         shell: pwsh
         run: .github/scripts/Test-InstallerLifecycle.ps1 -Phase start-audio
 
+      # Each phase checks the status captions in the Setup log as well as the device.
       - name: Fresh install
         id: install
+        if: matrix.chain == 'fresh-install'
         continue-on-error: true
         shell: pwsh
         run: >
@@ -332,6 +355,7 @@ jobs:
 
       - name: Repair the removed and disabled sound output
         id: repair_output
+        if: matrix.chain == 'fresh-install'
         # Finish the other installer phases before reporting a repair failure.
         continue-on-error: true
         shell: pwsh
@@ -339,6 +363,7 @@ jobs:
 
       - name: Repair (reinstall over itself)
         id: repair
+        if: matrix.chain == 'fresh-install'
         continue-on-error: true
         shell: pwsh
         run: >
@@ -346,8 +371,9 @@ jobs:
           -Installer $env:STS_DEV_EXE -DriverRecord $env:STS_DEV_RECORD
           -ExpectVersion $env:STS_VERSION -ExpectExe $env:STS_SERVICE_EXE
 
-      - name: Install the sound driver again on purpose
+      - name: Check the installing status on Reinstall and the checking status on the following update
         id: reinstall
+        if: matrix.chain == 'fresh-install'
         continue-on-error: true
         shell: pwsh
         run: >
@@ -357,6 +383,7 @@ jobs:
 
       - name: Install the sound driver again from the running app
         id: reinstall_in_app
+        if: matrix.chain == 'fresh-install'
         continue-on-error: true
         shell: pwsh
         run: .github/scripts/Test-InstallerLifecycle.ps1 -Phase reinstall-in-app
@@ -365,6 +392,7 @@ jobs:
       # on this machine, which has no display driver.
       - name: Install software OpenGL for the watched app
         id: mesa
+        if: matrix.chain == 'fresh-install'
         timeout-minutes: 5
         continue-on-error: true
         shell: pwsh
@@ -376,6 +404,7 @@ jobs:
 
       - name: Silent update while the app and its watcher run
         id: running_app
+        if: matrix.chain == 'fresh-install'
         continue-on-error: true
         shell: pwsh
         run: >
@@ -385,6 +414,7 @@ jobs:
 
       - name: Silent update while the app runs in another account
         id: other_account
+        if: matrix.chain == 'fresh-install'
         continue-on-error: true
         shell: pwsh
         run: >
@@ -394,6 +424,7 @@ jobs:
 
       - name: Run the update the app starts and read its last page
         id: app_update
+        if: matrix.chain == 'fresh-install'
         continue-on-error: true
         shell: pwsh
         run: >
@@ -403,12 +434,14 @@ jobs:
 
       - name: Uninstall the watched app after the certificate file went missing
         id: uninstall
+        if: matrix.chain == 'fresh-install'
         continue-on-error: true
         shell: pwsh
         run: .github/scripts/Test-InstallerLifecycle.ps1 -Phase uninstall -DeleteCertificateFile -Watched
 
       - name: Install and run Setup again with Windows' sound services stopped
         id: no_audio
+        if: matrix.chain == 'setup-choices'
         continue-on-error: true
         shell: pwsh
         run: >
@@ -418,12 +451,14 @@ jobs:
 
       - name: Uninstall (after the runs without sound services)
         id: uninstall_no_audio
+        if: matrix.chain == 'setup-choices'
         continue-on-error: true
         shell: pwsh
         run: .github/scripts/Test-InstallerLifecycle.ps1 -Phase uninstall
 
       - name: Start at sign-in through /TASKS
         id: tasks
+        if: matrix.chain == 'setup-choices'
         continue-on-error: true
         shell: pwsh
         run: >
@@ -433,6 +468,7 @@ jobs:
 
       - name: Check installed files before running them as administrator
         id: file_hashes
+        if: matrix.chain == 'setup-choices'
         continue-on-error: true
         shell: pwsh
         run: >
@@ -442,6 +478,7 @@ jobs:
 
       - name: Uninstall (start at sign-in on)
         id: uninstall_tasks
+        if: matrix.chain == 'setup-choices'
         continue-on-error: true
         shell: pwsh
         run: .github/scripts/Test-InstallerLifecycle.ps1 -Phase uninstall
@@ -452,6 +489,7 @@ jobs:
       # test uses the system drive otherwise).
       - name: A file of the person's in the folder they choose
         id: chosen_person_file
+        if: matrix.chain == 'setup-choices'
         continue-on-error: true
         shell: pwsh
         run: >
@@ -460,6 +498,7 @@ jobs:
 
       - name: Install in that folder
         id: chosen_install
+        if: matrix.chain == 'setup-choices'
         continue-on-error: true
         shell: pwsh
         run: >
@@ -470,6 +509,7 @@ jobs:
 
       - name: The app's Repair in that folder
         id: chosen_repair
+        if: matrix.chain == 'setup-choices'
         continue-on-error: true
         shell: pwsh
         run: >
@@ -478,6 +518,7 @@ jobs:
 
       - name: Install the sound driver again in that folder
         id: chosen_reinstall
+        if: matrix.chain == 'setup-choices'
         continue-on-error: true
         shell: pwsh
         run: >
@@ -488,6 +529,7 @@ jobs:
 
       - name: Update in that folder (no /DIR)
         id: chosen_update
+        if: matrix.chain == 'setup-choices'
         continue-on-error: true
         shell: pwsh
         run: >
@@ -498,6 +540,7 @@ jobs:
 
       - name: Uninstall from that folder
         id: chosen_uninstall
+        if: matrix.chain == 'setup-choices'
         continue-on-error: true
         shell: pwsh
         run: >
@@ -506,7 +549,7 @@ jobs:
 
       - name: Install the previous release (${{ steps.prev.outputs.found_version }})
         id: previous
-        if: steps.prev.outputs.found == 'true'
+        if: matrix.chain == 'earlier-releases' && steps.prev.outputs.found == 'true'
         continue-on-error: true
         shell: pwsh
         run: >
@@ -515,7 +558,7 @@ jobs:
 
       - name: Upgrade to this build
         id: upgrade
-        if: steps.prev.outputs.found == 'true'
+        if: matrix.chain == 'earlier-releases' && steps.prev.outputs.found == 'true'
         continue-on-error: true
         shell: pwsh
         run: >
@@ -527,7 +570,7 @@ jobs:
       # build, the path a tester takes from a dev build to a release.
       - name: Upgrade to the Microsoft-signed-driver installer
         id: upgrade_prod
-        if: steps.prev.outputs.found == 'true' && steps.pick.outputs.has_prod == 'true'
+        if: matrix.chain == 'earlier-releases' && steps.prev.outputs.found == 'true' && steps.pick.outputs.has_prod == 'true'
         continue-on-error: true
         shell: pwsh
         run: >
@@ -537,7 +580,7 @@ jobs:
 
       - name: Uninstall after the upgrades
         id: uninstall_upgraded
-        if: steps.prev.outputs.found == 'true'
+        if: matrix.chain == 'earlier-releases' && steps.prev.outputs.found == 'true'
         continue-on-error: true
         shell: pwsh
         run: .github/scripts/Test-InstallerLifecycle.ps1 -Phase uninstall
@@ -546,7 +589,7 @@ jobs:
       # stays there and runs nothing it finds there.
       - name: Install the previous release in C:\STS [lifecycle]
         id: previous_elsewhere
-        if: steps.prev.outputs.found == 'true'
+        if: matrix.chain == 'earlier-releases' && steps.prev.outputs.found == 'true'
         continue-on-error: true
         shell: pwsh
         run: >
@@ -556,7 +599,7 @@ jobs:
 
       - name: Plant a file of the person's and a fake uninstaller there
         id: plant
-        if: steps.prev.outputs.found == 'true'
+        if: matrix.chain == 'earlier-releases' && steps.prev.outputs.found == 'true'
         continue-on-error: true
         shell: pwsh
         run: >
@@ -565,7 +608,7 @@ jobs:
 
       - name: Update, which stays in that folder
         id: upgrade_moved
-        if: steps.prev.outputs.found == 'true'
+        if: matrix.chain == 'earlier-releases' && steps.prev.outputs.found == 'true'
         continue-on-error: true
         shell: pwsh
         run: >
@@ -578,7 +621,7 @@ jobs:
       # the earlier folder loses only what releases put there.
       - name: Update into Program Files, which moves it out of that folder
         id: upgrade_moved_out
-        if: steps.prev.outputs.found == 'true'
+        if: matrix.chain == 'earlier-releases' && steps.prev.outputs.found == 'true'
         continue-on-error: true
         shell: pwsh
         run: >
@@ -589,14 +632,14 @@ jobs:
 
       - name: Uninstall after the move
         id: uninstall_moved
-        if: steps.prev.outputs.found == 'true'
+        if: matrix.chain == 'earlier-releases' && steps.prev.outputs.found == 'true'
         continue-on-error: true
         shell: pwsh
         run: .github/scripts/Test-InstallerLifecycle.ps1 -Phase uninstall
 
       - name: Install an older release (${{ steps.prev.outputs.older_version }})
         id: older
-        if: steps.prev.outputs.older == 'true'
+        if: matrix.chain == 'earlier-releases' && steps.prev.outputs.older == 'true'
         continue-on-error: true
         shell: pwsh
         run: >
@@ -605,7 +648,7 @@ jobs:
 
       - name: Upgrade the older release to this build
         id: upgrade_older
-        if: steps.prev.outputs.older == 'true'
+        if: matrix.chain == 'earlier-releases' && steps.prev.outputs.older == 'true'
         continue-on-error: true
         shell: pwsh
         run: >
@@ -615,13 +658,13 @@ jobs:
 
       - name: Final uninstall
         id: uninstall_final
-        if: steps.prev.outputs.older == 'true'
+        if: matrix.chain == 'earlier-releases' && steps.prev.outputs.older == 'true'
         continue-on-error: true
         shell: pwsh
         run: .github/scripts/Test-InstallerLifecycle.ps1 -Phase uninstall
 
       - name: Check the sound output repair result
-        if: always() && steps.repair_output.outcome == 'failure'
+        if: always() && matrix.chain == 'fresh-install' && steps.repair_output.outcome == 'failure'
         shell: pwsh
         run: throw "The repair-output phase failed. See its device and endpoint checks."
 
@@ -667,7 +710,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: installer-lifecycle-logs
+          name: installer-lifecycle-logs-${{ matrix.chain }}
           path: ${{ runner.temp }}/lifecycle
           if-no-files-found: warn
           retention-days: 14

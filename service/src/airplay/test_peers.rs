@@ -46,6 +46,11 @@ pub fn stored_pairing() -> StoredPairing {
 /// Read one RTSP request: `(request line, CSeq, body)`. None once the
 /// client has closed (or sent something that isn't a plaintext request).
 pub fn read_request(r: &mut BufReader<TcpStream>) -> Option<(String, u32, Vec<u8>)> {
+    read_request_headers(r).map(|(line, cseq, _, body)| (line, cseq, body))
+}
+
+pub(super) fn read_request_headers(r: &mut impl BufRead) -> Option<(String, u32, Vec<(String, String)>, Vec<u8>)> {
+    let mut headers = Vec::new();
     let mut first = String::new();
     if r.read_line(&mut first).ok()? == 0 {
         return None;
@@ -60,6 +65,7 @@ pub fn read_request(r: &mut BufReader<TcpStream>) -> Option<(String, u32, Vec<u8
             break;
         }
         if let Some((k, v)) = line.split_once(':') {
+            headers.push((k.to_ascii_lowercase(), v.trim().into()));
             match k.trim().to_ascii_lowercase().as_str() {
                 "content-length" => len = v.trim().parse().unwrap_or(0),
                 "cseq" => cseq = v.trim().parse().unwrap_or(0),
@@ -69,7 +75,7 @@ pub fn read_request(r: &mut BufReader<TcpStream>) -> Option<(String, u32, Vec<u8
     }
     let mut body = vec![0u8; len];
     r.read_exact(&mut body).ok()?;
-    Some((first.trim_end().to_string(), cseq, body))
+    Some((first.trim_end().to_string(), cseq, headers, body))
 }
 
 pub fn reply(w: &mut TcpStream, cseq: u32, status: &str, body: &[u8]) {

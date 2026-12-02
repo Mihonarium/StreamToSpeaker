@@ -5,7 +5,7 @@
 
 use egui::{Color32, ColorImage, Id, Rect, RichText, Sense, TextureHandle, TextureOptions, Ui, Vec2};
 
-use super::icons::{tray_icon, SIDE};
+use super::icons::{themed_tray_icon, SIDE};
 use crate::model::port::Port;
 use crate::model::{samples, fake::ScriptedEngine};
 use crate::model::state::{Arcs, Badge};
@@ -16,7 +16,20 @@ use crate::ui::theme::{size, Theme};
 /// Every picture of the tray.
 pub fn scenes() -> Vec<Scene> {
     let mut scenes = vec![
+        Scene { name: "tray-location-on-taskbar", size: [180.0, 90.0], draw: |ui, _| guide(ui, super::tray_guide::Location::Taskbar) },
+        Scene { name: "tray-location-under-arrow", size: [180.0, 90.0], draw: |ui, _| guide(ui, super::tray_guide::Location::Overflow) },
+        Scene { name: "tray-location-either", size: [180.0, 90.0], draw: |ui, _| guide(ui, super::tray_guide::Location::Both) },
         Scene { name: "tray-icons", size: [1000.0, 0.0], draw: icons },
+        Scene { name: "tray-unsupported-airplay", size: [320.0, 0.0], draw: |ui, _| menu_of(ui, "This PC", "pc-unsupported-airplay") },
+        Scene { name: "tray-airplay", size: [320.0, 0.0], draw: |ui, _| menu_of(ui, "Kitchen", "airplay-recovery") },
+        Scene { name: "tray-airplay-upnp", size: [320.0, 0.0], draw: |ui, _| menu_of(ui, "Kitchen", "airplay-upnp") },
+        Scene { name: "words-watcher-stopped", size: [440.0, 0.0], draw: |ui, _| watcher_words(ui, true) },
+        Scene { name: "words-watcher-couldnt-start", size: [440.0, 0.0], draw: |ui, _| watcher_words(ui, false) },
+        Scene { name: "tray-no-pc-output", size: [320.0, 0.0], draw: |ui, _| menu_of(ui, "Kitchen", "kitchen-no-pc-output") },
+        Scene { name: "tray-muted-except-chrome", size: [320.0, 0.0], draw: |ui, _| {
+            let snap = ScriptedEngine::new("kitchen-muted-except-chrome").snapshot();
+            menu_frame(ui.ctx()).show(ui, |ui| { ui.label(&snap.tray.tooltip); });
+        } },
         Scene { name: "tray-menu", size: [900.0, 0.0], draw: menus },
     ];
     macro_rules! popups {
@@ -32,9 +45,9 @@ pub fn scenes() -> Vec<Scene> {
         ($($sample:literal),*) => { $(scenes.push(Scene { name: concat!("window-", $sample),
             size: [super::main_window::WIDTH + 42.0, 0.0], draw: |ui, _| ordinary(ui, $sample, None) });)* };
     }
-    windows!("pc-welcome-repair", "pc-welcome-output-turned-off", "kitchen-playing", "pc-plain", "pc-kitchen-didnt-respond", "many-speakers",
+    windows!("none-found", "pc-pair-only-no-speaker-chosen", "pc-welcome-mixed", "pc-welcome-pair-only", "pc-welcome-connecting", "pc-welcome-confirm-switch", "pc-welcome-no-speaker-chosen", "pc-welcome-no-speaker-before-switch", "pc-welcome-repair", "pc-welcome-output-turned-off", "kitchen-playing", "pc-plain", "pc-kitchen-didnt-respond", "many-speakers",
         "many-speakers-far", "many-speakers-notice", "first-speakers", "notice-update", "notice-with-problem", "kitchen-muted", "long-names",
-        "pc-welcome-pick", "pc-welcome-looking", "pc-welcome-none-found", "pc-welcome-busy", "pc-welcome-chime", "kitchen-welcome-done");
+        "pc-welcome-pick", "pc-welcome-password", "pc-welcome-code", "pc-welcome-retry-busy", "pc-welcome-retry-failed", "pc-welcome-search-off", "pc-welcome-wifi-disconnected", "pc-welcome-looking", "pc-welcome-none-found", "pc-welcome-busy", "pc-welcome-chime", "kitchen-welcome-done");
     macro_rules! first_run {
         ($($name:literal),*) => { [$(Scene {
             name: $name, size: [super::main_window::WIDTH + 42.0, 0.0],
@@ -50,6 +63,7 @@ pub fn scenes() -> Vec<Scene> {
         Scene { name: "window-settings", size: [424.0, 0.0], draw: |ui, _| ordinary(ui, "kitchen-playing", Some(crate::model::Open::Settings)) },
         Scene { name: "popup-window-closed-speaker", size: [368.0, 0.0], draw: |ui, _| closed(ui, "kitchen-playing") },
         Scene { name: "popup-window-closed-pc", size: [368.0, 0.0], draw: |ui, _| closed(ui, "pc-plain") },
+        Scene { name: "apps-popup-window-closed", size: [368.0, 0.0], draw: |ui, _| closed(ui, "apps-panel-playing") },
     ]);
     // The window at its tallest on 1366 × 768 at 125 % (the work area less
     // its title bar) and at its smallest.
@@ -74,6 +88,11 @@ pub fn scenes() -> Vec<Scene> {
         "6-pc-smallest-notice" => ("six-speakers", Some(SMALLEST)),
     }
     scenes
+}
+
+fn guide(ui: &mut Ui, location: super::tray_guide::Location) {
+    location.set(ui.ctx());
+    egui::Frame::none().inner_margin(12.0).show(ui, |ui| super::tray_guide::show(ui));
 }
 
 fn popup(ui: &mut Ui, sample: &str) {
@@ -108,7 +127,7 @@ fn ordinary_in(ui: &mut Ui, sample: &str, page: Option<crate::model::Open>, body
     use super::Views;
     let t = Theme::of(ui.ctx());
     let snap = ScriptedEngine::new(sample).snapshot();
-    crate::ui::look::set_focus_visible(ui.ctx(), false);
+    crate::ui::look::set_focus_visible(ui.ctx(), snap.scene.situation.first_run.is_some() && page.is_none());
     let mut window = MainWindow::new(None, None);
     let page_state = egui::Id::new(("window-page", sample));
     window.sync_first_run(snap.scene.situation.first_run.as_ref());
@@ -162,11 +181,14 @@ fn ordinary_in(ui: &mut Ui, sample: &str, page: Option<crate::model::Open>, body
 }
 
 fn texture(ui: &Ui, arcs: Arcs, badge: Badge, dark: bool) -> TextureHandle {
-    let id = Id::new(("tray-icon-texture", format!("{arcs:?}{badge:?}"), dark));
+    use crate::ui::theme::Mode;
+    let mode = Theme::of(ui.ctx()).mode.contrast().map(Mode::Contrast)
+        .unwrap_or(if dark { Mode::Dark } else { Mode::Light });
+    let id = Id::new(("tray-icon-texture", format!("{arcs:?}{badge:?}"), mode));
     if let Some(t) = ui.ctx().data(|d| d.get_temp::<TextureHandle>(id)) {
         return t;
     }
-    let image = ColorImage::from_rgba_unmultiplied([SIDE as usize, SIDE as usize], tray_icon(arcs, badge, dark));
+    let image = ColorImage::from_rgba_unmultiplied([SIDE as usize, SIDE as usize], &themed_tray_icon(arcs, badge, mode));
     let t = ui.ctx().load_texture(format!("tray-{arcs:?}-{badge:?}-{dark}"), image, TextureOptions::LINEAR);
     ui.ctx().data_mut(|d| d.insert_temp(id, t.clone()));
     t
@@ -176,7 +198,7 @@ fn texture(ui: &Ui, arcs: Arcs, badge: Badge, dark: bool) -> TextureHandle {
 fn on_taskbar(ui: &mut Ui, arcs: Arcs, badge: Badge, dark: bool) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(64.0, 40.0), Sense::hover());
     let bg = if dark { Color32::from_rgb(0x20, 0x20, 0x20) } else { Color32::from_rgb(0xee, 0xee, 0xee) };
-    ui.painter().rect_filled(rect, 6.0, bg);
+    ui.painter().rect_filled(rect, 6.0, Theme::of(ui.ctx()).mode.contrast().map_or(bg, |c| c.window));
     let tex = texture(ui, arcs, badge, dark);
     let icon = Rect::from_center_size(rect.center(), Vec2::splat(16.0));
     ui.painter().image(tex.id(), icon, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
@@ -212,6 +234,21 @@ fn icons(ui: &mut Ui, _st: &mut Stage) {
     ui.add_space(20.0);
 }
 
+/// The text passed to Windows' native task dialog. Windows draws the window.
+fn watcher_words(ui: &mut Ui, stopped: bool) {
+    use crate::watcher::{window_text, SoundAfter, StartFailure, Window};
+    let sound = SoundAfter::On { output: "Speakers".into(), moved: true };
+    let window = if stopped { Window::Stopped { sound } } else { Window::CouldntStart { why: StartFailure::NotReady, sound } };
+    let words = window_text(crate::model::Lang::English, &window, String::new());
+    let theme = Theme::of(ui.ctx());
+    egui::Frame::none().inner_margin(16.0).show(ui, |ui| {
+        ui.label(&words.title);
+        ui.add_space(8.0);
+        ui.label(RichText::new(&words.main).font(theme.strong(17.0)));
+        ui.label(&words.content);
+    });
+}
+
 fn menu_of(ui: &mut Ui, caption: &str, sample: &str) {
     let t = Theme::of(ui.ctx());
     let snap = ScriptedEngine::new(sample).snapshot();
@@ -222,7 +259,8 @@ fn menu_of(ui: &mut Ui, caption: &str, sample: &str) {
             ui.set_width(260.0);
             ui.spacing_mut().item_spacing.y = 0.0;
             for e in &snap.tray.menu {
-                MenuItem::new(&e.label).checked(e.checked).enabled(e.command.is_some() || e.checked).show(ui);
+                if e.group_start { crate::ui::menu::menu_separator(ui); }
+                MenuItem::new(&e.label).status(e.status.as_deref()).checked(e.checked).enabled(e.enabled).show(ui);
             }
         });
     });

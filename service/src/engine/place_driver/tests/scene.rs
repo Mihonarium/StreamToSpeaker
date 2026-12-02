@@ -1,7 +1,6 @@
 use super::*;
 use crate::airplay::fake_raop::{Answer, FakeRaop};
 use crate::model::facts::{Applies, Level, Progress, SearchPhase};
-use crate::engine::place_driver::scene::CANT_FIND_AFTER_MS;
 use crate::model::situation::{ConnKind, RowState};
 use crate::user_config::SpeakerSettings;
 
@@ -39,6 +38,10 @@ fn folded_sonos_and_airplay_show_the_figures_for_each_choice() {
     );
     let mut r = connections::airplay_rig(&ap, cfg, Some(found));
     assert_eq!(super::super::speaker_for_pick(&r.app, airplay), id());
+    use crate::settings::{real::AppSettings, SettingsPort};
+    let rows = AppSettings::new(r.app.clone()).speakers().speakers;
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].id.as_str(), &rows[0].kind), (DEN, &SpeakerKind::Sonos));
     for choice in [
         crate::delay::DelayChoice::Steady,
         crate::delay::DelayChoice::Short,
@@ -77,6 +80,7 @@ fn folded_sonos_and_airplay_show_the_figures_for_each_choice() {
                 )
             })
             .collect();
+        // The native Sonos identity determines the AirPlay offset and floor.
         assert_eq!(
             figures,
             [
@@ -85,7 +89,7 @@ fn folded_sonos_and_airplay_show_the_figures_for_each_choice() {
                     WayChoice::AirPlayShort,
                     300,
                     75,
-                    280,
+                    100,
                     699,
                     Applies::Reconnect
                 ),
@@ -99,7 +103,81 @@ fn folded_sonos_and_airplay_show_the_figures_for_each_choice() {
                 ),
             ]
         );
+        let bounds: Vec<_> = s.ways.iter().map(|w| w.bounds()).collect();
+        assert_eq!(bounds, [(0, 1200), (200, 999), (1000, 3000)]);
+        assert!(s.ways.iter().all(|w| w.delay.from == crate::model::facts::DelayFrom::Asked && w.delay.floor_ms == if w.way == WayChoice::Native { 0 } else { 200 }));
     }
+}
+
+/// The offer the engine makes once an AirPlay speaker's sound cut out on
+/// its short delay (it stopped responding) reaches the scene, on that way
+/// only, until it is closed; with delay removed, the offer adds some back.
+#[test]
+fn a_cut_out_offer_reaches_the_way_it_was_made_for() {
+    use crate::model::facts::CutOutOffer;
+    use WayChoice::{AirPlayShort, AirPlaySteady};
+    let ap = FakeRaop::start(|_| Answer::Normal);
+    let mut r = connections::airplay_rig(&ap, UserConfig::in_memory(), None);
+    let office = "airplay:0A1B2C3D4E5F";
+    let speaker = SpeakerId::new(office);
+    let offers = |r: &mut Rig| -> Vec<(WayChoice, Option<CutOutOffer>)> {
+        let scene = r.driver.scene();
+        let row = scene.speakers.iter().find(|s| s.id == speaker).expect("Office has a row");
+        row.ways.iter().map(|w| (w.way, w.offer)).collect()
+    };
+    // The fresh RAOP speaker starts on Steady. Select Short to exercise its offer.
+    assert_eq!(r.app.delay_status_of(office).choice, Some(crate::delay::DelayChoice::Steady));
+    r.app.set_delay_choice(office, crate::delay::DelayChoice::Short).unwrap();
+    assert_eq!(offers(&mut r), [(AirPlayShort, None), (AirPlaySteady, None)]);
+    r.app.note_cut_out(office);
+    assert_eq!(offers(&mut r), [(AirPlayShort, Some(CutOutOffer::UseSteady)), (AirPlaySteady, None)]);
+    // Its ×.
+    r.send(Command::DelayOffer { speaker: speaker.clone(), take: false });
+    assert_eq!(offers(&mut r), [(AirPlayShort, None), (AirPlaySteady, None)]);
+    // With 30 ms removed: those 30 ms back.
+    r.app.change_delay(Some(office), crate::delay::Request::Remove(30)).unwrap();
+    r.app.note_cut_out(office);
+    assert_eq!(offers(&mut r), [(AirPlayShort, Some(CutOutOffer::Add { ms: 30 })), (AirPlaySteady, None)]);
+    // Taken: the delay is back where it was, and the offer is gone.
+    r.send(Command::DelayOffer { speaker: speaker.clone(), take: true });
+    assert_eq!(offers(&mut r), [(AirPlayShort, None), (AirPlaySteady, None)]);
+    assert_eq!(r.app.delay_status_of(office).change_ms, 0);
+}
+
+#[test]
+fn only_the_listener_changes_a_realtime_answer() {
+    use crate::airplay::record::{AirPlayWay, Heard};
+    use WayChoice::{AirPlayShort, AirPlaySteady};
+    let receiver = FakeRaop::start(|_| Answer::Normal);
+    let mut r = connections::airplay_rig(&receiver, UserConfig::in_memory(), None);
+    let id = SpeakerId::new("airplay:0A1B2C3D4E5F");
+    let choose = |way| Command::ChooseWay { speaker: id.clone(), way };
+    let facts = |r: &mut Rig| r.driver.scene().speakers.into_iter().find(|s| s.id == id).unwrap().realtime;
+    r.send(Command::Switch { place: Place::of_speaker(&id), way: Some(AirPlaySteady) });
+    r.settle();
+    let connection = r.driver.scene().connection;
+    r.send(Command::HeardAirPlay { speaker: id.clone(), connection });
+    assert_eq!(facts(&mut r).heard, None, "Buffered uses the same transport on this speaker");
+    r.send(choose(AirPlayShort));
+    r.settle();
+    assert!(facts(&mut r).back_to_buffered);
+    r.send(Command::BackToBuffered(id.clone()));
+    r.settle();
+    assert_eq!(r.app.airplay_way_record(id.as_str(), AirPlayWay::AIRPLAY1).unwrap().heard.unwrap().says, Heard::Silent);
+    assert_eq!(facts(&mut r).heard, Some(Heard::Silent));
+    r.send(choose(AirPlayShort));
+    r.settle();
+    r.advance(30_000);
+    assert!(!facts(&mut r).back_to_buffered);
+    assert_eq!(facts(&mut r).heard, Some(Heard::Silent));
+    let connection = r.driver.scene().connection;
+    r.send(Command::HeardAirPlay { speaker: id.clone(), connection });
+    assert_eq!(facts(&mut r).heard, Some(Heard::Plays));
+    r.app.note_cut_out(id.as_str());
+    r.send(Command::UseBufferedOffer(id.clone()));
+    r.settle();
+    assert_eq!(r.app.delay_status_of(id.as_str()).choice, Some(crate::delay::DelayChoice::Steady));
+    assert_eq!(facts(&mut r).heard, Some(Heard::Plays));
 }
 
 #[test]
@@ -452,11 +530,9 @@ fn the_notice_line_follows_the_app_and_its_links_and_x_reach_it() {
     use crate::model::Open;
     let mut r = Rig::on(App::for_tests());
     assert_eq!(r.driver.scene().notices, crate::model::facts::NoticeFacts::default());
-    // A Lab setting away from its default; the line's link resets it.
+    // Advanced settings have no panel notice.
     r.app.user_config.lock().unwrap().delay_at_once = true;
-    assert!(r.driver.scene().notices.lab_on);
-    r.send(Command::TurnOffLab);
-    assert!(!r.driver.scene().notices.lab_on);
+    assert_eq!(r.driver.scene().notices, crate::model::facts::NoticeFacts::default());
     // After an update, until the line is closed or its notes opened (no
     // window opens them here).
     for cmd in [Command::DismissNotice(NoticeKind::Updated), Command::Open(Open::WhatsNew)] {
@@ -533,7 +609,16 @@ fn discovery_search_times_out_then_clears_on_a_find() {
         None,
     ));
     assert_eq!(r.driver.scene().search.phase, SearchPhase::Looking);
-    r.driver.skip(CANT_FIND_AFTER_MS);
+    let app = r.driver.app.clone();
+    app.search_status.lock().unwrap().started -= Duration::from_secs(11);
+    assert_eq!(r.driver.scene().search.phase, SearchPhase::NoneFound);
+    let old = app.search_status.lock().unwrap().started;
+    r.windows.connect_to(vec![crate::platform::NetConnection { id: "other-home".into(), name: Some("Other Wi-Fi".into()),
+        kind: ConnKind::WiFi, adapter: None, private: None }]);
+    r.driver.look();
+    app.search_failed(old, "old search".into());
+    assert_eq!(r.driver.scene().search.phase, SearchPhase::Looking);
+    app.search_status.lock().unwrap().started -= Duration::from_secs(11);
     assert_eq!(r.driver.scene().search.phase, SearchPhase::NoneFound);
     let fake = FakeRenderer::start(answer);
     found.replace(vec![crate::ssdp::fetch_and_parse_device(
@@ -544,6 +629,19 @@ fn discovery_search_times_out_then_clears_on_a_find() {
     .unwrap()]);
     r.advance(1000);
     assert_eq!(r.driver.scene().search, Default::default());
+}
+
+#[test]
+fn search_again_restarts_the_wait_and_search_all_networks_releases_the_saved_adapter() {
+    let mut r = Rig::on(App::with_settings(App::test_config(), UserConfig::in_memory(), Some(DiscoveryState::new()), None));
+    let app = r.driver.app.clone();
+    app.search_status.lock().unwrap().started -= Duration::from_secs(11);
+    assert_eq!(r.driver.scene().search.phase, SearchPhase::NoneFound);
+    r.send(Command::SearchAgain);
+    assert_eq!(r.driver.scene().search.phase, SearchPhase::Looking);
+    app.user_config.lock().unwrap().discovery_adapter = Some(crate::discovery_net::SavedAdapter { key: "wifi".into(), name: "Wi-Fi".into() });
+    r.send(Command::SearchAllNetworks);
+    assert!(app.user_config.lock().unwrap().discovery_adapter.is_none());
 }
 
 #[test]

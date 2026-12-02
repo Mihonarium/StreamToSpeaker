@@ -29,16 +29,22 @@ pub struct State {
     pub speakers: SpeakersView,
     pub pages: Vec<SpeakerView>,
     pub general: GeneralView,
+    pub key_save_fails: bool,
     pub rejected_shortcut: Option<Vec<String>>,
     pub ma: MaView,
     /// What a Music Assistant on another network is told.
     pub ma_elsewhere: Option<Elsewhere>,
     pub privacy: PrivacyView,
     pub about: AboutView,
-    pub lab: LabView,
+    pub advanced: AdvancedSettings,
+    pub carried_over: Option<CarriedOver>,
+    pub counters: Option<Vec<(String, String)>>,
+    pub chime: ChimeCheck,
     pub playback: PlaybackCheck,
     pub driver_again: DriverAgain,
     pub report_save: ReportSave,
+    pub pending_save: Option<crossbeam_channel::Receiver<ReportSave>>,
+    pub issue_result: Result<(), String>,
     /// How many reports were made (the real one reads the log file).
     pub reports_made: usize,
     pub discovery: DiscoveryCheck,
@@ -148,7 +154,7 @@ impl SettingsPort for ScriptedSettings {
         // speaker it asked beside is listed with that speaker's allowed
         // ones, not as refused.
         if let Some(refused) = &mut privacy.refused {
-            refused.retain(|r| !allowed_beside(&s, r) && !(r.group_of.is_none() && privacy.permissions.iter().any(|p| p.speaker.is_empty() && p.device.address == r.address)));
+            refused.retain(|r| (privacy.mode == crate::user_config::ListeningMode::AlwaysBlock || r.group_of.is_none()) && !allowed_beside(&s, r) && !(r.group_of.is_none() && privacy.permissions.iter().any(|p| p.speaker.is_empty() && p.device.address == r.address)));
         }
         for page in &s.pages {
             for device in &page.allowed {
@@ -157,15 +163,37 @@ impl SettingsPort for ScriptedSettings {
                 privacy.permissions.push(ListeningPermission { speaker: page.row.id.clone(), speaker_name: page.row.name.clone(), device: device.clone(), scope: if temporary { ListeningScope::UntilClose } else { ListeningScope::Remembered }, unsaved: false });
             }
         }
+        if let Some(a) = &mut privacy.api {
+            a.usable = a.on && a.key.is_some();
+        }
         privacy
     }
     fn about(&self) -> AboutView {
         self.state.lock().unwrap().about.clone()
     }
-    fn lab(&self) -> LabView {
-        self.state.lock().unwrap().lab.clone()
+    fn advanced(&self) -> AdvancedSettings {
+        self.state.lock().unwrap().advanced
     }
-    fn playback_check(&self) -> PlaybackCheck {
+    fn carried_over(&self) -> Option<CarriedOver> {
+        self.state.lock().unwrap().carried_over.clone()
+    }
+    fn live_counters(&self) -> Option<Vec<(String, String)>> {
+        self.state.lock().unwrap().counters.clone()
+    }
+    fn start_delay_check(&self, connection: u64, way: crate::model::situation::WayChoice, shown_ms: u32) -> Option<crate::delay::check::Check> {
+        use crate::delay::check::{Check, Route, Setting};
+        use crate::airplay::record::AirPlayWay;
+        use crate::model::situation::WayChoice;
+        let route = match way {
+            WayChoice::Native => Route::Upnp(crate::stream_profile::StreamProfile::Wav),
+            WayChoice::AirPlayShort => Route::AirPlay(AirPlayWay::AIRPLAY2_REALTIME),
+            WayChoice::AirPlaySteady => Route::AirPlay(AirPlayWay::AIRPLAY2_BUFFERED),
+        };
+        Some(Check::new(String::new(), connection, way, Setting { route, own_ms: 150, floor_ms: 0, change_ms: 0 }, shown_ms))
+    }
+    fn finish_delay_check(&self, _run: &crate::delay::check::Check, _heard: crate::airplay::record::Heard) -> bool { true }
+    fn chime_check(&self, _: &crate::model::SpeakerId) -> ChimeCheck { self.state.lock().unwrap().chime.clone() }
+    fn playback_check(&self, _: &crate::model::scene::Scene) -> PlaybackCheck {
         self.state.lock().unwrap().playback.clone()
     }
     fn driver_again(&self) -> DriverAgain {
@@ -221,8 +249,14 @@ impl SettingsPort for ScriptedSettings {
         lines.join("\n")
     }
 
-    fn save_report(&self, _: &str) -> ReportSave {
-        self.state.lock().unwrap().report_save
+    fn open_report_issue(&self) -> Result<(), String> { self.state.lock().unwrap().issue_result.clone() }
+
+    fn save_report(&self, _: &str) -> crossbeam_channel::Receiver<ReportSave> {
+        let mut s = self.state.lock().unwrap();
+        if let Some(wait) = s.pending_save.take() { return wait; }
+        let (send, result) = crossbeam_channel::bounded(1);
+        send.send(s.report_save.clone()).unwrap();
+        result
     }
 
     fn act(&self, act: Act) {
@@ -313,7 +347,6 @@ fn apply(s: &mut State, act: &Act) {
         Act::StartAtSignIn(on) => s.general.start_at_sign_in = Some(Ok(*on)),
         Act::SwitchBackAfterQuiet(on) => s.general.switch_back_after_quiet = *on,
         Act::NotesByClock(on) => s.general.notes_by_clock = *on,
-        Act::ShowLab(on) => s.about.show_lab = *on,
         Act::Shortcuts(on) => {
             if let Some(k) = &mut s.general.shortcuts {
                 k.on = *on;
@@ -326,12 +359,39 @@ fn apply(s: &mut State, act: &Act) {
         }
         Act::Language(l) => s.general.language = Some(l.clone()),
         Act::OfferToMa(on) => s.ma.offer = Some(*on),
-        Act::Unpair(server) => s.ma.paired_with.retain(|p| p != server),
+        Act::ForgetPassword(id) | Act::ForgetPairing(id) => {
+            if let Some(page) = s.pages.iter_mut().find(|p| &p.row.id == id) {
+                if matches!(act, Act::ForgetPassword(_)) { page.saved_password = false; } else { page.saved_pairing = false; }
+            }
+        }
+        Act::Unpair(server) => {
+            s.ma.paired_with.retain(|(id, _)| id != server);
+            if s.ma.paired_with.is_empty() { s.ma.played = None; }
+            if s.ma.paired_with.is_empty() || s.ma.connected_at.as_ref().is_some_and(|(id, _)| id == server) {
+                s.ma.connected_at = None;
+                s.ma.picked = false;
+                s.ma.paired_connection = false;
+                s.ma.found_by = None;
+            }
+        }
         Act::AllowPairingAgain => s.ma.paused = false,
         Act::AppearsAs(n) => s.ma.appears_as = n.clone(),
-        Act::OnlyPlaying(on) => s.privacy.only_playing = *on,
+        Act::AllowAgain(address) => s.privacy.blocked.retain(|d| d.address != *address),
+        Act::ListeningMode(mode) => {
+            s.privacy.mode = *mode;
+            s.privacy.only_playing_unsaved &= *mode == crate::user_config::ListeningMode::AlwaysBlock;
+        }
+        Act::SaveAgain => {
+            s.privacy.only_playing_unsaved = false;
+            if let Some(p) = &mut s.privacy.phone {
+                (p.moved_unsaved, p.off_unsaved) = (false, false);
+            }
+            if let Some(a) = &mut s.privacy.api {
+                a.moved_unsaved = false;
+            }
+        }
         // A device that asked beside no speaker can listen for this run.
-        Act::Allow { address, speaker } if speaker.is_empty() => {
+        Act::Allow { address, speaker, .. } if speaker.is_empty() => {
             if let Some(r) = &mut s.privacy.refused {
                 if let Some(row) = r.iter().find(|x| &x.address == address && x.group_of.is_none()) {
                     s.privacy.permissions.push(ListeningPermission { speaker: String::new(), speaker_name: String::new(), device: Allowed { address: address.clone(), name: row.name.clone() }, scope: ListeningScope::UntilClose, unsaved: false });
@@ -340,7 +400,7 @@ fn apply(s: &mut State, act: &Act) {
         }
         // For a speaker: on its page's list, and said allowed where it was
         // said refused.
-        Act::Allow { address, speaker } => {
+        Act::Allow { address, speaker, .. } => {
             let refused = s.privacy.refused.iter().flatten()
                 .find(|r| &r.address == address && r.group_of.as_ref().is_some_and(|(id, _)| id == speaker))
                 .map(|r| r.name.clone())
@@ -367,7 +427,13 @@ fn apply(s: &mut State, act: &Act) {
         Act::Phone(on) => {
             if let Some(p) = &mut s.privacy.phone {
                 p.on = *on;
+                p.off_unsaved &= !*on;
                 p.link = on.then(|| "http://192.168.1.23:5901/r/2f7a9c41d0b85e63a1c4f09b7d2e8a56/".into());
+            }
+        }
+        Act::NewKey if !s.key_save_fails => {
+            if let Some(a) = &mut s.privacy.api {
+                a.key = Some(crate::web_access::WebSecret::generate().unwrap().to_hex());
             }
         }
         Act::Api(on) => {
@@ -376,25 +442,20 @@ fn apply(s: &mut State, act: &Act) {
             }
         }
         Act::DailyUpdateCheck(on) => s.about.updates.daily = Some(*on),
-        Act::Lab(l) => match l {
-            LabAct::AtOnce(v) => s.lab.at_once = Some(*v),
-            LabAct::CatchUpFrames(v) => s.lab.catch_up_frames = Some(*v),
-            LabAct::DriftPpm(v) => s.lab.drift_ppm = Some(*v),
-            LabAct::SilencePace(v) => s.lab.silence_pace_ms = Some(*v),
-            LabAct::Realtime(v) => s.lab.realtime = Some(*v),
-            LabAct::Mfi(v) => s.lab.mfi = Some(*v),
-            LabAct::UncompressedAlac(v) => s.lab.uncompressed_alac = Some(*v),
-            LabAct::ResetAll => {
-                let carried = s.lab.carried_over.take();
-                s.lab = example().lab;
-                s.lab.carried_over = carried;
-            }
-            LabAct::ResetCarriedOver => s.lab.carried_over = None,
-        },
+        Act::Advanced(v) => {
+            if let Some(n) = v.at_once { s.advanced.at_once = Some(n); }
+            if let Some(n) = v.realtime { s.advanced.realtime = Some(n); }
+            if let Some(n) = v.mfi { s.advanced.mfi = Some(n); }
+            if let Some(n) = v.uncompressed_alac { s.advanced.uncompressed_alac = Some(n); }
+            if let Some(n) = v.catch_up_frames { s.advanced.catch_up_frames = Some(n); }
+            if let Some(n) = v.drift_ppm { s.advanced.drift_ppm = Some(n); }
+            if let Some(n) = v.silence_pace_ms { s.advanced.silence_pace_ms = Some(n); }
+        }
+        Act::ResetCarriedOver => s.carried_over = None,
         Act::Find { address, .. } => s.probe = Probe::Checking { address: address.clone() },
         Act::AddFound { .. } | Act::AddByHand { .. } => s.probe = Probe::Added,
         Act::ResetProbe => s.probe = Probe::Idle,
-        Act::SubmitCode { .. } | Act::CancelPairing(_) | Act::CancelPassword(_) | Act::CancelSendspin(_) | Act::CancelMaPairing => s.wanted = None,
+        Act::SubmitCode { .. } | Act::CancelPairing(_) | Act::CancelPassword(_) | Act::CancelSendspin(_) | Act::CloseMaCode => s.wanted = None,
         // Windows asks for approval first.
         Act::ReinstallDriver => s.driver_again = DriverAgain::Asking,
         _ => {}
@@ -408,13 +469,14 @@ fn row(id: &str, name: &str, kind: SpeakerKind, presence: Presence) -> SpeakerRo
         kind,
         presence,
         added_by_address: false,
-        cant_play: None,
     }
 }
 
 fn page(row: SpeakerRow, model: Option<&str>) -> SpeakerView {
     let name = row.name.clone();
     SpeakerView {
+        saved_password: false,
+        saved_pairing: false,
         row,
         volume_limit: Some(100),
         tone: Some((0.0, 0.0)),
@@ -490,6 +552,7 @@ pub fn example() -> State {
             sendspin: Some(false),
         },
         pages: vec![kitchen, living_p, bedroom_p, office_p, garage_p, den_p, desk_p, neighbour_p],
+        key_save_fails: false,
         rejected_shortcut: None,
         general: GeneralView {
             what_plays: Some(WhatPlays::Everything),
@@ -507,12 +570,16 @@ pub fn example() -> State {
             language: Some(None),
         },
         ma: MaView {
+            previous_name: None,
             offer: Some(true),
             failed: None,
             appears_as: "DESKTOP-7Q".into(),
             // As the app is told: Music Assistant's name, without its
             // address.
-            found_by: Some(("Music Assistant (Home)".into(), None)),
+            found_by: Some("Music Assistant (Home)".into()),
+            paired_connection: false,
+            connected_at: None,
+            picked: false,
             code: Some(("482917".into(), Some(102))),
             paired_with: vec![],
             played: None,
@@ -523,23 +590,26 @@ pub fn example() -> State {
         ma_elsewhere: Some(Elsewhere { addresses: vec!["192.168.1.23".into()], port: 8928, wanted: 8928, refused: None }),
         privacy: PrivacyView {
             permissions: vec![],
-            only_playing: true,
+            mode: crate::user_config::ListeningMode::AlwaysBlock,
+            blocked: vec![], notices: vec![],
+            only_playing_unsaved: false,
             refused: Some(vec![
                 Refused {
-                    temporary: false,
+                    part_of: true, temporary: false,
                     name: Some("Kitchen Sub".into()),
                     address: "192.168.1.51".into(),
                     at: Seen::Today(LocalTime::new(20, 40)),
                     group_of: Some(("kitchen".into(), "Kitchen".into())),
                 },
-                Refused { temporary: false, name: None, address: "192.168.1.77".into(), at: Seen::Today(LocalTime::new(21, 12)), group_of: None },
+                Refused { part_of: false, temporary: false, name: None, address: "192.168.1.77".into(), at: Seen::Today(LocalTime::new(21, 12)), group_of: None },
             ]),
-            phone: Some(Phone { on: true, link: Some("http://192.168.1.23:5901/r/2f7a9c41d0b85e63a1c4f09b7d2e8a56/".into()), problem: None, moved: None }),
-            api: Some(Api { address: "http://192.168.1.23:5901/api".into(), on: false, key: Some("2f7a9c41d0b85e63a1c4f09b7d2e8a56".into()), moved: None }),
+            phone: Some(Phone { on: true, link: Some("http://192.168.1.23:5901/r/2f7a9c41d0b85e63a1c4f09b7d2e8a56/".into()), problem: None, moved: None, moved_unsaved: false, off_unsaved: false }),
+            // `usable` follows `on` and `key` (see `privacy`): no key while on
+            // is a key that can't be read.
+            api: Some(Api { address: "http://192.168.1.23:5901/api".into(), on: false, key: Some("2f7a9c41d0b85e63a1c4f09b7d2e8a56".into()), usable: false, moved: None, moved_unsaved: false }),
         },
         about: AboutView {
             version: "0.2.0".into(),
-            show_lab: false,
             updates: Updates {
                 speaker: None,
                 daily: Some(true),
@@ -548,7 +618,7 @@ pub fn example() -> State {
                 stopped: None,
             },
         },
-        lab: LabView {
+        advanced: AdvancedSettings {
             at_once: Some(false),
             catch_up_frames: Some(4),
             drift_ppm: Some(0),
@@ -556,28 +626,32 @@ pub fn example() -> State {
             realtime: Some(false),
             mfi: Some(false),
             uncompressed_alac: Some(false),
-            counters: Some(vec![
-                ("Packets sent".into(), "1 284 220".into()),
-                ("Listeners".into(), "1".into()),
-                ("Resent".into(), "12".into()),
-                ("Up for".into(), "2 h 14 min".into()),
-                ("Last problem".into(), "none".into()),
-            ]),
-            carried_over: None,
         },
-        report_save: ReportSave::Opened,
+        counters: Some(vec![
+            ("Packets sent".into(), "1 284 220".into()),
+            ("Listeners".into(), "1".into()),
+            ("Resent".into(), "12".into()),
+            ("Up for".into(), "2 h 14 min".into()),
+            ("Last problem".into(), "none".into()),
+        ]),
+        carried_over: None,
+        report_save: ReportSave::Saved("report.txt".into()),
+        issue_result: Ok(()),
+        pending_save: None,
         reports_made: 0,
+        chime: ChimeCheck::Unknown,
         playback: PlaybackCheck {
             speaker: Some("Kitchen".into()),
             playing: Some(Ok(None)),
             windows: Some(Ok(WindowsSends::ToUs)),
             connected: Some(Ok(())),
-            taking: Some(Ok(Taking::Yes)),
+            taking: Some(Taking::Yes),
             group_leader: None,
             turned_away: Vec::new(),
             public_network: None,
             public_network_near: false,
             not_reached: false,
+            airplay: None,
             volume: Some(Ok(Volume::Level(32))),
             untested: false,
             apple_tv: false,

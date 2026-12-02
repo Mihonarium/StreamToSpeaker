@@ -15,7 +15,8 @@ use crate::ui::theme::Theme;
 
 pub const WIDTH: f32 = panel::WIDTH;
 pub const TITLE_HEIGHT: f32 = 32.0;
-pub(super) const MIN_HEIGHT: f32 = grid::PLACE + grid::RULE + grid::ROW + grid::MIN_SCROLL + 2.0 * grid::TIGHT;
+pub(super) const MIN_HEIGHT: f32 = grid::PLACE + 3.0 * grid::RULE + grid::ABOUT + grid::FOOT
+    + grid::ROW + grid::MIN_SCROLL + 2.0 * grid::TIGHT;
 pub type OpenView = (Box<dyn ViewContent>, ViewState);
 
 /// Only the ordinary window owns pages. A hand-off from the tray closes
@@ -40,7 +41,7 @@ impl Windows {
     pub(crate) fn close(&mut self, memory: &mut super::views::ViewMemory<OpenView>, now: f64, first_run: bool) -> bool {
         let Some(mut window) = self.main.take() else { return false };
         if let Some((page, _)) = window.pages.last_mut() { page.hidden(); }
-        if first_run { memory.forget(); } else { memory.closed(window.pages, now); }
+        if first_run && !window.has_draft() { memory.forget(); } else { memory.closed(window.pages, now); }
         true
     }
 }
@@ -91,7 +92,7 @@ impl MainWindow {
             (Some((page, _)), Some(step)) if page.same_page(step) => page.step = step.clone(),
             (_, Some(step)) => {
                 self.home();
-                self.welcome = Some((FirstRunPage::new(step.clone()), ViewState::opened()));
+                self.welcome = Some((FirstRunPage::new(step.clone()), ViewState::default()));
             }
             (Some(_), None) => {
                 self.home();
@@ -101,15 +102,21 @@ impl MainWindow {
         }
     }
 
+    fn has_draft(&self) -> bool {
+        self.pages.iter().any(|(view, _)| view.holds_unused_text())
+    }
+
     pub fn home(&mut self) {
-        self.pages.clear();
-        self.panel.focus_place();
+        if !self.has_draft() {
+            self.pages.clear();
+            self.panel.focus_place();
+        }
     }
 
     pub fn page(&mut self, view: Box<dyn ViewContent>, push: bool) {
         if let Some((current, _)) = self.pages.last_mut() { current.hidden(); }
         if !push {
-            self.pages.clear();
+            self.home();
         }
         self.pages.push((view, ViewState::opened()));
     }
@@ -124,7 +131,7 @@ impl MainWindow {
     pub fn natural_height(&self, ui: &Ui, snap: &Snapshot, tray: bool) -> f32 {
         panel::heights(ui, &snap.panel, &self.panel).0
             + if tray {
-                Strip::new(ui, snap).height()
+                snap.window.strip.as_deref().map_or(0.0, |words| Strip::new(ui, words, snap.lang).height())
             } else {
                 0.0
             }
@@ -132,6 +139,14 @@ impl MainWindow {
 
     /// Draw exactly the same client area into a native viewport or a gallery scene.
     pub fn draw(&mut self, ui: &mut Ui, snap: &Snapshot, tray: bool, height: f32) -> Body {
+        let page = !self.pages.is_empty() || snap.scene.situation.first_run.is_some();
+        let minimum_height = if page { MIN_HEIGHT } else { 0.0 };
+        super::fit_content(ui, vec2(WIDTH, minimum_height), |ui| {
+            self.draw_column(ui, snap, tray, height.max(minimum_height))
+        })
+    }
+
+    fn draw_column(&mut self, ui: &mut Ui, snap: &Snapshot, tray: bool, height: f32) -> Body {
         self.sync_first_run(snap.scene.situation.first_run.as_ref());
         if self.pages.is_empty() {
             if let Some((view, state)) = &mut self.welcome {
@@ -145,7 +160,7 @@ impl MainWindow {
                 return Body { natural: page.natural_height, commands: Vec::new(), asks: page.asks };
             }
         }
-        let strip = tray.then(|| Strip::new(ui, snap));
+        let strip = snap.window.strip.as_deref().filter(|_| tray).map(|words| Strip::new(ui, words, snap.lang));
         let strip_h = strip.as_ref().map_or(0.0, Strip::height);
         let (full, minimum) = panel::heights(ui, &snap.panel, &self.panel);
         let mut body = Body {
@@ -162,6 +177,12 @@ impl MainWindow {
                 body.asks.push(Ask::Back);
             }
         } else {
+            let editing = ui.memory(|m| m.focused()).is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some());
+            let strip = strip.filter(|_| body.natural <= height + 0.5);
+            let strip_h = strip.as_ref().map_or(0.0, Strip::height);
+            let whole = minimum > height + 0.5;
+            if !self.geometry.shown { self.panel.reveal_place(); }
+            let page = whole.then(|| panel::page_scroll(ui, &snap.panel, &mut self.panel, height));
             let draw = |ui: &mut Ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 // Fill behind the footer’s rounded flyout corners right up to the window edge.
@@ -172,8 +193,8 @@ impl MainWindow {
                     0.0,
                     Theme::of(ui.ctx()).c.chrome,
                 );
-                if !self.geometry.shown { self.panel.reveal_place(); }
-                let mut out = panel::show(ui, &snap.panel, &mut self.panel, height - strip_h);
+                let cap = if whole { f32::INFINITY } else { height - strip_h };
+                let mut out = panel::show(ui, &snap.panel, &mut self.panel, cap);
                 if self.geometry.shown && !self.minimized { self.panel.report_donation(ui, &mut out); }
                 body.commands = out.commands;
                 if let Some(strip) = strip {
@@ -182,14 +203,16 @@ impl MainWindow {
             };
             // Below the smallest scrolling list (e.g. on a short display),
             // keep the footer and its controls reachable as well.
-            if minimum + strip_h > height + 0.5 {
-                egui::ScrollArea::vertical()
-                    .id_salt("whole-panel")
-                    .max_height(height)
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                    .show(ui, draw);
+            if let Some(page) = page {
+                page.show(ui, draw);
             } else {
                 draw(ui);
+            }
+            let can_cancel = snap.scene.situation.can_cancel_connection() ||
+                snap.panel.list.this_pc.command == Some(Command::CancelSwitch) ||
+                snap.panel.list.rows.iter().any(|row| row.command == Some(Command::CancelSwitch));
+            if can_cancel && !editing && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                body.commands.push(Command::CancelSwitch);
             }
             if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
                 body.commands.push(Command::Open(Open::Settings));
@@ -209,22 +232,22 @@ struct Strip {
     words: std::sync::Arc<egui::Galley>,
 }
 impl Strip {
-    fn new(ui: &Ui, snap: &Snapshot) -> Self {
+    fn new(ui: &Ui, words: &str, lang: crate::model::Lang) -> Self {
         let t = Theme::of(ui.ctx());
         let mut job = egui::text::LayoutJob::simple_singleline(
-            snap.window.strip.clone(),
+            format!("{words} {}", super::tray_guide::sentence(ui, lang)),
             t.font(12.0),
             t.c.text_secondary,
         );
         job.break_on_newline = true;
         job.sections[0].format.line_height = Some(16.0);
-        job.wrap.max_width = 296.0;
+        job.wrap.max_width = WIDTH - super::tray_guide::SIZE.x - 34.0;
         Self {
             words: ui.fonts(|f| f.layout_job(job)),
         }
     }
     fn height(&self) -> f32 {
-        grid::RULE + 12.0 + self.words.size().y
+        grid::RULE + 12.0 + self.words.size().y.max(super::tray_guide::SIZE.y)
     }
     fn show(self, ui: &mut Ui) {
         let t = Theme::of(ui.ctx());
@@ -240,16 +263,10 @@ impl Strip {
             t.c.divider,
         );
         let top = r.top() + grid::RULE + 6.0;
-        let icon = Rect::from_min_size(pos2(r.left() + grid::ICON - 8.0, top), Vec2::splat(16.0));
-        ui.painter().image(
-            super::icons::app_mark(ui).id(),
-            icon,
-            Rect::from_min_max(egui::Pos2::ZERO, pos2(1.0, 1.0)),
-            t.c.accent,
-        );
+        super::tray_guide::paint(ui, pos2(r.left() + 10.0, top));
         ui.painter().galley(
             ui.painter()
-                .round_pos_to_pixels(pos2(r.left() + grid::TEXT, top)),
+                .round_pos_to_pixels(pos2(r.left() + super::tray_guide::SIZE.x + 22.0, top)),
             self.words,
             t.c.text_secondary,
         );
@@ -261,10 +278,11 @@ impl Strip {
 pub struct Geometry {
     pub chosen: Option<f32>,
     pub shown: bool,
+    pub(super) current_monitor: Option<Monitor>,
     pub(super) target_monitor: Option<Monitor>,
     requested: Option<f32>,
     acknowledged: bool,
-    limits: Option<(f32, f32, f32)>,
+    limits: Option<(f32, f32, f32, f32)>,
     frames: u32,
 }
 
@@ -273,6 +291,7 @@ impl Geometry {
         Self {
             chosen: chosen.filter(|h| h.is_finite() && *h > 0.0),
             shown: false,
+            current_monitor: None,
             target_monitor: monitor,
             requested: None,
             acknowledged: false,
@@ -302,6 +321,7 @@ impl Geometry {
         inner: Option<Rect>,
         outer: Option<Rect>,
         scale: f32,
+        zoom: f32,
     ) -> Vec<ViewportCommand> {
         let mut cmds = vec![];
         self.frames += 1;
@@ -316,15 +336,17 @@ impl Geometry {
             self.target_monitor
         }
         .or_else(|| monitor_for(monitors, current).copied());
+        self.current_monitor = monitor;
         let frame = outer.zip(inner).map_or(vec2(2.0, TITLE_HEIGHT), |(o, i)| {
             (o.size() - i.size()).max(Vec2::ZERO)
         });
         let max = monitor
-            .map_or(1000.0, |m| m.work.height() as f32 / m.scale - frame.y)
+            .map_or(1000.0, |m| m.work.height() as f32 / (m.scale * zoom) - frame.y)
             .floor()
             .max(1.0);
         let min = MIN_HEIGHT.min(max);
-        let limits = (min, max, scale);
+        let width = monitor.map_or(WIDTH, |m| (m.work.width() as f32 / (m.scale * zoom) - frame.x).floor().clamp(1.0, WIDTH));
+        let limits = (min, max, scale, width);
         let actual = inner.map(|r| r.height());
         if self.shown && self.acknowledged && self.limits == Some(limits) {
             if let (Some(h), Some(previous)) = (actual, self.requested) {
@@ -333,19 +355,31 @@ impl Geometry {
                 }
             }
         }
-        if self.limits != Some(limits) {
+        let resized = self.limits != Some(limits);
+        if resized {
             cmds.extend([
-                ViewportCommand::MinInnerSize(vec2(WIDTH, min)),
-                ViewportCommand::MaxInnerSize(vec2(WIDTH, max)),
+                ViewportCommand::MinInnerSize(vec2(width, min)),
+                ViewportCommand::MaxInnerSize(vec2(width, max)),
             ]);
             self.limits = Some(limits);
         }
         let want = self.chosen.unwrap_or(natural).clamp(min, max);
         self.acknowledged = actual.is_some_and(|h| near(h, want));
-        if self.requested != Some(want) || !self.acknowledged && !self.shown {
-            cmds.push(ViewportCommand::InnerSize(vec2(WIDTH, want)));
+        if resized || self.requested != Some(want) || !self.acknowledged && !self.shown {
+            cmds.push(ViewportCommand::InnerSize(vec2(width, want)));
         }
         self.requested = Some(want);
+        if self.shown && resized {
+            if let (Some(m), Some(old)) = (monitor, outer) {
+                let work_min = pos2(m.work.left as f32, m.work.top as f32) / scale;
+                let work_end = pos2(m.work.right as f32, m.work.bottom as f32) / scale;
+                let max_origin = (work_end - frame - vec2(width, want)).max(work_min);
+                let origin = old.min.clamp(work_min, max_origin);
+                if origin != old.min {
+                    cmds.push(ViewportCommand::OuterPosition(origin));
+                }
+            }
+        }
         if !self.shown {
             let mut positioned = true;
             if let Some(m) = monitor {
@@ -355,7 +389,7 @@ impl Geometry {
                     (m.work.left + m.work.right) as f32 / 2.0,
                     (m.work.top + m.work.bottom) as f32 / 2.0,
                 );
-                let origin = (centre - (vec2(WIDTH, want) + frame) * (0.5 * m.scale)) / scale;
+                let origin = (centre - (vec2(width, want) + frame) * (0.5 * m.scale * zoom)) / scale;
                 positioned = outer.is_some_and(|r| r.min.distance(origin) < 2.0 / scale);
                 if !positioned {
                     cmds.push(ViewportCommand::OuterPosition(origin));
@@ -377,6 +411,44 @@ mod tests {
     use crate::shell::{Desktop, FakeDesktop, ShellOptions, Views};
 
     #[test]
+    fn escape_in_the_ordinary_panel_cancels_a_pick_or_a_reconnection() {
+        for (sample, expected) in [
+            ("pc-connecting-to-kitchen", true), ("kitchen-connecting", true), ("kitchen-playing", false),
+        ] {
+            let snap = ScriptedEngine::new(sample).snapshot();
+            let mut window = MainWindow::new(None, None);
+            let ctx = crate::ui::preview::context(crate::fonts::definitions(&[], &mut |_| None).0, crate::ui::theme::Mode::Light);
+            let mut input = crate::ui::preview::input(vec2(WIDTH, 900.0), 1.0, 0.0);
+            input.events.push(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true,
+                repeat: false, modifiers: egui::Modifiers::NONE });
+            let mut cancelled = false;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    cancelled |= window.draw(ui, &snap, true, 900.0).commands.contains(&Command::CancelSwitch);
+                });
+            });
+            assert_eq!(cancelled, expected, "{sample}");
+        }
+    }
+
+    #[test]
+    fn a_short_window_keeps_the_chosen_room_visible_through_its_sizing_passes() {
+        let snap = ScriptedEngine::new("thirty-speakers-on-room-15-notice").snapshot();
+        let mut win = MainWindow::new(Some(MIN_HEIGHT), None);
+        let ctx = crate::ui::preview::context(crate::fonts::definitions(&[], &mut |_| None).0, crate::ui::theme::Mode::Light);
+        for pass in 0..8 {
+            win.geometry.shown = pass >= 5;
+            let out = ctx.run(crate::ui::preview::input(vec2(WIDTH, MIN_HEIGHT), 1.25, pass as f64 * 0.1), |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| win.draw(ui, &snap, true, MIN_HEIGHT));
+            });
+            assert!(!out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                if snap.window.strip.as_ref().is_some_and(|words| t.galley.text().starts_with(words)))));
+            assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                if t.galley.text() == "Room 15" && s.clip_rect.contains_rect(Rect::from_min_size(t.pos, t.galley.size())))), "pass {pass}");
+        }
+    }
+
+    #[test]
     fn the_first_shown_frame_keeps_room_25_and_its_successor_after_resizing() {
         use crate::model::panel::About;
         let mut snap = (*ScriptedEngine::new("thirty-speakers-on-room-15").snapshot()).clone();
@@ -390,7 +462,7 @@ mod tests {
                 loop {
                     line.push_str("The sound is playing on a speaker. ");
                     snap.panel.about = About::Line { text: line.clone(), link: None };
-                    let minimum = panel::heights(ui, &snap.panel, &win.panel).1 + Strip::new(ui, &snap).height();
+                    let minimum = panel::heights(ui, &snap.panel, &win.panel).1;
                     if minimum > 500.0 { assert!(minimum < 640.0); break; }
                 }
             });
@@ -489,6 +561,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn escape_cancels_the_connection_from_either_welcome_page() {
+        use crate::model::{samples, situation::SwitchBy};
+        use crate::ui::{preview, theme::Mode};
+
+        for (step, expected) in [
+            (FirstRunStep::One, Command::CancelSwitch),
+            (FirstRunStep::Two { speaker: SpeakerId::new("kitchen"), level: None, limit: 100 }, Command::CancelSwitch),
+        ] {
+            let port = ScriptedEngine::new("pc-plain");
+            let mut scene = samples::named("pc-connecting-to-kitchen");
+            scene.situation.first_run = Some(step);
+            scene.situation.picking.as_mut().unwrap().by = SwitchBy::FirstRun;
+            port.publish(scene);
+            let snap = port.snapshot();
+            let mut window = MainWindow::new(None, None);
+            let ctx = preview::context(crate::fonts::definitions(&[], &mut |_| None).0, Mode::Light);
+            let mut commands = Vec::new();
+            for n in 0..3 {
+                let mut input = preview::input(vec2(WIDTH, 800.0), 1.0, n as f64 * 0.1);
+                if n == 2 {
+                    input.events.push(egui::Event::Key {
+                        key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        for ask in window.draw(ui, &snap, true, 800.0).asks {
+                            if let Ask::Command(c) = ask { commands.push(c); }
+                        }
+                    });
+                });
+            }
+            assert_eq!(commands, [expected]);
+        }
+    }
+
     fn desktop() -> FakeDesktop {
         let primary = Monitor {
             bounds: PxRect::new(0, 0, 1200, 900),
@@ -567,7 +676,8 @@ mod tests {
         let mut d = desktop();
         let mut g = Geometry::new(None, pointer_monitor(&mut d));
         let mut native = super::super::eframe_model::Window::made(g.builder(), false);
-        let cmds = g.update(900.0, &d.monitors, None, None, 1.0);
+        let cmds = g.update(900.0, &d.monitors, None, None, 1.0, 1.0);
+        assert!(cmds.contains(&ViewportCommand::MinInnerSize(vec2(WIDTH, 507.0))));
         // The other screen has 720 logical points of work area.
         assert!(cmds.contains(&ViewportCommand::InnerSize(vec2(WIDTH, 688.0))));
         let pos = cmds
@@ -586,7 +696,7 @@ mod tests {
             &d.monitors,
             Some(inner(688.0)),
             Some(rect(688.0)),
-            1.5,
+            1.5, 1.0,
         );
         native.frame(&b, cmds, true);
         assert!(native.visible);
@@ -595,34 +705,46 @@ mod tests {
             &d.monitors,
             Some(inner(688.0)),
             Some(rect(688.0)),
-            1.5,
+            1.5, 1.0,
         );
         g.update(
             550.0,
             &d.monitors,
             Some(inner(550.0)),
             Some(rect(550.0)),
-            1.5,
+            1.5, 1.0,
         );
         assert_eq!(g.chosen, None);
         g.update(
             550.0,
             &d.monitors,
-            Some(inner(480.0)),
-            Some(rect(480.0)),
-            1.5,
+            Some(inner(520.0)),
+            Some(rect(520.0)),
+            1.5, 1.0,
         );
-        assert_eq!(g.chosen, Some(480.0));
+        assert_eq!(g.chosen, Some(520.0));
         let cmds = g.update(
             800.0,
             &d.monitors,
-            Some(inner(480.0)),
-            Some(rect(480.0)),
-            1.5,
+            Some(inner(520.0)),
+            Some(rect(520.0)),
+            1.5, 1.0,
         );
         assert!(!cmds
             .iter()
             .any(|c| matches!(c, ViewportCommand::InnerSize(_))));
+    }
+
+    #[test]
+    fn largest_windows_text_fits_the_work_area_and_keeps_the_chosen_height() {
+        let screen = Monitor { bounds: PxRect::new(0, 0, 1366, 768), work: PxRect::new(0, 0, 1366, 720),
+            scale: 2.0, primary: true };
+        let mut geometry = Geometry::new(Some(480.0), Some(screen));
+        let cmds = geometry.update(600.0, &[screen], None, None, 4.5, 2.25);
+        assert!(cmds.contains(&ViewportCommand::InnerSize(vec2(301.0, 128.0))));
+        assert_eq!(geometry.chosen, Some(480.0));
+        assert!(geometry.update(600.0, &[screen], None, None, 2.0, 1.0)
+            .contains(&ViewportCommand::InnerSize(vec2(WIDTH, 328.0))));
     }
 
     #[test]
@@ -725,7 +847,7 @@ mod tests {
                     .frame(egui::Frame::none())
                     .show(ctx, |ui| {
                         let natural = panel::heights(ui, &snap.panel, &window.panel).0;
-                        let hint = Strip::new(ui, &snap).height();
+                        let hint = Strip::new(ui, snap.window.strip.as_deref().unwrap(), snap.lang).height();
                         assert_eq!(window.draw(ui, &snap, false, 900.0).natural, natural);
                         assert_eq!(window.draw(ui, &snap, true, 900.0).natural, natural + hint);
                     });

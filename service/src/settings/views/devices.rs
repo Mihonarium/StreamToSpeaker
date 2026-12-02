@@ -23,6 +23,7 @@ pub(super) struct Device<'a> {
     pub address: &'a str,
     pub scope: ListeningScope,
     pub ambiguous: bool,
+    pub part_of: bool,
 }
 
 impl Device<'_> {
@@ -42,26 +43,35 @@ pub(super) fn device<'a>(name: Option<&'a str>, address: &'a str, speaker: &str,
             && r.group_of.as_ref().map_or("", |(s,_)| s) == speaker) => ListeningScope::UntilClose,
         None => ListeningScope::Remembered,
     };
-    Device { name, address, scope, ambiguous }
+    let part_of = p.refused.iter().flatten().any(|r| r.part_of && r.address == address
+        && r.group_of.as_ref().is_some_and(|(id, _)| id == speaker));
+    Device { name, address, scope, ambiguous, part_of }
 }
 
-/// The devices that asked and were refused, while anyone is refused: with
-/// "Let any device on this network listen" on, none of them is.
-pub(super) fn refused_now(p: &crate::settings::port::PrivacyView) -> impl Iterator<Item = &crate::settings::port::Refused> {
-    p.refused.iter().flatten().filter(|_| p.only_playing)
-}
-
-pub(super) fn listening_switch(ui: &mut Ui, port: &dyn crate::settings::SettingsPort, private: bool, speaker_page: bool) {
+pub(super) fn listening_choices(ui: &mut Ui, port: &dyn crate::settings::SettingsPort, p: &crate::settings::port::PrivacyView) {
+    use crate::user_config::ListeningMode::*;
     let lang = port.lang();
-    if let Some(on) = super::parts::switch_line(ui, &w!(lang, SetAnyoneListens), !private) {
-        port.act(crate::settings::port::Act::OnlyPlaying(!on));
+    super::parts::sentence(ui, &w!(lang, ListeningChoice));
+    let choices = [(TellMe, w!(lang, ListeningTellMe)), (AlwaysAllow, w!(lang, ListeningAlwaysAllow)), (AlwaysBlock, w!(lang, ListeningAlwaysBlock))];
+    let selected = choices.iter().position(|(mode, _)| *mode == p.mode).unwrap();
+    let group = crate::ui::inputs::RadioGroup::new(ui, "listening-mode", selected, choices.len(), true);
+    for (index, (mode, title)) in choices.into_iter().enumerate() {
+        if crate::ui::inputs::Choice::new(mode == p.mode, &title).clicked(ui, Some((&group, index))) {
+            port.act(crate::settings::port::Act::ListeningMode(mode));
+        }
     }
-    if !private {
-        super::parts::marked(ui, crate::ui::text::Mark::Warning, crate::ui::text::Tone::Primary, &w!(lang, SetAnyDeviceLine), &[]);
-    } else if !speaker_page {
-        crate::settings::widgets::note(ui, &w!(lang, ListeningOffLine));
+    crate::settings::widgets::note(ui, &w!(lang, ListeningExplanation));
+    if p.only_playing_unsaved { save_again(ui, port, &w!(lang, ListeningOnlyUnsaved)); }
+}
+
+/// A change that couldn't be saved: `why` and what follows from that, with
+/// *Save again* beside it, as a permission taken back that couldn't be
+/// saved is said.
+pub(super) fn save_again(ui: &mut Ui, port: &dyn crate::settings::SettingsPort, why: &str) {
+    let lang = port.lang();
+    if super::parts::control_line(ui, why, None, |ui| super::parts::page_button(&w!(lang, ListeningRetry)).show(ui).clicked()) {
+        port.act(crate::settings::port::Act::SaveAgain);
     }
-    if speaker_page { crate::settings::widgets::note(ui, &w!(lang, ListeningAllSpeakers)); }
 }
 
 /// When a device asked, as the end of a sentence: *at 20:40*, *yesterday
@@ -75,6 +85,13 @@ pub(super) fn when(lang: Lang, at: Seen) -> String {
     }
 }
 
+/// Whether the line [`refused`] draws for `device`, refused beside the
+/// speaker with id `speaker` (none: beside no speaker), says allowing it
+/// lasts until this app closes: what its button then allows.
+pub(super) fn until_close(device: &Device, speaker: &str) -> bool {
+    speaker.is_empty() || device.scope == ListeningScope::UntilClose
+}
+
 /// A device privacy refused beside `speaker`: who asked and when, that the
 /// app refused it because only the picked speaker gets the sound, and what
 /// allowing it does; then the button, which names the device. Whether it
@@ -82,13 +99,17 @@ pub(super) fn when(lang: Lang, at: Seen) -> String {
 pub(super) fn refused(ui: &mut Ui, lang: Lang, device: Device, at: Seen, speaker: &str, button: MakeButton) -> bool {
     let when = when(lang, at);
     let title = match device.name {
-        Some(name) => w!(lang, SetCheckRefused, device = name, address = device.address, when = &when),
-        None => w!(lang, SetCheckRefusedUnnamed, address = device.address, when = &when),
+        Some(name) if !(device.part_of && name.eq_ignore_ascii_case(speaker)) => w!(lang, SetCheckRefused, device = name, address = device.address, when = &when),
+        _ => w!(lang, SetCheckRefusedUnnamed, address = device.address, when = &when),
     };
     let mut clicked = false;
-    let scope = if speaker.is_empty() { w!(lang, ListeningRunScope) } else if device.scope == ListeningScope::UntilClose {
-        w!(lang, ListeningTempScope, speaker = speaker)
-    } else { w!(lang, SetCheckRefusedLine, speaker = speaker) };
+    let scope = if speaker.is_empty() { w!(lang, ListeningRunScope) } else {
+        let known = if device.part_of { w!(lang, ListeningReported, speaker = speaker) }
+            else { w!(lang, SetCheckRefusedLine, speaker = speaker) };
+        let grant = if device.scope == ListeningScope::UntilClose { w!(lang, ListeningTempScope, speaker = speaker) }
+            else { w!(lang, ListeningScope, speaker = speaker) };
+        format!("{known} {grant}")
+    };
     ui.push_id(("refused", speaker, device.address), |ui| check_line(ui, Found::Info, &title, Some(&scope), |ui| {
         let label = w!(lang, SetAllowNamed, who = device.short());
         let short = w!(lang, SetAllow);
@@ -117,7 +138,7 @@ pub(super) fn allowed(ui: &mut Ui, lang: Lang, device: Device, speaker: &str, de
     };
     let who = match device.name {
         Some(name) => w!(lang, ListeningNamed, name = name, address = device.address),
-        None => w!(lang, ListeningUnknown, address = device.address),
+        None => w!(lang, ListeningAtAddress, address = device.address),
     };
     let title = if speaker.is_empty() { w!(lang, ListeningRunAllowed, device = &who) } else if device.scope == ListeningScope::UntilClose {
         w!(lang, ListeningTempAllowed, device = &who, speaker = speaker)

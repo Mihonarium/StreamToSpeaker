@@ -4,7 +4,8 @@
 //! written as 32 hex digits. The page is served only under `/r/<secret>/`
 //! (its script too), so the link the app shows is the whole credential for
 //! a browser, and the page's script reads the secret from its own address.
-//! Every `/api/*` request must carry an enabled phone or scripts secret in its bearer header.
+//! The phone controls under `/phone/` require the enabled phone key.
+//! The scripts API under `/api/` requires the enabled scripts key.
 //! Requests are checked against it in constant time.
 //!
 //! Not behind it: `/stream.raw` and GENA NOTIFY, which speakers call and
@@ -146,14 +147,18 @@ impl WebAccess {
     }
 
     pub(crate) fn api_enabled(&self) -> bool {
-        self.is_enabled() || self.scripts.read().unwrap().is_some()
+        self.scripts.read().unwrap().is_some()
+    }
+
+    pub(crate) fn phone_bearer_ok(&self, authorization: Option<&str>) -> bool {
+        self.is_enabled() && authorization.and_then(bearer_token).is_some_and(|token| self.path_key_ok(token))
     }
 
     /// Does this `Authorization` header value carry the secret as a bearer
     /// token?
     pub fn bearer_ok(&self, authorization: Option<&str>) -> bool {
         authorization.and_then(bearer_token).is_some_and(|token| {
-            (self.is_enabled() && self.path_key_ok(token)) || self.scripts.read().unwrap().as_ref().is_some_and(|s| s.matches(token))
+            self.scripts.read().unwrap().as_ref().is_some_and(|s| s.matches(token))
         })
     }
 }
@@ -298,12 +303,12 @@ mod tests {
         assert!(!access.is_enabled());
         // No secret yet: nothing matches.
         assert!(!access.path_key_ok(HEX));
-        assert!(!access.bearer_ok(Some(&format!("Bearer {HEX}"))));
+        assert!(!access.phone_bearer_ok(Some(&format!("Bearer {HEX}"))));
         access.set_secret(WebSecret::parse(HEX).unwrap());
         assert!(access.path_key_ok(HEX));
         assert!(access.set_enabled(true));
         for ok in [format!("Bearer {HEX}"), format!("bearer {HEX}"), format!("  BEARER \t{HEX}  ")] {
-            assert!(access.bearer_ok(Some(&ok)), "{ok:?}");
+            assert!(access.phone_bearer_ok(Some(&ok)), "{ok:?}");
         }
         for bad in [
             String::new(),
@@ -313,9 +318,9 @@ mod tests {
             format!("Bearer {HEX}x"),
             "Bearer ".to_string(),
         ] {
-            assert!(!access.bearer_ok(Some(&bad)), "{bad:?}");
+            assert!(!access.phone_bearer_ok(Some(&bad)), "{bad:?}");
         }
-        assert!(!access.bearer_ok(None));
+        assert!(!access.phone_bearer_ok(None));
         // A new secret: the old key stops working at once.
         let new = WebSecret::generate().unwrap();
         let new_hex = new.to_hex();

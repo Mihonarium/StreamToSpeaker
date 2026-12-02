@@ -64,7 +64,16 @@ impl Engine {
             let mut cfg = app.user_config.lock().unwrap();
             let updated = std::mem::take(&mut cfg.closed_for_update);
             if updated || cfg.last_version_seen.is_none() {
-                cfg.last_version_seen.get_or_insert_with(|| crate::display_version().to_string());
+                if cfg.last_version_seen.is_none() {
+                    // A settings file found at load is an earlier version's,
+                    // whatever it holds (a person who only turned the daily
+                    // update check off left nothing else in it); none is a
+                    // first start.
+                    let used_before = cfg.found_on_disk || cfg.last_speaker_id.is_some() || cfg.onboarding_dismissed
+                        || !cfg.speaker_settings.is_empty() || !cfg.manual_speakers.is_empty()
+                        || !cfg.airplay_passwords.is_empty() || !cfg.airplay_pairings.is_empty();
+                    cfg.last_version_seen = Some(if used_before { "0.1.0" } else { crate::display_version() }.into());
+                }
                 cfg.save();
             }
             start_kind(previous, updated)
@@ -137,12 +146,22 @@ impl Engine {
     pub fn quit_from(&self, from: Surface) {
         let until = self.platform.ending.begin();
         let ticket = self.send(from, Command::Quit);
-        if ticket.wait(until.saturating_duration_since(std::time::Instant::now())).is_none() {
-            self.platform.ending.finish(|| self.platform.handback.hand_back_now());
+        let missed = ticket.wait(until.saturating_duration_since(std::time::Instant::now())).is_none();
+        let platform = self.platform.clone();
+        let name = crate::model::view::device_name_not_running(self.port.snapshot().lang);
+        // Handback can be behind an in-flight Windows output change, even
+        // after the engine ticket timed out. Keep that wait off the quit caller.
+        let (done, finished) = crossbeam_channel::bounded(1);
+        let worker = std::thread::Builder::new().name("stream-to-speaker-handback".into()).spawn(move || {
+            if missed { platform.ending.finish(|| platform.handback.hand_back_now()); }
+            let _ = platform.device.rename(&name);
+            platform.device.settle(Duration::from_secs(1));
+            let _ = done.send(());
+        });
+        match worker {
+            Ok(_) => { let _ = finished.recv_deadline(until + Duration::from_secs(1)); }
+            Err(e) => log::warn!("couldn't start final Windows handback: {e}"),
         }
-        let lang = self.port.snapshot().lang;
-        let _ = self.platform.device.rename(&crate::model::view::device_name_not_running(lang));
-        self.platform.device.settle(Duration::from_secs(1));
     }
 }
 
@@ -353,6 +372,30 @@ mod tests {
     }
 
     #[test]
+    fn quit_returns_even_while_windows_is_still_returning_the_outputs() {
+        use crate::model::{samples, view::view};
+        let platform = FakePlatform::new().platform();
+        let changing = platform.ending.clone();
+        let (entered, waiting) = crossbeam_channel::bounded(1);
+        let (release, resume) = crossbeam_channel::bounded(1);
+        let handback = std::thread::spawn(move || changing.finish(|| {
+            entered.send(()).unwrap();
+            let _ = resume.recv_timeout(Duration::from_secs(8));
+        }));
+        waiting.recv_timeout(Duration::from_secs(1)).unwrap();
+        // A stuck Windows call also holds the driver, so its ticket won't answer.
+        let (tx, _unread) = crossbeam_channel::unbounded();
+        let engine = Engine { tx, platform, opener: Default::default(),
+            port: Arc::new(PortCore::new(view(samples::scene(), None, false, 1))) };
+        let start = std::time::Instant::now();
+        engine.quit_from(Surface::Tray);
+        let elapsed = start.elapsed();
+        let _ = release.send(());
+        handback.join().unwrap();
+        assert!(elapsed < Duration::from_secs(4), "quit waited {elapsed:?} for Windows");
+    }
+
+    #[test]
     fn a_speaker_added_by_its_address_that_plays_something_else_is_busy() {
         use crate::fake_renderer::{renderer_description, FakeRenderer, Reply, AV_TRANSPORT};
         use crate::manual_speakers::{ManualKind, ManualSpeaker};
@@ -387,16 +430,49 @@ mod tests {
     }
 
     #[test]
+    fn the_first_start_distinguishes_a_fresh_install_from_a_used_legacy_config() {
+        for used in [false, true] {
+            let mut cfg = UserConfig::in_memory();
+            cfg.onboarding_dismissed = used;
+            let app = App::with_settings(App::test_config(), cfg, None, None);
+            let engine = Engine::start(app.clone(), FakePlatform::new().platform()).unwrap();
+            assert_eq!(engine.snapshot().scene.notices.updated_to.is_some(), used);
+            app.version_seen();
+            assert_eq!(app.updated_to(), None);
+            engine.quit();
+        }
+    }
+
+    #[test]
+    fn an_update_from_settings_that_only_turned_the_update_check_off_is_still_announced() {
+        let dir = std::env::temp_dir().join(format!("sts-update-seen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        // What an earlier version saved for a person who turned the daily
+        // check off and did nothing else.
+        std::fs::write(&path, br#"{"check_for_updates": false}"#).unwrap();
+        for (file, announced) in [(true, true), (false, false)] {
+            // A first start: no file, nor the backup the run before left.
+            if !file { std::fs::remove_dir_all(&dir).unwrap(); }
+            let cfg = UserConfig::load_at_path(path.clone());
+            assert!(!cfg.check_for_updates || !file);
+            let app = App::with_settings(App::test_config(), cfg, None, None);
+            let engine = Engine::start(app.clone(), FakePlatform::new().platform()).unwrap();
+            assert_eq!(engine.snapshot().scene.notices.updated_to.is_some(), announced, "a settings file at load: {file}");
+            engine.quit();
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn the_port_answers_with_the_published_view() {
         let mut saved = UserConfig::in_memory();
         saved.last_speaker_id = Some("kitchen".into());
-        // A Lab setting away from its default: the view says so until the
-        // command below resets it.
-        saved.delay_at_once = true;
+        saved.last_version_seen = Some("0.0.1".into());
         let app = App::with_settings(App::test_config(), saved, None, None);
         let engine = Engine::start(app.clone(), FakePlatform::new().platform()).unwrap();
         let first = engine.snapshot();
-        assert!(first.version > 0 && first.scene.notices.lab_on);
+        assert!(first.version > 0 && first.scene.notices.updated_to.is_some());
         assert_eq!(first.scene.situation.place_speaker().unwrap().as_str(), "kitchen");
         {
             let saved = app.user_config.lock().unwrap();
@@ -405,11 +481,11 @@ mod tests {
             assert_eq!(kept.place.as_ref().unwrap().as_str(), "kitchen");
             assert!(!kept.last_outputs.is_empty());
         }
-        let answer = engine.send(Surface::Panel, Command::TurnOffLab).wait(Duration::from_secs(2)).unwrap();
+        let answer = engine.send(Surface::Panel, Command::DismissNotice(crate::model::command::NoticeKind::Updated)).wait(Duration::from_secs(2)).unwrap();
         assert_eq!(answer.result, Ok(crate::model::Effect::Done));
-        assert!(answer.snapshot.version > first.version && !answer.snapshot.scene.notices.lab_on);
-        assert!(!app.engine_view().unwrap().scene.notices.lab_on);
-        assert!(!engine.snapshot().scene.notices.lab_on);
+        assert!(answer.snapshot.version > first.version && answer.snapshot.scene.notices.updated_to.is_none());
+        assert!(app.engine_view().unwrap().scene.notices.updated_to.is_none());
+        assert!(engine.snapshot().scene.notices.updated_to.is_none());
         engine.quit();
     }
 }

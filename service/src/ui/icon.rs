@@ -63,7 +63,6 @@ pub enum Icon {
     User,
     Plus,
     Sliders,
-    Flask,
     Help,
     External,
     Keyboard,
@@ -159,10 +158,6 @@ impl Icon {
                 FilledRect(3.0, 13.0, 4.0, 3.0, 1.0),
                 FilledRect(10.0, 7.0, 4.0, 3.0, 1.0),
                 FilledRect(17.0, 11.0, 4.0, 3.0, 1.0),
-            ],
-            Icon::Flask => &[
-                Path("M9.5 3.5h5M10.5 3.5v6L5 19a1.3 1.3 0 0 0 1.1 2h11.8a1.3 1.3 0 0 0 1.1-2l-5.5-9.5v-6"),
-                Path("M7.8 15h8.4"),
             ],
             Icon::Help => &[
                 Circle(12.0, 12.0, 9.0),

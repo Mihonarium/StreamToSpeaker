@@ -18,6 +18,13 @@ fn moments() -> Vec<(&'static str, Rig)> {
     }));
     list.push(("Kitchen, nothing playing", Rig::on_kitchen()));
     list.push(("Kitchen, playing", Rig::playing_on_kitchen()));
+    list.push(("Kitchen paused with its own controls", {
+        let mut r = Rig::on_kitchen();
+        r.sound(GAME);
+        r.wait(4_000);
+        r.speaker(K, SpeakerSignal::PausedAtSpeaker);
+        r
+    }));
     list.push(("Kitchen, resting", {
         let mut r = Rig::on_kitchen();
         r.wait_long(31 * 60_000);
@@ -209,7 +216,7 @@ fn the_app_never_chooses_a_speaker_by_itself() {
                 for d in &dos {
                     match d {
                         Do::Connect(j) => assert!(
-                            !matches!(j.purpose, Purpose::Switch | Purpose::TryAgain | Purpose::Way),
+                            !matches!(j.purpose, Purpose::Switch | Purpose::TryAgain | Purpose::Resume | Purpose::Way),
                             "{moment}, then {what} (+{later} ms): a switch nobody made: {j:?}\n  asked: {dos:?}"
                         ),
                         Do::Pause(_) => assert!(
