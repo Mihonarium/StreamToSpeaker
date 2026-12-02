@@ -62,6 +62,11 @@ on:
         # Quoted: a bare on or off is YAML for true or false.
         options: ["on", "off"]
         default: "on"
+      menus:
+        description: "busy: also right-click the icon right after the start, after picks in its menu and after clicks on it; the app must go on drawing"
+        type: choice
+        options: [calm, busy]
+        default: calm
   push:
     branches: ['rig/**']
 
@@ -102,6 +107,7 @@ jobs:
           CASE_NETWORK: ${{ inputs.network }}
           CASE_FIRST_RUN: ${{ inputs.first_run }}
           CASE_TRAY: ${{ inputs.tray }}
+          CASE_MENUS: ${{ inputs.menus }}
         run: python3 .github/scripts/panel_click_cases.py >> "$GITHUB_OUTPUT"
 
   build:
@@ -213,11 +219,12 @@ jobs:
           NETWORK: ${{ matrix.case.network }}
           FIRST_RUN: ${{ matrix.case.first_run }}
           TRAY: ${{ matrix.case.tray }}
+          MENUS: ${{ matrix.case.menus }}
         run: >
           .github/scripts/Test-PanelClick.ps1
           -Exe $env:APP_EXE
           -Click $env:CLICK -Icon $env:ICON -Panel $env:PANEL -Start $env:START -Network $env:NETWORK
-          -FirstRun:($env:FIRST_RUN -eq "true") -Tray $env:TRAY
+          -FirstRun:($env:FIRST_RUN -eq "true") -Tray $env:TRAY -Menus $env:MENUS
           -Out (Join-Path $env:RUNNER_TEMP "panel-click")
 
       # The script writes its verdict, or why the rig failed, to the step

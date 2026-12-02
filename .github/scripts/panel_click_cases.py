@@ -1,7 +1,7 @@
 """The cases the Panel click workflow (panel-click.yml) runs.
 
 On a push to a branch whose name starts with rig/: a fixed set, the
-default case and five that each change one thing in it. Started by hand:
+default case and six that each change one thing in it. Started by hand:
 the one case its inputs give, each input checked against its choices.
 
 Prints `cases=<json>` (a list of cases, each with a `name` that tells it
@@ -22,13 +22,16 @@ CHOICES = {
     "network": ("quiet", "full"),
     "first_run": ("false", "true"),
     "tray": ("on", "off"),
+    "menus": ("calm", "busy"),
 }
 
 DEFAULT = {key: allowed[0] for key, allowed in CHOICES.items()}
 
-# All six push cases click the tray icon. The shortcut case opens the
+# All seven push cases click the tray icon. The shortcut case opens the
 # ordinary window at start; first run at sign-in waits for the click,
-# which opens the ordinary window on first run.
+# which opens the ordinary window on first run. The busy case also
+# right-clicks the icon right after the start, after picks in its menu
+# and after clicks on it.
 PUSH_CHANGES = (
     {},
     {"start": "menu"},
@@ -36,18 +39,21 @@ PUSH_CHANGES = (
     {"click": "double"},
     {"runner": "windows-2022"},
     {"first_run": "true"},
+    {"menus": "busy"},
 )
 
 WINDOWS = {"windows-2025": "win11", "windows-2022": "win10"}
 
 
 def name(case):
-    """`win11-single-taskbar-flyout-sign-in-quiet` (+ `-first-run`, + `-no-tray`)."""
+    """`win11-single-taskbar-flyout-sign-in-quiet` (+ `-first-run`, + `-no-tray`, + `-busy-menus`)."""
     parts = [WINDOWS[case["runner"]], case["click"], case["icon"], case["panel"], case["start"], case["network"]]
     if case["first_run"] == "true":
         parts.append("first-run")
     if case["tray"] == "off":
         parts.append("no-tray")
+    if case["menus"] == "busy":
+        parts.append("busy-menus")
     return "-".join(parts)
 
 

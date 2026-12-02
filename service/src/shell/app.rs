@@ -236,6 +236,17 @@ pub fn run(opts: ShellOptions, wiring: Wiring) -> anyhow::Result<()> {
                 root_seen: None,
                 closing: false,
                 stall: super::StallWatch::default(),
+                hang: {
+                    let (ask, more) = (cc.egui_ctx.clone(), cc.egui_ctx.clone());
+                    super::hang_watch::HangWatch::start(
+                        move || super::wake_shell(&ask),
+                        move || {
+                            let root = egui::ViewportId::ROOT;
+                            let asked = if more.has_requested_repaint_for(&root) { "a frame is asked for" } else { "no frame is asked for" };
+                            format!("{} passes of the root window were drawn, {asked}", more.cumulative_pass_nr_for(root))
+                        },
+                    )
+                },
             }))
         }),
     )
@@ -354,6 +365,8 @@ struct Shell {
     closing: bool,
     /// eframe's word that a window hasn't been drawn for a while.
     stall: super::StallWatch,
+    /// Writes to the log where this thread is when it stops drawing.
+    hang: super::hang_watch::HangWatch,
 }
 
 impl Shell {
@@ -823,6 +836,7 @@ impl eframe::App for Shell {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frames += 1;
+        self.hang.frame();
         let personal = super::zoom::Zoom::get(ctx).personal;
         if self.zoom != personal {
             self.zoom = personal;
@@ -834,6 +848,7 @@ impl eframe::App for Shell {
             log::log!(level, "{line}");
         }
         if self.closing || (self.quitting)() {
+            self.hang.stop();
             self.save_window_height(true);
             self.closing = true;
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
