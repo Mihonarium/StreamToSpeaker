@@ -218,6 +218,9 @@ features = [
     "Win32_Security_Cryptography_Sip",
     # FormatMessageW: Windows' words for WinHTTP's errors.
     "Win32_System_Diagnostics_Debug",
+    # A thread's registers, to read the window thread's call stack when it
+    # stops drawing (src/shell/hang_watch.rs).
+    "Win32_System_Kernel",
     # MultiByteToWideChar: config.json saved in the ANSI code page.
     "Win32_Globalization",
     "Win32_System_LibraryLoader",
