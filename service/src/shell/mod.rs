@@ -22,6 +22,12 @@ mod eframe_model;
 #[allow(dead_code)]
 #[path = "../../vendor/eframe/src/native/gl_recovery.rs"]
 mod gl_recovery;
+/// When eframe asks again for a redraw that didn't come: built here as
+/// well, for the same reason.
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../vendor/eframe/src/native/awaited_redraws.rs"]
+mod awaited_redraws;
 pub mod icons;
 pub mod main_window;
 pub mod panel_window;

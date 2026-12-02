@@ -57,6 +57,7 @@ fn with_event_loop<R>(
 /// some events, but otherwise forwards events to the [`WinitApp`].
 struct WinitAppWrapper<T: WinitApp> {
     windows_next_repaint_times: HashMap<WindowId, Instant>,
+    awaited_redraws: super::awaited_redraws::AwaitedRedraws<WindowId>,
     retry_start: Option<Instant>,
     winit_app: T,
     return_result: Result<(), crate::Error>,
@@ -67,6 +68,7 @@ impl<T: WinitApp> WinitAppWrapper<T> {
     fn new(winit_app: T, run_and_return: bool) -> Self {
         Self {
             windows_next_repaint_times: HashMap::default(),
+            awaited_redraws: Default::default(),
             retry_start: None,
             winit_app,
             return_result: Ok(()),
@@ -98,6 +100,7 @@ impl<T: WinitApp> WinitAppWrapper<T> {
 
                     if cfg!(target_os = "windows") {
                         // Fix flickering on Windows, see https://github.com/emilk/egui/pull/2280
+                        self.awaited_redraws.came(window_id);
                         self.winit_app.run_ui_and_paint(event_loop, window_id)
                     } else {
                         // Fix for https://github.com/emilk/egui/issues/2425
@@ -166,13 +169,33 @@ impl<T: WinitApp> WinitAppWrapper<T> {
                 if let Some(window) = self.winit_app.window(*window_id) {
                     log::trace!("request_redraw for {window_id:?}");
                     window.request_redraw();
+                    self.awaited_redraws.asked(*window_id, now);
                 } else {
                     log::trace!("No window found for {window_id:?}");
                 }
                 false
             });
 
-        let next_repaint_time = self.windows_next_repaint_times.values().copied().chain(self.retry_start).min();
+        // Ask again for the redraws that were asked for and didn't come.
+        for window_id in self.awaited_redraws.overdue(now) {
+            match self.winit_app.window(window_id) {
+                // A hidden window gets no redraw. When it is shown, the
+                // request already made still stands.
+                Some(window) if window.is_visible() != Some(false) => {
+                    log::debug!("request_redraw again for {window_id:?}: the redraw asked for didn't come");
+                    window.request_redraw();
+                }
+                _ => self.awaited_redraws.came(window_id),
+            }
+        }
+
+        let next_repaint_time = self
+            .windows_next_repaint_times
+            .values()
+            .copied()
+            .chain(self.awaited_redraws.next())
+            .chain(self.retry_start)
+            .min();
         if let Some(next_repaint_time) = next_repaint_time {
             event_loop.set_control_flow(ControlFlow::WaitUntil(next_repaint_time));
         };
@@ -291,6 +314,7 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
         event_loop_context::with_event_loop_context(event_loop, move || {
             let event_result = match event {
                 winit::event::WindowEvent::RedrawRequested => {
+                    self.awaited_redraws.came(window_id);
                     self.winit_app.run_ui_and_paint(event_loop, window_id)
                 }
                 _ => self.winit_app.window_event(event_loop, window_id, event),
