@@ -82,8 +82,10 @@
     calm: the case as it is. busy: the rig also right-clicks the icon as
     soon as it is there, then, after the panel is judged, five rounds of a
     pick in the tray menu with a right-click soon after it and a click on
-    the icon with a right-click soon after that. The app must go on
-    drawing: its log must have no line about a stall of its window thread.
+    the icon with a right-click soon after that. Before the rounds it starts
+    the app a second time while the tray menu is open; the app's window must
+    be there once the menu is closed. The app must go on drawing: its log
+    must have no line about a stall of its window thread.
 
 .PARAMETER Panel
     flyout: the usual panel by the clock. window: its framed debug form, which
@@ -484,12 +486,37 @@ function Invoke-EarlyMenu($proc, $rec) {
     Start-Sleep -Milliseconds 500
 }
 
+# The app is asked for a frame while its tray menu is open: a second start
+# of the app asks the running one to show its window. After the menu is
+# closed the window must be there.
+function Invoke-SecondStartWithMenu($proc, $rec) {
+    $place = Get-IconTarget $proc $rec
+    $null = [PanelRig.Mouse]::RightClick($place.X, $place.Y)
+    if (-not (Find-MenuItem '^Quit' 5)) {
+        $rec.Shot("no-menu-for-the-second-start")
+        throw "the tray icon's menu didn't open for the second start"
+    }
+    $argv = Get-AppArguments $false
+    $second = Start-Process -FilePath $Exe -ArgumentList $argv -PassThru
+    $ended = $second.WaitForExit(15000)
+    $rec.Note("busy menus: started the app a second time with the tray menu open (it $(if ($ended) { 'ended' } else { 'was still running after 15 s' }))")
+    Say "Started the app a second time with the tray menu open"
+    Start-Sleep -Milliseconds 1500
+    $rec.Shot("second-start-menu-open")
+    Close-Menu $rec "after the second start"
+    Start-Sleep -Seconds 3
+    $rec.Shot("after-the-second-start")
+    $rec.Expect([PanelRig.Judge]::ShownIn($rec.MainObservations, "after-the-second-start", $true,
+        "A second start of the app while the tray menu is open brings up the app's window once the menu is closed"))
+}
+
 # What someone does who switches quickly: a pick in the tray menu and a
 # right-click soon after it, then a click on the icon and a right-click
 # soon after that. Five rounds with different gaps. The app writes a
 # line to its log when its window thread draws no frame for ten seconds,
 # so the rig waits that long at the end.
 function Invoke-BusyMenus($proc, $rec) {
+    Invoke-SecondStartWithMenu $proc $rec
     foreach ($gap in 120, 300, 600, 900, 1400) {
         if ($proc.HasExited) { break }
         $place = Get-IconTarget $proc $rec
