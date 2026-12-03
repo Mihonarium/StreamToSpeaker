@@ -1,0 +1,53 @@
+name: VPN probe
+
+# Shows what a WireGuard tunnel does to a program's connections on a hosted
+# Windows machine: what a TCP connection and a UDP packet to addresses on
+# the machine's own network return while a tunnel takes every address, and
+# while it takes them as two halves. No part of the app is built or run.
+# The steps are in .github/scripts/Probe-Vpn.ps1.
+#
+# It runs in two ways, and in no other: started by hand
+# (workflow_dispatch), or on a push to a branch whose name starts with
+# probe/. The workflow uses no secrets and reads the repository. It
+# downloads WireGuard's installer from download.wireguard.com. It keeps the
+# record as a run artifact for 14 days and writes it to the step summary.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['probe/**']
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Run the connections with and without a tunnel
+        shell: pwsh
+        run: ./.github/scripts/Probe-Vpn.ps1 -Out (Join-Path $env:RUNNER_TEMP "vpn-probe")
+
+      - name: Write the record to the summary
+        if: always()
+        shell: pwsh
+        run: |
+          $record = Join-Path $env:RUNNER_TEMP "vpn-probe/probe.txt"
+          if (Test-Path $record) {
+            $lines = @('```') + (Get-Content $record) + @('```')
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $lines
+          }
+
+      - name: Keep the record
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: vpn-probe
+          path: ${{ runner.temp }}/vpn-probe/probe.txt
+          if-no-files-found: warn
+          retention-days: 14
