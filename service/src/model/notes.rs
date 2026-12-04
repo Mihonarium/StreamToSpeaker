@@ -28,6 +28,7 @@ fn away_title(lang: Lang, name: &str, why: Away, ma: bool) -> String {
         Away::NoNetwork => t!(lang, PcNotConnected),
         _ if ma => t!(lang, MaNotConnected),
         Away::NotResponding => t!(lang, DidntRespond, speaker = name),
+        Away::BlockedHere => t!(lang, BlockedHere, speaker = name),
         Away::NotFound => t!(lang, SpeakerNotFound, speaker = name),
     }
 }
@@ -47,6 +48,7 @@ pub(crate) fn didnt_get_ready(
 fn failure_title(lang: Lang, name: &str, why: PickWhy, ma: bool) -> String {
     match why {
         PickWhy::NotResponding => away_title(lang, name, Away::NotResponding, ma),
+        PickWhy::BlockedHere => away_title(lang, name, Away::BlockedHere, ma),
         PickWhy::NotFound => away_title(lang, name, Away::NotFound, ma),
         PickWhy::NoNetwork => away_title(lang, name, Away::NoNetwork, ma),
         PickWhy::NeedsSecret(Secret::Code) => t!(lang, NeedsCode, speaker = name),
@@ -79,6 +81,7 @@ fn ahead_title(lang: Lang, name: &str, cause: &Cause) -> String {
         Cause::GroupedInto { with, .. } => t!(lang, GroupedWith, speaker = name, room = with),
         Cause::Disconnected { .. } => t!(lang, StoppedPlayingPc, speaker = name),
         _ if ma => t!(lang, MaNotConnected),
+        Cause::NotRespondingAtStart { why: Away::BlockedHere, .. } => t!(lang, BlockingHere, speaker = name),
         _ => t!(lang, NotRespondingTitle, speaker = name),
     }
 }

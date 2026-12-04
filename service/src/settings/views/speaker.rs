@@ -105,7 +105,7 @@ impl ViewContent for SpeakerOptions {
                     ask(Ask::Open(Open::SpeakerMissing(Some(id.clone()))));
                 }
             } else {
-                if let Some(link) = row.filter(|r| r.state == RowState::NotResponding).and_then(|r| r.link.as_ref()) {
+                if let Some(link) = row.filter(|r| matches!(r.state, RowState::NotResponding | RowState::BlockedHere)).and_then(|r| r.link.as_ref()) {
                     if page_link(&link.label).accessible_name(link.spoken.as_deref().unwrap_or(&link.label)).show(ui).clicked() { ask(Ask::Command(link.command.clone())); }
                 }
                 if !here {

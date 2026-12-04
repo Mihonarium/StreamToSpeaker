@@ -300,7 +300,7 @@ fn music_assistant_follows_the_network_it_connected_on() {
         cfg.speaker_settings.get(crate::sendspin_app::MA_OUTPUT_ID).and_then(|s| s.network.clone())
     };
     let join = |r: &mut Rig, net: &str| {
-        r.windows.connect_to(vec![crate::platform::NetConnection { id: net.into(), name: None, kind: ConnKind::WiFi, adapter: None, private: None }]);
+        r.windows.connect_to(vec![crate::platform::NetConnection { id: net.into(), name: None, kind: ConnKind::WiFi, adapter: None, private: None, vpn: false }]);
         r.driver.input(PlaceInput::System(SystemEvent::NetworkChanged));
         r.driver.look();
     };
@@ -499,7 +499,7 @@ fn windows_outputs_and_networks_follow_the_observation() {
     // treats it as, for the pages that say where the app looks.
     assert_eq!(
         scene.networks,
-        [NetworkSeen { adapter: Some(HOME_ADAPTER.into()), name: Some("Home".into()), private: Some(true), kind: ConnKind::WiFi }]
+        [NetworkSeen { adapter: Some(HOME_ADAPTER.into()), name: Some("Home".into()), private: Some(true), kind: ConnKind::WiFi, vpn: false }]
     );
     let conn = |id: &str, kind| crate::platform::NetConnection {
         id: id.into(),
@@ -507,6 +507,7 @@ fn windows_outputs_and_networks_follow_the_observation() {
         kind,
         adapter: None,
         private: None,
+        vpn: false,
     };
     r.windows.connect_to(vec![
         conn("wire", ConnKind::Wired),
@@ -520,7 +521,7 @@ fn windows_outputs_and_networks_follow_the_observation() {
     r.windows.connect_to(vec![cafe]);
     assert_eq!(
         r.driver.scene().networks,
-        [NetworkSeen { adapter: Some("ad-1".into()), name: Some("Cafe".into()), private: Some(false), kind: ConnKind::WiFi }]
+        [NetworkSeen { adapter: Some("ad-1".into()), name: Some("Cafe".into()), private: Some(false), kind: ConnKind::WiFi, vpn: false }]
     );
 }
 
@@ -614,7 +615,7 @@ fn discovery_search_times_out_then_clears_on_a_find() {
     assert_eq!(r.driver.scene().search.phase, SearchPhase::NoneFound);
     let old = app.search_status.lock().unwrap().started;
     r.windows.connect_to(vec![crate::platform::NetConnection { id: "other-home".into(), name: Some("Other Wi-Fi".into()),
-        kind: ConnKind::WiFi, adapter: None, private: None }]);
+        kind: ConnKind::WiFi, adapter: None, private: None, vpn: false }]);
     r.driver.look();
     app.search_failed(old, "old search".into());
     assert_eq!(r.driver.scene().search.phase, SearchPhase::Looking);

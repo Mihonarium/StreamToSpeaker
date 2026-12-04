@@ -249,6 +249,9 @@ pub enum Ended {
     /// The look found it playing something else; nothing was sent.
     Busy { who: Option<String> },
     NotResponding,
+    /// This PC refused the connection (a VPN that blocks what is outside
+    /// its tunnel, or a firewall on this PC): nothing reached the speaker.
+    BlockedHere,
     NotFound,
     /// This PC has no network connection.
     NoNetwork,

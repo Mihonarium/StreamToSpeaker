@@ -250,6 +250,9 @@ pub struct NetConnection {
     /// (`false`); `None` where it can't be told or is neither (a domain's
     /// network).
     pub private: Option<bool>,
+    /// Its adapter is a VPN's tunnel, as far as its type and description
+    /// say (see `win::network`).
+    pub vpn: bool,
 }
 
 /// This PC's network connections.
@@ -642,7 +645,7 @@ impl PassThrough for Passive {
 /// every speaker that stops answering would be put down to that.
 impl Network for Passive {
     fn connections(&self) -> Vec<NetConnection> {
-        vec![NetConnection { id: "unknown".into(), name: None, kind: ConnKind::Wired, adapter: None, private: None }]
+        vec![NetConnection { id: "unknown".into(), name: None, kind: ConnKind::Wired, adapter: None, private: None, vpn: false }]
     }
 }
 

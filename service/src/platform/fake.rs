@@ -124,6 +124,7 @@ impl FakePlatform {
             kind: ConnKind::WiFi,
             adapter: Some(HOME_ADAPTER.into()),
             private: Some(true),
+            vpn: false,
         }];
         Arc::new(FakePlatform { state: Mutex::new(state), sinks: Mutex::new(Vec::new()) })
     }

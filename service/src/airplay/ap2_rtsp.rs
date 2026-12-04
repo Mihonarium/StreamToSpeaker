@@ -292,6 +292,7 @@ impl Ap2Rtsp {
     ) -> Result<Self> {
         let addr = SocketAddr::new(receiver_ip, port);
         let stream = TcpStream::connect_timeout(&addr, timeout)
+            .inspect_err(crate::engine::cancel::connect_failed)
             .with_context(|| format!("connecting AirPlay 2 RTSP to {}", addr))?;
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;

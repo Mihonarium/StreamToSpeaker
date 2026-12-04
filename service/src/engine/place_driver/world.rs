@@ -147,7 +147,7 @@ impl PlaceDriver {
         let seen = self.platform.network.connections();
         let networks = seen
             .iter()
-            .map(|c| crate::model::facts::NetworkSeen { adapter: c.adapter.clone(), name: c.name.clone(), private: c.private, kind: c.kind })
+            .map(|c| crate::model::facts::NetworkSeen { adapter: c.adapter.clone(), name: c.name.clone(), private: c.private, kind: c.kind, vpn: c.vpn })
             .collect();
         let connections: Vec<_> = seen.into_iter().map(|c| Connection { net: NetId(c.id), name: c.name, kind: c.kind }).collect();
         let mut airplay = HashMap::new();

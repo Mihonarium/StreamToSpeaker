@@ -40,6 +40,9 @@ pub struct NetworkSeen {
     /// one (`false`); `None` where it can't be told or is neither.
     pub private: Option<bool>,
     pub kind: ConnKind,
+    /// Its adapter is a VPN's tunnel, as far as Windows' description of it
+    /// says.
+    pub vpn: bool,
 }
 
 /// What an output is, for its icon.

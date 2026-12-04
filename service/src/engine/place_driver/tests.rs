@@ -688,6 +688,7 @@ fn drop_during_play(offline: bool) {
             kind: crate::platform::ConnKind::WiFi,
             adapter: None,
             private: None,
+            vpn: false,
         }]);
     }
     r.advance(16_000);
@@ -1309,6 +1310,7 @@ fn the_playback_check_says_when_windows_treats_the_speakers_network_as_public() 
         kind,
         adapter: Some(adapter.into()),
         private,
+        vpn: false,
     };
     let mut published = 1;
     // What the step says of the network, with nobody fetching the sound.

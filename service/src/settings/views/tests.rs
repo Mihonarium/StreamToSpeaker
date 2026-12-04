@@ -3205,6 +3205,15 @@ fn playback_help_names_the_pc_output_or_the_player_that_needs_attention() {
     h.snap = snap("kitchen-away");
     h.settle();
     assert!(h.has("Kitchen didn’t respond") && h.has("If Kitchen still can’t play when sound starts, the sound plays on this PC.") && !h.has("Play a test chime"));
+    assert!(!h.has("A VPN or a firewall on this PC blocks connections like this."));
+    // This PC refused the connection: the check says so, what does that,
+    // and what to do.
+    h.snap = snap("kitchen-away-blocked-here");
+    h.settle();
+    assert!(h.has("This PC is blocking the connection to Kitchen") && !h.has("Kitchen didn’t respond"));
+    assert!(h.has("A VPN or a firewall on this PC blocks connections like this."));
+    assert!(h.has("In the VPN’s settings, allow access to the local network, or disconnect the VPN. In a firewall, allow Stream To Speaker."));
+    assert!(h.has("Try Kitchen again"));
     let mut scene = snap("kitchen-playing").scene.clone();
     scene.situation.standing.push(crate::model::situation::Standing::PausedPlayer { speaker: sid("kitchen"), app: "Spotify".into() });
     h.snap = Arc::new(crate::model::view::view(scene, None, false, 2));

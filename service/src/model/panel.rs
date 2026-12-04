@@ -377,6 +377,7 @@ fn state_line(scene: &Scene) -> StateLine {
                 Sign::Warn,
                 match away {
                     Away::NotResponding => t!(lang, NotResponding),
+                    Away::BlockedHere => t!(lang, RowBlockedHere),
                     // The app doesn't look for Music Assistant: it connects to the app.
                     Away::NotFound if sit.place_speaker().is_some_and(|id| id.is_music_assistant()) => t!(lang, RowNotConnected),
                     Away::NotFound => t!(lang, RowNotFoundShort),
@@ -552,6 +553,10 @@ pub(crate) fn speaker_row(scene: &Scene, speaker: &SpeakerSeen) -> Row {
             Some(t!(lang, NotResponding)),
             t!(lang, SpokenNotResponding, name = &name),
         ),
+        RowState::BlockedHere => (
+            Some(t!(lang, RowBlockedHere)),
+            t!(lang, SpokenBlockedHere, name = &name),
+        ),
         // The app doesn't look for Music Assistant: it connects to the app.
         RowState::NotFound if id.is_music_assistant() => (
             Some(t!(lang, RowNotConnected)),
@@ -581,14 +586,14 @@ pub(crate) fn speaker_row(scene: &Scene, speaker: &SpeakerSeen) -> Row {
     };
     let mark = match state {
         RowState::Connecting => Some(Mark::Busy),
-        RowState::NotResponding => Some(Mark::Warn),
+        RowState::NotResponding | RowState::BlockedHere => Some(Mark::Warn),
         _ => None,
     };
-    let link = matches!(state, RowState::NotResponding | RowState::NotFound | RowState::CantPlay | RowState::PairWaiting { .. }).then(|| {
+    let link = matches!(state, RowState::NotResponding | RowState::BlockedHere | RowState::NotFound | RowState::CantPlay | RowState::PairWaiting { .. }).then(|| {
         if id.is_music_assistant() {
             // Its own page says whether it is connected and what that takes.
             Act::open(t!(lang, Why), Open::MusicAssistantSettings).spoken(t!(lang, MaWhySpoken))
-        } else if state == RowState::NotResponding {
+        } else if matches!(state, RowState::NotResponding | RowState::BlockedHere) {
             Act::open(t!(lang, Why), Open::CantHear(Some(id.clone()))).spoken(t!(lang, CantHearWhySpoken, speaker = &name))
         } else {
             Act::open(t!(lang, Why), Open::SpeakerMissing(Some(id.clone()))).spoken(t!(
@@ -816,7 +821,7 @@ fn problem_shows(scene: &Scene, place: &PlacePart, list: &ListPart, about: &Abou
         || scene.situation.confirm_in_panel.is_some()
         || scene.situation.popups.confirmation.is_some()
         || matches!(about, About::Question(_))
-        || list.rows.iter().any(|r| matches!(r.state, RowState::NotFound | RowState::CantPlay | RowState::NotResponding | RowState::RepairFirst | RowState::PairWaiting { .. }))
+        || list.rows.iter().any(|r| matches!(r.state, RowState::NotFound | RowState::CantPlay | RowState::NotResponding | RowState::BlockedHere | RowState::RepairFirst | RowState::PairWaiting { .. }))
         || matches!(about, About::Search(s) if s.link.is_some())
         || list.search.as_ref().is_some_and(|s| s.link.is_some())
 }

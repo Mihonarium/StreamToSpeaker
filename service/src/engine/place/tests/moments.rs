@@ -817,3 +817,119 @@ fn pc_output_retries_back_off_while_wanted_and_report_only_a_lasting_failure() {
     r.wait(31000);
     assert!(!r.take().contains(&open));
 }
+
+#[test]
+fn sound_starts_and_this_pc_blocks_the_connection() {
+    // A VPN that blocks what is outside its tunnel, or a firewall on this
+    // PC: Windows refuses the connection, and nothing reaches Kitchen.
+    let mut rig = kitchen_rested();
+    rig.play(SPOTIFY);
+    rig.wait(1_000);
+    rig.take();
+    let at = rig.now.local;
+    rig.end(Purpose::SoundStarted, Ended::BlockedHere);
+    let dos = rig.take();
+    assert!(to_speakers(&dos), "the sound goes to this PC's own output, as for a speaker that doesn't respond: {dos:?}");
+    let want = Note {
+        cause: Cause::NotRespondingAtStart { speaker: id(K), why: Away::BlockedHere },
+        at: Some(at),
+        available_again: false,
+        ahead: None,
+    };
+    assert_eq!(rig.sit().note, Some(want.clone()), "the note says what kept the speaker from answering");
+    assert!(want.failure());
+    assert_eq!(button(&rig), Some(NoteButton::TryAgain(id(K))));
+    assert_eq!(popup(&rig), Some(Popup::Note(want)), "the same by the clock");
+    assert_eq!(row(&rig, K), RowState::BlockedHere, "and so does its row");
+    // What blocks the connection keeps the search from finding the
+    // speaker, too: the row goes on saying what the app saw.
+    rig.w.speakers[0].found = false;
+    rig.tick();
+    assert_eq!(row(&rig, K), RowState::BlockedHere);
+    rig.w.speakers[0].found = true;
+    // The app goes on asking. A look that this PC refuses says the same;
+    // one that the speaker answers ends it.
+    rig.speaker(K, SpeakerSignal::BlockedHere);
+    assert_eq!(row(&rig, K), RowState::BlockedHere);
+    rig.speaker(K, SpeakerSignal::Responding);
+    assert_eq!(row(&rig, K), RowState::Plain);
+
+    // A look that gets no answer for another reason says that instead.
+    let mut rig = kitchen_rested();
+    rig.play(SPOTIFY);
+    rig.wait(1_000);
+    rig.end(Purpose::SoundStarted, Ended::BlockedHere);
+    rig.speaker(K, SpeakerSignal::NotResponding);
+    assert_eq!(row(&rig, K), RowState::NotResponding);
+}
+
+#[test]
+fn the_clicked_speaker_is_blocked_on_this_pc() {
+    let mut rig = playing_on_this_pc();
+    rig.open_panel();
+    rig.cmd(switch(K)).unwrap();
+    rig.take();
+    rig.end(Purpose::Switch, Ended::BlockedHere);
+    let dos = rig.take();
+    assert!(!to_ours(&dos) && asks_no_player(&dos), "nothing changes: {dos:?}");
+    assert_eq!((rig.sit().spot, rig.sit().doing), (this_pc(), Doing::Playing));
+    assert_eq!(row(&rig, K), RowState::BlockedHere, "its row says why");
+    let want = Note {
+        cause: Cause::DidntGetReady { speaker: id(K), why: PickWhy::BlockedHere },
+        at: None,
+        available_again: false,
+        ahead: None,
+    };
+    assert_eq!(rig.sit().note, Some(want));
+    assert_eq!(button(&rig), Some(NoteButton::TryAgain(id(K))), "the button tries the same switch again");
+
+    // From outside the panel it shows by the clock, with its button.
+    let mut rig = playing_on_this_pc();
+    rig.cmd_from(Surface::Tray, switch(K)).unwrap();
+    rig.end(Purpose::Switch, Ended::BlockedHere);
+    let shown = popup(&rig).expect("the failed switch shows by the clock");
+    assert_eq!(shown, Popup::DidntGetReady { speaker: id(K), why: PickWhy::BlockedHere });
+    assert!(shown.has_button());
+    // The switch works once nothing blocks it.
+    rig.cmd(switch(K)).unwrap();
+    rig.end(Purpose::Switch, Ended::Ready);
+    assert_eq!(row(&rig, K), RowState::Plain);
+}
+
+#[test]
+fn the_tries_during_play_end_blocked_on_this_pc() {
+    let mut rig = Rig::playing_on_kitchen();
+    rig.speaker(K, SpeakerSignal::NotResponding);
+    // Each try is refused on this PC.
+    for _ in 0..40 {
+        rig.wait(250);
+        if rig.has_job(Purpose::Retry) {
+            rig.end(Purpose::Retry, Ended::BlockedHere);
+        }
+    }
+    rig.wait(2_000);
+    assert_eq!(rig.sit().spot, this_pc(), "the app moved the sound, as when the speaker doesn't respond");
+    assert!(matches!(rig.sit().note, Some(Note { cause: Cause::StoppedResponding { .. }, .. })));
+    assert_eq!(row(&rig, K), RowState::BlockedHere, "the row says what kept it from answering");
+}
+
+#[test]
+fn a_blocked_connection_is_saved_as_one_that_didnt_respond() {
+    // A version without this reason reads the settings file too, and a
+    // reason it doesn't know would cost it everything kept with the note.
+    let mut rig = kitchen_rested();
+    rig.play(SPOTIFY);
+    rig.wait(1_000);
+    rig.end(Purpose::SoundStarted, Ended::BlockedHere);
+    let kept = rig.core.kept();
+    let note = kept.note.as_ref().expect("the note is kept");
+    assert!(matches!(note.note.cause, Cause::NotRespondingAtStart { why: Away::BlockedHere, .. }));
+    let saved = serde_json::to_string(&kept).unwrap();
+    assert!(!saved.contains("BlockedHere"), "{saved}");
+    let back: Kept = serde_json::from_str(&saved).unwrap();
+    assert_eq!(
+        back.note.map(|n| n.note.cause),
+        Some(Cause::NotRespondingAtStart { speaker: id(K), why: Away::NotResponding })
+    );
+    assert_eq!(serde_json::to_string(&PickWhy::BlockedHere).unwrap(), serde_json::to_string(&PickWhy::NotResponding).unwrap());
+}

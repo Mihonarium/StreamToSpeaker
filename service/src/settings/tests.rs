@@ -1071,7 +1071,7 @@ fn the_search_check_names_each_network_and_what_windows_treats_it_as() {
     let adapter = |n: u8, name: &str, ip: &str| NetAdapter { key: format!("{{0A1B2C3D-0000-0000-0000-00000000000{n}}}"), name: name.into(), ipv4: vec![ip.parse().unwrap()] };
     let adapters = [adapter(1, "Wi-Fi", "192.168.1.23"), adapter(2, "Ethernet 2", "10.0.0.5"), adapter(3, "Corp VPN", "10.8.0.2")];
     // Windows writes an adapter's id without braces, in either case.
-    let seen = |id: &str, name: &str, private, kind| NetworkSeen { adapter: Some(id.into()), name: Some(name.into()), private, kind };
+    let seen = |id: &str, name: &str, private, kind| NetworkSeen { adapter: Some(id.into()), name: Some(name.into()), private, kind, vpn: false };
     let networks = [
         seen("0a1b2c3d-0000-0000-0000-000000000001", "HomeNet", Some(true), ConnKind::WiFi),
         seen("0A1B2C3D-0000-0000-0000-000000000002", "Ethernet 2", Some(false), ConnKind::Wired),
@@ -1115,6 +1115,24 @@ fn the_search_check_names_each_network_and_what_windows_treats_it_as() {
         [FindLine::LookingOn { place: place("Wi-Fi", None, "192.168.1.x"), found: 0 }, FindLine::Profile { network: "Wi-Fi".into(), private: false }]
     );
     assert_eq!(find_lines(&Resolved::Paused { name: "Wi-Fi".into() }, &adapters, &networks, 0), [FindLine::AdapterOff { adapter: "Wi-Fi".into() }]);
+    // A WireGuard tunnel's adapter carries the name the tunnel was given:
+    // what Windows says of the adapter makes it a VPN, not its name. A
+    // virtual switch is no VPN, and is a network the app looks on.
+    let adapters = [adapter(1, "Wi-Fi", "192.168.1.23"), adapter(2, "home", "10.99.0.2"), adapter(3, "vEthernet (Default Switch)", "172.20.0.1")];
+    let networks = [
+        seen("0a1b2c3d-0000-0000-0000-000000000001", "HomeNet", Some(true), ConnKind::WiFi),
+        NetworkSeen { vpn: true, ..seen("0a1b2c3d-0000-0000-0000-000000000002", "home", Some(false), ConnKind::Other) },
+        seen("0a1b2c3d-0000-0000-0000-000000000003", "Unidentified network", Some(false), ConnKind::Other),
+    ];
+    assert_eq!(
+        find_lines(&Resolved::All, &adapters, &networks, 0),
+        [
+            FindLine::LookingOn { place: place("Wi-Fi", Some("HomeNet"), "192.168.1.x"), found: 0 },
+            FindLine::LookingOn { place: place("vEthernet (Default Switch)", None, "172.20.0.x"), found: 0 },
+            FindLine::Vpn { vpn: place("home", None, "10.99.0.x"), only: Adapter { key: adapters[0].key.clone(), name: "Wi-Fi".into() } },
+            FindLine::Profile { network: "HomeNet".into(), private: true },
+        ]
+    );
 }
 
 #[test]
@@ -1153,6 +1171,7 @@ fn music_assistants_page_hears_of_a_public_network_the_app_looks_on() {
         name: Some("HomeNet".into()),
         private: Some(false),
         kind: ConnKind::WiFi,
+        vpn: false,
     }];
     let port = Arc::new(PortCore::new(view(scene, None, false, 1)));
     app.engine_port.set(Arc::downgrade(&port)).unwrap();
@@ -1184,6 +1203,7 @@ fn the_search_check_reads_the_networks_the_panel_knows() {
         name: Some("HomeNet".into()),
         private: Some(false),
         kind: ConnKind::WiFi,
+        vpn: false,
     }];
     let port = Arc::new(PortCore::new(view(scene, None, false, 1)));
     app.engine_port.set(Arc::downgrade(&port)).unwrap();

@@ -39,12 +39,31 @@ fn adapter_kind(interface_type: u32, description: &str) -> Option<ConnKind> {
     })
 }
 
+/// Whether an adapter is a VPN's tunnel, as far as its type and Windows'
+/// description of it say. A VPN's adapter carries whatever name the person
+/// or the VPN's program gave it (WireGuard names it after the tunnel), so
+/// the name says nothing; a virtual switch (Hyper-V, a virtual machine's
+/// host network) is an Ethernet adapter and no tunnel.
+fn vpn_adapter(interface_type: u32, description: &str) -> bool {
+    // IANA ifType values: PPP, a vendor's own virtual adapter, a tunnel.
+    const TUNNELS: &[u32] = &[23, 53, 131];
+    let description = description.to_ascii_lowercase();
+    // Windows' own IPv6 transition adapters are tunnels and no VPN.
+    if ["teredo", "isatap", "6to4", "loopback"].iter().any(|word| description.contains(word)) {
+        return false;
+    }
+    let says_so = ["wireguard", "wintun", "tap-windows", "tap0901", "openvpn", "tailscale", "zerotier", "vpn", "anyconnect", "globalprotect"]
+        .iter()
+        .any(|word| description.contains(word));
+    says_so || TUNNELS.contains(&interface_type)
+}
+
 #[cfg(windows)]
 pub(super) use native::start;
 
 #[cfg(windows)]
 mod native {
-    use super::adapter_kind;
+    use super::{adapter_kind, vpn_adapter};
     use crate::platform::win::{notices, Apartment};
     use crate::platform::{ConnKind, NetConnection, Network, SystemEvent};
     use crossbeam_channel::{bounded, Sender};
@@ -144,19 +163,22 @@ mod native {
         network
     }
 
-    fn kind(guid: GUID) -> Option<ConnKind> {
+    /// The adapter's kind, and whether it is a VPN's tunnel.
+    fn kind(guid: GUID) -> Option<(ConnKind, bool)> {
         let mut row = MIB_IF_ROW2::default();
         // SAFETY: both calls use writable, sized fields in a live row.
         // GetIfEntry2 identifies the adapter by the LUID set by the first call.
         unsafe {
             if ConvertInterfaceGuidToLuid(&guid, &mut row.InterfaceLuid).is_err() || GetIfEntry2(&mut row).is_err() {
-                return Some(ConnKind::Other);
+                return Some((ConnKind::Other, false));
             }
         }
         let end = row.Description.iter().position(|&c| c == 0).unwrap_or(row.Description.len());
-        let kind = adapter_kind(row.Type, &String::from_utf16_lossy(&row.Description[..end]))?;
+        let description = String::from_utf16_lossy(&row.Description[..end]);
+        let kind = adapter_kind(row.Type, &description)?;
         // HardwareInterface is bit zero in MIB_IF_ROW2's status flags.
-        Some(if row.InterfaceAndOperStatusFlags._bitfield & 1 == 0 { ConnKind::Other } else { kind })
+        let hardware = row.InterfaceAndOperStatusFlags._bitfield & 1 != 0;
+        Some((if hardware { kind } else { ConnKind::Other }, !hardware && vpn_adapter(row.Type, &description)))
     }
 
     fn connection_info(connection: INetworkConnection) -> Result<Option<(String, NetConnection)>> {
@@ -166,7 +188,7 @@ mod native {
                 return Ok(None);
             }
             let adapter = connection.GetAdapterId()?;
-            let Some(kind) = kind(adapter) else { return Ok(None) };
+            let Some((kind, vpn)) = kind(adapter) else { return Ok(None) };
             let profile = connection.GetNetwork()?;
             let id = format!("{:?}", profile.GetNetworkId()?);
             let name = profile.GetName().ok().map(|s| s.to_string()).filter(|s| !s.is_empty());
@@ -181,7 +203,7 @@ mod native {
                 }
             });
             let adapter = Some(format!("{adapter:?}"));
-            Ok(Some((format!("{:?}", connection.GetConnectionId()?), NetConnection { id, name, kind, adapter, private })))
+            Ok(Some((format!("{:?}", connection.GetConnectionId()?), NetConnection { id, name, kind, adapter, private, vpn })))
         }
     }
 
@@ -253,5 +275,35 @@ mod tests {
         }
         assert_eq!(adapter_kind(24, ""), None);
         assert_eq!(adapter_kind(6, "Microsoft KM-TEST Loopback Adapter"), None);
+    }
+
+    #[test]
+    fn a_vpns_tunnel_is_told_by_its_type_and_description_whatever_its_name() {
+        // WireGuard for Windows: the adapter is named after the tunnel,
+        // its description is this, its type a vendor's virtual adapter.
+        assert!(vpn_adapter(53, "WireGuard Tunnel"));
+        for (ty, description) in [
+            (6, "TAP-Windows Adapter V9"),
+            (6, "Wintun Userspace Tunnel"),
+            (53, "Tailscale Tunnel"),
+            (6, "Cisco AnyConnect Virtual Miniport Adapter for Windows x64"),
+            (6, "PANGP Virtual Ethernet Adapter (GlobalProtect)"),
+            (23, "WAN Miniport (IKEv2)"),
+            (131, ""),
+        ] {
+            assert!(vpn_adapter(ty, description), "{description}");
+        }
+        // A virtual switch, a real adapter and Windows' own IPv6 tunnels
+        // are no VPN.
+        for (ty, description) in [
+            (6, "Hyper-V Virtual Ethernet Adapter"),
+            (6, "VirtualBox Host-Only Ethernet Adapter"),
+            (6, "Realtek PCIe GbE Family Controller"),
+            (71, "Intel(R) Wi-Fi 6 AX201 160MHz"),
+            (131, "Microsoft Teredo Tunneling Adapter"),
+            (131, "Microsoft ISATAP Adapter"),
+        ] {
+            assert!(!vpn_adapter(ty, description), "{description}");
+        }
     }
 }

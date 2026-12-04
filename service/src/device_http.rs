@@ -151,6 +151,7 @@ pub(crate) fn exchange(req: &Request<'_>, limits: &Limits) -> Result<Response, H
     bytes.extend_from_slice(req.body);
 
     let mut stream = TcpStream::connect_timeout(&addr, limits.connect.min(remaining(deadline)))
+        .inspect_err(crate::engine::cancel::connect_failed)
         .map_err(HttpError::Connect)?;
     let _ = stream.set_nodelay(true);
     // One write: head and body leave in one go.

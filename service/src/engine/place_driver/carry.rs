@@ -131,7 +131,14 @@ impl PlaceDriver {
                         let signal = if needs_server && !super::connect::server_connected(&app) {
                             SpeakerSignal::Unannounced
                         } else {
-                            app.look_at_speaker(&id)
+                            crate::engine::cancel::take_blocked_here();
+                            match app.look_at_speaker(&id) {
+                                // This PC refused the look's connection.
+                                SpeakerSignal::NotResponding if crate::engine::cancel::take_blocked_here() => {
+                                    SpeakerSignal::BlockedHere
+                                }
+                                signal => signal,
+                            }
                         };
                         let say = |signal| {
                             let _ = tx.send(PlaceInput::Event(Event::Speaker { id: speaker.clone(), signal }));

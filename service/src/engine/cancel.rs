@@ -38,6 +38,7 @@ pub(crate) struct Binding {
 thread_local! {
     static BINDING: RefCell<Option<Arc<Binding>>> = const { RefCell::new(None) };
     static ASKING: Cell<bool> = const { Cell::new(false) };
+    static BLOCKED_HERE: Cell<bool> = const { Cell::new(false) };
 }
 
 impl Binding {
@@ -88,9 +89,35 @@ impl Drop for Asking {
     }
 }
 
+/// Whether `e` is Windows refusing a connection on this PC, before anything
+/// reaches the other device: what a VPN that blocks everything outside its
+/// tunnel, or a firewall rule on this PC, does to a connection (error
+/// 10013, at once).
+pub(crate) fn refused_on_this_pc(e: &std::io::Error) -> bool {
+    const WSAEACCES: i32 = 10013;
+    e.raw_os_error() == Some(WSAEACCES) || (cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
+/// A connection to the speaker being asked failed with `e`. When this PC
+/// refused it, the work on this thread remembers that until
+/// [`take_blocked_here`] asks, or until the speaker answers.
+pub(crate) fn connect_failed(e: &std::io::Error) {
+    if ASKING.get() && refused_on_this_pc(e) {
+        BLOCKED_HERE.set(true);
+    }
+}
+
+/// Whether this PC refused a connection to the speaker asked on this
+/// thread since the last time this was asked (or since the speaker last
+/// answered). Asking forgets it.
+pub(crate) fn take_blocked_here() -> bool {
+    BLOCKED_HERE.replace(false)
+}
+
 /// Report the first reply across the look and all attempts made by this job.
 pub(crate) fn speaker_answered() {
     if ASKING.get() {
+        BLOCKED_HERE.set(false);
         BINDING.with_borrow(|job| {
             if let Some(job) = job {
                 job.first_answer.call_once(|| (job.on_answer)());
@@ -138,5 +165,32 @@ mod tests {
         assert!(!std::thread::spawn(cancelled).join().unwrap(), "another thread isn't affected");
         drop(scope);
         assert!(!cancelled());
+    }
+
+    #[test]
+    fn a_connection_this_pc_refused_is_remembered_for_the_speaker_being_asked() {
+        let refused = || std::io::Error::from_raw_os_error(10013);
+        let timed_out = std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out");
+        assert!(refused_on_this_pc(&refused()));
+        assert!(!refused_on_this_pc(&timed_out));
+        assert!(!refused_on_this_pc(&std::io::Error::from_raw_os_error(10061)), "the speaker refused, not this PC");
+
+        // Outside a request to the speaker (the same thread may be letting
+        // go of another one) nothing is remembered.
+        connect_failed(&refused());
+        assert!(!take_blocked_here());
+
+        let asking = asking_speaker();
+        connect_failed(&timed_out);
+        assert!(!take_blocked_here());
+        connect_failed(&refused());
+        assert!(take_blocked_here());
+        assert!(!take_blocked_here(), "asking forgets it");
+
+        // A reply from the speaker: the connection isn't blocked after all.
+        connect_failed(&refused());
+        speaker_answered();
+        assert!(!take_blocked_here());
+        drop(asking);
     }
 }
