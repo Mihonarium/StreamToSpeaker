@@ -137,6 +137,14 @@ impl ViewContent for MissingView {
                         }
                     });
                 }
+                Some(RowState::BlockedHere) => {
+                    check_line(ui, Mark2::Warning, &w!(lang, BlockingHere, speaker = &name), None, |ui| {
+                        if Button::standard(&w!(lang, TrySpeakerAgain, speaker = &name)).max_width(ui.available_width()).show(ui).clicked() {
+                            ask(Ask::Command(crate::model::Command::TryAgain(id.clone())));
+                        }
+                    });
+                    blocked_here_by(ui, lang);
+                }
                 Some(_) => {
                     check_line(ui, Mark2::Good, &w!(lang, SetMissingFoundAgain, speaker = &name), None, |ui| {
                         if let Some(cmd @ crate::model::Command::Switch { .. }) = row.and_then(|r| r.command.as_ref()) {
@@ -409,6 +417,12 @@ fn network_place(lang: crate::model::Lang, place: &NetworkPlace) -> String {
         Some(net) => w!(lang, SetNetworkNamed, adapter = &place.adapter, network = net, address = &place.address),
         None => w!(lang, SetNetworkPlain, adapter = &place.adapter, address = &place.address),
     }
+}
+
+/// What blocks a connection on this PC, and what to do about it: the line
+/// under the one that says this PC blocked the connection to a speaker.
+pub(super) fn blocked_here_by(ui: &mut Ui, lang: crate::model::Lang) {
+    check_line(ui, Mark2::Info, &w!(lang, SetBlockedHereBy), Some(&w!(lang, SetBlockedHereLine)), |_| ());
 }
 
 pub(super) fn network_warning(ui: &mut Ui, port: &dyn SettingsPort, ask: &mut dyn FnMut(Ask), line: &FindLine) {

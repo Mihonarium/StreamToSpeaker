@@ -23,6 +23,10 @@ pub enum SpeakerSignal {
     PlayingOurStream,
     /// A request to it failed, or the stream to it broke.
     NotResponding,
+    /// This PC refused the connection for a request to it (a VPN that
+    /// blocks what is outside its tunnel, or a firewall on this PC):
+    /// nothing reached the speaker.
+    BlockedHere,
     /// The realtime AirPlay sender exhausted its media send grace.
     AirPlaySendFailed,
     /// A live serving session learned that its receiver needs a follower.
@@ -164,7 +168,7 @@ pub fn new_leader(groups: &[ZoneGroup], uuid: &str, before: &[String]) -> Option
 /// Whether something answers a TCP connection at `addr` within `within`:
 /// the least a speaker can be asked (nothing is sent on the connection).
 pub fn answers_on(addr: SocketAddr, within: Duration) -> bool {
-    TcpStream::connect_timeout(&addr, within).is_ok()
+    TcpStream::connect_timeout(&addr, within).inspect_err(super::cancel::connect_failed).is_ok()
 }
 
 /// How long [`answers_on`] waits when a session ended, to tell a speaker

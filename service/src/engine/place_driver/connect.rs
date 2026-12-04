@@ -119,7 +119,12 @@ impl Worker {
     fn run(&self, platform: &Platform, tx: Sender<PlaceInput>) {
         let _scope = self.attempt.binding.enter();
         let (app, target, gen) = (&self.app, self.target.as_str(), self.job.gen);
-        let (ended, result) = match self.connect() {
+        cancel::take_blocked_here();
+        let connected = self.connect();
+        // This PC refused a connection to the speaker, and no reply from
+        // the speaker followed.
+        let blocked_here = cancel::take_blocked_here();
+        let (ended, result) = match connected {
             Ok(Ended::Ready) => (Ended::Ready, Ok(())),
             Ok(Ended::Busy { who }) => {
                 let name = app.speaker_name(target).unwrap_or_else(|| target.to_string());
@@ -130,11 +135,17 @@ impl Worker {
                 let ended = if platform.network.connections().is_empty() { Ended::NoNetwork } else { Ended::NotFound };
                 (ended, Err("Music Assistant isn’t connected to this PC.".into()))
             }
+            Ok(Ended::NotResponding) if blocked_here => {
+                (Ended::BlockedHere, Err(format!("This PC blocked the connection to the speaker {target}.")))
+            }
             Ok(ended) => (ended, Err(format!("The speaker {target} didn't respond."))),
-            Err(msg) => (ended_by(app, platform, target, self.attempt.binding.password_rejected.get().copied(), &msg), Err(msg)),
+            Err(msg) => {
+                let password_rejected = self.attempt.binding.password_rejected.get().copied();
+                (ended_by(app, platform, target, password_rejected, blocked_here, &msg), Err(msg))
+            }
         };
         let cancelled = cancel::cancelled();
-        if cancelled || ended == Ended::NotResponding {
+        if cancelled || matches!(ended, Ended::NotResponding | Ended::BlockedHere) {
             // A late delay reconnect still belongs to this attempt.
             if let Some(t) = app.release_job(&self.attempt.binding).1 {
                 let _ = t.join();
@@ -312,9 +323,24 @@ fn wait_for_delay(app: &App, id: &str, job: &cancel::Binding) -> Result<Ended, S
     Ok(Ended::NotResponding)
 }
 
-fn ended_by(app: &App, platform: &Platform, id: &str, password_rejected: Option<bool>, msg: &str) -> Ended {
+/// How a connection that failed with `msg` ended. `blocked_here`: this PC
+/// refused a connection to the speaker during it and the speaker didn't
+/// answer afterwards (see [`cancel::connect_failed`]).
+fn ended_by(
+    app: &App,
+    platform: &Platform,
+    id: &str,
+    password_rejected: Option<bool>,
+    blocked_here: bool,
+    msg: &str,
+) -> Ended {
     if platform.network.connections().is_empty() {
         return Ended::NoNetwork;
+    }
+    // Before the search is asked whether it still finds the speaker: what
+    // blocks the connection keeps the search from finding it, too.
+    if blocked_here {
+        return Ended::BlockedHere;
     }
     if msg == CODE_WINDOW_CLOSED {
         return Ended::NeedsSecret(Secret::Code);
@@ -388,11 +414,11 @@ mod tests {
         let windows = crate::platform::fake::FakePlatform::new();
         let id = app.add_manual_speaker(crate::manual_speakers::ManualKind::AirPlay, "Busy Room", "192.0.2.40", "7000").unwrap();
         let slow = "Busy Room was too slow to answer, so Stream To Speaker stopped trying after 12 seconds.";
-        assert!(!matches!(ended_by(&app, &windows.platform(), &id, None, slow), Ended::Busy { .. }));
+        assert!(!matches!(ended_by(&app, &windows.platform(), &id, None, false, slow), Ended::Busy { .. }));
         // What the speaker is doing still counts.
-        let plays = ended_by(&app, &windows.platform(), &id, None, "Busy Room is playing something else");
+        let plays = ended_by(&app, &windows.platform(), &id, None, false, "Busy Room is playing something else");
         assert_eq!(plays, Ended::Busy { who: None });
-        let busy = ended_by(&app, &windows.platform(), &id, None, "Busy Room is busy with another source right now");
+        let busy = ended_by(&app, &windows.platform(), &id, None, false, "Busy Room is busy with another source right now");
         assert_eq!(busy, Ended::Busy { who: None });
         // A name is cut out where it stands by itself, whatever its case.
         let names = [Some("Busy Room".to_string()), None, Some("TV".to_string())];
@@ -404,7 +430,26 @@ mod tests {
     fn a_sendspin_pairing_prompt_from_the_window_means_the_speaker_needs_its_code() {
         let app = App::for_tests();
         let windows = crate::platform::fake::FakePlatform::new();
-        let ended = ended_by(&app, &windows.platform(), "sendspin:den", None, "Den needs to be paired once — follow the prompt.");
+        let ended = ended_by(&app, &windows.platform(), "sendspin:den", None, false, "Den needs to be paired once — follow the prompt.");
         assert_eq!(ended, Ended::NeedsSecret(Secret::Code));
+    }
+
+    #[test]
+    fn a_connection_this_pc_refused_ends_as_blocked_here_whatever_the_words_say() {
+        let app = App::for_tests();
+        let windows = crate::platform::fake::FakePlatform::new();
+        // The search doesn't find this speaker: what blocks the connection
+        // keeps the search from finding it, too.
+        let unlisted = "upnp:kitchen";
+        for msg in [
+            "Kitchen can't be reached. Check that it's switched on and connected to the same network as this PC.",
+            "connecting AirPlay 2 RTSP to 192.0.2.40:7000: An attempt was made to access a socket in a way forbidden by its access permissions. (os error 10013)",
+        ] {
+            assert_eq!(ended_by(&app, &windows.platform(), unlisted, None, true, msg), Ended::BlockedHere, "{msg}");
+            assert_eq!(ended_by(&app, &windows.platform(), unlisted, None, false, msg), Ended::NotFound, "{msg}");
+        }
+        // With no network connection at all, that is what is said.
+        windows.connect_to(Vec::new());
+        assert_eq!(ended_by(&app, &windows.platform(), unlisted, None, true, "can't be reached"), Ended::NoNetwork);
     }
 }

@@ -509,6 +509,32 @@ fn switch_didnt_get_ready() {
     );
 }
 #[test]
+fn switch_was_blocked_on_this_pc() {
+    // Windows refused the connection on this PC (a VPN that blocks what
+    // is outside its tunnel, a firewall): the note says that, not that
+    // the speaker was silent or can't be found.
+    moved_note(
+        note(Cause::DidntGetReady {
+            speaker: kitchen(),
+            why: PickWhy::BlockedHere,
+        }),
+        Mark::Warn,
+        "This PC blocked the connection to Kitchen",
+        "The sound is still on this PC.",
+        Some(("Try Kitchen again", Command::TryAgain(kitchen()))),
+    );
+    // Its row says it, with the way to what does that and what to do.
+    let p = view(&super::samples::named("pc-kitchen-blocked-here"));
+    let row = p.list.rows.iter().find(|r| r.place == Place::Speaker(kitchen())).unwrap();
+    assert_eq!(row.text.as_deref(), Some("Blocked on this PC"));
+    assert_eq!(row.spoken, "Kitchen, blocked on this PC");
+    assert_eq!(row.mark, Some(Mark::Warn));
+    assert!(matches!(row.link.as_ref().map(|l| &l.command), Some(Command::Open(Open::CantHear(Some(id)))) if *id == kitchen()));
+    // While Kitchen stays the place, the note says what is so now.
+    let About::Note(n) = view(&super::samples::named("kitchen-away-blocked-here")).about else { panic!("expected a note") };
+    assert_eq!(n.title, "This PC is blocking the connection to Kitchen");
+}
+#[test]
 fn headphones_connected() {
     let mut s = pc();
     s.outputs = vec![output("Headphones", OutputKind::Headphones)];
@@ -863,6 +889,14 @@ fn status_lines_follow_precedence_and_link_to_the_right_page() {
             Some(Away::NotResponding),
             Sign::Warn,
             "Not responding",
+            None,
+        ),
+        (
+            Doing::NothingPlaying,
+            vec![],
+            Some(Away::BlockedHere),
+            Sign::Warn,
+            "Blocked on this PC",
             None,
         ),
         (

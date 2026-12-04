@@ -67,7 +67,7 @@ pub(super) fn popup_words(scene: &Scene, what: &Popup) -> PopupView {
             let (title, sentence) = notes::didnt_get_ready(scene, speaker, *why);
             let button = notes::buffered_after_failure(scene, speaker, Some(*why)).or_else(|| {
                 use super::situation::PickWhy;
-                matches!(why, PickWhy::NotResponding | PickWhy::NeedsSecret(_) | PickWhy::WrongSecret(_))
+                matches!(why, PickWhy::NotResponding | PickWhy::BlockedHere | PickWhy::NeedsSecret(_) | PickWhy::WrongSecret(_))
                     .then(|| Act::open(t!(lang, OpenShort), Open::Panel))
             });
             (title, Some(sentence), button)

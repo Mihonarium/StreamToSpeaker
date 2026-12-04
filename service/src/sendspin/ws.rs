@@ -405,6 +405,7 @@ pub fn accept(mut stream: TcpStream, path: &str, handshake_timeout: Duration) ->
 /// Client side: connect to `ws://addr<path>` and complete the upgrade.
 pub fn connect(addr: SocketAddr, host_header: &str, path: &str, timeout: Duration) -> Result<(WsReader, Arc<WsWriter>)> {
     let mut stream = TcpStream::connect_timeout(&addr, timeout)
+        .inspect_err(crate::engine::cancel::connect_failed)
         .with_context(|| format!("connecting to {}", addr))?;
     stream.set_nodelay(true).ok();
     stream.set_read_timeout(Some(timeout)).ok();

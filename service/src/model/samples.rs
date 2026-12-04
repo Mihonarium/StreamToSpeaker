@@ -405,6 +405,14 @@ pub fn named(name: &str) -> Scene {
                 why: PickWhy::NotResponding,
             }));
         }
+        // A VPN or a firewall on this PC refused the connection.
+        "pc-kitchen-blocked-here" => {
+            row_state(&mut s, &k, RowState::BlockedHere);
+            s.situation.note = Some(note(Cause::DidntGetReady {
+                speaker: k,
+                why: PickWhy::BlockedHere,
+            }));
+        }
         "kitchen-connecting" => {
             s.situation.doing = Doing::Connecting;
             row_state(&mut s, &k, RowState::Connecting);
@@ -529,15 +537,16 @@ pub fn named(name: &str) -> Scene {
         "kitchen-change-stops-sound" => {
             speaker_mut(&mut s, &k).ways[0].applies = Applies::Reconnect
         }
-        "kitchen-away" => {
-            s.situation.away = Some(Away::NotResponding);
+        "kitchen-away" | "kitchen-away-blocked-here" => {
+            let (why, row) = if name == "kitchen-away" { (Away::NotResponding, RowState::NotResponding) } else { (Away::BlockedHere, RowState::BlockedHere) };
+            s.situation.away = Some(why);
             s.situation.doing = Doing::NothingPlaying;
-            row_state(&mut s, &k, RowState::NotResponding);
+            row_state(&mut s, &k, row);
             s.situation.note = Some(Note {
                 ahead: Some(Ahead::WhenSoundStarts),
                 ..note(Cause::NotRespondingAtStart {
                     speaker: k,
-                    why: Away::NotResponding,
+                    why,
                 })
             });
         }
@@ -803,7 +812,7 @@ pub fn named(name: &str) -> Scene {
     }
     // The moments that raise a pop-up by the clock: a speaker becoming
     // available again and headphones being connected raise none.
-    if matches!(name, "pc-airplay-failed" | "pc-kitchen-stopped-responding" | "pc-headphones-disconnected" | "pc-kitchen-didnt-respond" | "pc-long-name-didnt-respond" | "pc-music-assistant-moved") {
+    if matches!(name, "pc-airplay-failed" | "pc-kitchen-stopped-responding" | "pc-headphones-disconnected" | "pc-kitchen-didnt-respond" | "pc-kitchen-blocked-here" | "pc-long-name-didnt-respond" | "pc-music-assistant-moved") {
         s.situation.popups.popup = s.situation.note.clone().map(|n| shown(Popup::Note(n)));
     }
     s.situation.input_active = s.situation.place_speaker().is_some() && matches!(s.situation.doing, Doing::Playing | Doing::Trying | Doing::Connecting);
@@ -891,6 +900,7 @@ macro_rules! with_sample_names {
             "pc-office-needs-password",
             "pc-connecting-to-kitchen",
             "pc-kitchen-didnt-respond",
+            "pc-kitchen-blocked-here",
             "kitchen-connecting",
             "pc-headphones-connected",
             "pc-headphones-disconnected",
@@ -916,6 +926,7 @@ macro_rules! with_sample_names {
             "pc-airplay-failed",
             "kitchen-change-stops-sound",
             "kitchen-away",
+            "kitchen-away-blocked-here",
             "kitchen-except-an-app",
             "kitchen-cant-read-sound",
             "kitchen-only-chosen-apps",

@@ -211,14 +211,19 @@ impl Core {
             Ended::RealtimeFailed => (Cause::WayFailed { speaker: k.clone(), why: PickWhy::RealtimeFailed }, Some(now.local)),
             Ended::NotFound => (Cause::NotRespondingAtStart { speaker: k.clone(), why: Away::NotFound }, Some(now.local)),
             Ended::NoNetwork => (Cause::NotRespondingAtStart { speaker: k.clone(), why: Away::NoNetwork }, Some(now.local)),
+            Ended::BlockedHere => (Cause::NotRespondingAtStart { speaker: k.clone(), why: Away::BlockedHere }, Some(now.local)),
             _ => (Cause::NotRespondingAtStart { speaker: k.clone(), why: Away::NotResponding }, Some(now.local)),
         };
-        if let Cause::NotRespondingAtStart { why: why @ (Away::NotResponding | Away::NotFound), .. } = &cause {
+        if let Cause::NotRespondingAtStart { why: why @ (Away::NotResponding | Away::NotFound | Away::BlockedHere), .. } = &cause {
             let why = *why;
             if !self.in_grace(now) {
                 self.rec(&k).away = Some(why);
             }
-            self.rec(&k).last_try = Some(if why == Away::NotFound { PickWhy::NotFound } else { PickWhy::NotResponding });
+            self.rec(&k).last_try = Some(match why {
+                Away::NotFound => PickWhy::NotFound,
+                Away::BlockedHere => PickWhy::BlockedHere,
+                _ => PickWhy::NotResponding,
+            });
         }
         self.cant_play_at_start(k, cause, at, w, now, out);
     }
@@ -266,7 +271,7 @@ impl Core {
         let cause = self.cause_for_drop(&k, w, now);
         let send_backoff = if send_failed { crate::airplay::ap2_health::SEND_RECONNECT_BACKOFF_MS } else { None };
         let until_ms = now.mono_ms + if send_backoff.is_some() { FOLLOW_CONNECT_MS } else { TRIES_DURING_PLAY_MS };
-        self.stream = Stream::Trying(Tries { until_ms, send_backoff, since_ms: now.mono_ms, started: 0, job: None, cause, at: now.local });
+        self.stream = Stream::Trying(Tries { until_ms, send_backoff, since_ms: now.mono_ms, started: 0, job: None, blocked_here: false, cause, at: now.local });
     }
 
     /// Why the stream to `k` broke: this PC's own network, or the speaker.
@@ -315,14 +320,27 @@ impl Core {
             // It ends the stream as it moves the sound: the try on its way
             // is no longer wanted, and the connection the tries were for is
             // let go.
-            return self.switched_to_pc(k, t.cause, Some(t.at), true, w, now, out);
+            self.switched_to_pc(k.clone(), t.cause, Some(t.at), true, w, now, out);
+            if t.blocked_here {
+                self.away_is_blocked_here(&k);
+            }
+            return;
         }
         // The connection that stopped answering is let go: a speaker that
         // comes back is not left holding a stream nothing is sent on.
         out.push(Do::StopSending { speaker: k.clone(), take_off: false });
         self.stream_off(out);
-        self.rec(&k).away = Some(Away::NotResponding);
+        self.rec(&k).away = Some(if t.blocked_here { Away::BlockedHere } else { Away::NotResponding });
         self.listen_to(&k, now);
+    }
+
+    /// The request that left `k` without an answer was refused on this
+    /// PC: its row says that.
+    fn away_is_blocked_here(&mut self, k: &SpeakerId) {
+        let rec = self.rec(k);
+        if rec.away == Some(Away::NotResponding) {
+            rec.away = Some(Away::BlockedHere);
+        }
     }
 
     pub(super) fn try_ended(&mut self, ended: Ended, w: &World, now: Clock, out: &mut Vec<Do>) {
@@ -347,8 +365,9 @@ impl Core {
                 self.stream = Stream::Off;
                 self.cant_play(k.clone(), Cause::WayFailed { speaker: k, why: PickWhy::RealtimeFailed }, w, now, out);
             }
-            _ => {
+            ended => {
                 if let Stream::Trying(t) = &mut self.stream {
+                    t.blocked_here = ended == Ended::BlockedHere;
                     t.job = None;
                     if let Some(delays) = t.send_backoff {
                         if t.started >= delays.len() {
@@ -363,6 +382,7 @@ impl Core {
 
     pub(super) fn way_lost(&mut self, speaker: SpeakerId, ended: Ended, w: &World, now: Clock, out: &mut Vec<Do>) {
         if self.connected_speaker() != Some(&speaker) { return; }
+        let blocked_here = ended == Ended::BlockedHere;
         let cause = match ended {
             Ended::NeedsSecret(secret) | Ended::WrongSecret(secret) => Cause::NeedsSecret { speaker: speaker.clone(), secret },
             Ended::Busy { who } => Cause::PlayingElse { speaker: speaker.clone(), who },
@@ -370,10 +390,13 @@ impl Core {
             Ended::Refused => Cause::WayFailed { speaker: speaker.clone(), why: PickWhy::Refused },
             Ended::CouldntStart => Cause::WayFailed { speaker: speaker.clone(), why: PickWhy::CouldntStart },
             Ended::NotFound => Cause::WayFailed { speaker: speaker.clone(), why: PickWhy::NotFound },
-            Ended::NotResponding | Ended::NoNetwork => self.cause_for_drop(&speaker, w, now),
+            Ended::NotResponding | Ended::BlockedHere | Ended::NoNetwork => self.cause_for_drop(&speaker, w, now),
             Ended::Ready => return,
         };
-        self.cant_play(speaker, cause, w, now, out);
+        self.cant_play(speaker.clone(), cause, w, now, out);
+        if blocked_here {
+            self.away_is_blocked_here(&speaker);
+        }
     }
 
     /// The place's speaker, connected until now, can't play this PC's sound
@@ -514,8 +537,16 @@ impl Core {
                     self.connect_place_with_budget(w, now, out, FOLLOW_CONNECT_MS, false);
                 }
             }
-            SpeakerSignal::AirPlaySendFailed | SpeakerSignal::NotResponding | SpeakerSignal::EndedStream { reachable: false } | SpeakerSignal::Unannounced => {
-                let away = if signal == SpeakerSignal::Unannounced { Away::NotFound } else { Away::NotResponding };
+            SpeakerSignal::AirPlaySendFailed
+            | SpeakerSignal::NotResponding
+            | SpeakerSignal::BlockedHere
+            | SpeakerSignal::EndedStream { reachable: false }
+            | SpeakerSignal::Unannounced => {
+                let away = match signal {
+                    SpeakerSignal::Unannounced => Away::NotFound,
+                    SpeakerSignal::BlockedHere => Away::BlockedHere,
+                    _ => Away::NotResponding,
+                };
                 if is_place {
                     match self.stream {
                         Stream::On { .. } => {
@@ -531,7 +562,13 @@ impl Core {
                     }
                 }
                 if !grace || !trials::T7_AWAY_ONLY_AFTER_A_FAILED_REQUEST {
-                    self.rec(&id).away = Some(away);
+                    let rec = self.rec(&id);
+                    rec.away = Some(away);
+                    // A request that this PC didn't refuse got no answer:
+                    // the row no longer says the connection is blocked.
+                    if away == Away::NotResponding && rec.last_try == Some(PickWhy::BlockedHere) {
+                        rec.last_try = Some(PickWhy::NotResponding);
+                    }
                     if is_place && !self.listening.contains_key(&id) {
                         // The app asks whether it can play again, as after
                         // moving the sound off it.

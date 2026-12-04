@@ -207,6 +207,7 @@ pub fn scenes() -> Vec<Scene> {
         s("view-missing-target-manual", 0.0, |ui, _| target_missing(ui, "garage", "kitchen-playing")),
         s("view-missing-target-not-found", 0.0, |ui, _| target_missing(ui, "garage", "pc-plain")),
         s("view-missing-target-not-responding", 0.0, |ui, _| target_missing(ui, "kitchen", "pc-kitchen-didnt-respond")),
+        s("view-missing-target-blocked-here", 0.0, |ui, _| target_missing(ui, "kitchen", "pc-kitchen-blocked-here")),
         s("view-missing-target-pair", 0.0, |ui, _| target_missing(ui, "bedroom", "kitchen-pairs")),
         s("view-missing-target-found", 0.0, |ui, _| target_missing(ui, "office", "pc-plain")),
         s("view-missing-by-hand-invalid", 0.0, |ui, _| missing_view(ui, "manual-invalid", |s| {

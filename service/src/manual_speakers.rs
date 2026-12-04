@@ -273,6 +273,7 @@ pub struct ReceiverInfo {
 /// AirPlay 1 receiver).
 pub fn probe_info(addr: SocketAddr, timeout: Duration) -> Result<Option<ReceiverInfo>, String> {
     let mut stream = TcpStream::connect_timeout(&addr, timeout)
+        .inspect_err(crate::engine::cancel::connect_failed)
         .map_err(|e| format!("can't reach {}: {}", addr, e))?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));

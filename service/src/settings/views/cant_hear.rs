@@ -69,7 +69,7 @@ fn check_other_speaker(ui: &mut Ui, snap: &Snapshot, target: &SpeakerId, port: &
     };
     check_line(ui, Found::Info, &checking, None, |_| ());
     let state = snap.panel.list.rows.iter().find(|r| r.place.speaker().as_ref() == Some(target)).map(|r| &r.state);
-    use crate::model::situation::RowState;
+    use crate::model::situation::{Away, Cause, PickWhy, RowState};
     if let Some(n) = scene.situation.note.as_ref().filter(|n| n.shows() && n.cause.speaker() == target) {
         let note = crate::model::notes::note(scene, n);
         check_line(ui, if n.failure() { Found::Bad } else { Found::Good }, &note.title, Some(&note.sentence), |ui| {
@@ -90,6 +90,12 @@ fn check_other_speaker(ui: &mut Ui, snap: &Snapshot, target: &SpeakerId, port: &
                 ask(Ask::Command(Command::TryAgain(target.clone())));
             }
         });
+    } else if state == Some(&RowState::BlockedHere) {
+        check_line(ui, Found::Bad, &w!(lang, BlockingHere, speaker = &name), None, |ui| {
+            if Button::standard(&w!(lang, TrySpeakerAgain, speaker = &name)).max_width(ui.available_width()).show(ui).clicked() {
+                ask(Ask::Command(Command::TryAgain(target.clone())));
+            }
+        });
     } else {
         check_line(ui, Found::Info, &w!(lang, SetCheckSwitchToFollow, speaker = &name), None, |ui| {
             if Button::standard(&w!(lang, SwitchToSpeaker, speaker = &name)).enabled(state.is_some_and(|s| !s.grey())).max_width(ui.available_width()).show(ui).clicked() {
@@ -97,7 +103,21 @@ fn check_other_speaker(ui: &mut Ui, snap: &Snapshot, target: &SpeakerId, port: &
             }
         });
     }
-    if matches!(state, None | Some(RowState::NotFound | RowState::NotResponding)) {
+    // Under the note or the line that says this PC blocked the connection:
+    // what does that, and what to do.
+    let note_says_blocked = scene.situation.note.as_ref().is_some_and(|n| {
+        n.shows()
+            && n.cause.speaker() == target
+            && matches!(
+                n.cause,
+                Cause::NotRespondingAtStart { why: Away::BlockedHere, .. }
+                    | Cause::DidntGetReady { why: PickWhy::BlockedHere, .. }
+                    | Cause::WayFailed { why: PickWhy::BlockedHere, .. }
+            )
+    });
+    if state == Some(&RowState::BlockedHere) || note_says_blocked {
+        super::missing::blocked_here_by(ui, lang);
+    } else if matches!(state, None | Some(RowState::NotFound | RowState::NotResponding)) {
         for line in &port.discovery_check().lines { super::missing::network_warning(ui, port, ask, line); }
     }
 }
@@ -310,6 +330,7 @@ impl ViewContent for CantHearView {
             let title = match away {
                 Away::NotFound => w!(lang, SpeakerNotFound, speaker = &speaker),
                 Away::NotResponding => w!(lang, DidntRespond, speaker = &speaker),
+                Away::BlockedHere => w!(lang, BlockingHere, speaker = &speaker),
                 Away::NoNetwork => w!(lang, NoNetworkConnection),
             };
             let next = if scene.situation.pc_output.is_none() { w!(lang, NothingToPlayOn) }
@@ -320,6 +341,9 @@ impl ViewContent for CantHearView {
                     ask(Ask::Command(Command::TryAgain(id.clone())));
                 }
             });
+            if away == Away::BlockedHere {
+                super::missing::blocked_here_by(ui, lang);
+            }
         }
         if let Some(app) = snap.scene.situation.standing.iter().find_map(|s| match s {
             Standing::PausedPlayer { app, .. } => Some(app), _ => None,

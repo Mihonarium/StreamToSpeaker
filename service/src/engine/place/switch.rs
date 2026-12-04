@@ -555,6 +555,7 @@ impl Core {
                 PickWhy::Refused
             }
             Ended::NotResponding => PickWhy::NotResponding,
+            Ended::BlockedHere => PickWhy::BlockedHere,
             Ended::NotFound => PickWhy::NotFound,
             Ended::NoNetwork => PickWhy::NoNetwork,
             Ended::NeedsSecret(secret) => PickWhy::NeedsSecret(secret),
@@ -675,6 +676,7 @@ impl Core {
                 return;
             }
             Ended::NotResponding => PickWhy::NotResponding,
+            Ended::BlockedHere => PickWhy::BlockedHere,
             Ended::NotFound => PickWhy::NotFound,
             Ended::NoNetwork => PickWhy::NoNetwork,
             Ended::NeedsSecret(secret) => PickWhy::NeedsSecret(secret),

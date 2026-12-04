@@ -1719,15 +1719,17 @@ pub(super) fn find_lines(scope: &Resolved, adapters: &[NetAdapter], networks: &[
         }
         Resolved::All => {
             let usable: Vec<_> = adapters.iter().filter_map(|a| a.usable_ipv4().map(|ip| (a, ip))).collect();
-            let vpn = |n: &str| {
-                let n = n.to_lowercase();
-                ["vpn", "tap-", "wireguard", "tailscale", "zerotier", "openvpn", "anyconnect"].iter().any(|w| n.contains(w))
+            // A VPN's adapter: its type or Windows' description of it says
+            // so (a tunnel carries whatever name it was given), or its name
+            // says "VPN". No VPN program is known by name.
+            let vpn = |a: &NetAdapter| {
+                network_on(networks, a).is_some_and(|network| network.vpn) || a.name.to_lowercase().contains("vpn")
             };
-            let home: Vec<_> = usable.iter().filter(|(a, _)| !vpn(&a.name)).collect();
+            let home: Vec<_> = usable.iter().filter(|(a, _)| !vpn(a)).collect();
             for (i, (a, ip)) in home.iter().enumerate() {
                 lines.push(FindLine::LookingOn { place: place(a, *ip), found: if i == 0 { found } else { 0 } });
             }
-            if let (Some((v, vip)), Some((h, _))) = (usable.iter().find(|(a, _)| vpn(&a.name)), home.first()) {
+            if let (Some((v, vip)), Some((h, _))) = (usable.iter().find(|(a, _)| vpn(a)), home.first()) {
                 lines.push(FindLine::Vpn {
                     vpn: NetworkPlace { adapter: v.name.clone(), network: None, address: subnet(&vip.to_string()) },
                     only: Adapter { key: h.key.clone(), name: h.name.clone() },

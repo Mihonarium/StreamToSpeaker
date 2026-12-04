@@ -284,14 +284,23 @@ impl Core {
         if s.unsupported() {
             return RowState::CantPlay;
         }
+        // The note says it can play again: its row loses its state name.
+        let available = self.note.as_ref().is_some_and(|n| n.note.available_again && n.note.cause.speaker() == id);
+        // Before the search is asked: what blocks the connection on this
+        // PC keeps the search from finding the speaker, too.
+        let blocked_here = self
+            .recs
+            .get(id)
+            .is_some_and(|r| r.away == Some(Away::BlockedHere) || r.last_try == Some(PickWhy::BlockedHere));
+        if blocked_here && !available {
+            return RowState::BlockedHere;
+        }
         if !s.found && !self.in_grace(now) {
             return RowState::NotFound;
         }
         if is_place && matches!(self.stream, Stream::Trying(_)) {
             return RowState::NotResponding;
         }
-        // The note says it can play again: its row loses its state name.
-        let available = self.note.as_ref().is_some_and(|n| n.note.available_again && n.note.cause.speaker() == id);
         let Some(r) = self.recs.get(id) else { return RowState::Plain };
         if !available && (r.away == Some(Away::NotResponding) || r.last_try == Some(PickWhy::NotResponding)) {
             return RowState::NotResponding;

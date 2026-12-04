@@ -94,6 +94,8 @@ struct Tries {
     started: usize,
     /// The try running now.
     job: Option<u64>,
+    /// The last try that ended was refused on this PC.
+    blocked_here: bool,
     /// Why the stream broke, and when: what the note says if no try gets
     /// an answer.
     cause: Cause,

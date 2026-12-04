@@ -114,6 +114,12 @@ pub enum Away {
     NotFound,
     /// This PC has no network connection.
     NoNetwork,
+    /// This PC refused the connection to it (a VPN that blocks what is
+    /// outside its tunnel, or a firewall on this PC): nothing reached the
+    /// speaker. Saved as `NotResponding`, which is what a version without
+    /// this reason reads; a note kept across a restart says that.
+    #[serde(rename(serialize = "NotResponding"))]
+    BlockedHere,
 }
 
 /// The kind of a network connection of this PC.
@@ -385,6 +391,10 @@ pub struct Picking {
 pub enum PickWhy {
     RealtimeFailed,
     NotResponding,
+    /// This PC refused the connection: see [`Away::BlockedHere`], and
+    /// saved like it.
+    #[serde(rename(serialize = "NotResponding"))]
+    BlockedHere,
     NotFound,
     /// This PC has no network connection.
     NoNetwork,
@@ -465,6 +475,9 @@ pub enum RowState {
     /// play, when sound started, at a switch to it, or when the app asked
     /// it afterwards). Its row carries the ⚠.
     NotResponding,
+    /// This PC refused the connection for a request to it. Its row carries
+    /// the ⚠.
+    BlockedHere,
     /// Grey: not on this network.
     NotFound,
     /// Announced, with no connection the app can use.
@@ -527,7 +540,7 @@ impl Popup {
         match self {
             Popup::Note(note) => note.button().is_some(),
             Popup::WindowClosed | Popup::PlayingOn { .. } | Popup::CallOn { .. } => true,
-            Popup::DidntGetReady { why, .. } => matches!(why, PickWhy::NotResponding | PickWhy::NeedsSecret(_) | PickWhy::WrongSecret(_) | PickWhy::RealtimeFailed),
+            Popup::DidntGetReady { why, .. } => matches!(why, PickWhy::NotResponding | PickWhy::BlockedHere | PickWhy::NeedsSecret(_) | PickWhy::WrongSecret(_) | PickWhy::RealtimeFailed),
             Popup::OtherDevicePlaying { .. } | Popup::AlsoPlayingIn { .. } | Popup::NoSpeakerChosen => false,
         }
     }
