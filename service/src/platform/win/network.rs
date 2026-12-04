@@ -11,22 +11,10 @@ fn adapter_kind(interface_type: u32, description: &str) -> Option<ConnKind> {
     if interface_type == SOFTWARE_LOOPBACK || description.contains("loopback") {
         return None;
     }
-    let virtual_adapter = [
-        "wireguard",
-        "wintun",
-        "tap0901",
-        "tailscale",
-        "zerotier",
-        "vpn",
-        "tunnel",
-        "virtual",
-        "hyper-v",
-        "anyconnect",
-        "globalprotect",
-        "wan miniport",
-    ]
-    .iter()
-    .any(|word| description.contains(word));
+    // What a virtual adapter's description says of itself; no program is
+    // known by name. (An adapter that is no hardware is never a network
+    // of its own, whatever its description: see `kind`.)
+    let virtual_adapter = ["vpn", "tunnel", "virtual", "hyper-v", "wan miniport"].iter().any(|word| description.contains(word));
     let tap = description.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == "tap");
     Some(if virtual_adapter || tap {
         ConnKind::Other
@@ -41,9 +29,12 @@ fn adapter_kind(interface_type: u32, description: &str) -> Option<ConnKind> {
 
 /// Whether an adapter is a VPN's tunnel, as far as its type and Windows'
 /// description of it say. A VPN's adapter carries whatever name the person
-/// or the VPN's program gave it (WireGuard names it after the tunnel), so
-/// the name says nothing; a virtual switch (Hyper-V, a virtual machine's
-/// host network) is an Ethernet adapter and no tunnel.
+/// or the VPN's program gave it (a tunnel is often named after its
+/// configuration), so the name says nothing. No VPN program is known by
+/// name here: its adapter is a tunnel by type, or the description says
+/// "VPN". A VPN whose adapter is an Ethernet adapter with a description
+/// of its own is not told apart from a virtual switch (a virtual
+/// machine's host network), which is no tunnel.
 fn vpn_adapter(interface_type: u32, description: &str) -> bool {
     // IANA ifType values: PPP, a vendor's own virtual adapter, a tunnel.
     const TUNNELS: &[u32] = &[23, 53, 131];
@@ -52,10 +43,7 @@ fn vpn_adapter(interface_type: u32, description: &str) -> bool {
     if ["teredo", "isatap", "6to4", "loopback"].iter().any(|word| description.contains(word)) {
         return false;
     }
-    let says_so = ["wireguard", "wintun", "tap-windows", "tap0901", "openvpn", "tailscale", "zerotier", "vpn", "anyconnect", "globalprotect"]
-        .iter()
-        .any(|word| description.contains(word));
-    says_so || TUNNELS.contains(&interface_type)
+    description.contains("vpn") || TUNNELS.contains(&interface_type)
 }
 
 #[cfg(windows)]
@@ -259,13 +247,12 @@ mod tests {
         assert_eq!(adapter_kind(71, "Intel Wi-Fi 6"), Some(ConnKind::WiFi));
         assert_eq!(adapter_kind(6, "Realtek PCIe GbE"), Some(ConnKind::Wired));
         for name in [
-            "WireGuard",
-            "Wintun",
-            "TAP-Windows Adapter V9",
+            "Example Tunnel",
+            "Example Userspace Tunnel",
+            "TAP-Example Adapter V9",
             "TAP",
-            "OpenVPN",
-            "Tailscale",
-            "ZeroTier One",
+            "ExampleVPN",
+            "Example Virtual Port",
             "Hyper-V Virtual Ethernet",
         ] {
             assert_eq!(adapter_kind(6, name), Some(ConnKind::Other), "{name}");
@@ -279,17 +266,17 @@ mod tests {
 
     #[test]
     fn a_vpns_tunnel_is_told_by_its_type_and_description_whatever_its_name() {
-        // WireGuard for Windows: the adapter is named after the tunnel,
-        // its description is this, its type a vendor's virtual adapter.
-        assert!(vpn_adapter(53, "WireGuard Tunnel"));
+        // Measured on Windows 11 with a VPN's tunnel up: the adapter is
+        // named after the tunnel's configuration, its description is the
+        // program's own, its type a vendor's virtual adapter. The type
+        // decides, not the words.
+        assert!(vpn_adapter(53, "Example Tunnel"));
+        assert!(vpn_adapter(53, ""));
         for (ty, description) in [
-            (6, "TAP-Windows Adapter V9"),
-            (6, "Wintun Userspace Tunnel"),
-            (53, "Tailscale Tunnel"),
-            (6, "Cisco AnyConnect Virtual Miniport Adapter for Windows x64"),
-            (6, "PANGP Virtual Ethernet Adapter (GlobalProtect)"),
             (23, "WAN Miniport (IKEv2)"),
             (131, ""),
+            // An Ethernet adapter whose description says what it is.
+            (6, "Example VPN Virtual Ethernet Adapter"),
         ] {
             assert!(vpn_adapter(ty, description), "{description}");
         }

@@ -1115,8 +1115,8 @@ fn the_search_check_names_each_network_and_what_windows_treats_it_as() {
         [FindLine::LookingOn { place: place("Wi-Fi", None, "192.168.1.x"), found: 0 }, FindLine::Profile { network: "Wi-Fi".into(), private: false }]
     );
     assert_eq!(find_lines(&Resolved::Paused { name: "Wi-Fi".into() }, &adapters, &networks, 0), [FindLine::AdapterOff { adapter: "Wi-Fi".into() }]);
-    // A WireGuard tunnel's adapter carries the name the tunnel was given:
-    // what Windows says of the adapter makes it a VPN, not its name. A
+    // A tunnel's adapter carries the name the tunnel was given: what
+    // Windows says of the adapter makes it a VPN, not its name. A
     // virtual switch is no VPN, and is a network the app looks on.
     let adapters = [adapter(1, "Wi-Fi", "192.168.1.23"), adapter(2, "home", "10.99.0.2"), adapter(3, "vEthernet (Default Switch)", "172.20.0.1")];
     let networks = [

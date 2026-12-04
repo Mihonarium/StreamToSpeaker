@@ -1719,13 +1719,11 @@ pub(super) fn find_lines(scope: &Resolved, adapters: &[NetAdapter], networks: &[
         }
         Resolved::All => {
             let usable: Vec<_> = adapters.iter().filter_map(|a| a.usable_ipv4().map(|ip| (a, ip))).collect();
-            // A VPN's adapter: Windows' description of it says so (a
-            // WireGuard tunnel carries whatever name it was given), or its
-            // name does.
+            // A VPN's adapter: its type or Windows' description of it says
+            // so (a tunnel carries whatever name it was given), or its name
+            // says "VPN". No VPN program is known by name.
             let vpn = |a: &NetAdapter| {
-                let n = a.name.to_lowercase();
-                network_on(networks, a).is_some_and(|network| network.vpn)
-                    || ["vpn", "tap-", "wireguard", "tailscale", "zerotier", "openvpn", "anyconnect"].iter().any(|w| n.contains(w))
+                network_on(networks, a).is_some_and(|network| network.vpn) || a.name.to_lowercase().contains("vpn")
             };
             let home: Vec<_> = usable.iter().filter(|(a, _)| !vpn(a)).collect();
             for (i, (a, ip)) in home.iter().enumerate() {
