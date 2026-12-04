@@ -37,6 +37,8 @@ mod zoom;
 pub mod views;
 #[cfg(windows)]
 mod app;
+#[cfg(any(windows, test))]
+mod hang_watch;
 #[cfg(windows)]
 mod tray;
 #[cfg(windows)]

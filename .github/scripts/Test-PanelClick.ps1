@@ -78,6 +78,15 @@
     and in Alt+Tab. The rig quits the app with its close button. The icon,
     click and panel-by-the-clock inputs only apply with a tray icon.
 
+.PARAMETER Menus
+    calm: the case as it is. busy: the rig also right-clicks the icon as
+    soon as it is there, then, after the panel is judged, five rounds of a
+    pick in the tray menu with a right-click soon after it and a click on
+    the icon with a right-click soon after that. Before the rounds it starts
+    the app a second time while the tray menu is open; the app's window must
+    be there once the menu is closed. The app must go on drawing: its log
+    must have no line about a stall of its window thread.
+
 .PARAMETER Panel
     flyout: the usual panel by the clock. window: its framed debug form, which
     the app reads from STREAM_TO_SPEAKER_PANEL only in a build with debug
@@ -92,6 +101,7 @@ param(
     [ValidateSet("menu", "sign-in")][string]$Start = "sign-in",
     [ValidateSet("quiet", "full")][string]$Network = "quiet",
     [ValidateSet("on", "off")][string]$Tray = "on",
+    [ValidateSet("calm", "busy")][string]$Menus = "calm",
     [switch]$FirstRun,
     [Parameter(Mandatory)][string]$Out
 )
@@ -155,6 +165,7 @@ function Set-AppEnvironment([bool]$on) {
 Add-Type -AssemblyName WindowsBase
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
+Add-Type -AssemblyName System.Windows.Forms
 
 # ---------------------------------------------------------------------------
 # UI Automation: the names the taskbar gives its buttons (a tray icon's is
@@ -422,6 +433,123 @@ function Invoke-TrayQuit($proc, $rec) {
     $rec.Note("clicked the menu's $($item.What) at $at")
     Say "Clicked the menu's $($item.What) at $at"
     $clickedAt
+}
+
+# The item of the open tray menu whose name matches, once it is what is at
+# its place; $null when none shows within the time.
+function Find-MenuItem([string]$pattern, [int]$seconds) {
+    $deadline = (Get-Date).AddSeconds($seconds)
+    while ((Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 150
+        $found = @(Find-UiaNamed (Get-UiaTopLevel "#32768") $pattern) | Select-Object -First 1
+        if ($found) {
+            $there = Get-UiaAt $found.X $found.Y
+            if ($there -and $there.Name -match $pattern) { return $found }
+        }
+    }
+    $null
+}
+
+function Close-Menu($rec, [string]$why) {
+    [System.Windows.Forms.SendKeys]::SendWait("{ESC}")
+    $rec.Note("busy menus: pressed Escape ($why)")
+}
+
+# The icon's place for a click now. Among the hidden icons their list is
+# opened first: it closes with every click elsewhere.
+function Get-IconTarget($proc, $rec) {
+    $place = Get-IconPlace $proc.Id
+    if ($place.Where -eq "hidden") { $place = Open-HiddenIcons $rec }
+    $place
+}
+
+# A right-click on the icon as soon as it is there, as someone does who
+# starts the app and goes straight to its menu.
+function Invoke-EarlyMenu($proc, $rec) {
+    $deadline = (Get-Date).AddSeconds(90)
+    $place = $null
+    while (-not $place -and (Get-Date) -lt $deadline) {
+        if ($proc.HasExited) { throw "the app ended (exit code $($proc.ExitCode)) before its tray icon appeared" }
+        if (Find-TrayWindow $proc.Id) {
+            try { $place = Get-IconTarget $proc $rec } catch { $place = $null }
+        }
+        if (-not $place) { Start-Sleep -Milliseconds 100 }
+    }
+    if (-not $place) { throw "no tray icon after 90 s" }
+    $at = [PanelRig.Mouse]::RightClick($place.X, $place.Y)
+    $seconds = ((Get-Date) - $proc.StartTime).TotalSeconds
+    $rec.Note(("busy menus: right-clicked $($place.What) at $at, {0:0.0} s after the start" -f $seconds))
+    Say ("Right-clicked the icon {0:0.0} s after the start" -f $seconds)
+    Start-Sleep -Milliseconds 700
+    $rec.Shot("early-menu")
+    Close-Menu $rec "the menu opened right after the start"
+    Start-Sleep -Milliseconds 500
+}
+
+# The app is asked for a frame while its tray menu is open: a second start
+# of the app asks the running one to show its window. After the menu is
+# closed the window must be there.
+function Invoke-SecondStartWithMenu($proc, $rec) {
+    $place = Get-IconTarget $proc $rec
+    $null = [PanelRig.Mouse]::RightClick($place.X, $place.Y)
+    if (-not (Find-MenuItem '^Quit' 5)) {
+        $rec.Shot("no-menu-for-the-second-start")
+        throw "the tray icon's menu didn't open for the second start"
+    }
+    $argv = Get-AppArguments $false
+    $second = Start-Process -FilePath $Exe -ArgumentList $argv -PassThru
+    $ended = $second.WaitForExit(15000)
+    $rec.Note("busy menus: started the app a second time with the tray menu open (it $(if ($ended) { 'ended' } else { 'was still running after 15 s' }))")
+    Say "Started the app a second time with the tray menu open"
+    Start-Sleep -Milliseconds 1500
+    $rec.Shot("second-start-menu-open")
+    Close-Menu $rec "after the second start"
+    Start-Sleep -Seconds 3
+    $rec.Shot("after-the-second-start")
+    $rec.Expect([PanelRig.Judge]::ShownIn($rec.MainObservations, "after-the-second-start", $true,
+        "A second start of the app while the tray menu is open brings up the app's window once the menu is closed"))
+}
+
+# What someone does who switches quickly: a pick in the tray menu and a
+# right-click soon after it, then a click on the icon and a right-click
+# soon after that. Five rounds with different gaps. The app writes a
+# line to its log when its window thread draws no frame for ten seconds,
+# so the rig waits that long at the end.
+function Invoke-BusyMenus($proc, $rec) {
+    Invoke-SecondStartWithMenu $proc $rec
+    foreach ($gap in 120, 300, 600, 900, 1400) {
+        if ($proc.HasExited) { break }
+        $place = Get-IconTarget $proc $rec
+        $null = [PanelRig.Mouse]::RightClick($place.X, $place.Y)
+        $item = Find-MenuItem '^Open$' 3
+        if ($item) {
+            $null = [PanelRig.Mouse]::Click($item.X, $item.Y, 1)
+            $rec.Note("busy menus: picked the menu's $($item.What)")
+        } else {
+            $rec.Shot("no-open-in-the-menu")
+            Close-Menu $rec "the menu showed no Open item"
+        }
+        Start-Sleep -Milliseconds $gap
+        $place = Get-IconTarget $proc $rec
+        $null = [PanelRig.Mouse]::RightClick($place.X, $place.Y)
+        $rec.Note("busy menus: right-clicked the icon $gap ms after the pick")
+        Start-Sleep -Milliseconds 500
+        Close-Menu $rec "the menu opened after a pick"
+        Start-Sleep -Milliseconds 300
+
+        $place = Get-IconTarget $proc $rec
+        $null = [PanelRig.Mouse]::Click($place.X, $place.Y, 1)
+        $wait = [Math]::Min($gap, 400)
+        Start-Sleep -Milliseconds $wait
+        $null = [PanelRig.Mouse]::RightClick($place.X, $place.Y)
+        $rec.Note("busy menus: clicked the icon and right-clicked it $wait ms later")
+        Start-Sleep -Milliseconds 700
+        Close-Menu $rec "the menu opened after a click on the icon"
+        Start-Sleep -Milliseconds 400
+        Say "Busy menus: the round with a gap of $gap ms is done"
+    }
+    $rec.Shot("after-busy-menus")
+    Start-Sleep -Seconds 13
 }
 
 # Without a tray icon, quit the app as a person does: a click on the close
@@ -833,9 +961,11 @@ try {
     if ($Tray -eq "off") {
         Invoke-WithoutTray $rec
     } else {
+        if ($Menus -eq "busy") { Invoke-EarlyMenu $app $rec }
         Invoke-WithTray $app $rec
     }
     Invoke-Judge $rec
+    if ($Menus -eq "busy" -and $Tray -ne "off") { Invoke-BusyMenus $app $rec }
 } catch {
     $script:RigError = "$_"
     throw
@@ -847,6 +977,15 @@ try {
     try { $rec.Save($PictureDir) } catch { Say "Couldn't save the pictures: $_" }
     $rec.Lines | Set-Content -LiteralPath (Join-Path $Out "timeline.txt") -Encoding UTF8
     Save-AppLog "app"
+    if ($Menus -eq "busy" -and $rec.Marked("start")) {
+        $stalls = @()
+        $savedLog = Join-Path $Out "app-stream-to-speaker.log"
+        if (Test-Path -LiteralPath $savedLog) {
+            $stalls = @(Select-String -LiteralPath $savedLog -SimpleMatch -Pattern "hasn't drawn a frame" | ForEach-Object { $_.Line })
+        }
+        $why = if ($stalls.Count -gt 0) { $stalls[0] } else { "its log has no line about a stall" }
+        $rec.Expect([PanelRig.Judge]::Fact("The app goes on drawing through quick clicks and picks in the tray menu", $stalls.Count -eq 0, $why))
+    }
     Set-AppEnvironment $false
     Remove-Item -LiteralPath (Join-Path ([Environment]::GetFolderPath("Desktop")) "${ShortcutName}.lnk") -ErrorAction SilentlyContinue
 
