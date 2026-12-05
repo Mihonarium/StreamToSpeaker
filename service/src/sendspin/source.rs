@@ -84,6 +84,8 @@ pub enum SourceState {
     Waiting,
     /// A server is connected but has not paired with us yet.
     NeedsPairing { server: String },
+    /// Authenticated, with no source role active on this connection.
+    PairedIdle { server: String },
     /// Paired and connected; `streaming` while the input is playing.
     Connected { server: String, streaming: bool },
     /// Could not start (port, mDNS).
@@ -107,13 +109,13 @@ pub struct SourceOptions {
 }
 
 struct Admitted {
+    conn: Arc<Conn>,
     pc_name: String,
     conn_id: u64,
     rank: u8,
     server_id: String,
     pairing_attempt: bool,
     category: PskCategory,
-    writer: Arc<ChannelWriter>,
     peer: std::net::IpAddr,
 }
 
@@ -238,6 +240,16 @@ pub enum PortRefusal {
 }
 
 impl SourceService {
+    pub(crate) fn output_changed(&self, selected: bool) {
+        let admitted = self.shared.admitted.lock().unwrap().as_ref().map(|a| (a.conn_id, a.conn.clone()));
+        if let Some((id, conn)) = admitted {
+            if !selected { conn.stop_stream(&self.shared, id); }
+            if conn.source_active.load(Ordering::SeqCst) && conn.synced() && !conn.quiet.load(Ordering::SeqCst) {
+                conn.send_state();
+            }
+        }
+    }
+
     /// Bind the listener, advertise, and start accepting servers.
     pub fn start(opts: SourceOptions, hub: Arc<StreamHub>, store: Arc<dyn SendspinStore>) -> Result<SourceService> {
         // Make sure our identity + pairing PSK exist before advertising.
@@ -376,8 +388,8 @@ impl SourceService {
         if admitted.as_ref().is_some_and(|a| a.server_id == id) {
             let a = admitted.take().unwrap();
             *sh.state.lock().unwrap() = SourceState::Waiting;
-            let _ = a.writer.send_json(&proto::client_goodbye("unpaired"));
-            a.writer.close();
+            let _ = a.conn.writer.send_json(&proto::client_goodbye("unpaired"));
+            a.conn.writer.close();
             return true;
         }
         false
@@ -401,8 +413,8 @@ impl SourceService {
             mdns::unregister(f);
         }
         if let Some(a) = self.shared.admitted.lock().unwrap().take() {
-            let _ = a.writer.send_json(&proto::client_goodbye("shutdown"));
-            a.writer.close();
+            let _ = a.conn.writer.send_json(&proto::client_goodbye("shutdown"));
+            a.conn.writer.close();
         }
     }
 }
@@ -694,12 +706,30 @@ struct Conn {
 
 #[derive(Default)]
 struct StreamCtl {
+    delivered: bool,
+    start_pending: bool,
     open: bool,
     /// Bumped on every (re)start so the sender re-anchors timestamps.
     generation: u64,
 }
 
 impl Conn {
+    fn new(writer: Arc<ChannelWriter>, dialect: Dialect, selected: Arc<AtomicUsize>) -> Arc<Self> {
+        Arc::new(Self {
+            writer,
+            filter: Mutex::new(TimeFilter::default()),
+            alive: AtomicBool::new(true),
+            quiet: AtomicBool::new(false),
+            asked: AtomicBool::new(false),
+            dialect,
+            source_active: AtomicBool::new(false),
+            state_sent: AtomicBool::new(false),
+            stream: Mutex::new(StreamCtl::default()),
+            signal: Mutex::new(None),
+            selected,
+        })
+    }
+
     fn synced(&self) -> bool {
         self.filter.lock().unwrap().is_synchronized()
     }
@@ -715,8 +745,8 @@ impl Conn {
         self.state_sent.store(true, Ordering::SeqCst);
     }
 
-    fn start_stream(&self) -> Result<()> {
-        let mut st = self.stream.lock().unwrap();
+    fn start_stream(&self, st: &mut StreamCtl) -> Result<()> {
+        if !self.is_selected() { return Ok(()); }
         if st.open {
             return Ok(());
         }
@@ -727,15 +757,24 @@ impl Conn {
             bit_depth: 16,
         };
         self.writer.send_json(&proto::client_stream_start(self.dialect, &fmt, None))?;
+        st.delivered = false;
         st.open = true;
         st.generation += 1;
         Ok(())
     }
 
-    fn stop_stream(&self) {
+    fn stop_stream(&self, sh: &Shared, id: u64) {
         let mut st = self.stream.lock().unwrap();
+        st.start_pending = false;
         if st.open {
             st.open = false;
+            st.delivered = false;
+            let admitted = sh.admitted.lock().unwrap();
+            if admitted.as_ref().is_some_and(|a| a.conn_id == id) {
+                if let SourceState::Connected { streaming, .. } = &mut *sh.state.lock().unwrap() {
+                    *streaming = false;
+                }
+            }
             let _ = self.writer.send_json(&proto::client_stream_end(self.dialect));
         }
     }
@@ -797,19 +836,7 @@ fn run_connection(sh: &Arc<Shared>, conn_id: u64, r: super::ws::WsReader, w: Arc
     };
     let events = spawn_pump(hs.reader, "source", hook);
 
-    let conn = Arc::new(Conn {
-        writer: writer.clone(),
-        filter: Mutex::new(TimeFilter::default()),
-        alive: AtomicBool::new(true),
-        quiet: AtomicBool::new(false),
-        asked: AtomicBool::new(false),
-        dialect,
-        source_active: AtomicBool::new(false),
-        state_sent: AtomicBool::new(false),
-        stream: Mutex::new(StreamCtl::default()),
-        signal: Mutex::new(None),
-        selected: sh.opts.output_selected.clone(),
-    });
+    let conn = Conn::new(writer.clone(), dialect, sh.opts.output_selected.clone());
     let _alive_guard = AliveGuard(conn.clone());
     let _close_guard = CloseGuard(writer.clone());
 
@@ -825,7 +852,6 @@ fn run_connection(sh: &Arc<Shared>, conn_id: u64, r: super::ws::WsReader, w: Arc
     let mut admitted = false;
     let mut pairing_index: u32 = 0;
     let mut helpers_started = false;
-    let mut start_pending = false;
     let mut silent = 0;
     // Whether the server has answered a time request on this connection.
     let mut answers = false;
@@ -888,7 +914,7 @@ fn run_connection(sh: &Arc<Shared>, conn_id: u64, r: super::ws::WsReader, w: Arc
                             return Ok(());
                         }
                         if !admitted {
-                            if !admit(sh, conn_id, &act, category, &server_id, &pc_name, &writer, peer.ip()) {
+                            if !admit(sh, conn_id, &act, category, &server_id, &pc_name, &conn, peer.ip()) {
                                 let _ = writer.send_json(&proto::client_goodbye("concurrent_attempt"));
                                 writer.close();
                                 return Ok(());
@@ -914,14 +940,14 @@ fn run_connection(sh: &Arc<Shared>, conn_id: u64, r: super::ws::WsReader, w: Arc
                         let source_now = active_roles.iter().any(|r| r.starts_with("source@"));
                         let was = conn.source_active.swap(source_now, Ordering::SeqCst);
                         if was && !source_now {
-                            conn.stop_stream();
+                            conn.stop_stream(sh, conn_id);
                         }
                         if !source_now {
                             conn.state_sent.store(false, Ordering::SeqCst);
                         }
                         if act.pairing {
                             pairing_index += 1;
-                            set_state(sh, conn_id, SourceState::NeedsPairing { server: server_name.clone() });
+                            set_state(sh, conn_id, connection_state(category, &server_name, source_now, false));
                             let res = run_pairing(sh, conn_id, &conn, &events, &act, category, pairing_index, &h_shared, suite, &server_id, &server_name);
                             // The attempt is over, however it ended: it no
                             // longer holds off other servers.
@@ -933,16 +959,13 @@ fn run_connection(sh: &Arc<Shared>, conn_id: u64, r: super::ws::WsReader, w: Arc
                         if !helpers_started {
                             helpers_started = true;
                             spawn_time_sync(conn.clone());
-                            spawn_audio(sh.clone(), conn.clone());
+                            spawn_audio(sh.clone(), conn.clone(), conn_id);
                         }
                         if source_now && conn.synced() {
                             conn.send_state();
                         }
-                        let st = if category == PskCategory::LongTerm && source_now {
-                            SourceState::Connected { server: server_name.clone(), streaming: conn.stream.lock().unwrap().open }
-                        } else {
-                            SourceState::NeedsPairing { server: server_name.clone() }
-                        };
+                        let stream = conn.stream.lock().unwrap();
+                        let st = connection_state(category, &server_name, source_now, stream.delivered);
                         set_state(sh, conn_id, st);
                     }
                 }
@@ -966,10 +989,10 @@ fn run_connection(sh: &Arc<Shared>, conn_id: u64, r: super::ws::WsReader, w: Arc
                     if became_synced && conn.source_active.load(Ordering::SeqCst) && !conn.state_sent.load(Ordering::SeqCst) {
                         conn.send_state();
                     }
-                    if became_synced && start_pending && conn.source_active.load(Ordering::SeqCst) && conn.is_selected() {
-                        start_pending = false;
-                        conn.start_stream()?;
-                        stream_started(sh, conn_id, &server_name);
+                    let mut stream = conn.stream.lock().unwrap();
+                    if became_synced && stream.start_pending && conn.source_active.load(Ordering::SeqCst) && conn.is_selected() {
+                        stream.start_pending = false;
+                        conn.start_stream(&mut stream)?;
                     }
                 }
                 "server/command" => {
@@ -982,22 +1005,16 @@ fn run_connection(sh: &Arc<Shared>, conn_id: u64, r: super::ws::WsReader, w: Arc
                             }
                             "start" => {
                                 if conn.source_active.load(Ordering::SeqCst) && conn.synced() {
-                                    conn.start_stream()?;
-                                    note(sh, format!("{} started playing this PC's audio", server_name));
-                                    stream_started(sh, conn_id, &server_name);
+                                    conn.start_stream(&mut conn.stream.lock().unwrap())?;
                                 } else if conn.source_active.load(Ordering::SeqCst) {
                                     // Start as soon as the clock has synced.
-                                    start_pending = true;
+                                    conn.stream.lock().unwrap().start_pending = conn.is_selected();
                                 } else {
                                     debug!("ignoring source start: source role not active");
                                 }
                             }
                             "stop" => {
-                                start_pending = false;
-                                conn.stop_stream();
-                                if category == PskCategory::LongTerm {
-                                    set_state(sh, conn_id, SourceState::Connected { server: server_name.clone(), streaming: false });
-                                }
+                                conn.stop_stream(sh, conn_id);
                             }
                             _ => {}
                         }
@@ -1132,7 +1149,7 @@ fn may_displace(cur: &Contender<'_>, new: &Contender<'_>, last_playback: Option<
 }
 
 #[allow(clippy::too_many_arguments)]
-fn admit(sh: &Shared, conn_id: u64, act: &Activation, category: PskCategory, server_id: &str, pc_name: &str, writer: &Arc<ChannelWriter>, peer: std::net::IpAddr) -> bool {
+fn admit(sh: &Shared, conn_id: u64, act: &Activation, category: PskCategory, server_id: &str, pc_name: &str, conn: &Arc<Conn>, peer: std::net::IpAddr) -> bool {
     let mut adm = sh.admitted.lock().unwrap();
     // Its slot went to a newer connection, which is closing it (see
     // `take_slot`): it takes admission from no one.
@@ -1160,19 +1177,19 @@ fn admit(sh: &Shared, conn_id: u64, act: &Activation, category: PskCategory, ser
             return false;
         }
         if cur.conn_id != conn_id {
-            let _ = cur.writer.send_json(&proto::client_goodbye("another_server"));
-            cur.writer.close();
+            let _ = cur.conn.writer.send_json(&proto::client_goodbye("another_server"));
+            cur.conn.writer.close();
         }
     }
     let arrived = category == PskCategory::LongTerm && adm.as_ref().map(|a| a.conn_id) != Some(conn_id);
     *adm = Some(Admitted {
+        conn: conn.clone(),
         pc_name: pc_name.into(),
         conn_id,
         rank: new_rank,
         server_id: server_id.to_string(),
         pairing_attempt: act.pairing,
         category,
-        writer: writer.clone(),
         peer,
     });
     if arrived {
@@ -1200,20 +1217,16 @@ fn end_pairing_attempt(sh: &Shared, conn_id: u64) {
     }
 }
 
+fn connection_state(category: PskCategory, server: &str, source: bool, delivered: bool) -> SourceState {
+    if category != PskCategory::LongTerm { return SourceState::NeedsPairing { server: server.into() }; }
+    if source { SourceState::Connected { server: server.into(), streaming: delivered } }
+    else { SourceState::PairedIdle { server: server.into() } }
+}
+
 fn set_state(sh: &Shared, conn_id: u64, st: SourceState) {
     let admitted = sh.admitted.lock().unwrap();
     if admitted.as_ref().is_some_and(|a| a.conn_id == conn_id) {
         *sh.state.lock().unwrap() = st;
-    }
-}
-
-/// A server started playing this PC's sound: the state says so, and the
-/// time is remembered for the Music Assistant page.
-fn stream_started(sh: &Shared, conn_id: u64, server_name: &str) {
-    let admitted = sh.admitted.lock().unwrap();
-    if admitted.as_ref().is_some_and(|a| a.conn_id == conn_id) {
-        sh.store.update(&mut |c| c.note_played(unix_now()));
-        *sh.state.lock().unwrap() = SourceState::Connected { server: server_name.to_string(), streaming: true };
     }
 }
 
@@ -1429,7 +1442,7 @@ pub(crate) fn scale_to_level(bytes: &mut [u8], level: u8) {
     }
 }
 
-fn spawn_audio(sh: Arc<Shared>, conn: Arc<Conn>) {
+fn spawn_audio(sh: Arc<Shared>, conn: Arc<Conn>, conn_id: u64) {
     let _ = std::thread::Builder::new().name("sendspin-source-audio".into()).spawn(move || {
         let rx: Receiver<PcmFrame> = sh.hub.subscribe();
         let mut pending: Vec<u8> = Vec::with_capacity(CHUNK_FRAMES * BYTES_PER_FRAME * 2);
@@ -1437,7 +1450,6 @@ fn spawn_audio(sh: Arc<Shared>, conn: Arc<Conn>) {
         let mut generation = 0u64;
         let mut last_loud: Option<Instant> = None;
         let mut reported_signal: Option<(bool, bool)> = None;
-        let mut was_selected = false;
         while conn.alive.load(Ordering::SeqCst) {
             let frame = match rx.recv_timeout(Duration::from_millis(200)) {
                 Ok(f) => f,
@@ -1456,11 +1468,6 @@ fn spawn_audio(sh: Arc<Shared>, conn: Arc<Conn>) {
             let present = last_loud.map(|t| t.elapsed() < SIGNAL_ABSENT_AFTER).unwrap_or(false);
             *conn.signal.lock().unwrap() = Some(present);
             let selected = conn.is_selected();
-            if was_selected && !selected {
-                // Unselected: end the stream so Music Assistant stops now.
-                conn.stop_stream();
-            }
-            was_selected = selected;
             let reported = (selected, selected && present);
             if reported_signal != Some(reported) && conn.source_active.load(Ordering::SeqCst) && conn.synced() && !conn.quiet.load(Ordering::SeqCst) {
                 reported_signal = Some(reported);
@@ -1469,8 +1476,8 @@ fn spawn_audio(sh: Arc<Shared>, conn: Arc<Conn>) {
 
             // Streaming: audio goes to Music Assistant only while it is the
             // selected output.
-            let st = conn.stream.lock().unwrap();
-            if !st.open || !selected {
+            let mut st = conn.stream.lock().unwrap();
+            if !st.open || !conn.is_selected() {
                 pending.clear();
                 continue;
             }
@@ -1503,6 +1510,17 @@ fn spawn_audio(sh: Arc<Shared>, conn: Arc<Conn>) {
                 let server_ts = conn.filter.lock().unwrap().compute_server_time(local_ts);
                 if conn.writer.send_binary(&proto::source_chunk(server_ts, &chunk)).is_err() {
                     return;
+                }
+                if !st.delivered {
+                    let admitted = sh.admitted.lock().unwrap();
+                    if admitted.as_ref().is_some_and(|a| a.conn_id == conn_id) {
+                        if let SourceState::Connected { server, streaming } = &mut *sh.state.lock().unwrap() {
+                            *streaming = true;
+                            note(&sh, format!("{} started playing this PC's audio", server));
+                        }
+                        sh.store.update(&mut |c| c.note_played(unix_now()));
+                    }
+                    st.delivered = true;
                 }
             }
             drop(st);
@@ -1889,7 +1907,8 @@ mod tests {
         let (writer, _other_end) = loopback_writer();
         sh.store.update(&mut |c| { c.store_server_pairing(ServerPairing { server_id: "ma".into(), psk: b64url(&[1; 32]), server_name: None, last_used_unix: 0 }); true });
         let playback = act(true, false, Some(vec!["source@v1"]));
-        let admit_conn = |id: u64| admit(&sh, id, &playback, PskCategory::LongTerm, "ma", "PC", &writer, addr("192.168.1.20"));
+        let conn = Conn::new(writer, Dialect::Spec, sh.opts.output_selected.clone());
+        let admit_conn = |id: u64| admit(&sh, id, &playback, PskCategory::LongTerm, "ma", "PC", &conn, addr("192.168.1.20"));
         let connect = |id: u64| take_slot(&sh, id, addr(&format!("192.168.1.{id}")), Box::new(|| {})).expect("a slot");
         // Eight connections from eight addresses fill the listener; none
         // is admitted yet.
@@ -1911,6 +1930,33 @@ mod tests {
         assert!(holders(&sh.slots).is_empty());
     }
 
+    struct TestServer {
+        thread: std::thread::JoinHandle<()>,
+        writer: Arc<ChannelWriter>,
+        heard: Receiver<String>,
+    }
+
+    impl TestServer {
+        fn saw(&self, kind: &str, timeout: Duration) -> bool {
+            let until = Instant::now() + timeout;
+            while let Ok(msg) = self.heard.recv_deadline(until) {
+                if msg == kind { return true; }
+            }
+            false
+        }
+
+        fn start_source(&self) {
+            self.writer.send_json(&serde_json::json!({"type": "server/command", "payload": {"source": {"command": "start"}}})).unwrap();
+            assert!(self.saw("stream/start", Duration::from_secs(12)), "server did not receive stream/start");
+        }
+
+        // The source has processed the preceding command when it answers this hello.
+        fn barrier(&self) {
+            self.writer.send_json(&serde_json::json!({"type": "server/hello", "payload": {"name": "Test server"}})).unwrap();
+            assert!(self.saw("client/hello", Duration::from_secs(3)));
+        }
+    }
+
     /// A paired Music Assistant on a loopback connection. It greets the
     /// source, activates the source role and answers the time requests it
     /// gets while `answering` is set. It keeps its end of the connection
@@ -1922,11 +1968,13 @@ mod tests {
         answering: Arc<AtomicBool>,
         done: Arc<AtomicBool>,
         closed: crossbeam_channel::Sender<Option<String>>,
-    ) -> std::thread::JoinHandle<()> {
+    ) -> TestServer {
         use super::super::channel::{envelope, Incoming};
         use super::super::handshake::{read_first_frame, server_handshake, FirstFrame};
         use serde_json::json;
-        std::thread::spawn(move || {
+        let (ready, writer) = crossbeam_channel::bounded(1);
+        let (observed, heard) = crossbeam_channel::unbounded();
+        let thread = std::thread::spawn(move || {
             let wait = Duration::from_secs(5);
             let addr = SocketAddr::from(([127, 0, 0, 1], port));
             let (mut r, w) = super::super::ws::connect(addr, "127.0.0.1", mdns::DEFAULT_PATH, wait).unwrap();
@@ -1936,10 +1984,25 @@ mod tests {
             let key = ResolvedPsk::new(psk, PskCategory::LongTerm);
             let mut hs = server_handshake(r, w, &raw, &client_id, suite, &server_key, key, wait).unwrap();
             hs.writer.send_json(&envelope("server/hello", json!({ "name": "Test server" }))).unwrap();
+            ready.send(hs.writer.clone()).unwrap();
+            let mut greeted = false;
             let mut goodbye = None;
-            while let Ok(Incoming::Json { value, .. }) = hs.reader.recv() {
+            while let Ok(message) = hs.reader.recv() {
+                let value = match message {
+                    Incoming::Json { value, .. } => value,
+                    Incoming::Binary { .. } => { let _ = observed.send("audio".into()); continue; }
+                    Incoming::Closed => break,
+                };
+                let kind = msg_type(&value);
+                let event = match kind {
+                    "client_stream/start" | "client-stream/start" => "stream/start",
+                    "client_stream/end" | "client-stream/end" => "stream/end",
+                    other => other,
+                };
+                let _ = observed.send(event.to_string());
                 let reply = match msg_type(&value) {
-                    "client/hello" => {
+                    "client/hello" if !greeted => {
+                        greeted = true;
                         envelope("server/activate", json!({ "activities": ["playback"], "active_roles": ["source@v1"] }))
                     }
                     "client/goodbye" => {
@@ -1964,7 +2027,8 @@ mod tests {
             while !done.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(20));
             }
-        })
+        });
+        TestServer { thread, writer: writer.recv_timeout(Duration::from_secs(10)).unwrap(), heard }
     }
 
     fn wait_for(what: &str, limit: Duration, mut ok: impl FnMut() -> bool) {
@@ -1983,12 +2047,16 @@ mod tests {
         answering: Arc<AtomicBool>,
         done: Arc<AtomicBool>,
         closed: (crossbeam_channel::Sender<Option<String>>, crossbeam_channel::Receiver<Option<String>>),
-        servers: Vec<std::thread::JoinHandle<()>>,
+        servers: Vec<TestServer>,
     }
 
     impl Paired {
         /// `answering`: whether the server answers time requests.
         fn new(answering: bool) -> Self {
+            Self::with_selection(answering, Arc::new(AtomicUsize::new(0)))
+        }
+
+        fn with_selection(answering: bool, output_selected: Arc<AtomicUsize>) -> Self {
             let server_key = super::super::noise::generate_private_key();
             let psk = [0x42; 32];
             let store = super::super::MemoryStore::default();
@@ -2003,7 +2071,7 @@ mod tests {
                 port: free_port(),
                 software_version: "test".into(),
                 advertise: false,
-                output_selected: Arc::new(AtomicUsize::new(0)),
+                output_selected,
                 level: Arc::new(std::sync::atomic::AtomicU8::new(100)),
             };
             let svc = SourceService::start(opts, StreamHub::new(), Arc::new(store)).unwrap();
@@ -2027,9 +2095,95 @@ mod tests {
             self.done.store(true, Ordering::SeqCst);
             self.svc.stop();
             for server in self.servers {
-                server.join().unwrap();
+                server.thread.join().unwrap();
             }
         }
+    }
+
+    #[test]
+    fn pairing_role_and_delivered_audio_are_independent() {
+        for role in [false, true] {
+            for delivered in [false, true] {
+                assert!(matches!(connection_state(PskCategory::Sentinel, "MA", role, delivered), SourceState::NeedsPairing { .. }));
+                let paired = connection_state(PskCategory::LongTerm, "MA", role, delivered);
+                if role { assert!(matches!(paired, SourceState::Connected { streaming, .. } if streaming == delivered)); }
+                else { assert!(matches!(paired, SourceState::PairedIdle { .. })); }
+            }
+        }
+    }
+
+    #[test]
+    fn playback_is_recorded_on_first_delivery_and_stops_when_the_role_ends() {
+        let p = Paired::with_selection(true, Arc::new(AtomicUsize::new(1)));
+        let server = &p.servers[0];
+        server.start_source();
+        assert!(matches!(p.svc.state(), SourceState::Connected { streaming: false, .. }));
+        p.svc.shared.hub.publish(PcmFrame(Arc::new(vec![1; CHUNK_FRAMES * BYTES_PER_FRAME])));
+        assert!(server.saw("audio", Duration::from_secs(3)));
+        wait_for("first frame recorded", Duration::from_secs(3), || p.svc.shared.store.snapshot().source_played_unix.is_some());
+        assert!(matches!(p.svc.state(), SourceState::Connected { streaming: true, .. }));
+        server.writer.send_json(&serde_json::json!({"type":"server/activate","payload":{"activities":[],"active_roles":[]}})).unwrap();
+        assert!(server.saw("stream/end", Duration::from_secs(3)));
+        server.barrier();
+        assert!(matches!(p.svc.state(), SourceState::PairedIdle { .. }));
+        p.finish();
+    }
+
+    #[test]
+    fn opening_an_idle_music_assistant_stream_does_not_record_playback() {
+        let p = Paired::with_selection(true, Arc::new(AtomicUsize::new(1)));
+        assert_eq!(p.svc.shared.store.snapshot().source_played_unix, None);
+        let server = &p.servers[0];
+        server.start_source();
+        server.barrier();
+        let played = p.svc.shared.store.snapshot().source_played_unix;
+        p.finish();
+        assert!(played.is_none(), "playback was recorded before any captured frame");
+    }
+
+    #[test]
+    fn leaving_music_assistant_ends_the_idle_stream_on_both_sides() {
+        let app = crate::app::App::for_tests();
+        let mut p = Paired::with_selection(true, app.sendspin.ma_output.clone());
+        let shared = p.svc.shared.clone();
+        *app.sendspin.source.lock().unwrap() = Some(p.svc);
+        let selection = app.start_ma_output().unwrap();
+        let server = &p.servers[0];
+        server.start_source();
+        shared.hub.publish(PcmFrame(Arc::new(12345i16.to_le_bytes().repeat(CHUNK_FRAMES * 2))));
+        assert!(server.saw("audio", Duration::from_secs(3)), "the selected source delivered audio");
+        drop(selection);
+        let ended_while_idle = server.saw("stream/end", Duration::from_secs(1));
+        if !ended_while_idle {
+            shared.hub.publish(PcmFrame(Arc::new(vec![0; CHUNK_FRAMES * BYTES_PER_FRAME])));
+            assert!(server.saw("stream/end", Duration::from_secs(3)), "fresh input did not end the stream either");
+        }
+        let state = shared.state.lock().unwrap().clone();
+        let again = app.start_ma_output().unwrap();
+        let reselected = shared.state.lock().unwrap().clone();
+        drop(again);
+        p.svc = app.sendspin.source.lock().unwrap().take().unwrap();
+        p.finish();
+        let idle = |s: &SourceState| matches!(s, SourceState::Connected { streaming: false, .. });
+        assert!(ended_while_idle && idle(&state) && idle(&reselected),
+            "end while idle={ended_while_idle}, after end={state:?}, after reselection={reselected:?}");
+    }
+
+    #[test]
+    fn releasing_the_source_role_preserves_the_servers_pairing_state() {
+        let p = Paired::new(true);
+        let server = &p.servers[0];
+        // Consume the original client/hello before using another as a barrier.
+        assert!(server.saw("client/hello", Duration::from_secs(1)));
+        server.writer.send_json(&serde_json::json!({"type": "server/activate", "payload": {"activities": [], "active_roles": []}})).unwrap();
+        server.barrier();
+        let state = p.svc.state();
+        let pairings = p.svc.shared.store.snapshot().server_pairings.len();
+        let code = p.svc.pairing_code();
+        p.finish();
+        assert_eq!(pairings, 1);
+        assert!(code.is_none());
+        assert!(!matches!(state, SourceState::NeedsPairing { .. }), "a paired server releasing its role became {state:?}");
     }
 
     #[test]

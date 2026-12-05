@@ -202,7 +202,7 @@ impl ViewContent for MissingView {
         if let Some(on) = v.sendspin {
             let label = w!(lang, SetUseSendspin);
             let under = format!("{} {}", w!(lang, SetExperimentalCap), w!(lang, SetSendspinLine));
-            let switched = control_line(ui, &label, Some(&under), |ui| crate::ui::inputs::Switch::new(on, &label).without_words().show(ui));
+            let switched = crate::settings::widgets::switch_row(ui, &label, Some(&under), on, false);
             if let Some(on) = switched {
                 self.port.act(Act::SendspinSpeakers(on));
             }
@@ -345,7 +345,7 @@ impl MissingView {
     fn by_hand_fields(&mut self, ui: &mut Ui, lang: crate::model::text::Lang, enter: bool) {
         gap(ui);
         let label = w!(lang, SetConnectsBy);
-        let options = [w!(lang, KindAirPlay), w!(lang, SetUpnpKind)];
+        let options = manual_kinds(lang);
         let refs: Vec<&str> = options.iter().map(String::as_str).collect();
         if let Some(i) = super::parts::drop_line(ui, "by-hand-kind", &label, Some(&w!(lang, SetConnectionHint)), &refs, if self.airplay { 0 } else { 1 }) {
             self.airplay = i == 0;
@@ -513,6 +513,11 @@ impl MissingView {
                 FindLine::Failed { adapter, why } => check_line(ui, Mark2::Bad, &w!(lang, SetFindFailed, adapter = adapter), Some(why), |_| ()),
             }
         }
-        sentence(ui, &w!(lang, SetFindSameNetworkLine));
+        let [first, second] = manual_kinds(lang);
+        sentence(ui, &w!(lang, SetFindSameNetworkLine, first = &first, second = &second));
     }
+}
+
+fn manual_kinds(lang: crate::model::text::Lang) -> [String; 2] {
+    [w!(lang, KindAirPlay), w!(lang, SetUpnpKind)]
 }

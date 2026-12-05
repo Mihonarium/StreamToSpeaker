@@ -9,8 +9,7 @@ use crate::engine::{driver, signals};
 pub(super) use driver::Buttons;
 use world::Observation;
 
-fn changes(old: &Observation, obs: &Observation, at_ms: u64) -> Vec<Event> {
-    let (before, now) = (&old.world, &obs.world);
+fn output_changes(before: &World, now: &World, at_ms: u64) -> Vec<Event> {
     let mut events = Vec::new();
     for o in &now.outputs {
         if !before.outputs.iter().any(|p| p.id == o.id) {
@@ -33,6 +32,12 @@ fn changes(old: &Observation, obs: &Observation, at_ms: u64) -> Vec<Event> {
     if before.default_output != now.default_output || before.multimedia_output != now.multimedia_output {
         events.push(Event::Output(OutputEvent::DefaultChanged { at_ms }));
     }
+    events
+}
+
+fn changes(old: &Observation, obs: &Observation, at_ms: u64) -> Vec<Event> {
+    let (before, now) = (&old.world, &obs.world);
+    let mut events = output_changes(before, now, at_ms);
     for (p, raw) in now.players.iter().zip(&obs.players) {
         match old.players.iter().find(|r| r.id == raw.id) {
             Some(r) if r.status == raw.status => {
@@ -94,7 +99,6 @@ pub(super) fn grouped_at_start(now: &World) -> Vec<Event> {
 pub(super) struct SessionWatch {
     number: u64,
     dead: bool,
-    busy: bool,
     fetch: Option<UpnpFetch>,
 }
 
@@ -170,6 +174,19 @@ struct Following {
 }
 
 impl PlaceDriver {
+    /// Process output changes already visible when a decision is made, even if
+    /// their Windows notification is still waiting in the event queue.
+    pub(super) fn observe_pending_outputs(&mut self, world: &World, now: Clock) {
+        let Some(before) = &mut self.seen else { return };
+        let events = output_changes(&before.world, world, now.mono_ms);
+        if events.is_empty() { return; }
+        before.world.outputs.clone_from(&world.outputs);
+        before.world.our_device = world.our_device;
+        before.world.default_output.clone_from(&world.default_output);
+        before.world.multimedia_output.clone_from(&world.multimedia_output);
+        for e in events { self.event(e, world, now); }
+    }
+
     pub(super) fn compare(&mut self, system: Option<SystemEvent>) {
         let now = self.clock();
         let obs = self.observe(now, true);
@@ -233,7 +250,7 @@ impl PlaceDriver {
             *self.app.sounding_apps.lock().unwrap() = sessions.iter()
                 .filter(|s| !s.system_sounds && Some(&s.output) == obs.ours.as_ref()
                     && s.peak > place::numbers::LEVEL_THRESHOLD)
-                .map(|s| s.app.clone())
+                .map(|s| s.key.clone())
                 .collect();
             for s in sessions.iter().filter(|s| !s.system_sounds) {
                 if self.app_names.get(&s.key) != Some(&s.app) {
@@ -290,13 +307,24 @@ impl PlaceDriver {
     pub(super) fn remember_playback(&mut self, w: &World, now: Clock) {
         let playing = self.core.connected_speaker().filter(|id| self.session_of(id).is_some()
             && self.parked.as_ref().is_none_or(|p| p.speaker != **id)).cloned();
+        let delivered = playing.as_ref().filter(|_| {
+            match self.app.session.lock().unwrap().as_ref() {
+                Some(ActiveSession::AirPlay(s)) => s.loss_counts().sounding > 0,
+                Some(ActiveSession::AirPlay2(s)) => s.loss_counts().sounding > 0 || s.samples.has_delivered(),
+                Some(ActiveSession::Upnp(s)) => s.samples.has_delivered(),
+                Some(ActiveSession::Sendspin(s)) => s.volume_control().samples().has_delivered(),
+                Some(ActiveSession::MusicAssistant(_)) => matches!(self.app.sendspin_source_state(),
+                    Some(crate::sendspin::source::SourceState::Connected { streaming: true, .. })),
+                None => false,
+            }
+        });
         let seconds = now.wall.0.max(0) as u64 / 1000;
-        if playing.is_some() && self.core.sounding_at_speaker(now) {
+        if delivered.is_some() && self.core.sounding_at_speaker(now) {
             let mut cfg = self.app.user_config.lock().unwrap();
             if crate::app::App::start_donation_wait(&mut cfg, seconds) { cfg.save(); }
         }
-        if self.played != playing {
-            if let Some(id) = &playing {
+        if self.played.as_ref() != delivered {
+            if let Some(id) = delivered {
                 if !crate::airplay::discovery::is_instance_id(id.as_str()) {
                     let mut cfg = self.app.user_config.lock().unwrap();
                     let s = cfg.speaker_settings.entry(id.as_str().into()).or_default();
@@ -312,7 +340,7 @@ impl PlaceDriver {
                     self.list_at = None;
                 }
             }
-            self.played = playing.clone();
+            self.played = delivered.cloned();
         }
         let Some((id, level)) = playing.filter(|id| !id.is_music_assistant()).zip(self.app.current_volume()) else {
             self.level = None;
@@ -380,7 +408,7 @@ impl PlaceDriver {
             }
         }
         let app = &self.app;
-        let (id, number, dead, send_failed, ended, fault, busy, upnp, transport) = {
+        let (id, number, dead, send_failed, ended, fault, upnp, transport) = {
             let guard = app.session.lock().unwrap();
             let Some(s) = guard.as_ref() else { return events };
             let id = s.stable_id();
@@ -412,7 +440,7 @@ impl PlaceDriver {
                 ActiveSession::AirPlay(s) => s.send_failed(),
                 _ => fault.as_ref().is_some_and(|f| f.code == "media_send_timeout"),
             };
-            (id, number, dead, send_failed, s.ended_by_speaker(), fault, s.reports_busy(), upnp, transport)
+            (id, number, dead, send_failed, s.ended_by_speaker(), fault, upnp, transport)
         };
         let change = of(transport.as_ref(), change);
         // What an AirPlay session showed of its way of sending goes into
@@ -435,10 +463,6 @@ impl PlaceDriver {
                 app.note_cut_out(&id);
             }
             say(signal);
-        }
-        if busy && !self.session.busy && !reconnecting {
-            self.session.busy = true;
-            say(SpeakerSignal::PlayingElse { who: None });
         }
         let Some((given_at, played_at, uuid, ours, connected_group, members)) = upnp else { return events };
         if self.session.fetch.as_ref().is_none_or(|u| u.given_at != given_at) {

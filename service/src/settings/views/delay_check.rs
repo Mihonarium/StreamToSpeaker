@@ -116,6 +116,10 @@ impl DelayCheck {
             _ => {}
         }
         let title = w!(lang, SetCheckDelay);
+        if matches!(self.phase, Phase::Silent) && super::parts::use_this_pc(ui, snap, ask) {
+            self.phase = Phase::Closed;
+            return;
+        }
         if matches!(self.phase, Phase::Closed) {
             if page_link(&title).show(ui).clicked() {
                 self.phase = Phase::Before;

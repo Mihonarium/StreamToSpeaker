@@ -25,6 +25,14 @@ impl PickDeadline {
 }
 
 impl Core {
+    /// A person has made a newer choice than these observations.
+    pub(super) fn retire_routing_observations(&mut self) {
+        self.pending_default = None;
+        self.pending_headphones = None;
+        self.moves.clear();
+        self.start_look = None;
+    }
+
     /// A switch to speaker `k`. `take_over` when the person already
     /// answered that it may stop what plays there. `windows_prev` is the
     /// output Windows was on, for a switch made in Windows' list.
@@ -67,6 +75,12 @@ impl Core {
             let welcome = matches!(&self.first_run, FirstRun::Two { speaker, .. } if speaker == &k)
                 && matches!(self.stream, Stream::On { .. });
             if welcome || by != SwitchBy::FirstRun {
+                let retake = !w.settings.only_some_apps && w.default_output.is_some() && !w.playback_on(&OutputRef::Ours);
+                let question = retake.then(|| self.screen_reader_confirm(&k, way, w)).flatten();
+                if question.is_some() && who.from == SwitchFrom::Remote {
+                    return Err(Refusal::OnlyFromWindow { speaker: k });
+                }
+                self.retire_routing_observations();
                 self.cancel_switch(w, out);
                 self.confirm = None;
                 if welcome {
@@ -78,6 +92,11 @@ impl Core {
                     self.first_run_done = true;
                     out.push(Do::Save);
                 }
+                if let Some(question) = question {
+                    self.ask(question, by, who, windows_prev, w, now, out);
+                } else if retake {
+                    self.take_playback(None, w, out);
+                }
                 return Ok(Effect::Done);
             }
         }
@@ -88,6 +107,7 @@ impl Core {
         if let Some(s) = self.switch.as_mut().filter(|s| s.speaker == k && s.way == way) {
             // Already on its way. The person can accept the chime level now.
             if by == SwitchBy::FirstRun && welcome_level.is_some() { s.welcome_level = welcome_level; }
+            self.retire_routing_observations();
             return Ok(Effect::Done);
         }
         let confirm = if take_over { None } else { self.needs_confirm(&k, way, w) };
@@ -95,6 +115,7 @@ impl Core {
         if confirm.is_some() && who.from == SwitchFrom::Remote {
             return Err(Refusal::OnlyFromWindow { speaker: k });
         }
+        self.retire_routing_observations();
         self.cancel_switch(w, out);
         self.confirm = None;
         self.pick_failed = None;
@@ -256,20 +277,26 @@ impl Core {
         if self.place.is_some() && output.is_none() && self.pc_target(w).is_none() {
             return Err(Refusal::ControlChanged);
         }
-        self.cancel_switch(w, out);
+        self.retire_routing_observations();
+        self.supersede_switch(out);
         self.cancel_chime(out);
         self.confirm = None;
-        if self.place.is_none() && (output.is_none() || output == self.pc_target(w)) {
+        let output_is_current = output.as_ref().is_none_or(|id| {
+            output == self.pc_target(w) && (w.settings.only_some_apps || w.default_output.is_none() || w.playback_on(&OutputRef::Pc(id.clone())))
+        });
+        if self.place.is_none() && output_is_current && (output.is_some() || !w.uses_app_output() || w.settings.only_some_apps) {
             return Ok(Effect::Done);
         }
-        if output.is_some() {
-            self.pc_choice = output;
-        }
-        let target = self.win_pc(w);
+        let target = if let Some(id) = output {
+            self.pc_choice = Some(id.clone());
+            (!w.settings.only_some_apps && w.default_output.is_some()).then_some(WinTarget::Output(id))
+        } else {
+            self.win_pc(w)
+        };
         match self.place.clone() {
             Some(k) if !self.device_missing => {
                 if self.stream_connected() {
-                    self.expect_default = target.as_ref().map(win_ref);
+                    self.expect_default = target.clone();
                     out.push(Do::Silence { speaker: k, then: target });
                 } else if let Some(t) = target {
                     self.win(t, w, out);
@@ -290,9 +317,14 @@ impl Core {
 
     /// A switch on its way stops (a newer switch took its place, or the
     /// person cancelled it); the sound stays where it is.
+    pub(super) fn supersede_switch(&mut self, out: &mut Vec<Do>) -> Option<Switching> {
+        let s = self.switch.take()?;
+        out.push(Do::Supersede(s.gen));
+        Some(s)
+    }
+
     pub(super) fn cancel_switch(&mut self, w: &World, out: &mut Vec<Do>) {
-        if let Some(s) = self.switch.take() {
-            out.push(Do::Supersede(s.gen));
+        if let Some(s) = self.supersede_switch(out) {
             if s.who.from == SwitchFrom::WindowsList {
                 if let Some(prev) = s.windows_prev.or_else(|| self.pc_target(w)) {
                     self.win(WinTarget::Output(prev), w, out);
@@ -302,14 +334,15 @@ impl Core {
     }
 
     /// The answer to the confirmation that shows.
-    pub(super) fn answer(&mut self, yes: bool, w: &World, now: Clock, out: &mut Vec<Do>) -> Result<Effect, Refusal> {
-        let Some(c) = self.confirm.take() else { return Ok(Effect::Done) };
+    pub(super) fn answer(&mut self, seq: u64, yes: bool, w: &World, now: Clock, out: &mut Vec<Do>) -> Result<Effect, Refusal> {
+        let Some(c) = self.confirm.take_if(|c| c.seq == seq) else { return Err(Refusal::ControlChanged) };
         if !yes {
             if c.routing == Some(RoutingQuestion::TakePlayback) {
                 out.push(Do::RestoreOnlySomeApps);
             }
             return Ok(Effect::Done);
         }
+        if !matches!(c.what, Confirm::ChimeBusy { .. }) { self.retire_routing_observations(); }
         match c.what {
             Confirm::ChimeBusy { speaker, .. } => {
                 self.start_chime(speaker, true, c.by, c.who, w, out);
@@ -325,7 +358,8 @@ impl Core {
             Confirm::ScreenReader { speaker, way } => {
                 self.screen_reader_answered.insert(speaker.clone());
                 out.push(Do::Save);
-                if c.routing == Some(RoutingQuestion::TakePlayback) {
+                let same_place = c.by == SwitchBy::Switch && self.place.as_ref() == Some(&speaker) && self.place_way(w) == way;
+                if c.routing == Some(RoutingQuestion::TakePlayback) || same_place {
                     if self.place.as_ref() == Some(&speaker) && !self.device_missing {
                         self.take_playback(None, w, out);
                     }
@@ -562,15 +596,16 @@ impl Core {
             Ended::WrongSecret(secret) => PickWhy::WrongSecret(secret),
             Ended::RealtimeFailed => PickWhy::RealtimeFailed,
             Ended::CouldntStart => PickWhy::CouldntStart,
+            Ended::ReceiverRefusal(reason) => PickWhy::ReceiverRefusal(reason.clone()),
             Ended::Refused => PickWhy::Refused,
         };
         // Nothing changed: the sound is where it was, the note says that
         // the switch didn't get ready (a note that stood before it is back
         // afterwards), and the speaker's row says why.
-        self.rec(&s.speaker).last_try = Some(why);
+        self.rec(&s.speaker).last_try = Some(why.clone());
         // A switch made outside the app's own window says so by the clock.
         if s.who.from != SwitchFrom::Window {
-            self.raise_popup(Popup::DidntGetReady { speaker: s.speaker.clone(), why }, w, now);
+            self.raise_popup(Popup::DidntGetReady { speaker: s.speaker.clone(), why: why.clone() }, w, now);
         }
         if s.who.from == SwitchFrom::WindowsList {
             if let Some(prev) = s.windows_prev.clone().or_else(|| self.pc_target(w)) {
@@ -683,9 +718,10 @@ impl Core {
             Ended::WrongSecret(secret) => PickWhy::WrongSecret(secret),
             Ended::RealtimeFailed => PickWhy::RealtimeFailed,
             Ended::CouldntStart => PickWhy::CouldntStart,
+            Ended::ReceiverRefusal(reason) => PickWhy::ReceiverRefusal(reason.clone()),
             Ended::Refused => PickWhy::Refused,
         };
-        self.rec(&k).last_try = Some(why);
+        self.rec(&k).last_try = Some(why.clone());
         if by == SwitchBy::FirstRun && matches!(&self.first_run, FirstRun::Two { speaker, .. } if *speaker == k) {
             self.first_run = FirstRun::One;
         }
@@ -713,6 +749,15 @@ impl Core {
 pub(super) fn win_ref(t: &WinTarget) -> OutputRef {
     match t {
         WinTarget::OurDevice => OutputRef::Ours,
-        WinTarget::Output(o) => OutputRef::Pc(o.clone()),
+        WinTarget::Output(o) | WinTarget::Restore(o) => OutputRef::Pc(o.clone()),
+    }
+}
+
+impl WinTarget {
+    pub(super) fn reached(&self, w: &World) -> bool {
+        match self {
+            Self::Restore(_) => w.playback_on_pc(),
+            _ => w.playback_on(&win_ref(self)),
+        }
     }
 }

@@ -271,6 +271,7 @@ impl From<anyhow::Error> for StartError {
 
 /// State shared between the session handle and its threads.
 struct Shared {
+    samples: Arc<crate::volume_sync::ReceiverAudio>,
     writer: Arc<ChannelWriter>,
     dialect: Dialect,
     stop: AtomicBool,
@@ -293,22 +294,21 @@ struct PlayerVolume {
     can_mute: bool,
     /// The player’s reported level, or the level applied to its samples.
     level: Option<u32>,
-    local_mute: bool,
 }
 
 impl PlayerVolume {
-    fn new(hello: &PlayerHello, state: &PlayerState, local_level: u8, muted: bool) -> Self {
+    fn new(hello: &PlayerHello, state: &PlayerState, local_level: u8) -> Self {
         let supports = |cmd| hello.hello_commands.iter().chain(state.state_commands.iter().flatten()).any(|c| c == cmd);
         let can_volume = supports("volume");
         Self {
-            can_volume, can_mute: supports("mute"), local_mute: !can_volume && muted,
+            can_volume, can_mute: can_volume && supports("mute"),
             level: if can_volume { state.volume.map(|v| v.min(100)) } else { Some(u32::from(local_level.min(100))) },
         }
     }
 
-    fn apply(&self, samples: &mut [i16]) {
-        let level = if self.can_volume { 100 } else { self.level.unwrap_or(100) };
-        if self.local_mute || level == 0 {
+    fn apply(&self, samples: &mut [i16], ceiling: u32, local_mute: bool) {
+        let level = self.level.unwrap_or(100).min(ceiling);
+        if local_mute || level == 0 {
             samples.fill(0);
         } else if level < 100 {
             let gain = (level as f32 / 100.0).powi(3);
@@ -326,24 +326,27 @@ pub struct VolumeHandle {
 }
 
 impl VolumeHandle {
+    pub(crate) fn samples(&self) -> &crate::volume_sync::ReceiverAudio { &self.shared.samples }
+
     pub fn set_volume_pct(&self, pct: u32) -> Result<()> {
         let mut volume = self.shared.volume.lock().unwrap();
-        let pct = pct.min(100);
+        let pct = pct.min(self.shared.samples.ceiling());
         if volume.can_volume {
-            self.shared.writer.send_json(&proto::player_command_volume(pct))?;
+            let result = self.shared.writer.send_json(&proto::player_command_volume(pct));
+            if result.is_ok() { self.shared.samples.awaiting_level_report(); }
+            else { self.shared.samples.write_result(pct, false); }
+            result?;
         }
-        volume.level = Some(pct);
+        if !volume.can_volume { volume.level = Some(pct); }
         Ok(())
     }
 
     pub fn set_mute(&self, muted: bool) -> Result<()> {
-        let mut volume = self.shared.volume.lock().unwrap();
-        if volume.can_volume && volume.can_mute {
+        let volume = self.shared.volume.lock().unwrap();
+        self.shared.samples.mute(muted);
+        if volume.can_mute {
             self.shared.writer.send_json(&proto::player_command_mute(muted))?;
-        } else if !volume.can_volume || volume.local_mute {
-            volume.local_mute = muted;
-        } else {
-            bail!("this speaker does not accept mute");
+            if muted { self.shared.samples.mute_accepted(); }
         }
         Ok(())
     }
@@ -359,10 +362,10 @@ pub struct PlayerSession {
 
 impl PlayerSession {
     pub fn start(cfg: PlayerSessionConfig) -> std::result::Result<PlayerSession, StartError> {
-        Self::start_with_local_level(cfg, 100, false)
+        Self::start_with_local_level(cfg, 100, false, None)
     }
 
-    pub(crate) fn start_with_local_level(cfg: PlayerSessionConfig, local_level: u8, muted: bool) -> std::result::Result<PlayerSession, StartError> {
+    pub(crate) fn start_with_local_level(cfg: PlayerSessionConfig, local_level: u8, muted: bool, limit: Option<u8>) -> std::result::Result<PlayerSession, StartError> {
         let PlayerSessionConfig {
             renderer,
             server_name,
@@ -376,13 +379,17 @@ impl PlayerSession {
         let mut up = bring_up(&renderer, &server_name, &store, pairing, connect_timeout, false)?
             .expect("playback requested");
         let hello = up.hello.clone();
+        let samples = crate::volume_sync::ReceiverAudio::new(limit.map(u32::from), false);
+        samples.mute(muted);
+        if let Some(level) = up.state.volume { samples.reported(level); }
         let shared = Arc::new(Shared {
+            samples,
             writer: up.writer.clone(),
             dialect: up.dialect,
             stop: AtomicBool::new(false),
             dead: AtomicBool::new(false),
             state: Mutex::new(up.state.clone()),
-            volume: Mutex::new(PlayerVolume::new(&hello, &up.state, local_level, muted)),
+            volume: Mutex::new(PlayerVolume::new(&hello, &up.state, local_level)),
             format: Mutex::new(None),
             ended: Mutex::new(None),
             lead_us: AtomicI64::new(0),
@@ -414,6 +421,11 @@ impl PlayerSession {
         if let Some(level) = crate::engine::cancel::welcome_level() {
             if let Err(e) = (VolumeHandle { shared: shared.clone() }).set_volume_pct(level.into()) {
                 warn!("Sendspin: couldn't set {}'s level to {}: {:#}", hello.name, level, e);
+            }
+        }
+        if muted {
+            if let Err(e) = (VolumeHandle { shared: shared.clone() }).set_mute(true) {
+                warn!("Sendspin: couldn't mute {}: {e:#}", hello.name);
             }
         }
         let mut threads = Vec::new();
@@ -480,14 +492,9 @@ impl PlayerSession {
         self.shared.writer.close();
     }
 
-    /// The player says it is busy with another source now.
-    pub fn reports_busy(&self) -> bool {
-        self.shared.state.lock().unwrap().available == Some(false)
-    }
-
-    /// The connection dropped and a reconnect may bring it back.
+    /// The connection ended. A goodbye may explain why.
     pub fn is_dead(&self) -> bool {
-        self.shared.dead.load(Ordering::SeqCst) && self.ended_by_speaker().is_none()
+        self.shared.dead.load(Ordering::SeqCst)
     }
 
     /// The speaker ended the session itself (it switched to another
@@ -510,11 +517,6 @@ impl PlayerSession {
         VolumeHandle { shared: self.shared.clone() }
     }
 
-    pub(crate) fn inherit_local_mute(&self, muted: bool) {
-        let mut volume = self.shared.volume.lock().unwrap();
-        if !volume.can_volume { volume.local_mute = muted; }
-    }
-
     pub fn accepts_volume(&self) -> bool {
         self.shared.volume.lock().unwrap().can_volume
     }
@@ -534,7 +536,7 @@ impl PlayerSession {
     pub fn delay_bounds(&self) -> (u32, Option<u32>) {
         let state = self.shared.state.lock().unwrap().clone();
         let fmt = self.shared.format.lock().unwrap().clone();
-        let own = fmt.as_ref().map_or(0, |f| compute_lead_us(&state, 0, 0, f) / 1000);
+        let own = fmt.as_ref().map_or(0, |f| compute_lead_us(&state, 0, self.shared.buffer_capacity, f) / 1000);
         let most = fmt
             .as_ref()
             .filter(|_| self.shared.buffer_capacity > 0)
@@ -871,10 +873,9 @@ fn bring_up(
                 while state.available == Some(false) {
                     let left = deadline.saturating_duration_since(Instant::now());
                     if left.is_zero() {
-                        return Err(anyhow!("{} is busy with another source right now", hello.name).into());
+                        return Err(anyhow!("{} isn’t ready to play yet", hello.name).into());
                     }
-                    let next = wait_for(&writer, &events, left, "the speaker to become available", &|v| msg_type(v) == "client/state")
-                        .map_err(|_| anyhow!("{} is busy with another source right now", hello.name))?;
+                    let next = wait_for(&writer, &events, left, "the speaker to become available", &|v| msg_type(v) == "client/state")?;
                     let upd = proto::parse_player_state(payload(&next));
                     merge_state(&mut state, &upd);
                 }
@@ -926,20 +927,31 @@ fn roles_to_activate(hello: &PlayerHello) -> Vec<String> {
 
 fn update_capabilities(sh: &Shared, hello: &PlayerHello, state: &PlayerState) -> Result<()> {
     let mut volume = sh.volume.lock().unwrap();
+    if let Some(level) = state.volume { sh.samples.reported(level); }
     // State messages can be partial. Only a new command list changes the capabilities.
     if let Some(commands) = &state.state_commands {
         let supports = |cmd| hello.hello_commands.iter().chain(commands).any(|c| c == cmd);
         let can_volume = supports("volume");
-        volume.can_mute = supports("mute");
-        if can_volume && volume.can_mute && volume.local_mute {
-            sh.writer.send_json(&proto::player_command_mute(true))?;
-            volume.local_mute = false;
+        let can_mute = can_volume && supports("mute");
+        if can_mute != volume.can_mute && sh.samples.muted() {
+            if can_mute {
+                sh.writer.send_json(&proto::player_command_mute(true))?;
+                sh.samples.mute_accepted();
+            } else {
+                sh.samples.require_local_mute();
+            }
         }
+        volume.can_mute = can_mute;
         if can_volume != volume.can_volume {
             if can_volume {
-                sh.writer.send_json(&proto::player_command_volume(volume.level.unwrap_or(100)))?;
+                let desired = volume.level.unwrap_or(100).min(sh.samples.ceiling());
+                let result = sh.writer.send_json(&proto::player_command_volume(desired));
+                if result.is_ok() { sh.samples.awaiting_level_report(); }
+                else { sh.samples.write_result(desired, false); }
+                result?;
+                volume.level = state.volume.map(|v| v.min(100));
             } else {
-                volume.level = Some(100);
+                volume.level = Some(sh.samples.ceiling());
             }
             volume.can_volume = can_volume;
             return Ok(());
@@ -977,15 +989,17 @@ pub fn choose_format(formats: &[AudioFormat]) -> Option<AudioFormat> {
 pub fn compute_lead_us(state: &PlayerState, extra_ms: u32, buffer_capacity: u64, fmt: &AudioFormat) -> i64 {
     let min_buffer = state.min_buffer_ms.unwrap_or(500) as i64;
     let delay = state.output_delay_ms.unwrap_or(0) as i64;
-    let mut lead_ms = (min_buffer + delay + extra_ms as i64).clamp(150, 12_000);
+    let required = i64::from(state.required_lead_time_ms.unwrap_or(0));
+    let mut lead_ms = ((min_buffer + delay).max(required) + i64::from(extra_ms)).clamp(150, 12_000);
     if buffer_capacity > 0 {
         // Chunks in flight ≈ lead worth of audio (PCM bound; FLAC is smaller).
         let bytes_per_ms = (fmt.sample_rate as u64 * fmt.channels as u64 * (fmt.bit_depth as u64 / 8)) as f64 / 1000.0;
         let per_chunk_overhead = 13.0 / 20.0;
         let max_ms = (buffer_capacity as f64 * 0.9 / (bytes_per_ms + per_chunk_overhead)) as i64 - 20;
-        if max_ms > 50 && lead_ms > max_ms {
-            lead_ms = max_ms;
-        }
+        if max_ms > 50 { lead_ms = lead_ms.min(max_ms); }
+        let chunk_bytes = (bytes_per_ms * 20.0).ceil() as u64 + 13;
+        let capacity_ms = (buffer_capacity / chunk_bytes).saturating_mul(20).min(i64::MAX as u64) as i64;
+        lead_ms = lead_ms.max(required.min(capacity_ms));
     }
     lead_ms * 1000
 }
@@ -1020,7 +1034,7 @@ fn control_loop(sh: Arc<Shared>, events: Events, hello: PlayerHello) {
                         warn!("Sendspin: couldn't hand volume control to {}: {:#}", hello.name, e);
                     }
                     if st.available == Some(false) {
-                        info!("Sendspin: {} reports it is busy with another source", hello.name);
+                        info!("Sendspin: {} reports it is unavailable", hello.name);
                     }
                 }
                 "client/goodbye" => {
@@ -1173,7 +1187,7 @@ fn audio_loop(sh: &Shared, rx: Receiver<PcmFrame>, fmt: AudioFormat) -> Result<(
         // push the timeline later by the difference. A smaller lead is kept
         // as is — moving earlier would overlap audio already sent.
         let wanted = sh.lead_us.load(Ordering::SeqCst);
-        if wanted > lead_us + 20_000 {
+        if wanted > lead_us {
             anchor_us += wanted - lead_us;
             lead_us = wanted;
         }
@@ -1254,7 +1268,14 @@ fn audio_loop(sh: &Shared, rx: Receiver<PcmFrame>, fmt: AudioFormat) -> Result<(
         while ring.len() > cap {
             ring.pop_front();
         }
-        sh.volume.lock().unwrap().apply(&mut chunk);
+        {
+            let volume = sh.volume.lock().unwrap();
+            if volume.can_volume {
+                sh.samples.apply(&mut chunk);
+            } else {
+                volume.apply(&mut chunk, sh.samples.ceiling(), sh.samples.local_mute());
+            }
+        }
         let payload = match flac.as_mut() {
             Some(enc) => {
                 let shift = fmt.bit_depth as i32 - 16;
@@ -1266,6 +1287,7 @@ fn audio_loop(sh: &Shared, rx: Receiver<PcmFrame>, fmt: AudioFormat) -> Result<(
         sh.writer
             .send_binary(&proto::audio_chunk(sh.dialect, ts, now_us(), &payload))
             .context("sending audio")?;
+        if !filling { sh.samples.delivered(); }
         frames_sent += chunk_frames as i64;
     }
 }
@@ -1387,6 +1409,39 @@ mod tests {
         }
     }
 
+    fn next_audio(player: &test_player::FakePlayer, deadline: Instant) -> Vec<u8> {
+        loop {
+            if let super::super::ws::WsMessage::Binary(bytes) = player.heard.recv_deadline(deadline).unwrap() {
+                return bytes;
+            }
+        }
+    }
+
+    // The V9 test player shares the server clock. Discard older queued chunks
+    // and use the median to allow for a late wake on the receiving thread.
+    fn measured_lead_ms(player: &test_player::FakePlayer) -> i64 {
+        while player.heard.try_recv().is_ok() {}
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut lead = [0; 7];
+        for sample in &mut lead {
+            let chunk = next_audio(player, deadline);
+            let received = now_us();
+            let presentation = i64::from_be_bytes(chunk[1..9].try_into().unwrap());
+            *sample = (presentation - received) / 1000;
+        }
+        lead.sort_unstable();
+        lead[3]
+    }
+
+    #[test]
+    fn audio_chunks_reach_the_player_with_its_required_lead_time() {
+        let (session, player) = test_player::connect(&[], None);
+        player.report(serde_json::json!({"required_lead_time_ms": 1000}));
+        assert!(test_player::eventually(|| session.shared.state.lock().unwrap().required_lead_time_ms == Some(1000)));
+        let lead = measured_lead_ms(&player);
+        assert!(lead >= 920, "player requested 1000 ms, median packet lead {lead} ms");
+    }
+
     #[test]
     fn format_choice_prefers_native_rate_then_priority() {
         let fmts = vec![f("opus", 48_000, 16), f("flac", 48_000, 24), f("pcm", 44_100, 16)];
@@ -1413,6 +1468,28 @@ mod tests {
         // Unknown min buffer falls back to 500 ms; floor of 150 ms.
         let st0 = PlayerState { min_buffer_ms: Some(0), ..Default::default() };
         assert_eq!(compute_lead_us(&st0, 0, 0, &fmt), 150_000);
+    }
+
+    #[test]
+    fn required_lead_includes_extra_delay_and_fits_complete_chunks() {
+        let fmt = f("pcm", 44_100, 16);
+        let chunk = 882 * 4 + 13;
+        for ms in [200, 800, 1500] {
+            let state = PlayerState { min_buffer_ms: Some(100), required_lead_time_ms: Some(ms), ..Default::default() };
+            let fits = u64::from(ms / 20) * chunk;
+            assert_eq!(compute_lead_us(&state, 0, fits, &fmt), i64::from(ms) * 1000);
+            assert!(compute_lead_us(&state, 0, fits - 1, &fmt) < i64::from(ms) * 1000);
+            assert_eq!(compute_lead_us(&state, 100, fits * 3, &fmt), i64::from(ms + 100) * 1000);
+        }
+    }
+
+    #[test]
+    fn a_players_required_lead_fits_in_its_advertised_buffer() {
+        let state = proto::parse_player_state(&serde_json::json!({"player": {
+            "min_buffer_ms": 100, "required_lead_time_ms": 800, "output_delay_ms": 0
+        }}));
+        let lead = compute_lead_us(&state, 0, 1_000_000, &f("pcm", 44_100, 16));
+        assert!(lead >= 800_000, "scheduled {lead} us ahead for a player requiring 800000 us");
     }
 
     #[test]
@@ -1451,9 +1528,62 @@ mod tests {
         // Once it reports one, that level counts.
         player.report(serde_json::json!({"volume": 40}));
         assert!(test_player::eventually(|| session.volume() == Some(40)));
-        // As does a level we set.
+        // A request alone leaves the last report intact.
         session.set_volume_pct(25).unwrap();
-        assert_eq!(session.volume(), Some(25));
+        assert_eq!(session.volume(), Some(40));
+        player.report(serde_json::json!({"volume": 25}));
+        assert!(test_player::eventually(|| session.volume() == Some(25)));
+    }
+
+    #[test]
+    fn a_volume_request_waits_for_the_player_to_confirm_its_new_level() {
+        let (session, player) = test_player::connect(&["volume"], Some(70));
+        assert_eq!(session.volume(), Some(70));
+        session.set_volume_pct(24).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let super::super::ws::WsMessage::Text(text) = player.heard.recv_deadline(deadline).unwrap() {
+                if serde_json::from_str::<Value>(&text).unwrap() == proto::player_command_volume(24) { break; }
+            }
+        }
+        assert_ne!(session.volume(), Some(24), "24 was requested but the player's last report was 70");
+    }
+
+    #[test]
+    fn an_accepted_mute_leaves_the_samples_alone_so_an_unmute_is_heard_at_once() {
+        let (session, player) = test_player::connect(&["volume", "mute"], Some(70));
+        session.set_mute(true).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let super::super::ws::WsMessage::Text(text) = player.heard.recv_deadline(until).unwrap() {
+                if serde_json::from_str::<Value>(&text).unwrap() == proto::player_command_mute(true) { break; }
+            }
+        }
+        let tone = PcmFrame(Arc::new(16_000i16.to_le_bytes().repeat(882 * 2)));
+        loop {
+            player.samples.send(tone.clone()).unwrap();
+            let chunk = next_audio(&player, until);
+            if chunk[9..].chunks_exact(2).any(|s| s == 16_000i16.to_le_bytes()) { break; }
+        }
+        session.set_mute(false).unwrap();
+    }
+
+    #[test]
+    fn a_local_mute_moves_to_the_player_when_it_gains_the_command() {
+        let (session, player) = test_player::connect(&["volume"], Some(70));
+        let samples = &session.shared.samples;
+        session.set_mute(true).unwrap();
+        assert!(samples.local_mute());
+        player.report(serde_json::json!({"supported_commands": ["volume", "mute"]}));
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let super::super::ws::WsMessage::Text(text) = player.heard.recv_deadline(until).unwrap() {
+                if serde_json::from_str::<Value>(&text).unwrap() == proto::player_command_mute(true) { break; }
+            }
+        }
+        assert!(test_player::eventually(|| samples.muted() && !samples.local_mute()));
+        player.report(serde_json::json!({"supported_commands": ["volume"]}));
+        assert!(test_player::eventually(|| samples.local_mute()));
     }
 
     #[test]
@@ -1503,7 +1633,7 @@ mod tests {
             assert!(Instant::now() < deadline);
         }
         player.report(serde_json::json!({"muted": false}));
-        assert_eq!(session.volume(), Some(50));
+        assert_eq!(session.volume(), Some(80));
         hear(16_000);
     }
 

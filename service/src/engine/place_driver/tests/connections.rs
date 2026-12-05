@@ -75,7 +75,7 @@ fn a_busy_speaker_gets_the_chime_only_after_confirmation() {
     r.send(Command::PlayChime { speaker: id(), confirmed: false });
     r.settle();
     assert_eq!(fake.soap_actions(), ["GetTransportInfo", "GetMediaInfo"]);
-    assert!(matches!(r.driver.situation().confirm_in_panel, Some(crate::model::situation::Confirm::ChimeBusy { .. })));
+    assert!(matches!(r.driver.situation().confirm_in_panel.map(|q| q.what), Some(crate::model::situation::Confirm::ChimeBusy { .. })));
 
     r.send(Command::PlayChime { speaker: id(), confirmed: true });
     r.settle();
@@ -318,6 +318,23 @@ fn play_on_the_paused_speaker_starts_a_new_airplay_stream() {
 }
 
 #[test]
+fn the_speaker_panel_explains_a_refused_audio_format() {
+    let den = FakeRenderer::start(|req| match req.soap_action() {
+        Some("SetAVTransportURI") => Reply::soap_fault(714, "Illegal MIME-type"),
+        _ => answer(req),
+    });
+    let mut r = Rig::new(&den, UserConfig::in_memory());
+    r.pick();
+    r.settle();
+    assert_eq!(den.soap_actions().iter().filter(|a| a.as_str() == "SetAVTransportURI").count(), 3);
+    let panel = crate::model::panel::panel(&r.driver.scene());
+    let crate::model::panel::About::Note(note) = panel.about else { panic!("the failed pick needs an explanation") };
+    let row = panel.list.rows.iter().find(|row| row.place == Place::Speaker(id())).unwrap();
+    let words = format!("{} {} {}", note.title, note.sentence, row.text.as_deref().unwrap_or(""));
+    assert!(["format", "mime", "714"].iter().any(|reason| words.to_lowercase().contains(reason)), "{words}");
+}
+
+#[test]
 fn an_airplay_password_request_depends_on_what_was_typed_for_this_connect() {
     use crate::model::{command::FirstRunAction, situation::PickWhy};
     let receiver = FakeRaop::start(|_| Answer::Reply(crate::airplay::fake_raop::Reply::status(401, "Unauthorized")
@@ -333,8 +350,8 @@ fn an_airplay_password_request_depends_on_what_was_typed_for_this_connect() {
     assert_eq!(chime.password_request, None);
     let mut previous = None;
     for (from, entry, expected) in [
-        (Surface::Tray, None, needed), (Surface::Panel, Some(true), wrong),
-        (Surface::Tray, Some(false), wrong), (Surface::Panel, None, needed),
+        (Surface::Tray, None, needed.clone()), (Surface::Panel, Some(true), wrong.clone()),
+        (Surface::Tray, Some(false), wrong), (Surface::Panel, None, needed.clone()),
     ] {
         if let Some(once) = entry {
             let mut dialog = r.app.password_dialog(speaker.as_str(), "Office");
@@ -348,8 +365,8 @@ fn an_airplay_password_request_depends_on_what_was_typed_for_this_connect() {
         assert_eq!(failure.why, expected);
         assert!(failure.password_request.is_some() && failure.password_request > previous);
         previous = failure.password_request;
-        assert_eq!(scene.situation.note.as_ref().unwrap().cause, Cause::DidntGetReady { speaker: speaker.clone(), why: expected });
-        let title = crate::model::notes::didnt_get_ready(&scene, &speaker, expected).0;
+        assert_eq!(scene.situation.note.as_ref().unwrap().cause, Cause::DidntGetReady { speaker: speaker.clone(), why: expected.clone() });
+        let title = crate::model::notes::didnt_get_ready(&scene, &speaker, &expected).0;
         assert_eq!(title, if expected == needed { "Office needs its password" } else { "That password didn’t work" });
     }
 }
@@ -438,6 +455,25 @@ fn a_queued_pairing_switch_gives_way_to_a_newer_pick() {
     assert_eq!(r.driver.situation().place_speaker(), Some(&speaker));
     r.send(Command::StayOnThisPc);
     r.settle();
+}
+
+#[test]
+fn a_dual_speakers_error_points_to_a_choice_in_its_single_row() {
+    let den = FakeRenderer::start(|req| match req.soap_action() {
+        Some("SetAVTransportURI") => Reply::soap_fault(714, "Illegal MIME-type"),
+        _ if req.method == "GET" => Reply::ok(&renderer_description("Den", &["ZoneGroupTopology"])),
+        _ => answer(req),
+    });
+    let found = DiscoveryState::new();
+    found.replace(vec![crate::ssdp::fetch_and_parse_device(&den.url("/description.xml"), WAIT, ServiceUrls::AsGiven).unwrap()]);
+    let receiver = FakeRaop::start(|_| Answer::Normal);
+    let mut r = airplay_rig(&receiver, UserConfig::in_memory(), Some(found));
+    let scene = r.driver.scene();
+    assert_eq!(scene.speakers.len(), 1);
+    assert!(scene.speakers[0].airplay_id.is_some());
+    let why = r.app.select_speaker_now(DEN).unwrap_err();
+    assert!(why.contains("714"), "{why}");
+    assert!(!why.contains("AirPlay entry"), "one speaker row, but the error says: {why}");
 }
 
 #[test]
@@ -924,6 +960,90 @@ fn next_report(r: &mut Rig) -> PlaceInput {
     }
 }
 
+fn playing_den_with_office_available(selected_apps: bool) -> (FakeRenderer, FakeRenderer, Rig) {
+    fn room(name: &'static str, volume: &'static str) -> FakeRenderer {
+        FakeRenderer::start(move |req| match req.soap_action() {
+            Some("GetVolume") => Reply::soap_ok("urn:schemas-upnp-org:service:RenderingControl:1",
+                "GetVolume", &[("CurrentVolume", volume)]),
+            None if req.method == "GET" => Reply::ok(&renderer_description(name, &[])),
+            _ => answer(req),
+        })
+    }
+    let den = room("Den", "32");
+    let office = room("Office", "68");
+    let mut cfg = UserConfig::in_memory();
+    cfg.only_some_apps = selected_apps;
+    let mut r = Rig::new(&den, cfg);
+    let found = r.app.discovery.as_ref().unwrap();
+    let mut rows = found.renderers();
+    rows.push(crate::ssdp::fetch_and_parse_device(&office.url("/description.xml"), WAIT, ServiceUrls::AsGiven).unwrap());
+    found.replace(rows);
+    r.advance(1_000); // Both discovered rooms are listed before the pick.
+    r.playing();
+    (den, office, r)
+}
+
+#[test]
+fn a_room_handoff_publishes_the_playing_room_and_its_volume_together() {
+    use crate::model::{command::VolumeOwner, panel::{panel, About, Sign}};
+    // The receiver's GetVolume reply is collected on a separate thread.
+    let wait_for_level = |r: &Rig, level| {
+        let until = Instant::now() + WAIT;
+        while r.app.current_volume() != Some(level) {
+            assert!(Instant::now() < until, "receiver did not report {level}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    for selected_apps in [false, true] {
+        let (_den, _office, mut r) = playing_den_with_office_available(selected_apps);
+        let target = SpeakerId::new("uuid:fake-office");
+        wait_for_level(&r, 32);
+        let before = panel(&r.driver.scene()).place;
+        let volume = before.volume.unwrap();
+        assert_eq!((volume.owner, volume.level), (Some(VolumeOwner::Speaker(id())), 32));
+        assert_eq!(before.state.sign, Sign::Bars);
+        r.send(Command::Switch { place: Place::Speaker(target.clone()), way: None });
+        let ready = next_report(&mut r);
+        let between = panel(&r.driver.scene());
+        assert_eq!(between.place.name, "Den");
+        assert_ne!(between.place.state.sign, Sign::Bars);
+        assert!(between.place.volume.is_none());
+        assert!(matches!(between.about, About::Line { text, .. } if text == "Connecting to Office…"));
+        r.driver.input(ready);
+        r.settle();
+        r.driver.look();
+        wait_for_level(&r, 68);
+        let after = panel(&r.driver.scene()).place;
+        assert_eq!(after.name, "Office");
+        assert_eq!(after.state.sign, Sign::Bars);
+        let volume = after.volume.unwrap();
+        assert_eq!((volume.owner, volume.level), (Some(VolumeOwner::Speaker(target)), 68));
+    }
+}
+
+#[test]
+fn a_stopped_room_is_no_longer_shown_as_playing_during_a_switch() {
+    let mut stale = Vec::new();
+    for selected_apps in [false, true] {
+        let (den, office, mut r) = playing_den_with_office_available(selected_apps);
+        let stops = || den.soap_actions().iter().filter(|a| *a == "Stop").count();
+        let before = stops();
+        r.send(Command::Switch { place: Place::Speaker(SpeakerId::new("uuid:fake-office")), way: None });
+        let ready = next_report(&mut r);
+        assert!(matches!(ready, PlaceInput::Connected { ended: Ended::Ready, .. }));
+        let den_stopped = stops() > before;
+        r.driver.look();
+        let view = crate::model::view::view(r.driver.scene(), None, false, 1);
+        if den_stopped && view.panel.place.name == "Den" && view.panel.place.state.sign == crate::model::panel::Sign::Bars {
+            stale.push(view.status);
+        }
+        r.driver.input(ready);
+        r.settle();
+        assert!(office.soap_actions().contains(&"Play".into()));
+    }
+    assert!(stale.is_empty(), "old room reported playing after Stop: {stale:?}");
+}
+
 #[test]
 fn cancelling_the_second_way_after_it_binds_restores_the_place() {
     let (stopping, stopped) = bounded(1);
@@ -1166,6 +1286,76 @@ fn restoring_an_airplay_level_keeps_the_receiver_muted_until_unmute() {
     assert!((db - crate::airplay::session::volume_pct_to_raop_db(42)).abs() < 0.001);
     r.send(Command::StayOnThisPc);
     r.settle();
+}
+
+fn playing_sendspin_receiver(commands: &[&str]) -> (Rig, SpeakerId, crate::sendspin::server::test_player::Peer) {
+    use crate::sendspin::server::{test_player, SendspinDiscoveryState};
+    let app = App::for_tests();
+    let (renderer, player) = test_player::listen(commands, Some(70));
+    let speaker = SpeakerId::new(&renderer.stable_id());
+    let discovery = SendspinDiscoveryState::new();
+    discovery.insert(renderer);
+    *app.sendspin.discovery.lock().unwrap() = Some(discovery);
+    app.user_config.lock().unwrap().sendspin.enabled = true;
+    let mut r = Rig::on(app);
+    r.send(Command::Switch { place: Place::Speaker(speaker.clone()), way: None });
+    r.settle();
+    r.windows.app_plays("Music", OURS, Some(0.5));
+    r.windows.player("Music", Some(Status::Playing));
+    r.driver.look();
+    assert_eq!(r.driver.situation().doing, Doing::Playing);
+    (r, speaker, player.recv_timeout(WAIT).unwrap())
+}
+
+#[test]
+fn muting_a_volume_only_sendspin_receiver_silences_the_sound() {
+    use crate::model::command::VolumeOwner;
+    use crate::sendspin::ws::WsMessage;
+    let (mut r, speaker, (_peer, heard)) = playing_sendspin_receiver(&["volume"]);
+    let owner = VolumeOwner::Speaker(speaker);
+    let muted = r.driver.command(Surface::Panel, &Command::SetMuted { owner, muted: true });
+    // A control that declines mute and leaves the panel unmuted tells the truth.
+    if muted.is_err() || !r.app.vsync.is_muted() {
+        assert!(!r.app.vsync.is_muted());
+        return;
+    }
+    let tone = crate::http_server::PcmFrame(Arc::new(12_345i16.to_le_bytes().repeat(882 * 2)));
+    let until = Instant::now() + Duration::from_secs(1);
+    let mut chunks = 0;
+    let mut last_peak = 0;
+    let mut player_level = 70;
+    while Instant::now() < until {
+        r.app.hub.publish(tone.clone());
+        match heard.recv_timeout(Duration::from_secs(2)).unwrap() {
+            WsMessage::Binary(bytes) => {
+                chunks += 1;
+                last_peak = bytes[9..].chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs()).max().unwrap();
+            }
+            WsMessage::Text(json) => {
+                let message: serde_json::Value = serde_json::from_str(&json).unwrap();
+                if message == crate::sendspin::proto::player_command_volume(0) { player_level = 0; }
+            }
+            _ => {}
+        }
+    }
+    let still_muted = r.app.vsync.is_muted();
+    r.send(Command::StayOnThisPc);
+    r.settle();
+    assert!(chunks > 0);
+    assert!(!still_muted || player_level == 0 || last_peak == 0, "panel muted, receiver still got peak {last_peak} at nonzero volume");
+}
+
+#[test]
+fn a_player_leaving_for_another_server_ends_playing_in_the_panel() {
+    let (mut r, speaker, (peer, _heard)) = playing_sendspin_receiver(&["volume", "mute"]);
+    peer.send_text(&serde_json::json!({"type":"client/goodbye", "payload":{"reason":"another_server"}}).to_string()).unwrap();
+    assert!(crate::sendspin::server::test_player::eventually(|| r.app.session.lock().unwrap().as_ref()
+        .and_then(|s| s.ended_by_speaker()).as_deref() == Some("another_server")));
+    r.advance(1_000);
+    r.settle();
+    let state = r.driver.situation();
+    assert!(!(state.place_speaker() == Some(&speaker) && state.doing == Doing::Playing),
+        "panel still shows Playing on the player that sent goodbye");
 }
 
 #[test]

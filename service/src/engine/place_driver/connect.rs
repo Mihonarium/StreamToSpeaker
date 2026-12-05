@@ -63,6 +63,7 @@ impl PlaceDriver {
         let gen = job.gen;
         if job.purpose == Purpose::Chime {
             *self.app.hub.chime.lock().unwrap() = Some(crate::http_server::ChimeAttempt {
+                samples: Default::default(),
                 gen, speaker: job.speaker.clone(), evidence: crate::http_server::ChimeEvidence::Unknown, fetched: false,
             });
         }
@@ -334,6 +335,9 @@ fn ended_by(
     blocked_here: bool,
     msg: &str,
 ) -> Ended {
+    if cancel::binding().is_some_and(|job| job.receiver_refusal.get().is_some_and(|reason| reason == msg)) {
+        return Ended::ReceiverRefusal(msg.to_owned());
+    }
     if platform.network.connections().is_empty() {
         return Ended::NoNetwork;
     }
@@ -354,7 +358,7 @@ fn ended_by(
     // The message names the speaker, and a word of its name isn't what
     // went wrong: "Busy Room was too slow to answer" is no busy speaker.
     let lower = without_names(msg, &[app.speaker_name(id), app.speaker_own_name(id)]);
-    if lower.contains("busy") || lower.contains("is playing something else") {
+    if lower.contains("is busy with another source") || lower.contains("is playing something else") {
         return Ended::Busy { who: None };
     }
     if lower.contains("no thread") {

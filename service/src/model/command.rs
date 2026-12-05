@@ -25,7 +25,7 @@ pub enum Surface {
 }
 
 /// One request.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Command {
     /// Apply a phone gesture only while its displayed control still belongs to the same target.
     PhoneControl { target: String, command: Box<Command> },
@@ -93,7 +93,7 @@ pub enum Command {
     CancelSwitch,
     /// The answer to the confirmation that shows (*Switch to Kitchen* or
     /// *Play a test chime*: `yes`; *Cancel* or ×: not).
-    Confirm { yes: bool },
+    Confirm { seq: u64, yes: bool },
     /// The × of the note that says why the sound is on this PC: the note
     /// goes, and the sound stays where it is.
     CloseNote,
@@ -131,7 +131,7 @@ pub enum Command {
 }
 
 /// What a person does in first run.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FirstRunAction {
     /// A click on a row in step 1: a chime on that speaker only.
     Chime(SpeakerId),
@@ -160,7 +160,7 @@ pub enum FirstRunAction {
 }
 
 /// What a delay button or command asks for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DelayStep {
     Remove(u32),
     Add(u32),
@@ -199,7 +199,7 @@ pub enum NoticeKind {
 }
 
 /// Something to open.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Open {
     /// The ordinary window, showing the panel.
     Panel,

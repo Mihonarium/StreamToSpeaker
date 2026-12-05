@@ -311,6 +311,12 @@ fn panel_switch_moves_windows_only_when_ready_and_keeps_both_settings() {
     assert_eq!(r.default(), output(OURS));
     assert_eq!(r.driver.situation().spot, Spot::Speaker(id()));
     assert_eq!(r.windows.default_for(Role::Communications), Some(output(SPEAKERS)));
+    // The speaker's network is saved with the first audio it has fetched.
+    assert!(!r.app.user_config.lock().unwrap().speaker_settings.contains_key(DEN));
+    if let Some(crate::app::ActiveSession::Upnp(room)) = r.app.session.lock().unwrap().as_ref() {
+        room.samples.delivered();
+    }
+    r.driver.look();
     let cfg = r.app.user_config.lock().unwrap();
     let kept = cfg.sound_place.as_ref().unwrap();
     assert_eq!((&kept.place, &kept.named), (&Some(id()), &Some(id())));
@@ -397,6 +403,46 @@ fn a_short_sound_replays_once_without_connecting() {
         ]
     );
     assert!(fake.soap_actions().is_empty());
+}
+
+#[test]
+fn only_short_system_audio_captured_on_the_app_replays_without_waking_the_room() {
+    for selected_apps in [false, true] {
+        for (endpoint, samples, replay) in [(OURS, 2, true), (OURS, 16, false), (SPEAKERS, 2, false)] {
+            let mut cfg = remembered();
+            cfg.only_some_apps = selected_apps;
+            let mut r = Rig::on(App::with_settings(App::test_config(), cfg, None, None));
+            r.advance(3_010);
+            r.windows.app_plays("System", endpoint, Some(0.5));
+            for _ in 0..samples { r.advance(250); }
+            r.app.capture_tap.get().unwrap().block(&[6, 8]);
+            r.windows.app_plays("System", endpoint, None);
+            r.advance(1_500);
+            r.settle();
+            assert_eq!(r.windows.passed().iter().filter(|event| **event == wrote(1)).count(), usize::from(replay));
+            assert!(r.driver.jobs.is_empty() && r.driver.bound().is_none());
+            assert_eq!(r.driver.situation().place_speaker(), Some(&id()));
+        }
+    }
+}
+
+#[test]
+fn a_system_alert_is_heard_locally_while_the_saved_speaker_is_idle() {
+    let mut r = Rig::on(App::with_settings(App::test_config(), remembered(), None, None));
+    r.advance(3_010);
+    assert_eq!(r.default(), output(OURS));
+    assert!(r.driver.bound().is_none());
+    r.windows.app_plays("System", OURS, Some(0.5));
+    r.advance(250);
+    r.app.capture_tap.get().unwrap().block(&[0, 0, 0, 6, 8, 9]);
+    r.windows.app_plays("System", OURS, None);
+    r.advance(1_100);
+    r.advance(250);
+    r.settle();
+    let writes = r.windows.passed();
+    assert!(writes.contains(&Passed::Wrote { frames: 2, rate: WIRE_SAMPLE_RATE, channels: WIRE_CHANNELS }),
+        "no local write for the two captured system-alert frames: {writes:?}");
+    assert_eq!(r.driver.situation().place_speaker(), Some(&id()));
 }
 
 #[test]
@@ -747,6 +793,32 @@ fn a_late_windows_failure_leaves_the_new_speaker_playing() {
 }
 
 #[test]
+fn returning_playback_restores_the_output_previously_used_by_each_windows_role() {
+    use crate::platform::{fake::MONITOR, Outputs};
+    let mut results = Vec::new();
+    for leave in [Some(Command::StayOnThisPc), None, Some(Command::Quit)] {
+        let den = FakeRenderer::start(answer);
+        let mut r = Rig::new(&den, UserConfig::in_memory());
+        r.windows.set_output_on(MONITOR, true);
+        r.windows.set_default(&output(MONITOR), &[Role::Multimedia]).unwrap();
+        r.driver.look();
+        r.playing();
+        assert_eq!(r.default(), output(OURS));
+        assert_eq!(r.windows.default_for(Role::Multimedia), Some(output(OURS)));
+        if let Some(command) = leave {
+            r.send(command);
+        } else {
+            r.app.user_config.lock().unwrap().only_some_apps = true;
+            r.driver.look();
+        }
+        r.settle();
+        results.push((r.default(), r.windows.default_for(Role::Multimedia), r.windows.default_for(Role::Communications)));
+    }
+    let original = (output(SPEAKERS), Some(output(MONITOR)), Some(output(SPEAKERS)));
+    assert_eq!(results, vec![original; 3], "playback roles after This PC, selected apps and Quit");
+}
+
+#[test]
 fn chosen_apps_wait_for_both_playback_roles_to_return() {
     let fake = FakeRenderer::start(answer);
     let mut r = Rig::new(&fake, UserConfig::in_memory());
@@ -782,6 +854,117 @@ fn taking_playback_needs_both_roles_even_after_the_console_change_arrives() {
     assert_eq!(r.windows.default_for(Role::Multimedia), Some(output(SPEAKERS)));
     assert!(s.standing.contains(&Standing::WindowsDidntSwitch { speaker: id() }));
     assert!(r.driver.bound().is_none());
+}
+
+#[test]
+fn pc_volume_readout_mute_and_phone_gestures_follow_the_named_output() {
+    use crate::model::{command::VolumeOwner, phone, view::view};
+    use crate::platform::{fake::MONITOR, Outputs};
+    for selected_apps in [false, true] {
+        let mut r = Rig::on(App::for_tests());
+        r.app.user_config.lock().unwrap().only_some_apps = selected_apps;
+        r.windows.set_output_on(MONITOR, true);
+        r.windows.set_volume(&output(MONITOR), 65, false).unwrap();
+        r.windows.app_plays("Music", MONITOR, Some(0.5));
+        r.driver.look();
+        let v = view(r.driver.scene(), None, false, 1);
+        let volume = v.panel.place.volume.unwrap();
+        let owner = VolumeOwner::PcOutput(output(MONITOR));
+        assert_eq!((volume.owner, volume.level), (Some(owner.clone()), 65));
+        let mute = phone::guarded(&v.scene, Command::SetMuted { owner, muted: true });
+        r.send(mute.clone());
+        assert_eq!(r.windows.volume(&output(MONITOR)), Some((65, true)));
+        r.windows.app_plays("Music", MONITOR, None);
+        r.advance(6_000);
+        assert_eq!(r.driver.command(Surface::Phone, &mute), Err(Refusal::ControlChanged));
+        assert_eq!(r.windows.volume(&output(SPEAKERS)), Some((40, false)));
+    }
+}
+
+#[test]
+fn the_pc_volume_control_adjusts_the_only_output_playing_music() {
+    use crate::platform::{fake::MONITOR, Outputs};
+    let mut r = Rig::on(App::for_tests());
+    r.windows.set_output_on(MONITOR, true);
+    r.windows.set_volume(&output(MONITOR), 65, false).unwrap();
+    r.windows.app_plays("Music", MONITOR, Some(0.5));
+    r.driver.look();
+    assert_eq!(r.default(), output(SPEAKERS));
+    let place = crate::model::panel::panel(&r.driver.scene()).place;
+    let owner = place.volume.unwrap().owner.unwrap();
+    r.send(Command::SetVolume { owner, level: 8 });
+    assert_eq!((r.windows.volume(&output(SPEAKERS)), r.windows.volume(&output(MONITOR))),
+        (Some((40, false)), Some((8, false))), "slider below {:?}", place.state.text);
+}
+
+#[test]
+fn relaunch_uses_the_pc_output_chosen_in_windows_while_the_app_was_closed() {
+    use crate::platform::{fake::MONITOR, Outputs};
+    let mut first = Rig::on(App::for_tests());
+    let windows = first.windows.clone();
+    windows.set_output_on(MONITOR, true);
+    windows.set_volume(&output(MONITOR), 65, false).unwrap();
+    first.driver.look();
+    first.send(Command::SwitchOutput(output(MONITOR)));
+    first.settle();
+    assert_eq!(first.default(), output(MONITOR));
+    first.send(Command::Quit);
+    let saved = first.app.user_config.lock().unwrap().clone();
+    drop(first);
+
+    windows.choose_in_windows(SPEAKERS);
+    windows.app_plays("Music", SPEAKERS, Some(0.5));
+    let app = App::with_settings(App::test_config(), saved, None, None);
+    let mut r = Rig::with_platform(app, windows.clone(), windows.platform());
+    r.driver.look();
+    let panel = crate::model::panel::panel(&r.driver.scene());
+    let owner = panel.place.volume.unwrap().owner.unwrap();
+    r.send(Command::SetVolume { owner, level: 7 });
+    assert_eq!((windows.volume(&output(SPEAKERS)), windows.volume(&output(MONITOR))),
+        (Some((7, false)), Some((65, false))), "the first slider must adjust the current Windows output");
+}
+
+#[test]
+fn either_playback_role_can_refuse_a_pc_pick_and_a_later_click_retries_both() {
+    use crate::platform::{fake::MONITOR, PLAYBACK_ROLES};
+    for &role in PLAYBACK_ROLES {
+        let mut r = Rig::on(App::for_tests());
+        r.windows.set_output_on(MONITOR, true);
+        r.windows.refuse_role(Some(role));
+        r.send(Command::SwitchOutput(output(MONITOR)));
+        // The first scene and the persisted choice after the refusal agree.
+        assert_eq!(r.driver.scene().situation.pc_output, Some(output(SPEAKERS)));
+        r.settle();
+        assert_eq!(r.driver.situation().pc_output, Some(output(SPEAKERS)));
+        assert_ne!(r.driver.core.kept().pc_output, Some(output(MONITOR)));
+        r.windows.refuse_role(None);
+        r.send(Command::SwitchOutput(output(MONITOR)));
+        assert!(PLAYBACK_ROLES.iter().all(|&rle| r.windows.default_for(rle) == Some(output(MONITOR))));
+    }
+}
+
+#[test]
+fn a_refused_pc_output_stays_unselected_and_can_be_picked_again() {
+    use crate::model::command::VolumeOwner;
+    use crate::platform::fake::MONITOR;
+    use crate::platform::Outputs;
+    let mut r = Rig::on(App::for_tests());
+    r.windows.set_output_on(MONITOR, true);
+    r.windows.set_volume(&output(MONITOR), 65, false).unwrap();
+    r.windows.app_plays("Music", SPEAKERS, Some(0.5));
+    r.driver.look();
+    r.windows.refuse_switches(true);
+    r.send(Command::SwitchOutput(output(MONITOR)));
+    r.settle();
+    assert_eq!(r.default(), output(SPEAKERS));
+    let refused = r.driver.situation().pc_output;
+    let volume = crate::model::panel::panel(&r.driver.scene()).place.volume.and_then(|v| v.owner);
+
+    r.windows.refuse_switches(false);
+    r.send(Command::SwitchOutput(output(MONITOR)));
+    r.settle();
+    assert_eq!((refused, volume, r.default(), r.windows.default_for(Role::Multimedia)),
+        (Some(output(SPEAKERS)), Some(VolumeOwner::PcOutput(output(SPEAKERS))), output(MONITOR), Some(output(MONITOR))));
 }
 
 #[test]
@@ -1139,8 +1322,8 @@ fn cancelling_the_routing_question_restores_chosen_apps_only_for_the_playing_spe
             let settings = AppSettings::new(r.app.clone());
             settings.act(Act::WhatPlays(WhatPlays::Everything));
             r.driver.look();
-            assert!(r.driver.situation().confirm_in_panel.is_some());
-            r.driver.command(surface, &Command::Confirm { yes: false }).unwrap();
+            let question = r.driver.situation().confirm_in_panel.unwrap();
+            r.driver.command(surface, &Command::Confirm { seq: question.seq, yes: false }).unwrap();
             r.driver.look();
             r.settle();
             assert_eq!(settings.general().what_plays, Some(if playing { WhatPlays::OnlySentApps } else { WhatPlays::Everything }));
@@ -1284,6 +1467,23 @@ fn calls_follow_the_setting_and_return_to_their_own_device() {
     r.settle();
     assert_eq!(r.windows.default_for(Role::Communications), Some(monitor));
     assert_eq!(r.default(), output(SPEAKERS));
+}
+
+impl PlaceDriver {
+    /// Hold the core's connect request in this fixture. The panel command
+    /// joins the pending request, so its driver effects run without a socket.
+    pub(crate) fn connect_in_memory(&mut self, cmd: Command) {
+        let now = self.clock();
+        let world = self.observe(now, false).world;
+        let (result, actions) = self.core.command(Surface::Panel, &cmd, &world, now);
+        result.unwrap();
+        let gen = actions.into_iter().find_map(|d| match d {
+            Do::Connect(job) => Some(job.gen),
+            _ => None,
+        }).expect("a pending connection");
+        self.command(Surface::Panel, &cmd).unwrap();
+        self.core.event(Event::Connected { gen, ended: Ended::Ready }, &world, now);
+    }
 }
 
 #[test]

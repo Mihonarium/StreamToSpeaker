@@ -129,13 +129,13 @@ fn volume(
     let cy = VOLUME_TOP + HIT / 2.0;
     let mute = square(origin + vec2(ICON, cy), HIT);
     let resp = inside(ui, mute, |ui| crate::ui::enabled_ui(ui, enabled, |u| {
-        IconButton::new(
+        u.push_id(&v.owner, |u| IconButton::new(
             if v.muted { Icon::Mute } else { Icon::Volume },
             &v.mute_spoken,
         )
         .size(HIT, SMALL_LINE)
         .enabled(enabled)
-        .show(u)
+        .show(u)).inner
     }));
     let cmd = v.owner.clone().map(|owner| Command::SetMuted {
         owner,

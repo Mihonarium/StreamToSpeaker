@@ -732,20 +732,20 @@ impl MaCodeDialog {
 pub struct ReportDialog {
     what: String,
     pub(super) parts: Option<ReportParts>,
-    /// The report as made for these parts, when (egui's seconds): made
-    /// again when they change, or once it is [`REPORT_FRESH_FOR`] old. With
-    /// the log in it, making it reads the whole log file.
-    made: Option<(ReportParts, f64, String)>,
+    speaker: Option<String>,
+    /// The reviewed snapshot, shared by preview, copy, save and issue creation.
+    made: Option<(ReportParts, String)>,
     /// The last thing done with it, said under the preview.
     pub(super) done: Option<(Mark, String)>,
     pub(super) saving: Option<crossbeam_channel::Receiver<ReportSave>>,
     reveal_result: bool,
 }
 
-/// How long the report shown stays as it was made (seconds).
-const REPORT_FRESH_FOR: f64 = 2.0;
-
 impl ReportDialog {
+    pub fn for_speaker(id: Option<&crate::model::SpeakerId>) -> Self {
+        Self { speaker: id.map(|id| id.as_str().to_owned()), ..Self::default() }
+    }
+
     /// With *What happened?* already typed (for pictures).
     pub fn with_text(what: &str) -> Self {
         ReportDialog { what: what.into(), ..Default::default() }
@@ -787,6 +787,7 @@ impl ReportDialog {
             body(ui, &w!(lang, SetWhatHappened));
             let edit = egui::TextEdit::multiline(&mut self.what).desired_rows(2).desired_width(f32::INFINITY).font(t.font(size::BODY));
             let r = ui.add(crate::ui::inputs::text_edit(edit, true));
+            if r.changed() { self.done = None; }
             r.widget_info(|| WidgetInfo::labeled(WidgetType::TextEdit, true, w!(lang, SetWhatHappened)));
             ui.spacing_mut().item_spacing.x = 24.0;
             let columns = if ui.available_width() < 500.0 { 1 } else { 2 };
@@ -812,21 +813,23 @@ impl ReportDialog {
                 }
                 {
                     let included = self.parts.unwrap();
-                    let now = cols[columns - 1].input(|i| i.time);
-                    let fresh = self
-                        .made
-                        .as_ref()
-                        .is_some_and(|(parts, at, _)| *parts == included && now - at < REPORT_FRESH_FOR);
-                    if !fresh {
-                        self.made = Some((included, now, port.report(included)));
+                    let ui = &mut cols[columns - 1];
+                    ui.horizontal_wrapped(|ui| {
+                        body(ui, &w!(lang, SetPreview));
+                        if Button::standard(&w!(lang, SetRefreshReport)).small().show(ui).clicked() {
+                            self.made = None;
+                            self.done = None;
+                        }
+                    });
+                    if self.made.as_ref().is_none_or(|(parts, _)| *parts != included) {
+                        if self.made.is_some() { self.done = None; }
+                        self.made = Some((included, port.report_for(included, self.speaker.as_deref())));
                     }
-                    text = self.made.as_ref().map(|(_, _, made)| made.clone()).unwrap_or_default();
+                    text = self.made.as_ref().unwrap().1.clone();
                     if !self.what.trim().is_empty() {
                         text = format!("{}\n\n{text}", self.what.trim());
                     }
-                    let ui = &mut cols[columns - 1];
                     ui.vertical(|ui| {
-                        body(ui, &w!(lang, SetPreview));
                         egui::Frame::none().fill(t.c.card).stroke(t.card_stroke()).rounding(radius::CARD).inner_margin(10.0).show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             egui::ScrollArea::vertical().max_height(190.0).auto_shrink([false, true]).show(ui, |ui| mono(ui, &text));

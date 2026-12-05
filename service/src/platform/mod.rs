@@ -394,11 +394,39 @@ pub trait OurDevice: Send + Sync {
     fn settle(&self, _max: std::time::Duration) {}
 }
 
+/// The physical outputs Windows used before the app took each playback role.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PlaybackBack {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub console: Option<PcOutputId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multimedia: Option<PcOutputId>,
+}
+
+impl PlaybackBack {
+    pub(crate) fn is_empty(&self) -> bool { self.console.is_none() && self.multimedia.is_none() }
+
+    pub(crate) fn available(mut self, active: impl Fn(&PcOutputId) -> bool) -> Self {
+        self.console = self.console.filter(&active);
+        self.multimedia = self.multimedia.filter(active);
+        self
+    }
+
+    pub(crate) fn output(&self, role: Role) -> Option<&PcOutputId> {
+        match role {
+            Role::Console => self.console.as_ref(),
+            Role::Multimedia => self.multimedia.as_ref(),
+            Role::Communications => None,
+        }
+    }
+}
+
 /// The defaults the app can return and the name to leave on its device.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HandbackPlan {
     pub our_output: Option<PcOutputId>,
     pub playback: Option<PcOutputId>,
+    pub original: PlaybackBack,
     pub calls: Option<PcOutputId>,
     pub name: String,
 }
@@ -408,24 +436,25 @@ impl HandbackPlan {
     #[cfg(any(windows, test))]
     fn before_driver(outputs: &dyn Outputs) -> Self {
         let default: Vec<_> = outputs.default_output().into_iter().collect();
-        Self::for_outputs(outputs, &default, outputs.calls_output(), crate::model::view::device_name_not_running(crate::model::text::Lang::English))
+        Self::for_outputs(outputs, &default, PlaybackBack::default(), outputs.calls_output(), crate::model::view::device_name_not_running(crate::model::text::Lang::English))
     }
 
     #[cfg(any(windows, test))]
-    pub(crate) fn for_outputs(outputs: &dyn Outputs, used_last: &[PcOutputId], saved_calls: Option<PcOutputId>, name: String) -> Self {
+    pub(crate) fn for_outputs(outputs: &dyn Outputs, used_last: &[PcOutputId], original: PlaybackBack, saved_calls: Option<PcOutputId>, name: String) -> Self {
         let ours = outputs.our_output();
         let active: Vec<_> = outputs.list().into_iter().filter(|o| Some(&o.id) != ours.as_ref())
             .map(|o| crate::engine::place::OutputWorld { id: o.id, kind: o.kind, name: o.name }).collect();
         let pc = crate::engine::place::outputs::pc_own_output(used_last, &active);
         let calls = saved_calls.filter(|id| active.iter().any(|o| o.id == *id)).or_else(|| pc.clone());
-        Self { our_output: ours, calls, playback: pc, name }
+        let original = original.available(|id| active.iter().any(|o| o.id == *id));
+        Self { our_output: ours, calls, playback: pc, original, name }
     }
 
     fn return_roles(&self, lookup: impl FnOnce() -> Option<PcOutputId>,
         mut current: impl FnMut(Role) -> Option<PcOutputId>, mut set: impl FnMut(&PcOutputId, Role) -> Result<(), String>) {
         let Some(ours) = self.our_output.clone().or_else(lookup) else { return };
         for &role in ALL_ROLES {
-            let target = if role == Role::Communications { &self.calls } else { &self.playback };
+            let target = if role == Role::Communications { self.calls.as_ref() } else { self.original.output(role).or(self.playback.as_ref()) };
             let Some(target) = target else { continue };
             if current(role).as_ref() != Some(&ours) { continue; }
             let _ = set(target, role);

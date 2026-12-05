@@ -63,6 +63,8 @@ pub struct MainWindow {
     pub panel: panel::PanelUi,
     pub pages: Vec<OpenView>,
     pub(crate) welcome: Option<(FirstRunPage, ViewState)>,
+    opening_control: Option<(f64, egui::Id)>,
+    restore_focus: Option<egui::Id>,
     pub geometry: Geometry,
     /// Windows says it is minimized.
     pub minimized: bool,
@@ -76,6 +78,8 @@ impl MainWindow {
             panel,
             pages: Vec::new(),
             welcome: None,
+            opening_control: None,
+            restore_focus: None,
             geometry: Geometry::new(chosen, monitor),
             minimized: false,
         }
@@ -108,22 +112,27 @@ impl MainWindow {
 
     pub fn home(&mut self) {
         if !self.has_draft() {
+            self.restore_focus = self.pages.first().and_then(|(_, state)| state.opener);
             self.pages.clear();
-            self.panel.focus_place();
+            if self.restore_focus.is_none() { self.panel.focus_place(); }
         }
     }
 
     pub fn page(&mut self, view: Box<dyn ViewContent>, push: bool) {
         if let Some((current, _)) = self.pages.last_mut() { current.hidden(); }
-        if !push {
-            self.home();
+        let mut state = ViewState::opened();
+        state.opener = self.opening_control.take().map(|(_, id)| id);
+        if !push && !self.pages.is_empty() && !self.has_draft() {
+            state.opener = self.pages.first().and_then(|(_, root)| root.opener);
+            self.pages.clear();
         }
-        self.pages.push((view, ViewState::opened()));
+        self.restore_focus = None;
+        self.pages.push((view, state));
     }
 
     pub fn back(&mut self) {
-        self.pages.pop();
-        if self.pages.is_empty() {
+        self.restore_focus = self.pages.pop().and_then(|(_, state)| state.opener);
+        if self.pages.is_empty() && self.restore_focus.is_none() {
             self.panel.focus_place();
         }
     }
@@ -142,7 +151,25 @@ impl MainWindow {
         let page = !self.pages.is_empty() || snap.scene.situation.first_run.is_some();
         let minimum_height = if page { MIN_HEIGHT } else { 0.0 };
         super::fit_content(ui, vec2(WIDTH, minimum_height), |ui| {
-            self.draw_column(ui, snap, tray, height.max(minimum_height))
+            let body = self.draw_column(ui, snap, tray, height.max(minimum_height));
+            if let Some(id) = self.restore_focus.take() {
+                if let Some(opener) = ui.ctx().read_response(id).filter(|r| r.enabled()) {
+                    opener.request_focus();
+                } else if let Some((_, parent)) = self.pages.last_mut() {
+                    parent.focus_back = true;
+                } else if self.welcome.is_none() {
+                    self.panel.focus_place();
+                }
+                ui.ctx().request_repaint();
+            }
+            let time = ui.input(|i| i.time);
+            if body.asks.iter().any(|a| matches!(a, Ask::View(_) | Ask::Open(_) | Ask::Command(Command::Open(_))))
+                || body.commands.iter().any(|c| matches!(c, Command::Open(_))) {
+                self.opening_control = ui.ctx().interaction_snapshot(|i| i.clicked).or_else(|| ui.memory(|m| m.focused())).map(|id| (time, id));
+            } else if self.opening_control.is_some_and(|(at, _)| at != time) {
+                self.opening_control = None;
+            }
+            body
         })
     }
 
@@ -409,6 +436,107 @@ mod tests {
     use super::*;
     use crate::model::{fake::ScriptedEngine, Port, SpeakerId, Surface};
     use crate::shell::{Desktop, FakeDesktop, ShellOptions, Views};
+
+    #[test]
+    fn returning_from_settings_restores_focus_to_its_opener() {
+        use crate::{settings::{scripted::ScriptedSettings, views::SettingsViews}, ui::{preview, theme::Mode}};
+        let snap = ScriptedEngine::new("kitchen-playing").snapshot();
+        let views = SettingsViews::new(std::sync::Arc::new(ScriptedSettings::new()));
+        let mut window = MainWindow::new(None, None);
+        let ctx = preview::context(crate::fonts::definitions(&[], &mut |_| None).0, Mode::Light);
+        ctx.enable_accesskit();
+        let mut time = 0.0;
+        let mut frame = |window: &mut MainWindow, key: Option<egui::Key>| {
+            time += 0.05;
+            let mut input = preview::input(vec2(WIDTH, 900.0), 1.0, time);
+            if let Some(key) = key {
+                input.events.extend([true, false].map(|pressed| egui::Event::Key {
+                    key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE,
+                }));
+            }
+            let mut body = None;
+            let out = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
+                    body = Some(window.draw(ui, &snap, true, 900.0));
+                });
+            });
+            let tree = out.platform_output.accesskit_update.unwrap();
+            let focus = tree.nodes.iter().find(|(id, _)| *id == tree.focus)
+                .and_then(|(_, n)| n.name()).unwrap_or_default().to_owned();
+            (body.unwrap(), focus)
+        };
+        let mut focus = frame(&mut window, None).1;
+        for _ in 0..40 {
+            if focus == "Settings" { break; }
+            frame(&mut window, Some(egui::Key::Tab));
+            focus = frame(&mut window, None).1;
+        }
+        assert_eq!(focus, "Settings");
+        let open = frame(&mut window, Some(egui::Key::Enter)).0;
+        assert_eq!(open.commands, [Command::Open(Open::Settings)]);
+        window.page(views.view(&Open::Settings, &snap).unwrap(), false);
+        frame(&mut window, None);
+        assert_eq!(frame(&mut window, None).1, "Back");
+        let back = frame(&mut window, Some(egui::Key::Enter)).0;
+        assert!(matches!(back.asks.as_slice(), [Ask::Back]));
+        window.back();
+        frame(&mut window, None);
+        let focus = frame(&mut window, None).1;
+        assert_eq!(focus, "Settings", "Back from Settings focused {focus:?}");
+    }
+
+    #[test]
+    fn each_back_returns_to_the_clicked_opener_on_the_parent_page_or_panel() {
+        use crate::{settings::{scripted::ScriptedSettings, views::SettingsViews}, ui::{preview, theme::Mode}};
+        for sample in ["kitchen-playing", "pc-welcome-pick"] {
+            let snap = ScriptedEngine::new(sample).snapshot();
+            let views = SettingsViews::new(std::sync::Arc::new(ScriptedSettings::new()));
+            let mut window = MainWindow::new(None, None);
+            let ctx = preview::context(crate::fonts::definitions(&[], &mut |_| None).0, Mode::Light);
+            ctx.enable_accesskit();
+            let mut time = 0.0;
+            let mut frame = |window: &mut MainWindow, events| {
+                time += 0.05;
+                let mut input = preview::input(vec2(WIDTH, 4200.0), 1.0, time);
+                input.events = events;
+                let mut asks = Vec::new();
+                let out = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
+                        let body = window.draw(ui, &snap, true, 4200.0);
+                        asks.extend(body.asks);
+                        asks.extend(body.commands.into_iter().map(Ask::Command));
+                    });
+                });
+                (asks, out.platform_output.accesskit_update.unwrap())
+            };
+            let mut openers = Vec::new();
+            for label in ["Settings", "About"] {
+                let (_, tree) = frame(&mut window, vec![]);
+                let (id, node) = tree.nodes.iter().find(|(_, n)| n.name() == Some(label)).unwrap();
+                openers.push(*id);
+                let bounds = node.bounds().unwrap();
+                let pos = pos2((bounds.x0 + bounds.x1) as f32 * 0.5, (bounds.y0 + bounds.y1) as f32 * 0.5);
+                frame(&mut window, vec![egui::Event::PointerMoved(pos)]);
+                let click = |pressed| vec![egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: Default::default() }];
+                frame(&mut window, click(true));
+                let (asks, _) = frame(&mut window, click(false));
+                let view = asks.into_iter().find_map(|ask| match ask {
+                    Ask::View(view) => Some(view),
+                    Ask::Open(open) | Ask::Command(Command::Open(open)) => views.view(&open, &snap),
+                    _ => None,
+                }).unwrap_or_else(|| panic!("{sample}: {label} did not open"));
+                window.page(view, true);
+                frame(&mut window, vec![]);
+            }
+            for id in openers.into_iter().rev() {
+                let escape = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+                assert!(frame(&mut window, vec![escape]).0.iter().any(|a| matches!(a, Ask::Back)));
+                window.back();
+                frame(&mut window, vec![]);
+                assert_eq!(frame(&mut window, vec![]).1.focus, id, "{sample}");
+            }
+        }
+    }
 
     #[test]
     fn escape_in_the_ordinary_panel_cancels_a_pick_or_a_reconnection() {

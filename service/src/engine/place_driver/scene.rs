@@ -45,12 +45,18 @@ impl PlaceDriver {
                 _ => {}
             }
         }
+        // Until the pick commits, the old room may already have released its stream.
+        // Use one binding for its playback state, volume and connection identity.
+        let (connection, place_level, room_only) = self.place_controls(situation.place_speaker(), situation.picking.is_some());
+        if situation.place_speaker().is_some() && connection == 0 && situation.doing == crate::model::situation::Doing::Playing {
+            situation.doing = crate::model::situation::Doing::NothingPlaying;
+        }
         let place = situation.place_speaker();
         // A Sonos room inside another room's group has no row of its own
         // (while it is still the place, line 1 names it by its row); a
         // note about it still names it.
         let mut unlisted = Vec::new();
-        let speakers = w
+        let mut speakers: Vec<_> = w
             .speakers
             .iter()
             .zip(&situation.speakers)
@@ -65,34 +71,21 @@ impl PlaceDriver {
                 self.scene_row(self.ids.get(i), row, state, keep, &obs)
             })
             .collect();
+        if let Some(room) = speakers.iter_mut().find(|s| Some(&s.id) == place) {
+            let checking_short = situation.picking.as_ref().map_or(room.way == WayChoice::AirPlayShort,
+                |pick| pick.speaker == room.id && pick.way == WayChoice::AirPlayShort);
+            let id = self.app_id(&room.id, WayChoice::AirPlayShort);
+            room.realtime.back_to_buffered = checking_short && room.offers(WayChoice::AirPlaySteady)
+                && self.app.realtime_recovery.lock().unwrap().as_ref().is_some_and(|(of, until)| of == &id && now.mono_ms < *until);
+        }
         let pc = situation
-            .pc_output
-            .as_ref()
+            .pc_volume_output()
             .and_then(|id| self.platform.outputs.volume(id))
             .map(|(value, muted)| Level {
                 value,
                 muted,
                 limit: None,
             });
-        let place_level = place.and_then(|id| {
-            if id.is_music_assistant() {
-                let mut level = Level::at(self.app.ma_level());
-                if let Some(before) = self.ma_before_mute.filter(|_| level.value == 0) {
-                    level.value = before;
-                    level.muted = true;
-                }
-                return Some(level);
-            }
-            let (bound, _) = self.session_of(id)?;
-            Some(Level {
-                value: self.app.current_volume()?.min(100) as u8,
-                muted: self.app.vsync.is_muted(),
-                limit: self
-                    .app
-                    .volume_limit(&bound)
-                    .or_else(|| self.app.volume_limit(id.as_str())),
-            })
-        });
         let progress = place
             .and_then(|id| {
                 let d = self
@@ -121,8 +114,26 @@ impl PlaceDriver {
         // Before the scene: its fields below hold the settings' lock until
         // the scene is made, and these facts take that lock too.
         let notices = self.notices();
+        let playback_issue = if connection != 0 && situation.doing == crate::model::situation::Doing::Playing
+            && !self.app.playback_starting(connection) {
+            use crate::app::UpnpReception;
+            use crate::model::scene::PlaybackIssue;
+            let issue = if self.app.selected_session_dead()
+                || place.is_some_and(SpeakerId::is_music_assistant) && !w.music_assistant_playing {
+                Some(PlaybackIssue::Disconnected)
+            } else {
+                match self.app.upnp_reception(connection) {
+                    Some(UpnpReception::NoReader) => Some(PlaybackIssue::NoReader),
+                    Some(UpnpReception::Other(_)) => Some(PlaybackIssue::OtherReader),
+                    None if matches!(self.app.speaker_reached_this_pc(), Some(crate::airplay::Reached::No { silent: true })) =>
+                        Some(PlaybackIssue::ClockNotReached),
+                    _ => None,
+                }
+            };
+            if self.app.session_number() == connection { issue } else { Some(PlaybackIssue::Disconnected) }
+        } else { None };
         let scene = Scene {
-            connection: place.and_then(|id| self.session_of(id)).map_or(0, |(_, n)| n),
+            connection, playback_issue,
             attempt: self.core.switch_generation(),
             lang: self.lang,
             start_at_sign_in: matches!(situation.first_run, Some(crate::model::situation::FirstRunStep::Three { .. })) && crate::autostart::is_enabled(),
@@ -132,6 +143,7 @@ impl PlaceDriver {
             unlisted,
             outputs: obs.outputs,
             volume: VolumeFacts {
+                room_only,
                 pc,
                 place: place_level,
             },
@@ -143,6 +155,33 @@ impl PlaceDriver {
             notices,
         };
         (scene, obs.ours)
+    }
+
+    fn place_controls(&self, place: Option<&SpeakerId>, switching: bool) -> (u64, Option<Level>, Option<String>) {
+        let Some(id) = place else { return (0, None, None) };
+        let session = self.app.session.lock().unwrap();
+        let bound = session.as_ref().map(|s| s.stable_id()).filter(|key| self.speaker_of(key) == *id);
+        let number = bound.as_ref().map_or(0, |_| self.app.session_number());
+        if id.is_music_assistant() && (bound.is_some() || !switching) {
+            let mut level = Level::at(self.app.ma_level());
+            if let Some(before) = self.ma_before_mute.filter(|_| level.value == 0) {
+                level.value = before;
+                level.muted = true;
+            }
+            return (number, Some(level), None);
+        }
+        let Some(key) = bound else { return (0, None, None) };
+        let level = self.app.current_volume().map(|value| (value.min(100) as u8, self.app.vsync.is_muted()));
+        let room_only = match session.as_ref() {
+            Some(crate::app::ActiveSession::Upnp(s)) if s.renderer.is_group() && s.renderer.group_volume_control_url().is_none() =>
+                Some(s.renderer.room_name().to_owned()),
+            _ => None,
+        };
+        drop(session);
+        (number, level.map(|(value, muted)| Level {
+            value, muted,
+            limit: self.app.volume_limit(&key).or_else(|| self.app.volume_limit(id.as_str())),
+        }), room_only)
     }
 
     /// What the notice line can say now.
@@ -278,7 +317,6 @@ impl PlaceDriver {
             // Real time choice belongs on its line.
             realtime.heard = settings.realtime_answer;
             realtime.failed = settings.realtime_start_failed;
-            realtime.back_to_buffered = self.realtime_until.get(id).is_some_and(|until| self.clock().mono_ms < *until);
             carried_delay = self.app.delay_carried_over(&ap.id, ap.kind);
         }
         let airplay_id = ids.and_then(|s| s.airplay.as_deref());

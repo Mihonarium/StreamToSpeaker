@@ -179,7 +179,7 @@ impl Contents for SettingsContents {
                 self.port.act(if *open == Open::SettingsFolder { Act::OpenSettingsFolder } else { Act::ShowSettingsCopy });
                 None
             }
-            Open::ReportProblem => self.dialog(Dialog::Report(Default::default())),
+            Open::ReportProblem => self.dialog(Dialog::Report(crate::settings::ReportDialog::for_speaker(snap.scene.situation.place_speaker()))),
             Open::SoundSettings => {
                 (self.open_windows_page)(WindowsPage::Sound);
                 None

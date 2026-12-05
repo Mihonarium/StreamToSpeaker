@@ -29,9 +29,9 @@ pub struct Renderer {
     /// SetAVTransportURI / Play / Stop endpoint.
     pub av_transport_control_url: String,
     /// SetVolume / SetMute / GetVolume endpoint.
-    pub rendering_control_control_url: String,
+    pub rendering_control_control_url: Option<String>,
     /// Event subscription URL for RenderingControl.
-    pub rendering_control_event_url: String,
+    pub rendering_control_event_url: Option<String>,
     /// Event subscription URL for AVTransport (handy for transport state).
     pub av_transport_event_url: Option<String>,
     /// GetProtocolInfo endpoint: the ConnectionManager of the device that
@@ -161,8 +161,8 @@ fn same_device(a: &Renderer, b: &Renderer) -> bool {
     a.friendly_name == b.friendly_name
         && a.model_name == b.model_name
         && url_path(&a.av_transport_control_url) == url_path(&b.av_transport_control_url)
-        && url_path(&a.rendering_control_control_url) == url_path(&b.rendering_control_control_url)
-        && url_path(&a.rendering_control_event_url) == url_path(&b.rendering_control_event_url)
+        && a.rendering_control_control_url.as_deref().map(url_path) == b.rendering_control_control_url.as_deref().map(url_path)
+        && a.rendering_control_event_url.as_deref().map(url_path) == b.rendering_control_event_url.as_deref().map(url_path)
 }
 
 /// One entry for a device: `control` is the entry used to control it,
@@ -477,13 +477,12 @@ impl Renderer {
     /// The event URL our GENA volume-sync subscription should use:
     /// GroupRenderingControl for a group (GroupVolume events reflect the
     /// group slider), plain RenderingControl otherwise.
-    pub fn volume_event_url(&self) -> &str {
-        if self.is_group() {
-            if let Some(u) = self.group_rendering_control_event_url.as_deref() {
-                return u;
-            }
+    pub fn volume_event_url(&self) -> Option<&str> {
+        if self.group_volume_control_url().is_some() {
+            self.group_rendering_control_event_url.as_deref()
+        } else {
+            self.rendering_control_event_url.as_deref()
         }
-        &self.rendering_control_event_url
     }
 }
 
@@ -498,8 +497,8 @@ impl Renderer {
             friendly_name: format!("{ip} - Sonos One - {}", udn.trim_start_matches("uuid:")),
             ip,
             av_transport_control_url: format!("{base}/MediaRenderer/AVTransport/Control"),
-            rendering_control_control_url: format!("{base}/MediaRenderer/RenderingControl/Control"),
-            rendering_control_event_url: format!("{base}/MediaRenderer/RenderingControl/Event"),
+            rendering_control_control_url: Some(format!("{base}/MediaRenderer/RenderingControl/Control")),
+            rendering_control_event_url: Some(format!("{base}/MediaRenderer/RenderingControl/Event")),
             av_transport_event_url: Some(format!("{base}/MediaRenderer/AVTransport/Event")),
             connection_manager_control_url: None,
             udn: Some(udn.into()),
@@ -767,19 +766,6 @@ pub(crate) enum ServiceUrls<'a> {
 pub(crate) fn fetch_and_parse_device(location: &str, timeout: Duration, urls: ServiceUrls<'_>) -> Result<Renderer> {
     let xml = http_get(location, timeout).with_context(|| format!("GET {}", location))?;
     let url = url::Url::parse(location).with_context(|| format!("parse location {}", location))?;
-    let base = format!(
-        "{}://{}",
-        url.scheme(),
-        url.host_str()
-            .map(|h| {
-                if let Some(p) = url.port() {
-                    format!("{}:{}", h, p)
-                } else {
-                    h.to_string()
-                }
-            })
-            .unwrap_or_default()
-    );
     let (ip, host_addrs): (IpAddr, Vec<IpAddr>) = match url.host_str() {
         Some(h) => match h.parse::<IpAddr>() {
             Ok(ip) => (ip, vec![ip]),
@@ -802,7 +788,7 @@ pub(crate) fn fetch_and_parse_device(location: &str, timeout: Duration, urls: Se
         None => return Err(anyhow!("no host in location {}", location)),
     };
 
-    let mut renderer = parse_device_description(&xml, &base, ip, urls)?;
+    let mut renderer = parse_device_description(&xml, location, ip, urls)?;
     renderer.host_addrs = host_addrs;
     Ok(renderer)
 }
@@ -815,6 +801,10 @@ fn parse_device_description(xml: &str, base_url: &str, ip: IpAddr, urls: Service
     })?;
 
     let root = doc.root_element();
+    let description = url::Url::parse(base_url)?;
+    let base = root.children().find(|n| n.tag_name().name() == "URLBase")
+        .and_then(|n| n.text()).and_then(|raw| description.join(raw.trim()).ok())
+        .unwrap_or_else(|| description.clone());
     let device = root
         .descendants()
         .find(|n| n.tag_name().name() == "device")
@@ -915,7 +905,7 @@ fn parse_device_description(xml: &str, base_url: &str, ip: IpAddr, urls: Service
     let mut elsewhere: Vec<String> = Vec::new();
     let mut resolve = |what: &str, raw: Option<String>| -> Option<String> {
         let raw = raw?;
-        let url = service_url(base_url, &raw, urls);
+        let url = service_url(&description, &base, &raw, urls);
         if url.is_none() {
             elsewhere.push(format!("{} {}", what, shown(&raw)));
         }
@@ -932,7 +922,7 @@ fn parse_device_description(xml: &str, base_url: &str, ip: IpAddr, urls: Service
     // renderer plays without it, so one on another host is dropped
     // without advice.
     let cm_ctrl = cm_ctrl.and_then(|raw| {
-        let url = service_url(base_url, &raw, urls);
+        let url = service_url(&description, &base, &raw, urls);
         if url.is_none() {
             debug!("{}: ConnectionManager {} is on another host; not used", shown(&friendly_name), shown(&raw));
         }
@@ -958,14 +948,12 @@ fn parse_device_description(xml: &str, base_url: &str, ip: IpAddr, urls: Service
     }
 
     let av_ctrl = av_ctrl.ok_or_else(|| anyhow!("no usable AVTransport controlURL in {:?}", friendly_name))?;
-    let rc_ctrl = rc_ctrl.ok_or_else(|| anyhow!("no usable RenderingControl controlURL in {:?}", friendly_name))?;
-    let rc_event = rc_event.ok_or_else(|| anyhow!("no usable RenderingControl eventSubURL in {:?}", friendly_name))?;
     let room_name = room_name.filter(|_| zgt_ctrl.is_some());
 
     Ok(Renderer {
         friendly_name,
         ip,
-        base_url: base_url.to_string(),
+        base_url: description.origin().ascii_serialization(),
         av_transport_control_url: av_ctrl,
         rendering_control_control_url: rc_ctrl,
         rendering_control_event_url: rc_event,
@@ -989,28 +977,14 @@ fn parse_device_description(xml: &str, base_url: &str, ip: IpAddr, urls: Service
     })
 }
 
-/// A service URL from a device description, made absolute against `base`
-/// (the description's `scheme://host[:port]`). A relative URL stays on
-/// the device by construction. An absolute one is kept as given for a
-/// device the user added, and otherwise only if it names the
-/// description's own host (any port); None otherwise.
-fn service_url(base: &str, raw: &str, urls: ServiceUrls<'_>) -> Option<String> {
-    let scheme: String = raw.chars().take(8).collect::<String>().to_ascii_lowercase();
-    if scheme.starts_with("http://") || scheme.starts_with("https://") {
-        if matches!(urls, ServiceUrls::AsGiven) {
-            return Some(raw.to_string());
-        }
-        let host = |u: &str| url::Url::parse(u).ok().and_then(|u| u.host().map(|h| h.to_owned()));
-        return match (host(raw), host(base)) {
-            (Some(theirs), Some(ours)) if theirs == ours => Some(raw.to_string()),
-            _ => None,
-        };
-    }
-    Some(if raw.starts_with('/') {
-        format!("{}{}", base.trim_end_matches('/'), raw)
-    } else {
-        format!("{}/{}", base.trim_end_matches('/'), raw)
-    })
+/// Resolve every service reference before checking it against the host that served the description.
+fn service_url(description: &url::Url, base: &url::Url, raw: &str, urls: ServiceUrls<'_>) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() { return None; }
+    let url = base.join(raw).ok()?;
+    (matches!(url.scheme(), "http" | "https") && url.has_host()
+        && (matches!(urls, ServiceUrls::AsGiven) || url.host() == description.host()))
+        .then(|| url.into())
 }
 
 /// Largest response [`http_get`] accepts. Device descriptions are a few
@@ -1069,8 +1043,8 @@ mod tests {
             friendly_name: name.into(),
             ip,
             av_transport_control_url: format!("{}/AVTransport/Control", base),
-            rendering_control_control_url: format!("{}/RenderingControl/Control", base),
-            rendering_control_event_url: format!("{}/RenderingControl/Event", base),
+            rendering_control_control_url: Some(format!("{}/RenderingControl/Control", base)),
+            rendering_control_event_url: Some(format!("{}/RenderingControl/Event", base)),
             base_url: base,
             av_transport_event_url: None,
             connection_manager_control_url: None,
@@ -1384,6 +1358,41 @@ mod tests {
     }
 
     #[test]
+    fn every_service_reference_uses_the_declared_base_and_the_description_host() {
+        let ip = "192.168.1.10".parse().unwrap();
+        let location = "http://192.168.1.10/nested/device.xml";
+        let xml = description("topology", "transport", "events", "volume-events")
+            .replacen("<device>", "<URLBase>../api/v1/</URLBase><device>", 1);
+        for policy in [ServiceUrls::AsGiven, ServiceUrls::OnItsHost(None)] {
+            let r = parse_device_description(&xml, location, ip, policy).unwrap();
+            for service in [Some(r.av_transport_control_url), r.av_transport_event_url,
+                r.rendering_control_control_url, r.rendering_control_event_url, r.zone_group_topology_control_url] {
+                assert!(service.unwrap().starts_with("http://192.168.1.10/api/v1/"));
+            }
+        }
+        let foreign = xml.replace("../api/v1/", "//other.local/api/");
+        assert!(parse_device_description(&foreign, location, ip, ServiceUrls::OnItsHost(None)).is_err());
+        let r = parse_device_description(&foreign, location, ip, ServiceUrls::AsGiven).unwrap();
+        assert_eq!(r.av_transport_control_url, "http://other.local/api/transport");
+    }
+
+    #[test]
+    fn volume_services_are_optional_for_manual_and_discovered_playback() {
+        let location = "http://192.168.1.10/device.xml";
+        for event in ["", "/events", "http://other.local/events"] {
+            let xml = description("/topology", "/play", "", event)
+                .replace("<controlURL>MediaRenderer/RenderingControl/Control</controlURL>", "");
+            for policy in [ServiceUrls::AsGiven, ServiceUrls::OnItsHost(None)] {
+                let r = parse_device_description(&xml, location, "192.168.1.10".parse().unwrap(), policy).unwrap();
+                assert!(r.rendering_control_control_url.is_none());
+                assert_eq!(r.av_transport_control_url, "http://192.168.1.10/play");
+                assert_eq!(r.volume_event_url().is_some(), !event.is_empty() &&
+                    (!event.starts_with("http") || matches!(policy, ServiceUrls::AsGiven)));
+            }
+        }
+    }
+
+    #[test]
     fn service_urls_stay_on_the_device() {
         let base = "http://192.168.1.10:1400";
         let ip: IpAddr = "192.168.1.10".parse().unwrap();
@@ -1397,9 +1406,8 @@ mod tests {
         let r = parse_device_description(&ok, base, ip, ServiceUrls::OnItsHost(None)).unwrap();
         assert_eq!(r.zone_group_topology_control_url.as_deref(), Some("http://192.168.1.10:1400/ZoneGroupTopology/Control"));
         assert_eq!(r.av_transport_control_url, "http://192.168.1.10:1401/MediaRenderer/AVTransport/Control");
-        assert_eq!(r.rendering_control_control_url, "http://192.168.1.10:1400/MediaRenderer/RenderingControl/Control");
-        let events = r.av_transport_event_url.unwrap();
-        assert_eq!(url::Url::parse(&events).unwrap().host_str(), Some("192.168.1.10"), "{events}");
+        assert_eq!(r.rendering_control_control_url.as_deref(), Some("http://192.168.1.10:1400/MediaRenderer/RenderingControl/Control"));
+        assert!(r.av_transport_event_url.is_none());
 
         // An optional service on another host is dropped; the device stays.
         let r = parse_device_description(
@@ -1420,7 +1428,6 @@ mod tests {
         // A required one on another host: not a usable renderer.
         for (avt, rc_events) in [
             ("http://127.0.0.1:9/x", "/MediaRenderer/RenderingControl/Event"),
-            ("/MediaRenderer/AVTransport/Control", "http://192.168.1.66:1400/MediaRenderer/RenderingControl/Event"),
             ("https://localhost/MediaRenderer/AVTransport/Control", "/MediaRenderer/RenderingControl/Event"),
         ] {
             let xml = description("/ZoneGroupTopology/Control", avt, "/e", rc_events);
@@ -1475,8 +1482,8 @@ mod tests {
         let r = parse_device_description(&xml, base, ip, ServiceUrls::AsGiven).unwrap();
         assert_eq!(r.av_transport_control_url, "http://kitchen.local:1400/MediaRenderer/AVTransport/Control");
         assert_eq!(r.av_transport_event_url.as_deref(), Some("http://192.168.7.10:1400/MediaRenderer/AVTransport/Event"));
-        assert_eq!(r.rendering_control_event_url, "http://kitchen.local:1400/MediaRenderer/RenderingControl/Event");
-        assert_eq!(r.rendering_control_control_url, "http://192.168.1.10:1400/MediaRenderer/RenderingControl/Control");
+        assert_eq!(r.rendering_control_event_url.as_deref(), Some("http://kitchen.local:1400/MediaRenderer/RenderingControl/Event"));
+        assert_eq!(r.rendering_control_control_url.as_deref(), Some("http://192.168.1.10:1400/MediaRenderer/RenderingControl/Control"));
         // The same description from discovery is no usable renderer.
         assert!(parse_device_description(&xml, base, ip, ServiceUrls::OnItsHost(None)).is_err());
     }
@@ -1540,6 +1547,24 @@ mod tests {
             "/MediaRenderer/AVTransport/Event",
             "/MediaRenderer/RenderingControl/Event",
         )
+    }
+
+    #[test]
+    fn relative_transport_controls_use_the_manual_description_directory() {
+        let xml = description("/topology", "AVTransport/Control", "/events", "/volume-events");
+        let fake = FakeRenderer::start(move |_| Reply::ok(&xml));
+        let r = fetch_and_parse_device(&fake.url("/upnp/description.xml"), Duration::from_secs(3), ServiceUrls::AsGiven).unwrap();
+        assert_eq!(r.av_transport_control_url, fake.url("/upnp/AVTransport/Control"));
+    }
+
+    #[test]
+    fn playback_controls_work_without_a_volume_event_subscription() {
+        let xml = served_description().replace("<eventSubURL>/MediaRenderer/RenderingControl/Event</eventSubURL>", "");
+        for urls in [ServiceUrls::AsGiven, ServiceUrls::OnItsHost(None)] {
+            let r = parse_device_description(&xml, "http://192.168.1.10:1400", "192.168.1.10".parse().unwrap(), urls)
+                .expect("playback only needs the advertised controls");
+            assert_eq!(r.av_transport_control_url, "http://192.168.1.10:1400/MediaRenderer/AVTransport/Control");
+        }
     }
 
     #[test]

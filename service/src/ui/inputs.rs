@@ -37,16 +37,23 @@ impl<'a> Switch<'a> {
 
     /// Draw it; the new value when the person flipped it.
     pub fn show(self, ui: &mut Ui) -> Option<bool> {
-        self.show_focused(ui, false)
+        self.draw(ui, None, false)
     }
 
-    pub(crate) fn show_focused(self, ui: &mut Ui, focus: bool) -> Option<bool> {
+    pub(crate) fn show_in_row(self, ui: &mut Ui, row: Rect, focus: bool) -> Option<bool> {
+        self.draw(ui, Some(row), focus)
+    }
+
+    fn draw(self, ui: &mut Ui, row: Option<Rect>, focus: bool) -> Option<bool> {
         let t = Theme::of(ui.ctx());
         let words = if self.on { "On" } else { "Off" };
         let galley = self.state_words.then(|| ui.painter().layout_no_wrap(words.into(), t.font(size::CONTROL), t.c.text));
         let words_w = galley.as_ref().map_or(0.0, |g| g.size().x + 12.0);
         let sense = if self.enabled { Sense::click() } else { Sense::hover() };
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(words_w + 40.0, 24.0), sense);
+        let size = Vec2::new(words_w + 40.0, 24.0);
+        let (id, space) = ui.allocate_space(size);
+        let rect = ui.layout().align_size_within_rect(size, space);
+        let resp = ui.interact(row.unwrap_or(space), id.with(self.name), sense);
         if focus { resp.request_focus(); resp.scroll_to_me(Some(egui::Align::Center)); }
         resp.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, self.enabled, self.on, self.name));
         let l = look_as(ui, &resp, self.name);
@@ -356,7 +363,10 @@ impl<'a> DropDown<'a> {
         let font = t.font(size::CONTROL);
         let width = self.natural_width(ui).max(self.min_width).min(ui.available_width());
         let sense = if self.enabled { Sense::click() } else { Sense::hover() };
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, space::BUTTON_HEIGHT), sense);
+        let size = Vec2::new(width, space::BUTTON_HEIGHT);
+        let (_, space) = ui.allocate_space(size);
+        let rect = ui.layout().align_size_within_rect(size, space);
+        let resp = ui.interact(space, self.id.with("field"), sense);
         let current = self.options.get(self.chosen).copied().unwrap_or("");
         resp.widget_info(|| WidgetInfo::labeled(WidgetType::ComboBox, self.enabled, format!("{}: {current}", self.name)));
         let l = look_as(ui, &resp, self.name);
@@ -390,7 +400,9 @@ impl<'a> DropDown<'a> {
         if l.focused {
             focus_ring(p, rect, radius::CONTROL, true, &t);
         }
-        if self.enabled && resp.clicked() {
+        if open && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            ui.memory_mut(|m| m.close_popup());
+        } else if self.enabled && resp.clicked() {
             ui.memory_mut(|m| m.toggle_popup(popup));
         }
         let mut picked = None;
@@ -405,6 +417,9 @@ impl<'a> DropDown<'a> {
         });
         if picked.is_some() {
             ui.memory_mut(|m| m.close_popup());
+        }
+        if open && self.enabled && !ui.memory(|m| m.any_popup_open()) {
+            resp.request_focus();
         }
         picked.filter(|i| *i != self.chosen)
     }

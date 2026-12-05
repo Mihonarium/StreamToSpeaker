@@ -69,6 +69,8 @@ pub struct UserConfig {
     pub only_some_apps: bool,
     #[serde(default)]
     pub play_calls: bool,
+    #[serde(default, skip_serializing_if = "crate::platform::PlaybackBack::is_empty")]
+    pub playback_back: crate::platform::PlaybackBack,
     /// The endpoint to give calls back to after routing them to a speaker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calls_back: Option<crate::model::state::PcOutputId>,
@@ -958,7 +960,11 @@ impl UserConfig {
     pub fn try_save(&self) -> Result<(), String> {
         match self.file() {
             Some(path) => self.try_save_to_with(&path, &PlatformCodec),
-            None => Err("there's no folder to keep the settings in".into()),
+            None => {
+                let why = String::from("there's no folder to keep the settings in");
+                self.save_health.set(Some(SaveProblem::Failed { why: why.clone(), kind: FailKind::Other }));
+                Err(why)
+            }
         }
     }
 
@@ -1051,7 +1057,14 @@ impl UserConfig {
         codec: &dyn SecretCodec,
         fs: &dyn FileOps,
     ) -> Result<Option<SaveJob>, SaveFailure> {
-        let Some(bytes) = self.write_to_ops(path, codec, fs)? else { return Ok(None) };
+        // A failed protection step must take its turn too. Otherwise an
+        // older, already prepared save could clear the failure afterwards.
+        let bytes = match self.write_to_ops(path, codec, fs) {
+            Ok(Some(bytes)) => Ok(bytes),
+            Ok(None) => return Ok(None),
+            Err(SaveFailure::Failed { error, problem }) => Err((error, problem)),
+            Err(e) => return Err(e),
+        };
         let generation = self.write_order.next();
         Ok(Some(SaveJob {
             order: self.write_order.clone(),
@@ -1100,7 +1113,10 @@ impl UserConfig {
                 }
             }
         }
-        secret_store::seal(&mut tree, &self.locked_secrets, codec);
+        secret_store::seal(&mut tree, &self.locked_secrets, codec).map_err(|why| {
+            let error = format!("Windows couldn’t protect the credentials ({why})");
+            SaveFailure::Failed { problem: SaveProblem::Failed { why: error.clone(), kind: FailKind::Other }, error }
+        })?;
         let content = serde_json::to_string_pretty(&tree).map_err(unwritable)?;
         Ok(Some(content.into_bytes()))
     }
@@ -1290,6 +1306,7 @@ const SETTING_LABELS: &[(&str, &str, bool)] = &[
     ("delay_shortcuts", "Keyboard shortcuts for the delay", true),
     ("delay_keys", "Keyboard shortcuts for the delay", true),
     ("notes_by_clock", "Show pop-ups about where the sound is playing", true),
+    ("playback_back", "Where this PC's sound plays", false),
     ("calls_back", "The output calls return to", false),
     ("pc_output", "The output This PC plays on", false),
     ("window_height", "Window height", false),
@@ -1605,7 +1622,7 @@ struct SaveJob {
     order: WriteOrder,
     health: SaveHealth,
     path: PathBuf,
-    bytes: Vec<u8>,
+    bytes: Result<Vec<u8>, (String, SaveProblem)>,
     generation: u64,
 }
 
@@ -1622,14 +1639,14 @@ impl SaveJob {
             }
         }
         let path = &self.path;
-        let outcome = settings_file::replace(fs, path, &self.bytes).map_err(|e| {
+        let outcome = self.bytes.and_then(|bytes| settings_file::replace(fs, path, &bytes).map_err(|e| {
             let (error, e) = match e {
                 WriteError::Folder(e) => (format!("mkdir {}: {}", path.parent().unwrap_or(path).display(), e), e),
                 WriteError::Write(e) => (format!("write beside {}: {}", path.display(), e), e),
                 WriteError::Replace(e) => (format!("replace {}: {}", path.display(), e), e),
             };
             (error, SaveProblem::failed(&e))
-        });
+        }));
         self.health.set(outcome.as_ref().err().map(|(_, problem)| problem.clone()));
         let outcome = outcome.map_err(|(error, _)| error);
         *written = Some((self.generation, outcome.clone()));
@@ -1782,7 +1799,7 @@ fn keep_before_reset(
     codec: &dyn SecretCodec,
 ) -> Result<PathBuf, String> {
     let plain = as_found.clone();
-    secret_store::seal(&mut as_found, locked, codec);
+    secret_store::seal(&mut as_found, locked, codec)?;
     let text = serde_json::to_string_pretty(&as_found).map_err(|e| {
         log::warn!("user_config: couldn't keep a copy of the settings ({e})");
         e.to_string()
@@ -2190,6 +2207,105 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_protector_never_writes_plain_credentials_to_either_settings_file() {
+        use crate::settings_file::tests::PowerCutDisk;
+        struct RefusingCodec;
+        impl SecretCodec for RefusingCodec {
+            fn can_protect(&self) -> bool { true }
+            fn protect(&self, _: &[u8]) -> Option<Result<Vec<u8>, String>> {
+                Some(Err("test protector refused".into()))
+            }
+            fn unprotect(&self, _: &[u8]) -> Result<Vec<u8>, String> { Err("no previous value".into()) }
+        }
+        let path = PathBuf::from("/profile/StreamToSpeaker/config.json");
+        let disk = PowerCutDisk::default();
+        let mut config = UserConfig::default();
+        config.scripts_key = Some("sample-scripts-value".into());
+        config.sendspin.pairing_psk = Some("sample-pairing-value".into());
+        let codec = crate::secret_store::tests::FakeCodec(5);
+        config.try_save_to_ops(&path, &codec, &disk).unwrap();
+        let prior = disk.get(&path).unwrap();
+        let queued = config.prepare(&path, &codec, &disk).unwrap().unwrap();
+        config.scripts_key = Some("replacement-key".into());
+        assert!(config.try_save_to_ops(&path, &RefusingCodec, &disk).is_err());
+        assert!(queued.run(&disk).is_err(), "an older save cannot clear the failed change");
+        assert!(config.save_health().problem().is_some());
+        let mut exposed = Vec::new();
+        for (copy, file) in [("main", &path), ("backup", &settings_file::backup_path(&path))] {
+            let bytes = disk.get(file).unwrap();
+            assert_eq!(bytes, prior, "{copy} keeps the last protected settings");
+            let text = String::from_utf8(bytes).unwrap();
+            for (field, value) in [("scripts", "sample-scripts-value"), ("replacement", "replacement-key"), ("pairing", "sample-pairing-value")] {
+                if text.contains(value) { exposed.push((copy, field)); }
+            }
+        }
+        assert!(exposed.is_empty(), "unprotected credential fields: {exposed:?}");
+    }
+
+    #[test]
+    fn a_successfully_retired_scripts_key_stays_retired_during_backup_recovery() {
+        use crate::secret_store::tests::FakeCodec;
+        use crate::settings_file::tests::PowerCutDisk;
+        let path = PathBuf::from("/profile/StreamToSpeaker/config.json");
+        let codec = FakeCodec(7);
+        let mut old = UserConfig::default();
+        old.scripts_enabled = true;
+        old.scripts_key = Some("11".repeat(16));
+        let mut new = old.clone();
+        new.scripts_key = Some("22".repeat(16));
+        let disk = PowerCutDisk::default();
+        old.try_save_to_ops(&path, &codec, &disk).unwrap();
+        let complete = disk.after_power_cut();
+        new.try_save_to_ops(&path, &codec, &complete).unwrap();
+        for cut in 0..=complete.ops() {
+            let partial = disk.after_power_cut();
+            partial.cut_after(cut);
+            if new.try_save_to_ops(&path, &codec, &partial).is_ok() {
+                let recovered = partial.after_power_cut();
+                recovered.remove(&path).unwrap();
+                let settings = UserConfig::load_with_ops(&path, &codec, &recovered);
+                assert!(!(settings.scripts_enabled && settings.scripts_key == old.scripts_key),
+                    "backup recovery restored the retired scripts key after a successful save");
+            }
+        }
+    }
+
+    #[test]
+    fn every_recoverable_copy_keeps_rotations_and_removals_after_an_interrupted_save() {
+        use crate::secret_store::tests::FakeCodec;
+        use crate::settings_file::tests::PowerCutDisk;
+        let path = PathBuf::from("/profile/StreamToSpeaker/config.json");
+        let codec = FakeCodec(7);
+        let disk = PowerCutDisk::default();
+        let mut cfg = numbered("old");
+        cfg.web_secret = Some("11".repeat(16));
+        cfg.scripts_key = Some("22".repeat(16));
+        cfg.sendspin.pairing_psk = Some("pairing-old".into());
+        cfg.try_save_to_ops(&path, &codec, &disk).unwrap();
+        cfg.web_secret = Some("33".repeat(16));
+        cfg.scripts_key = Some("44".repeat(16));
+        cfg.sendspin.pairing_psk = None;
+        cfg.remove_airplay_password("airplay:aa");
+        let complete = disk.after_power_cut();
+        cfg.try_save_to_ops(&path, &codec, &complete).unwrap();
+        for cut in 0..=complete.ops() {
+            let partial = disk.after_power_cut();
+            partial.cut_after(cut);
+            let saved = cfg.try_save_to_ops(&path, &codec, &partial).is_ok();
+            let after = partial.after_power_cut();
+            let primary = UserConfig::load_with_ops(&path, &codec, &after);
+            if !saved { assert_ne!(primary.web_secret, cfg.web_secret); continue; }
+            after.remove(&path).unwrap();
+            let restored = UserConfig::load_with_ops(&path, &codec, &after);
+            for copy in [primary, restored] {
+                assert_eq!(copy.web_secret, cfg.web_secret);
+                assert_eq!(copy.scripts_key, cfg.scripts_key);
+                assert!(copy.sendspin.pairing_psk.is_none() && copy.airplay_passwords.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn a_removed_password_leaves_the_file_and_the_backup_with_the_same_save() {
         use crate::secret_store::tests::FakeCodec;
         let codec = FakeCodec(0x42);
@@ -2439,7 +2555,7 @@ mod tests {
             "last_speaker_id": "x",
             "airplay_passwords": {"airplay:aa": "hunter2", "airplay:bb": 7}
         });
-        secret_store::seal(&mut tree, &[], &codec);
+        secret_store::seal(&mut tree, &[], &codec).unwrap();
         assert!(!tree.to_string().contains("hunter2"));
         std::fs::write(&path, tree.to_string()).unwrap();
         let c = UserConfig::load_from_with(&path, &codec);
@@ -2504,6 +2620,8 @@ mod tests {
         c.notes_by_clock = false;
         c.only_some_apps = true;
         c.play_calls = true;
+        c.playback_back.console = Some(PcOutputId::new("speakers"));
+        c.playback_back.multimedia = Some(PcOutputId::new("monitor"));
         c.calls_back = Some(crate::model::state::PcOutputId::new("call-headset"));
         c.delay_shortcuts = true;
         c.delay_keys.0 = ["F8", "F9"].map(|key| vec!["Alt".into(), "Ctrl".into(), key.into()]);
@@ -3829,7 +3947,7 @@ mod tests {
         c.locked_secrets = report.locked;
         f(&mut c);
         let mut tree = serde_json::to_value(&c).unwrap();
-        secret_store::seal_with(&mut tree, &c.locked_secrets, codec, &[]);
+        secret_store::seal_with(&mut tree, &c.locked_secrets, codec, &[]).unwrap();
         std::fs::write(path, serde_json::to_string_pretty(&tree).unwrap()).unwrap();
         c
     }

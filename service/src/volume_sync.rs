@@ -27,6 +27,110 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+/// The part of the level that still has to be enforced in the PCM sent to a receiver.
+#[derive(Debug, Default)]
+pub struct ReceiverAudio {
+    delivered: AtomicBool,
+    settings: Mutex<SampleSettings>,
+    airplay: bool,
+}
+
+#[derive(Debug, Default)]
+struct SampleSettings {
+    limit: Option<u32>,
+    reported: Option<u32>,
+    refused: Option<u32>,
+    muted: bool,
+    awaiting_mute: bool,
+}
+
+impl ReceiverAudio {
+    pub(crate) fn new(limit: Option<u32>, airplay: bool) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self { delivered: AtomicBool::new(false), settings: Mutex::new(SampleSettings { limit, ..Default::default() }), airplay })
+    }
+
+    pub(crate) fn delivered(&self) { self.delivered.store(true, Ordering::Release); }
+    pub(crate) fn has_delivered(&self) -> bool { self.delivered.load(Ordering::Acquire) }
+
+    pub(crate) fn ceiling(&self) -> u32 { self.settings.lock().unwrap().limit.unwrap_or(100) }
+
+    pub(crate) fn limit(&self, limit: Option<u32>) { self.settings.lock().unwrap().limit = limit; }
+    pub(crate) fn mute(&self, muted: bool) {
+        let mut s = self.settings.lock().unwrap();
+        if s.muted != muted {
+            s.muted = muted;
+            s.awaiting_mute = muted;
+        }
+    }
+
+    pub(crate) fn mute_accepted(&self) {
+        self.settings.lock().unwrap().awaiting_mute = false;
+    }
+
+    pub(crate) fn require_local_mute(&self) {
+        let mut s = self.settings.lock().unwrap();
+        s.awaiting_mute = s.muted;
+    }
+
+    pub(crate) fn muted(&self) -> bool { self.settings.lock().unwrap().muted }
+    pub(crate) fn local_mute(&self) -> bool { self.settings.lock().unwrap().awaiting_mute }
+
+    pub(crate) fn reported_mute(&self, muted: bool) -> bool {
+        let mut s = self.settings.lock().unwrap();
+        if muted { s.awaiting_mute = false; }
+        if !s.awaiting_mute { s.muted = muted; }
+        s.muted
+    }
+
+    pub(crate) fn reported(&self, level: u32) {
+        let mut s = self.settings.lock().unwrap();
+        s.reported = Some(level);
+        if s.refused.is_some_and(|wanted| level <= wanted) { s.refused = None; }
+    }
+
+    pub(crate) fn awaiting_level_report(&self) {
+        let mut s = self.settings.lock().unwrap();
+        s.reported = None;
+        s.refused = None;
+    }
+
+    pub(crate) fn write_result(&self, level: u32, accepted: bool) {
+        let mut s = self.settings.lock().unwrap();
+        s.refused = (!accepted).then_some(level);
+        s.reported = accepted.then_some(level);
+    }
+
+    fn gain(&self) -> f32 {
+        let s = self.settings.lock().unwrap();
+        if s.awaiting_mute { return 0.0; }
+        let cap = s.limit.filter(|l| s.reported.unwrap_or(100) > *l).unwrap_or(100);
+        let level = cap.min(s.refused.unwrap_or(100));
+        match level {
+            0 => 0.0,
+            100.. => 1.0,
+            n if self.airplay => 10f32.powf(crate::airplay::session::volume_pct_to_raop_db(n) / 20.0),
+            n => (n as f32 / 100.0).powi(3),
+        }
+    }
+
+    pub(crate) fn apply(&self, samples: &mut [i16]) {
+        let gain = self.gain();
+        if gain < 1.0 {
+            for sample in samples { *sample = (f32::from(*sample) * gain).round() as i16; }
+        }
+    }
+
+    pub(crate) fn apply_le(&self, pcm: &mut [u8]) {
+        let gain = self.gain();
+        if gain < 1.0 {
+            for pair in pcm.chunks_exact_mut(2) {
+                let sample = i16::from_le_bytes([pair[0], pair[1]]);
+                pair.copy_from_slice(&((f32::from(sample) * gain).round() as i16).to_le_bytes());
+            }
+        }
+    }
+}
+
 /// How long the speaker's reports of levels we sent are taken for echoes,
 /// counted from the last level queued or the last send to the speaker
 /// starting or finishing. UPnP RenderingControl events are moderated (the
@@ -443,6 +547,39 @@ pub fn sonos_to_millibels(level: u32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outgoing_samples_keep_the_limit_and_mute_until_the_receiver_confirms() {
+        for airplay in [true, false] {
+            let audio = ReceiverAudio::new(Some(15), airplay);
+            for accepted in [true, false] {
+                audio.write_result(15, accepted);
+                for reported in [None, Some(100), Some(15)] {
+                    if let Some(level) = reported { audio.reported(level); }
+                    for muted in [true, false] {
+                        audio.mute(muted);
+                        let mut samples = [30_000i16, -30_000];
+                        let mut bytes = samples.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<_>>();
+                        audio.apply(&mut samples);
+                        audio.apply_le(&mut bytes);
+                        assert_eq!(samples[0], i16::from_le_bytes([bytes[0], bytes[1]]));
+                        assert_eq!(samples[1], -samples[0]);
+                        if muted { assert_eq!(samples[0], 0); }
+                        else if reported == Some(15) || (reported.is_none() && accepted) { assert_eq!(samples[0], 30_000); }
+                        else { assert!((1..4500).contains(&samples[0])); }
+                    }
+                }
+            }
+            for requested_here in [false, true] {
+                audio.mute(requested_here);
+                assert!(audio.reported_mute(true));
+                let mut confirmed = [30_000, -30_000];
+                audio.apply(&mut confirmed);
+                assert_eq!(confirmed, [30_000, -30_000]);
+                assert!(!audio.reported_mute(false));
+            }
+        }
+    }
 
     #[test]
     fn millibels_roundtrip() {

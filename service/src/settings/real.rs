@@ -344,17 +344,22 @@ impl AppSettings {
 
     /// A Sonos group's settings and device allowances belong to its leading room.
     fn group_rooms(&self, id: &str) -> Option<GroupRooms> {
-        let rooms = |r: &crate::ssdp::Renderer| r.is_group().then(|| GroupRooms {
+        use crate::ssdp::Renderer;
+        // The level goes through the controls of `controls`.
+        let rooms = |r: &Renderer, controls: &Renderer| r.is_group().then(|| GroupRooms {
+            group_volume: controls.group_volume_control_url().is_some(),
             leader: r.room_name().to_owned(),
             others: r.group_members.clone(),
         });
-        self.app.discovery.as_ref().and_then(|d| d.find_by_id(id)).as_ref().and_then(rooms).or_else(|| {
-            let bound = self.app.session.lock().unwrap();
-            match bound.as_ref().filter(|s| s.stable_id() == id) {
-                Some(crate::app::ActiveSession::Upnp(s)) => rooms(&s.renderer),
-                _ => None,
-            }
-        })
+        let bound = match self.app.session.lock().unwrap().as_ref().filter(|s| s.stable_id() == id) {
+            Some(crate::app::ActiveSession::Upnp(s)) => Some(s.renderer.clone()),
+            _ => None,
+        };
+        // A search lists the rooms as they are now. The playing session
+        // learns of a change only from the speaker's own events.
+        let listed = self.app.discovery.as_ref().and_then(|d| d.find_by_id(id));
+        listed.as_ref().and_then(|r| rooms(r, bound.as_ref().unwrap_or(r)))
+            .or_else(|| bound.as_ref().and_then(|r| rooms(r, r)))
     }
 
     /// The devices allowed for the speaker whose page is `id`: those kept
@@ -699,6 +704,7 @@ impl SettingsPort for AppSettings {
         };
         Some(SpeakerView {
             saved_password,
+            password_removal_unsaved: app.unsaved_closures().contains(&crate::app::Closing::Password(id.into())),
             saved_pairing,
             details: Details {
                 model: model.clone(),
@@ -746,7 +752,7 @@ impl SettingsPort for AppSettings {
         let app = &self.app;
         let state = app.sendspin_source_state();
         let (found_by, failed, streaming) = match &state {
-            Some(SourceState::NeedsPairing { server }) => (Some(server.clone()), None, false),
+            Some(SourceState::NeedsPairing { server } | SourceState::PairedIdle { server }) => (Some(server.clone()), None, false),
             Some(SourceState::Connected { server, streaming }) => (Some(server.clone()), None, *streaming),
             Some(SourceState::Failed(why)) => (None, Some(why.clone()), false),
             _ => (None, None, false),
@@ -781,7 +787,7 @@ impl SettingsPort for AppSettings {
             connected_at,
             appears_as,
             found_by,
-            paired_connection: matches!(state, Some(SourceState::Connected { .. })),
+            paired_connection: matches!(state, Some(SourceState::Connected { .. } | SourceState::PairedIdle { .. })),
             picked: app.is_ma_output_selected(),
             code: app.sendspin_source_code().map(|(code, _, until)| (code, Some(seconds_until(until)))),
             paired_with: app.sendspin_paired_servers(),
@@ -835,6 +841,7 @@ impl SettingsPort for AppSettings {
         }).unwrap_or_default();
         let moved = app.link_move();
         PrivacyView {
+            speaker_addresses: app.stream_gate.speaker_addresses(),
             permissions,
             notices, blocked: blocked.clone(), mode,
             only_playing_unsaved: mode == ListeningMode::AlwaysBlock && closures.contains(&crate::app::Closing::AnyDevice),
@@ -876,6 +883,7 @@ impl SettingsPort for AppSettings {
                 let usable = app.web_access.api_enabled();
                 let cfg = app.user_config.lock().unwrap();
                 Api {
+                    off_unsaved: !cfg.scripts_enabled && closures.contains(&crate::app::Closing::Scripts),
                     address,
                     on: cfg.scripts_enabled,
                     key: cfg.scripts_key.clone(),
@@ -1192,23 +1200,36 @@ impl SettingsPort for AppSettings {
         })
     }
 
-    fn report(&self, parts: ReportParts) -> String {
+    fn report_for(&self, parts: ReportParts, speaker: Option<&str>) -> String {
         let lang = self.lang();
         let mut out = Vec::new();
         if parts.versions {
             out.push(w!(lang, SetReportVersionLine, version = crate::display_version(), os = std::env::consts::OS));
         }
+        let visible = if speaker.is_none() && (parts.speakers || parts.diagnostics) {
+            crate::engine::facts::speaker_list(&self.app).into_iter()
+                .filter(|room| !room.hidden && !(room.id.as_str().starts_with("airplay:") && room.twin.is_some()))
+                .collect()
+        } else { Vec::new() };
+        let ids = speaker.map(|id| self.transport_ids(id))
+            .unwrap_or_else(|| visible.iter().map(|s| s.id.as_str().to_owned()).collect());
         if parts.diagnostics {
-            out.push(self.app.diagnostics_report(parts.speakers, parts.versions));
+            out.push(self.app.report_snapshot(self.app.diagnostics_snapshot(), &ids, parts.speakers, parts.versions));
         }
-        if parts.speakers {
-            for s in self.app.speaker_view_opts(true).speakers {
-                let kind = super::words::kind_short(lang, &self.kind_of(&s.id));
-                out.push(format!("{} — {kind}, {} ({})", s.friendly_name, s.ip, s.id));
+        if let Some(page) = speaker.filter(|_| parts.speakers).and_then(|id| self.speaker(id)) {
+            let name = page.group.as_ref().map_or(page.row.name.as_str(), |g| &g.leader);
+            let kind = super::words::kind_short(lang, &page.row.kind);
+            let address = page.details.address.as_ref().map(|ip| format!(", {ip}")).unwrap_or_default();
+            out.push(format!("{name} — {kind}{address} ({})", page.row.id));
+        } else if parts.speakers {
+            for room in visible {
+                let kind = super::words::kind_short(lang, &room.kind);
+                let name = self.group_rooms(room.id.as_str()).map_or(room.name, |g| g.leader);
+                out.push(format!("{name} — {kind}, {} ({})", room.address, room.id.as_str()));
             }
         }
         if parts.log && parts.speakers {
-            out.push(report_log(lang, crate::log_dir().and_then(|d| newest_log(&d)).as_deref()));
+            out.push(report_log(lang, crate::log_dir().and_then(|d| newest_log(&d)).as_deref(), parts.versions));
         }
         out.join("\n\n")
     }
@@ -1308,7 +1329,10 @@ impl SettingsPort for AppSettings {
                 let ids = self.transport_ids(id);
                 let mut cfg = app.user_config.lock().unwrap();
                 for key in ids {
-                    if password { cfg.remove_airplay_password(&key); }
+                    if password {
+                        app.forget_typed_password(&key);
+                        cfg.remove_airplay_password(&key);
+                    }
                     if reset {
                         if let Some(stored) = cfg.speaker_settings.get_mut(&key) { stored.tone = None; }
                     }
@@ -1318,7 +1342,8 @@ impl SettingsPort for AppSettings {
                         if let Some(client) = cfg.sendspin.pinned_client_id(instance) { cfg.sendspin.player_pairings.remove(&client); }
                     }
                 }
-                cfg.save();
+                let saved = cfg.try_save();
+                if password { app.note_closing(crate::app::Closing::Password(id.clone()), true, saved); }
                 drop(cfg);
                 if reset { app.tone_follows_speaker(); }
             }
@@ -1765,13 +1790,28 @@ fn link_moved_line(lang: Lang, m: &crate::app::LinkMove) -> String {
 }
 
 /// The excerpt included in both the on-screen preview and the saved report.
-pub(super) fn report_log(lang: Lang, path: Option<&std::path::Path>) -> String {
+pub(super) fn report_log(lang: Lang, path: Option<&std::path::Path>, versions: bool) -> String {
     let Some(text) = path.and_then(|p| std::fs::read_to_string(p).ok()) else {
         return w!(lang, SetReportLogUnread);
     };
-    let mut tail: Vec<_> = text.lines().rev().take(400).collect();
-    tail.reverse();
-    tail.join("\n")
+    let first = text.lines().count().saturating_sub(400);
+    let mut private_record = false;
+    text.lines().enumerate().filter_map(|(index, line)| {
+        // The logger prefixes each record, including records whose artist,
+        // title or server name contains newlines. Its continuation lines
+        // belong to the same record, even across the 400-line boundary.
+        let message = line.strip_prefix('[').and_then(|s| s.split_once("] ")).map(|(_, msg)| msg);
+        if let Some(message) = message {
+            private_record = private_log_message(message);
+        }
+        let message = message.unwrap_or(line);
+        (index >= first && !private_record && !private_log_message(message)
+            && (versions || !message.starts_with("Stream To Speaker v"))).then_some(line)
+    }).collect::<Vec<_>>().join("\n")
+}
+
+fn private_log_message(message: &str) -> bool {
+    message.starts_with("Sendspin source: pairing code for ") || message.starts_with("now-playing → speaker:")
 }
 
 /// The newest file in the log folder.

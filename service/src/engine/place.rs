@@ -307,7 +307,7 @@ pub struct Core {
     /// Headphones Windows didn't switch to yet, and since when.
     pending_headphones: Option<(PcOutputId, u64)>,
     /// A change of Windows' default the app asked for.
-    expect_default: Option<OutputRef>,
+    expect_default: Option<WinTarget>,
     /// Windows' default as last seen.
     last_default: Option<OutputRef>,
     pc_before_ours: Option<(PcOutputId, u64)>,
@@ -321,6 +321,8 @@ pub struct Core {
     /// Real sound played in the place at the last call.
     was_real: bool,
     detector: Detector,
+    /// First and last loud samples of a system alert waiting for local replay.
+    system_alert: Option<(u64, u64)>,
     last_real_wall: Option<WallTime>,
     last_switch_wall: Option<WallTime>,
     connections: Vec<Connection>,
@@ -416,6 +418,7 @@ impl Core {
             revert: None,
             was_real: false,
             detector: Detector::new(),
+            system_alert: None,
             last_real_wall: kept.last_sound,
             last_switch_wall: kept.last_switch,
             connections: Vec::new(),
@@ -580,7 +583,7 @@ impl Core {
         if self.pending_default.as_ref().is_some_and(|p| p.to == Some(OutputRef::Ours)) {
             self.pending_default = None;
         }
-        if self.expect_default == Some(OutputRef::Ours) { self.expect_default = None; }
+        if self.expect_default == Some(WinTarget::OurDevice) { self.expect_default = None; }
         let named = self.named.take();
         if self.place.take().is_some() || named.is_some() {
             self.place_changed(now);
@@ -725,6 +728,7 @@ impl Core {
         let changes = self.detector.advance(now.mono_ms);
         self.sound_changes(changes, w, now, out);
         self.timers(w, now, out);
+        self.finish_system_alert(w, now, out);
         self.follow_sound(w, now);
         self.check_available(w, now, out);
         // A closed note stays away only while the state implies the same.
@@ -840,7 +844,7 @@ impl Core {
                 }
                 Ok(Effect::Done)
             }
-            Command::Confirm { yes } => self.answer(*yes, w, now, out),
+            Command::Confirm { seq, yes } => self.answer(*seq, *yes, w, now, out),
             Command::CloseNote if self.no_speaker_chosen => {
                 self.no_speaker_chosen = false;
                 Ok(Effect::Done)
@@ -993,9 +997,10 @@ impl Core {
         // came.
         self.windows_timers(w, now, out);
         // The minute after a wake or a start.
-        if self.start_look.is_some_and(|since| t >= since + START_LOOK_MS) {
-            self.start_look = None;
-            self.start_look_ends(w, now, out);
+        if !self.deciding_output() {
+            if let Some(since) = self.start_look.take_if(|since| t >= *since + START_LOOK_MS) {
+                self.start_look_ends(since, w, now, out);
+            }
         }
         if self.level_set_ms.is_some_and(|since| t >= since + LEVEL_SAVED_AFTER_MS) {
             self.level_set_ms = None;
@@ -1177,6 +1182,9 @@ impl Core {
     /// This PC's output now: the one chosen under This PC while it is
     /// connected, else the PC's own output.
     fn pc_target(&self, w: &World) -> Option<PcOutputId> {
+        if self.place.is_none() && !w.settings.only_some_apps {
+            if let Some(id) = w.physical_default() { return Some(id.clone()); }
+        }
         match &self.pc_choice {
             Some(o) if w.outputs.iter().any(|x| &x.id == o) => Some(o.clone()),
             _ => outputs::pc_own_output(&self.last_outputs, &w.outputs),
@@ -1188,14 +1196,10 @@ impl Core {
         if w.settings.only_some_apps || w.default_output.is_none() {
             return;
         }
-        let want = match &target {
-            WinTarget::OurDevice => OutputRef::Ours,
-            WinTarget::Output(o) => OutputRef::Pc(o.clone()),
-        };
-        if w.playback_on(&want) && self.expect_default.is_none() {
+        if target.reached(w) && self.expect_default.is_none() {
             return;
         }
-        self.expect_default = Some(want);
+        self.expect_default = Some(target.clone());
         out.push(Do::Windows(target));
     }
 
@@ -1204,7 +1208,7 @@ impl Core {
         if w.settings.only_some_apps || w.default_output.is_none() {
             return None;
         }
-        self.pc_target(w).map(WinTarget::Output)
+        self.pc_target(w).map(WinTarget::Restore)
     }
 
     /// A switch took effect, or the place changed: what was about the old

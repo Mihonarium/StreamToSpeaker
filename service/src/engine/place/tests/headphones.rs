@@ -356,6 +356,77 @@ fn an_output_picked_in_windows_while_a_switch_connects_is_where_the_sound_stays(
 }
 
 #[test]
+fn only_removing_the_previous_default_explains_its_replacement_in_either_order() {
+    for removal_first in [true, false] {
+        for removed_default in [true, false] {
+            let mut r = Rig::new();
+            // Naming a speaker gives a manual choice of the app's device an observable effect.
+            r.switch_to(K);
+            r.cmd(Command::StayOnThisPc).unwrap();
+            let usb = out("usb");
+            r.w.outputs.push(OutputWorld { id: usb.clone(), kind: OutputKind::Display, name: "Monitor".into() });
+            if removed_default { r.choose_in_windows(OutputRef::Pc(usb.clone())); }
+            for remove in [removal_first, !removal_first] {
+                if remove {
+                    r.w.outputs.retain(|o| o.id != usb);
+                    r.event(Event::Output(OutputEvent::Removed { id: usb.clone(), at_ms: r.now.mono_ms }));
+                } else {
+                    r.w.set_playback(OutputRef::Ours);
+                    r.event(Event::Output(OutputEvent::DefaultChanged { at_ms: r.now.mono_ms }));
+                }
+                r.wait(250);
+            }
+            r.wait(2_000);
+            assert_eq!(r.has_job(Purpose::Switch), !removed_default, "{removal_first} {removed_default}");
+            assert_eq!(r.w.playback_on_pc(), removed_default);
+        }
+    }
+}
+
+#[test]
+fn removing_an_unused_monitor_preserves_a_later_windows_pick_of_this_pc() {
+    let mut r = Rig::playing_on_kitchen();
+    let monitor = out("monitor");
+    r.w.outputs.push(OutputWorld { id: monitor.clone(), kind: OutputKind::Display, name: "Monitor".into() });
+    r.event(Event::Output(OutputEvent::Added { id: monitor.clone(), kind: OutputKind::Display,
+        name: "Monitor".into(), at_ms: r.now.mono_ms }));
+    r.wait(3_000);
+    assert!(r.w.playback_on(&OutputRef::Ours));
+    r.w.outputs.retain(|o| o.id != monitor);
+    r.event(Event::Output(OutputEvent::Removed { id: monitor, at_ms: r.now.mono_ms }));
+    r.wait(250);
+    r.choose_in_windows(OutputRef::Pc(out("speakers")));
+    assert_eq!(r.sit().spot, Spot::ThisPc(Some(out("speakers"))));
+    assert!(r.w.playback_on(&OutputRef::Pc(out("speakers"))));
+}
+
+#[test]
+fn a_speaker_chosen_after_a_windows_output_change_keeps_playback() {
+    let mut r = Rig::playing_on_kitchen();
+    r.w.outputs.push(OutputWorld { id: out("monitor"), kind: OutputKind::Display, name: "Monitor".into() });
+    r.w.set_playback(OutputRef::Pc(out("monitor")));
+    r.event(Event::Output(OutputEvent::DefaultChanged { at_ms: r.now.mono_ms }));
+    r.wait(250);
+    r.cmd(Command::Switch { place: Place::Speaker(id(OFFICE)), way: None }).unwrap();
+    r.end(Purpose::Switch, Ended::Ready);
+    r.wait(2_500);
+    assert_eq!(r.sit().spot, Spot::Speaker(id(OFFICE)));
+    assert!(r.w.playback_on(&OutputRef::Ours));
+}
+
+#[test]
+fn a_speaker_chosen_after_headphones_arrive_keeps_playback() {
+    let mut r = Rig::playing_on_kitchen();
+    r.plug_headphones(false);
+    r.wait(250);
+    r.cmd(Command::Switch { place: Place::Speaker(id(OFFICE)), way: None }).unwrap();
+    r.end(Purpose::Switch, Ended::Ready);
+    r.wait(2_500);
+    assert_eq!(r.sit().spot, Spot::Speaker(id(OFFICE)));
+    assert!(r.w.playback_on(&OutputRef::Ours));
+}
+
+#[test]
 fn a_switch_in_windows_list_plays_meanwhile_on_the_old_output() {
     run(&[
         Row {

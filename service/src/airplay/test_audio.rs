@@ -33,6 +33,39 @@ pub fn feed_marked(samples: crossbeam_channel::Sender<PcmFrame>, frames: usize) 
     }
 }
 
+/// Read the realtime receiver's audio for a second after a refused 15% limit.
+pub(super) fn check_refused_limit(
+    media: &std::net::UdpSocket,
+    input: &crossbeam_channel::Sender<PcmFrame>,
+    audio: impl Fn(&[u8]) -> Vec<u8>,
+) {
+    use std::io::ErrorKind;
+    use std::time::Instant;
+    let frame = PcmFrame(Arc::new(30_000i16.to_le_bytes().repeat(441 * 2)));
+    let db = super::session::volume_pct_to_raop_db(15);
+    let ceiling = (30_000.0 * 10.0f32.powf(db / 20.0)).ceil() as u16;
+    let mut decoder = alac::Decoder::new(
+        alac::StreamInfo::from_sdp_format_parameters("352 0 16 40 10 14 2 255 0 0 44100").unwrap(),
+    );
+    media.set_read_timeout(Some(Duration::from_millis(10))).unwrap();
+    let until = Instant::now() + Duration::from_secs(1);
+    let mut packet = [0; 2048];
+    while Instant::now() < until {
+        let _ = input.send(frame.clone());
+        match media.recv(&mut packet) {
+            Ok(n) if packet[1] & 0x7f == 96 => {
+                let mut out = [0i16; FRAMES_PER_PACKET * 2];
+                let decoded = decoder.decode_packet(&audio(&packet[..n]), &mut out).unwrap();
+                let peak = decoded.iter().map(|s| s.unsigned_abs()).max().unwrap();
+                assert!(peak <= ceiling, "received peak {peak} after the speaker refused the 15% limit");
+            }
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {}
+            Err(e) => panic!("receiving audio: {e}"),
+        }
+    }
+}
+
 /// Where one packet's audio (its interleaved samples, as the receiver
 /// decoded them) starts in the marked signal: the number of its first
 /// frame, counted modulo 2^16 as the signal counts, or None for a packet

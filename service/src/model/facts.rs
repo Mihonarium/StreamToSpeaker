@@ -264,8 +264,10 @@ pub struct UpdateOffer {
 }
 
 /// Volume levels the Now card may show; the state decides whose.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VolumeFacts {
+    /// A group whose slider controls only its leading room.
+    pub room_only: Option<String>,
     /// This PC's output, when its level can be read.
     pub pc: Option<Level>,
     /// The current speaker's own level, or the level sent to Music
@@ -319,7 +321,7 @@ pub enum Applies {
     Fixed,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DelayChoice {
     Short,
     Steady,

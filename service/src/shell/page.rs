@@ -25,6 +25,8 @@ pub struct ViewState {
     pub(super) bottom_links: bool,
     /// Put the keyboard on the back arrow (when the view opens).
     pub focus_back: bool,
+    /// The control on the preceding page or panel that opened this page.
+    pub(super) opener: Option<egui::Id>,
     /// The parts' heights in the last pass: bar, content, links.
     heights: [f32; 3],
 }

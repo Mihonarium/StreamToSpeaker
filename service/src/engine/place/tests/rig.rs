@@ -187,6 +187,10 @@ impl Rig {
         Some(Event::Player(PlayerEvent::Status { id: i.clone(), status }))
     }
 
+    pub fn answer(&self, yes: bool) -> Command {
+        Command::Confirm { seq: self.core.confirm.as_ref().unwrap().seq, yes }
+    }
+
     pub fn cmd(&mut self, c: Command) -> Result<Effect, Refusal> {
         self.cmd_from(Surface::Panel, c)
     }
@@ -393,7 +397,7 @@ pub fn to_ours(dos: &[Do]) -> bool {
 }
 
 pub fn to_speakers(dos: &[Do]) -> bool {
-    windows_to(dos, &WinTarget::Output(out("speakers")))
+    windows_to(dos, &WinTarget::Restore(out("speakers"))) || windows_to(dos, &WinTarget::Output(out("speakers")))
 }
 
 pub fn paused(dos: &[Do], app: &str) -> bool {

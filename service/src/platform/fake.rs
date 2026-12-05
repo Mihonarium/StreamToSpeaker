@@ -638,7 +638,7 @@ mod tests {
     #[test]
     fn handback_compares_each_role_with_the_live_id_before_using_the_lookup() {
         let windows = FakePlatform::new();
-        let mut plan = super::super::HandbackPlan { our_output: Some(id(HEADPHONES)), playback: Some(id(SPEAKERS)),
+        let mut plan = super::super::HandbackPlan { original: Default::default(), our_output: Some(id(HEADPHONES)), playback: Some(id(SPEAKERS)),
             calls: Some(id(SPEAKERS)), name: String::new() };
         windows.choose_in_windows(OURS);
         windows.set_default(&id(HEADPHONES), &[Role::Communications]).unwrap();
@@ -656,7 +656,7 @@ mod tests {
     fn handback_retries_the_playback_target_after_a_silent_refusal() {
         let windows = FakePlatform::new();
         windows.set_default(&id(OURS), &[Role::Communications]).unwrap();
-        windows.prepare(&super::super::HandbackPlan { our_output: Some(id(OURS)), playback: Some(id(SPEAKERS)),
+        windows.prepare(&super::super::HandbackPlan { original: Default::default(), our_output: Some(id(OURS)), playback: Some(id(SPEAKERS)),
             calls: Some(id(HEADPHONES)), name: String::new() });
         windows.refuse_switches(true);
         windows.hand_back_now();

@@ -477,6 +477,13 @@ impl StreamGate {
         self.state.lock().unwrap().grants.values().any(|g| g.is_for(speaker) && g.admits(peer))
     }
 
+    /// Addresses the speaker and its group can use independently of any
+    /// additional device permission shown in Settings.
+    pub(crate) fn speaker_addresses(&self) -> Vec<IpAddr> {
+        self.state.lock().unwrap().grants.values().filter(|g| g.speaker.is_some())
+            .flat_map(|g| g.ips.iter().copied()).collect()
+    }
+
     pub fn grants_peer(&self, peer: Peer) -> bool {
         self.state.lock().unwrap().grants.values().any(|g| g.speaker.is_some() && g.admits(peer))
     }

@@ -1,6 +1,6 @@
 use super::{
     grid::*,
-    panel::{hit, name, Drawn},
+    panel::{name, Drawn},
 };
 use crate::model::panel::Act;
 use crate::ui::{
@@ -19,7 +19,7 @@ pub(super) fn link(
     out: &mut Drawn,
 ) {
     let r = words.expand2(egui::vec2(pad, 0.0));
-    let resp = hit(ui, r, true);
+    let resp = ui.interact(r, ui.id().with(("panel link", &a.command)), egui::Sense::click());
     draw_link(ui, resp, words, a, em, t, out);
 }
 

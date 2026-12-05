@@ -377,6 +377,7 @@ impl PairSilence {
 
 /// Everything the media thread owns.
 pub struct RealtimeRun {
+    pub samples: Arc<crate::volume_sync::ReceiverAudio>,
     pub group: RealtimeGroup,
     pub codec: RealtimeCodec,
     pub samples_rx: Receiver<PcmFrame>,
@@ -558,7 +559,7 @@ fn run_with_idle_clock(
         if !following {
             pacing::cap_backlog(&mut ring, stereo, Instant::now().saturating_duration_since(deadline));
         }
-        let samples: Vec<i16> = if following {
+        let mut samples: Vec<i16> = if following {
             // Keep the elected timeline running through a capture gap. Allow a
             // cushion to accumulate again while transmitting encoded silence.
             if ring.len() < stereo + 2 { refilling = true; }
@@ -582,6 +583,7 @@ fn run_with_idle_clock(
             run.faults.raise(Ap2Fault::new(PAIR_IDLE_RESUME, FaultChannel::Media, true, PAIR_IDLE_RESUME));
             break;
         }
+        run.samples.apply(&mut samples);
         let payload = encoder.encode(&samples);
 
         // Pace to the slot in short steps.
@@ -696,7 +698,7 @@ mod tests {
         let (tx, samples_rx) = crossbeam_channel::unbounded();
         let stop = Arc::new(AtomicBool::new(false));
         let faults = FaultSlot::new(Arc::new(AtomicBool::new(false)), "pair".into());
-        let run = RealtimeRun { group, codec: RealtimeCodec::Pcm, samples_rx,
+        let run = RealtimeRun { samples: Default::default(), group, codec: RealtimeCodec::Pcm, samples_rx,
             stop_flag: stop.clone(), faults: faults.clone(), name: "pair".into() };
         let now = std::cell::Cell::new(Instant::now());
         let mut count = 0;
@@ -877,7 +879,7 @@ mod tests {
         let group = RealtimeGroup::on_timeline(vec![link], 500, pod.timeline.clone());
         let (tx, samples_rx) = crossbeam_channel::unbounded();
         let stop = Arc::new(AtomicBool::new(false));
-        let run = RealtimeRun { group, codec: RealtimeCodec::Pcm, samples_rx, stop_flag: stop.clone(),
+        let run = RealtimeRun { samples: Default::default(), group, codec: RealtimeCodec::Pcm, samples_rx, stop_flag: stop.clone(),
             faults: FaultSlot::new(Arc::new(AtomicBool::new(false)), "gap".into()), name: "gap".into() };
         let block = PcmFrame(Arc::new(vec![1; CUSHION_FRAMES * 4]));
         let prime = tx.clone();
@@ -1008,7 +1010,7 @@ mod tests {
         let (_capture, samples_rx) = crossbeam_channel::unbounded();
         let stop = Arc::new(AtomicBool::new(false));
         let faults = FaultSlot::new(Arc::new(AtomicBool::new(false)), "late".into());
-        let run = RealtimeRun {
+        let run = RealtimeRun { samples: Default::default(),
             group, codec: RealtimeCodec::Pcm, samples_rx, stop_flag: stop.clone(), faults: faults.clone(), name: "late".into(),
         };
         let mut count = 0;
@@ -1084,7 +1086,7 @@ mod tests {
             let (samples, samples_rx) = crossbeam_channel::unbounded::<PcmFrame>();
             let stop = Arc::new(AtomicBool::new(false));
             let faults = FaultSlot::new(Arc::new(AtomicBool::new(false)), "Stall test HomePod".into());
-            let run = RealtimeRun {
+            let run = RealtimeRun { samples: Default::default(),
                 group,
                 codec: RealtimeCodec::Pcm,
                 samples_rx,
@@ -1144,7 +1146,7 @@ mod tests {
         let (samples, samples_rx) = crossbeam_channel::unbounded::<PcmFrame>();
         let stop = Arc::new(AtomicBool::new(false));
         let faults = FaultSlot::new(Arc::new(AtomicBool::new(false)), "Schedule test HomePod".into());
-        let sender = spawn(RealtimeRun {
+        let sender = spawn(RealtimeRun { samples: Default::default(),
             group,
             codec: RealtimeCodec::Pcm,
             samples_rx,

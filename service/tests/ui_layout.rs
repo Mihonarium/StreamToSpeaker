@@ -780,8 +780,8 @@ fn enter_uses_each_welcome_steps_initial_control() {
         ("pc-welcome-pick", "", "Bedroom", Command::FirstRunAction(A::Chime(SpeakerId::new("bedroom")))),
         ("pc-welcome-pick", "off", "Office", Command::FirstRunAction(A::Chime(SpeakerId::new("office")))),
         ("pc-welcome-connecting", "", "Cancel", Command::CancelSwitch),
-        ("pc-welcome-confirm-switch", "", "Cancel", Command::Confirm { yes: false }),
-        ("pc-welcome-busy", "", "Cancel", Command::Confirm { yes: false }),
+        ("pc-welcome-confirm-switch", "", "Cancel", Command::Confirm { seq: 7, yes: false }),
+        ("pc-welcome-busy", "", "Cancel", Command::Confirm { seq: 7, yes: false }),
     ] {
         let snap = view(samples::named(sample), None, false, 1);
         let mut window = MainWindow::new(None, None);

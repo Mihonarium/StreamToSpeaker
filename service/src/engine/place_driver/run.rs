@@ -50,12 +50,19 @@ impl PlaceDriver {
     }
 
     pub(super) fn prepare_handback(&mut self, pc: Option<PcOutputId>, ours: Option<PcOutputId>, lang: crate::model::text::Lang) {
-        let saved = self.app.user_config.lock().unwrap().calls_back.clone();
-        let calls = saved.filter(|id| self.platform.outputs.list().iter().any(|o| o.id == *id));
+        let (original, saved) = {
+            let cfg = self.app.user_config.lock().unwrap();
+            (cfg.playback_back.clone(), cfg.calls_back.clone())
+        };
+        let outputs = self.platform.outputs.list();
+        let active = |id: &PcOutputId| outputs.iter().any(|o| o.id == *id) && ours.as_ref() != Some(id);
+        let calls = saved.filter(&active);
+        let original = original.available(active);
         let plan = crate::platform::HandbackPlan {
             our_output: ours,
             calls: calls.or_else(|| pc.clone()),
             playback: pc,
+            original,
             name: device_name_not_running(lang),
         };
         if self.handback.as_ref() != Some(&plan) {

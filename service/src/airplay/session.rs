@@ -74,6 +74,9 @@ pub struct AirPlaySessionConfig {
     pub initial_volume: Option<u32>,
     /// With no recent app level, read initialVolume and apply this ceiling.
     pub adopt_volume_up_to: Option<u32>,
+    /// Protect the audio from its first packet, including a mute inherited from Windows.
+    pub volume_limit: Option<u32>,
+    pub initially_muted: bool,
     /// Time limits for the connect and the session's requests; the app
     /// uses [`RaopTimeouts::STANDARD`].
     pub timeouts: RaopTimeouts,
@@ -463,6 +466,7 @@ pub struct AirPlaySession {
     /// The handshake adopted or successfully set the initial volume.
     pub(crate) start_volume_known: bool,
     /// Last level to restore on unmute.
+    pub(crate) samples: Arc<crate::volume_sync::ReceiverAudio>,
     volume_pct: Arc<AtomicU32>,
     /// The background threads. All of them watch `stop_flag` with
     /// bounded wakeups, so `stop()` just sets the flag and joins.
@@ -741,12 +745,19 @@ impl AirPlaySession {
 
         rtsp.set_reply_limit(timeouts.opener);
         let start_volume = StartingVolume::read(cfg.initial_volume, cfg.adopt_volume_up_to, || rtsp.opener_volume);
+        let samples = crate::volume_sync::ReceiverAudio::new(cfg.volume_limit, true);
+        samples.mute(cfg.initially_muted);
+        if let Some(level) = start_volume.reported { samples.reported(level); }
         let mut start_volume_known = start_volume.reported.is_some() || start_volume.write.is_some();
         if let Some(vol) = start_volume.write {
             if let Err(e) = write_start_volume(vol, |db| rtsp.set_volume(db)) {
                 start_volume_known = false;
                 warn!("AirPlay SET_PARAMETER volume failed: {:#}", e);
             }
+            samples.write_result(vol, start_volume_known);
+        }
+        if cfg.initially_muted && write_start_mute(|db| rtsp.set_volume(db)) {
+            samples.mute_accepted();
         }
         rtsp.set_reply_limit(timeouts.reply);
         let abandon = rtsp.abandon_handle().context("keeping a handle on the RTSP connection")?;
@@ -800,6 +811,7 @@ impl AirPlaySession {
         );
 
         let sender_cfg = RtpSenderConfig {
+            samples: samples.clone(),
             traffic,
             audio_socket: audio_socket_for_thread,
             receiver_addr: SocketAddr::new(cfg.renderer.ip, server_ports.audio),
@@ -880,6 +892,7 @@ impl AirPlaySession {
             ),
             asked_for_time,
             current_rtptime,
+            samples,
             start_volume_known,
             volume_pct: Arc::new(AtomicU32::new(start_volume.level)),
             threads: guard.into_threads(),
@@ -999,6 +1012,7 @@ impl AirPlaySession {
     pub fn volume_control(&self) -> VolumeHandle {
         VolumeHandle {
             rtsp: self.rtsp.clone(),
+            samples: self.samples.clone(),
             volume_pct: self.volume_pct.clone(),
         }
     }
@@ -1433,6 +1447,7 @@ fn playing_rtptime(write_head: u32, latency: u32) -> u32 {
 #[derive(Clone)]
 pub struct VolumeHandle {
     rtsp: Arc<Mutex<RtspClient>>,
+    pub(crate) samples: Arc<crate::volume_sync::ReceiverAudio>,
     volume_pct: Arc<AtomicU32>,
 }
 
@@ -1443,16 +1458,25 @@ impl VolumeHandle {
 
     pub fn set_volume_pct(&self, vol: u32) -> Result<()> {
         self.remember_volume_pct(vol);
-        let db = volume_pct_to_raop_db(vol);
-        self.rtsp.lock().unwrap().set_volume(db)
+        let result = self.rtsp.lock().unwrap().set_volume(volume_pct_to_raop_db(vol));
+        self.samples.write_result(vol, result.is_ok());
+        result
     }
 
     /// Push a mute state. RAOP doesn't have a separate mute parameter,
     /// just the sentinel -144 dB "off" volume; an unmute restores the
     /// last level rather than jumping to full volume.
     pub fn set_mute(&self, muted: bool) -> Result<()> {
-        let db = mute_db(muted, self.volume_pct.load(Ordering::Relaxed));
-        self.rtsp.lock().unwrap().set_volume(db)
+        self.samples.mute(muted);
+        let level = self.volume_pct.load(Ordering::Relaxed);
+        let db = mute_db(muted, level);
+        let result = self.rtsp.lock().unwrap().set_volume(db);
+        if muted {
+            if result.is_ok() { self.samples.mute_accepted(); }
+        } else {
+            self.samples.write_result(level, result.is_ok());
+        }
+        result
     }
 }
 
@@ -1488,6 +1512,16 @@ impl StartingVolume {
             _ => fallback,
         };
         Self { level: write.unwrap_or(100), write, reported: None }
+    }
+}
+
+pub(super) fn write_start_mute(write: impl FnOnce(f32) -> Result<()>) -> bool {
+    match write(mute_db(true, 0)) {
+        Ok(()) => true,
+        Err(e) => {
+            warn!("AirPlay initial mute failed: {e:#}");
+            false
+        }
     }
 }
 

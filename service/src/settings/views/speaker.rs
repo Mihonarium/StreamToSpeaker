@@ -134,15 +134,15 @@ impl ViewContent for SpeakerOptions {
         }
 
         // The engine can discover that a speaker is busy after the initial click.
-        if let Some(q) = snap.scene.situation.confirm_in_panel.as_ref().filter(|q| q.speaker() == &id) {
+        if let Some(q) = snap.scene.situation.confirm_in_panel.as_ref().filter(|q| q.what.speaker() == &id) {
             if let About::Question(question) = &snap.panel.about {
-                let text = if matches!(q, Confirm::ChimeBusy { .. }) { w!(lang, SetChimeBusy, speaker = name) }
+                let text = if matches!(q.what, Confirm::ChimeBusy { .. }) { w!(lang, SetChimeBusy, speaker = name) }
                     else { format!("{} {}", question.title, question.sentence) };
                 egui::Frame::none().fill(widgets::tint(ui)).inner_margin(12.0).show(ui, |ui| {
                     plain(ui, &text);
                     buttons(ui, |ui| {
                         for a in [&question.yes, &question.no] {
-                            if page_button(&a.label).show(ui).clicked() { ask(Ask::Command(a.command.clone())); }
+                            if page_button(&a.label).target(&a.command).show(ui).clicked() { ask(Ask::Command(a.command.clone())); }
                         }
                     });
                 });
@@ -178,7 +178,7 @@ impl ViewContent for SpeakerOptions {
         let carried = snap.scene.speaker(&id).is_some_and(|s| s.carried_delay && s.way != WayChoice::Native);
         if let About::Delay(d) = &mut about {
             if carried { d.reset = None; }
-            if !matches!(self.check.phase, super::delay_check::Phase::Closed) { d.recovery = None; }
+            if matches!(self.check.phase, super::delay_check::Phase::Silent) { d.recovery = None; }
         }
         if let About::Delay(d) = &about {
             thin(ui);
@@ -186,6 +186,9 @@ impl ViewContent for SpeakerOptions {
             for c in crate::surface::panel::page_delay(ui, &about) {
                 if matches!(c, Command::UseDefaultDelay(_)) { self.exact_delay = None; }
                 ask(Ask::Command(c));
+            }
+            if d.recovery.is_some() && matches!(self.check.phase, super::delay_check::Phase::Closed) {
+                super::parts::use_this_pc(ui, snap, ask);
             }
             self.check.show(ui, snap, &id, name, self.port.as_ref(), ask);
             let way = snap.scene.speaker(&id).and_then(|s| s.ways.iter().find(|w| w.way == s.way && w.applies != Applies::Fixed));
@@ -239,7 +242,7 @@ impl ViewContent for SpeakerOptions {
                 self.port.act(Act::VolumeLimit(self.id.clone(), n.round() as u8));
             }
             // A group's volume is its rooms' average: a room can be louder.
-            let line = if v.row.kind == SpeakerKind::SonosGroup { w!(lang, SetVolumeLimitGroupLine) } else { w!(lang, SetVolumeLimitLine, speaker = name) };
+            let line = if v.group.as_ref().is_some_and(|g| g.group_volume) { w!(lang, SetVolumeLimitGroupLine) } else { w!(lang, SetVolumeLimitLine, speaker = v.group.as_ref().map_or(name, |g| g.leader.as_str())) };
             widgets::note(ui, &line);
             gap(ui);
         }
@@ -256,6 +259,8 @@ impl ViewContent for SpeakerOptions {
                 self.port.act(Act::ForgetPassword(self.id.clone()));
                 self.st.open.insert("password-forgotten".into());
             }
+        } else if v.password_removal_unsaved {
+            devices::save_again(ui, self.port.as_ref(), &w!(lang, SetPasswordForgetUnsaved));
         } else if self.st.is_open("password-forgotten") {
             sentence(ui, &w!(lang, SetPasswordForgotten, speaker = name));
         }
@@ -377,7 +382,7 @@ impl SpeakerOptions {
         let refused: Vec<&Refused> = privacy.refused.iter().flatten().filter(|r| r.group_of.as_ref().is_some_and(|(id, _)| id == &self.id)).collect();
         for r in &refused {
             let device = devices::device(r.name.as_deref(), &r.address, &self.id, false, &privacy, snap);
-            if devices::refused(ui, lang, device, r.at, name, page_button) {
+            if devices::refused(ui, lang, &device, r.at, name, page_button) {
                 self.port.act(Act::Allow { address: r.address.clone(), speaker: self.id.clone(), until_close: devices::until_close(&device, &self.id) });
             }
         }
@@ -459,14 +464,15 @@ impl SpeakerOptions {
 /// *These are Living Room’s settings. Dining Room plays along while the
 /// two are grouped. The volume moves both.*
 fn group_words(lang: Lang, g: &GroupRooms) -> String {
-    match g.others.as_slice() {
-        [one] => format!("{} {}", w!(lang, SetGroupLedByTwo, leader = &g.leader, other = one), w!(lang, SetGroupVolumeTwo)),
+    let (rooms, volume) = match g.others.as_slice() {
+        [one] => (w!(lang, SetGroupLedByTwo, leader = &g.leader, other = one), w!(lang, SetGroupVolumeTwo)),
         [first @ .., last] => {
             let others = w!(lang, SetListAnd, list = &first.join(", "), last = last);
-            format!("{} {}", w!(lang, SetGroupLedByMore, leader = &g.leader, others = &others), w!(lang, SetGroupVolumeMore))
+            (w!(lang, SetGroupLedByMore, leader = &g.leader, others = &others), w!(lang, SetGroupVolumeMore))
         }
-        [] => String::new(),
-    }
+        [] => return String::new(),
+    };
+    if g.group_volume { format!("{rooms} {volume}") } else { rooms }
 }
 
 /// *Bass, minus 2 decibels*.

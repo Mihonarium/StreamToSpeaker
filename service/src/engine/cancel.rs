@@ -26,6 +26,7 @@ pub(crate) struct Binding {
     /// When the receiver asks for a password, whether it refused one typed for this connect.
     pub password_rejected: OnceLock<bool>,
     /// The final error from this connect’s delay reconnect.
+    pub receiver_refusal: OnceLock<String>,
     pub delay_failure: OnceLock<String>,
     pub number: AtomicU64,
     /// The transport ids and numbers of the sessions this connect let go.
@@ -51,6 +52,7 @@ impl Binding {
             released: Mutex::new(Vec::new()),
             welcome_level,
             password_rejected: OnceLock::new(),
+            receiver_refusal: OnceLock::new(),
             delay_failure: OnceLock::new(),
             pairing: None,
             first_answer: Once::new(),

@@ -17,7 +17,7 @@ function phone(postReply) {
       const listeners = {};
       const attributes = new Map();
       ids.set(id, {
-        dataset: {}, classList: { toggle() {}, add() {} }, children: [],
+        dataset: {}, style: {}, classList: { toggle() {}, add() {} }, children: [],
         focus() {}, select() {},
         addEventListener(type, f) { listeners[type] = f; },
         fire(type, event = {}) { return listeners[type](event); },
@@ -94,16 +94,44 @@ test('partial status bodies time out and the next healthy poll restores controls
   assert.equal(p.element('level').dataset.place, 'Den');
 });
 
-test('a poll during a held slider or mute press preserves its original owner', async () => {
-  for (const id of ['level', 'mute']) {
+test('a held volume control only acts while its output is still displayed', async () => {
+  for (const id of ['level', 'mute']) for (const replaced of [false, true]) {
     const p = phone();
     await p.healthy('pc-output:headphones');
     const control = p.element(id);
     control.fire('pointerdown');
     p.timer(1000);
-    await p.healthy('pc-output:HDMI');
+    await p.healthy(replaced ? 'pc-output:HDMI' : 'pc-output:headphones');
     control.fire(id === 'level' ? 'input' : 'click', { detail: 1 });
-    assert.equal(p.posts[0].place, 'pc-output:headphones');
+    assert.deepEqual(p.posts.map(body => body.place), replaced ? [] : ['pc-output:headphones']);
+  }
+});
+
+test('delay buttons and offered actions reject a release on a replacement', async () => {
+  function delay(connection) {
+    return { connection, speaker_id: 'Kitchen', columns: [{ question: 'Too early?', enabled: true,
+      buttons: [{ label: '50 ms', change: 'add', ms: 50 }] }],
+      exact: { ms: 200, min_ms: 0, max_ms: 2000, default: { label: 'Use it', act: connection } } };
+  }
+  for (const control of ['columns', 'exact-open', 'exact-set', 'exact-default']) {
+    for (const replaced of [false, true]) {
+      const p = phone();
+      await p.healthy('Kitchen', [], delay('first'));
+      if (control === 'exact-set') p.element('exact-open').fire('click');
+      const element = p.element(control);
+      const button = control === 'columns' ? element.children[1] : element;
+      const listener = control === 'exact-default' ? p.element('document') : element;
+      const event = { detail: 1, target: { closest: () => button } };
+      listener.fire('pointerdown', event);
+      p.timer(1000);
+      await p.healthy('Kitchen', [], delay(replaced ? 'second' : 'first'));
+      await listener.fire('click', event);
+      if (control === 'exact-open') {
+        assert.equal(p.element('exact-form').hidden === false, !replaced);
+      } else {
+        assert.equal(p.posts.length, replaced ? 0 : 1, control);
+      }
+    }
   }
 });
 

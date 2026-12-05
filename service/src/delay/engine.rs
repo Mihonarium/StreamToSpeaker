@@ -612,7 +612,7 @@ impl App {
             }
         });
         if spawned.is_err() {
-            self.record_error("Couldn't reconnect (no thread available).");
+            self.record_fixed_error("Couldn't reconnect (no thread available).");
         }
     }
 

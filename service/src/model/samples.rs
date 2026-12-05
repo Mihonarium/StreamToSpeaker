@@ -55,7 +55,7 @@ pub fn output(name: &str, kind: OutputKind) -> PcOutput {
 pub fn scene() -> Scene {
     let output = output("Speakers", OutputKind::Speakers);
     Scene {
-        connection: 1, attempt: None,
+        connection: 1, attempt: None, playback_issue: None,
         lang: Lang::English,
         start_at_sign_in: true,
         apps_on_ours: Some(Vec::new()),
@@ -89,6 +89,7 @@ pub fn scene() -> Scene {
         speakers: vec![seen(kitchen(), "Kitchen")],
         unlisted: Vec::new(),
         volume: VolumeFacts {
+            room_only: None,
             pc: Some(Level::at(62)),
             place: Some(Level::at(35)),
         },
@@ -317,12 +318,12 @@ pub fn named(name: &str) -> Scene {
         "pc-welcome-busy" => {
             s.situation.first_run = Some(FirstRunStep::One);
             row_state(&mut s, &k, RowState::PlayingElse);
-            s.situation.confirm_in_panel = Some(Confirm::ChimeBusy { speaker: k, who: None });
+            s.situation.confirm_in_panel = Some(shown(Confirm::ChimeBusy { speaker: k, who: None }));
         }
         "pc-welcome-retry-busy" | "pc-welcome-retry-failed" => {
             s = named("pc-welcome-chime");
             if name.ends_with("busy") {
-                s.situation.confirm_in_panel = Some(Confirm::ChimeBusy { speaker: k, who: None });
+                s.situation.confirm_in_panel = Some(shown(Confirm::ChimeBusy { speaker: k, who: None }));
             } else {
                 s.situation.pick_failed = Some(PickFailed { password_request: None, speaker: k, why: PickWhy::NotResponding, by: SwitchBy::FirstRun, from: SwitchFrom::Window });
             }
@@ -349,7 +350,7 @@ pub fn named(name: &str) -> Scene {
                 s.situation.picking = Some(Picking { by: SwitchBy::FirstRun, ..pick(k.clone()) });
                 row_state(&mut s, &k, RowState::Connecting);
             } else if name.ends_with("confirm-switch") {
-                s.situation.confirm_in_panel = Some(Confirm::Busy { speaker: k, way: WayChoice::Native, who: None });
+                s.situation.confirm_in_panel = Some(shown(Confirm::Busy { speaker: k, way: WayChoice::Native, who: None }));
             } else {
                 s.situation.first_run = Some(FirstRunStep::Two { speaker: k, level: Some(35), limit: 35 });
             }
@@ -578,11 +579,11 @@ pub fn named(name: &str) -> Scene {
         "question" => {
             on_pc(&mut s);
             row_state(&mut s, &k, RowState::PlayingElse);
-            s.situation.confirm_in_panel = Some(Confirm::Busy {
+            s.situation.confirm_in_panel = Some(shown(Confirm::Busy {
                 speaker: k,
                 way: WayChoice::Native,
                 who: None,
-            });
+            }));
         }
         "repair-needed" | "repair-unavailable" | "restart-needed" | "repair-running" | "repair-not-approved"
         | "repair-files-changed" | "repair-no-record"
@@ -817,7 +818,7 @@ pub fn named(name: &str) -> Scene {
     }
     s.situation.input_active = s.situation.place_speaker().is_some() && matches!(s.situation.doing, Doing::Playing | Doing::Trying | Doing::Connecting);
     if name == "question" {
-        s.situation.popups.confirmation = s.situation.confirm_in_panel.clone().map(shown);
+        s.situation.popups.confirmation = s.situation.confirm_in_panel.clone();
     }
     s
 }

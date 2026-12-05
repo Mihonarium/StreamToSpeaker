@@ -353,7 +353,7 @@ fn nothing_shows_by_the_clock_while_the_panel_is_open() {
             then: |r, _| {
                 let s = r.sit();
                 assert!(s.popups.confirmation.is_none());
-                assert!(matches!(s.confirm_in_panel, Some(Confirm::ScreenReader { .. })));
+                assert!(matches!(s.confirm_in_panel.map(|q| q.what), Some(Confirm::ScreenReader { .. })));
             },
         },
         Row {

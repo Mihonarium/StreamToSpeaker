@@ -145,6 +145,39 @@ fn a_cut_out_offer_reaches_the_way_it_was_made_for() {
 }
 
 #[test]
+fn back_to_buffered_stays_available_while_the_listener_checks_the_room() {
+    use crate::airplay::{discovery::RAOP_SERVICE, AirPlayDiscoveryState};
+    use crate::discovery_net::LanTargets;
+    use crate::model::panel::{panel, About};
+    use WayChoice::{AirPlayShort, AirPlaySteady};
+    let lan = LanTargets::from_networks([("192.168.1.10".parse().unwrap(), 24)]);
+    let found = AirPlayDiscoveryState::with_lan(lan);
+    let office = mdns_sd::ServiceInfo::new(RAOP_SERVICE, "0A1B2C3D4E5F@Office", "office.local.",
+        "192.168.1.17", 5000, &[("et", "0,1"), ("cn", "0,1")][..]).unwrap();
+    found.ingest_for_tests(RAOP_SERVICE, &office);
+    let mut r = Rig::on(App::with_settings(App::test_config(), UserConfig::in_memory(), None, Some(Arc::new(found))));
+    let speaker = SpeakerId::new("airplay:0A1B2C3D4E5F");
+    r.driver.connect_in_memory(Command::Switch { place: Place::of_speaker(&speaker), way: Some(AirPlaySteady) });
+    r.driver.connect_in_memory(Command::ChooseWay { speaker: speaker.clone(), way: AirPlayShort });
+    let recovery = |r: &mut Rig| match panel(&r.driver.scene()).about {
+        About::Delay(d) => d.recovery.map(|(_, action)| action.command),
+        _ => None,
+    };
+    let back = Command::BackToBuffered(speaker.clone());
+    assert_eq!(recovery(&mut r), Some(back.clone()));
+    r.send(Command::PanelShown(false));
+    r.driver.skip(31_000);
+    r.send(Command::PanelShown(true));
+    assert_eq!(recovery(&mut r), Some(back.clone()), "the unanswered recovery action expired");
+    r.driver.skip(569_000);
+    assert_eq!(recovery(&mut r), None);
+    assert_eq!(r.driver.command(Surface::Panel, &back), Err(Refusal::ControlChanged));
+    r.send(Command::StayOnThisPc);
+    assert_eq!(recovery(&mut r), None);
+    assert_eq!(r.driver.command(Surface::Panel, &back), Err(Refusal::ControlChanged));
+}
+
+#[test]
 fn only_the_listener_changes_a_realtime_answer() {
     use crate::airplay::record::{AirPlayWay, Heard};
     use WayChoice::{AirPlayShort, AirPlaySteady};
@@ -161,6 +194,7 @@ fn only_the_listener_changes_a_realtime_answer() {
     r.send(choose(AirPlayShort));
     r.settle();
     assert!(facts(&mut r).back_to_buffered);
+    r.driver.skip(31_000);
     r.send(Command::BackToBuffered(id.clone()));
     r.settle();
     assert_eq!(r.app.airplay_way_record(id.as_str(), AirPlayWay::AIRPLAY1).unwrap().heard.unwrap().says, Heard::Silent);
@@ -168,16 +202,54 @@ fn only_the_listener_changes_a_realtime_answer() {
     r.send(choose(AirPlayShort));
     r.settle();
     r.advance(30_000);
-    assert!(!facts(&mut r).back_to_buffered);
+    assert!(facts(&mut r).back_to_buffered);
     assert_eq!(facts(&mut r).heard, Some(Heard::Silent));
     let connection = r.driver.scene().connection;
     r.send(Command::HeardAirPlay { speaker: id.clone(), connection });
     assert_eq!(facts(&mut r).heard, Some(Heard::Plays));
+    assert!(!facts(&mut r).back_to_buffered);
+    r.send(Command::Reconnect(id.clone()));
+    assert!(crate::sendspin::server::test_player::eventually(|| {
+        r.driver.bound().is_some_and(|(_, number)| number != connection)
+    }));
+    assert!(!facts(&mut r).back_to_buffered);
     r.app.note_cut_out(id.as_str());
     r.send(Command::UseBufferedOffer(id.clone()));
     r.settle();
     assert_eq!(r.app.delay_status_of(id.as_str()).choice, Some(crate::delay::DelayChoice::Steady));
     assert_eq!(facts(&mut r).heard, Some(Heard::Plays));
+}
+
+#[test]
+fn reconnecting_does_not_renew_an_expired_real_time_offer() {
+    use WayChoice::{AirPlayShort, AirPlaySteady};
+    let receiver = FakeRaop::start(|_| Answer::Normal);
+    let mut r = connections::airplay_rig(&receiver, UserConfig::in_memory(), None);
+    let id = SpeakerId::new("airplay:0A1B2C3D4E5F");
+    let switch = |way| Command::Switch { place: Place::of_speaker(&id), way: Some(way) };
+    let choose = |way| Command::ChooseWay { speaker: id.clone(), way };
+    let offered = |r: &mut Rig| r.driver.scene().speaker(&id).unwrap().realtime.back_to_buffered;
+    r.send(switch(AirPlaySteady));
+    r.settle();
+    r.send(choose(AirPlayShort));
+    r.settle();
+    assert!(offered(&mut r));
+    r.driver.skip(600_000);
+    assert!(!offered(&mut r));
+    let connection = r.driver.scene().connection;
+    r.app.resync_now().unwrap();
+    assert_ne!(r.driver.scene().connection, connection);
+    assert!(!offered(&mut r));
+    r.send(choose(AirPlaySteady));
+    r.settle();
+    r.send(choose(AirPlayShort));
+    r.settle();
+    assert!(offered(&mut r));
+    r.send(Command::StayOnThisPc);
+    r.settle();
+    r.send(switch(AirPlayShort));
+    r.settle();
+    assert!(!offered(&mut r));
 }
 
 #[test]
@@ -575,6 +647,12 @@ fn level_and_delay_progress_belong_to_the_place() {
     let mut r = Rig::new(&fake, cfg);
     assert!(r.app.user_config.lock().unwrap().donation_prompt_hidden_until.is_none());
     r.playing();
+    // Playing counts from the first audio the speaker has fetched.
+    assert!(r.app.user_config.lock().unwrap().donation_prompt_hidden_until.is_none());
+    if let Some(crate::app::ActiveSession::Upnp(room)) = r.app.session.lock().unwrap().as_ref() {
+        room.samples.delivered();
+    }
+    r.driver.look();
     let due = r.app.user_config.lock().unwrap().donation_prompt_hidden_until.unwrap();
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
     assert!(due.abs_diff(now + 14 * 86400) < 60);

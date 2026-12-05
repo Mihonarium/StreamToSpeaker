@@ -47,6 +47,8 @@ pub struct State {
     pub issue_result: Result<(), String>,
     /// How many reports were made (the real one reads the log file).
     pub reports_made: usize,
+    #[cfg(test)]
+    pub saved_report: Option<String>,
     pub discovery: DiscoveryCheck,
     pub wanted: Option<Wanted>,
     /// A password typed now is used for one connection and not saved.
@@ -226,7 +228,7 @@ impl SettingsPort for ScriptedSettings {
         let name = s.pages.iter().find(|p| p.row.id == id)?.row.name.clone();
         Some(ToneView { name, eq: EqSettings::default(), headroom_db: None })
     }
-    fn report(&self, parts: ReportParts) -> String {
+    fn report_for(&self, parts: ReportParts, _speaker: Option<&str>) -> String {
         self.state.lock().unwrap().reports_made += 1;
         let mut lines = Vec::new();
         if parts.versions {
@@ -241,18 +243,19 @@ impl SettingsPort for ScriptedSettings {
         }
         if parts.speakers {
             lines.push("Speakers: Kitchen (Sonos, 192.168.1.20)".into());
-            lines.push("Bedroom (192.168.1.33, .34)".into());
         }
         if parts.log && parts.speakers {
-            lines.push("[log file attached]".into());
+            lines.push("driver: stream start".into());
         }
         lines.join("\n")
     }
 
     fn open_report_issue(&self) -> Result<(), String> { self.state.lock().unwrap().issue_result.clone() }
 
-    fn save_report(&self, _: &str) -> crossbeam_channel::Receiver<ReportSave> {
+    fn save_report(&self, _text: &str) -> crossbeam_channel::Receiver<ReportSave> {
         let mut s = self.state.lock().unwrap();
+        #[cfg(test)]
+        { s.saved_report = Some(_text.to_owned()); }
         if let Some(wait) = s.pending_save.take() { return wait; }
         let (send, result) = crossbeam_channel::bounded(1);
         send.send(s.report_save.clone()).unwrap();
@@ -382,6 +385,8 @@ fn apply(s: &mut State, act: &Act) {
             s.privacy.only_playing_unsaved &= *mode == crate::user_config::ListeningMode::AlwaysBlock;
         }
         Act::SaveAgain => {
+            for page in &mut s.pages { page.password_removal_unsaved = false; }
+            if let Some(api) = &mut s.privacy.api { api.off_unsaved = false; }
             s.privacy.only_playing_unsaved = false;
             if let Some(p) = &mut s.privacy.phone {
                 (p.moved_unsaved, p.off_unsaved) = (false, false);
@@ -476,6 +481,7 @@ fn page(row: SpeakerRow, model: Option<&str>) -> SpeakerView {
     let name = row.name.clone();
     SpeakerView {
         saved_password: false,
+        password_removal_unsaved: false,
         saved_pairing: false,
         row,
         volume_limit: Some(100),
@@ -512,7 +518,7 @@ pub fn example() -> State {
     };
 
     let mut living_p = page(living.clone(), None);
-    living_p.group = Some(GroupRooms { leader: "Living Room".into(), others: vec!["Dining Room".into()] });
+    living_p.group = Some(GroupRooms { group_volume: true, leader: "Living Room".into(), others: vec!["Dining Room".into()] });
     living_p.song_titles = Some(true);
     living_p.show_as = Some("Living Room + Dining Room".into());
 
@@ -589,6 +595,7 @@ pub fn example() -> State {
         },
         ma_elsewhere: Some(Elsewhere { addresses: vec!["192.168.1.23".into()], port: 8928, wanted: 8928, refused: None }),
         privacy: PrivacyView {
+            speaker_addresses: Vec::new(),
             permissions: vec![],
             mode: crate::user_config::ListeningMode::AlwaysBlock,
             blocked: vec![], notices: vec![],
@@ -606,7 +613,7 @@ pub fn example() -> State {
             phone: Some(Phone { on: true, link: Some("http://192.168.1.23:5901/r/2f7a9c41d0b85e63a1c4f09b7d2e8a56/".into()), problem: None, moved: None, moved_unsaved: false, off_unsaved: false }),
             // `usable` follows `on` and `key` (see `privacy`): no key while on
             // is a key that can't be read.
-            api: Some(Api { address: "http://192.168.1.23:5901/api".into(), on: false, key: Some("2f7a9c41d0b85e63a1c4f09b7d2e8a56".into()), usable: false, moved: None, moved_unsaved: false }),
+            api: Some(Api { off_unsaved: false, address: "http://192.168.1.23:5901/api".into(), on: false, key: Some("2f7a9c41d0b85e63a1c4f09b7d2e8a56".into()), usable: false, moved: None, moved_unsaved: false }),
         },
         about: AboutView {
             version: "0.2.0".into(),
@@ -639,6 +646,8 @@ pub fn example() -> State {
         issue_result: Ok(()),
         pending_save: None,
         reports_made: 0,
+        #[cfg(test)]
+        saved_report: None,
         chime: ChimeCheck::Unknown,
         playback: PlaybackCheck {
             speaker: Some("Kitchen".into()),

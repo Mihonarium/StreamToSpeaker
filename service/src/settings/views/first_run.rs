@@ -65,7 +65,7 @@ pub(super) fn question(ui: &mut Ui, snap: &Snapshot, speaker: &SpeakerId, defaul
     if let Some(failure) = snap.scene.situation.pick_failed.as_ref().filter(|p|
         &p.speaker == speaker && (p.by == crate::model::situation::SwitchBy::FirstRun
             || matches!(snap.scene.situation.first_run, Some(FirstRunStep::Two { .. })))) {
-        let (title, _) = crate::model::notes::didnt_get_ready(&snap.scene, speaker, failure.why);
+        let (title, _) = crate::model::notes::didnt_get_ready(&snap.scene, speaker, &failure.why);
         plain(ui, &title);
         use crate::model::{situation::PickWhy, state::Secret};
         if matches!(snap.scene.situation.first_run, Some(FirstRunStep::One)) && snap.scene.speaker(speaker).is_some() {
@@ -90,14 +90,14 @@ pub(super) fn question(ui: &mut Ui, snap: &Snapshot, speaker: &SpeakerId, defaul
         .situation
         .confirm_in_panel
         .as_ref()
-        .filter(|q| q.speaker() == speaker)
+        .filter(|q| q.what.speaker() == speaker)
     else {
         return None;
     };
     let About::Question(words) = &snap.panel.about else {
         return None;
     };
-    let line = if matches!(q, Confirm::ChimeBusy { .. }) {
+    let line = if matches!(q.what, Confirm::ChimeBusy { .. }) {
         t!(
             snap.lang,
             SetChimeBusy,
@@ -119,7 +119,7 @@ pub(super) struct WelcomeDefault(Option<Command>);
 
 impl WelcomeDefault {
     fn button(&mut self, ui: &mut Ui, button: Button<'_>, command: Command) -> Option<Command> {
-        let response = button.default_action(true).show(ui);
+        let response = button.target(&command).default_action(true).show(ui);
         if self.0.as_ref() != Some(&command) {
             response.request_focus();
             crate::ui::look::set_focus_visible(ui.ctx(), true);
@@ -138,7 +138,7 @@ fn escape(ui: &Ui) -> bool {
 
 fn confirmation_buttons(ui: &mut Ui, words: &QuestionView, default: &mut WelcomeDefault) -> Option<Command> {
     ui.horizontal_wrapped(|ui| {
-        let yes = page_button(&words.yes.label).max_width(ui.max_rect().width()).show(ui);
+        let yes = page_button(&words.yes.label).target(&words.yes.command).max_width(ui.max_rect().width()).show(ui);
         let no = default.button(ui, page_button(&words.no.label), words.no.command.clone());
         if escape(ui) { Some(words.no.command.clone()) }
         else { no.or_else(|| yes.clicked().then(|| words.yes.command.clone())) }
@@ -213,14 +213,20 @@ impl ViewContent for FirstRunPage {
             ),
             FirstRunStep::Three { speaker } if snap.scene.situation.place_speaker() != Some(speaker)
                 || matches!(snap.panel.about, About::Note(_)) => snap.panel.place.name.clone(),
-            FirstRunStep::Three { speaker } if snap.scene.situation.only_some_apps => t!(
-                snap.lang, FirstAppsTitle, speaker = &snap.scene.speaker_name(speaker)
-            ),
-            FirstRunStep::Three { speaker } => t!(
-                snap.lang,
-                FirstPlayingTitle,
-                speaker = &snap.scene.speaker_name(speaker)
-            ),
+            FirstRunStep::Three { .. } => {
+                let place = &snap.panel.place;
+                if place.whole_pc_is_playing(&snap.scene) {
+                    t!(snap.lang, FirstPlayingTitle, speaker = &place.name)
+                } else {
+                    let ready_for_apps = snap.scene.situation.only_some_apps
+                        && (place.state.sign == crate::model::panel::Sign::Bars || place.state.text == t!(snap.lang, OnlyChosenApps));
+                    return ViewBar {
+                        title: if ready_for_apps { t!(snap.lang, FirstAppsTitle, speaker = &place.name) } else { place.name.clone() },
+                        line: Some(place.state.text.clone()),
+                        button: None,
+                    };
+                }
+            }
         };
         ViewBar {
             title,
@@ -229,6 +235,51 @@ impl ViewContent for FirstRunPage {
     }
 
     fn show(&mut self, ui: &mut Ui, snap: &Snapshot, ask: &mut dyn FnMut(Ask)) {
+        let speaker = match &self.step {
+            FirstRunStep::One => None,
+            FirstRunStep::Two { speaker, .. } | FirstRunStep::Three { speaker } => Some(speaker),
+        };
+        let id = egui::Id::new((std::mem::discriminant(&self.step), speaker));
+        ui.push_id(id, |ui| self.content(ui, snap, ask));
+    }
+
+    fn has_links(&self, snap: &Snapshot) -> bool {
+        !matches!(self.step, FirstRunStep::Three { .. }) && snap.welcome_operation.is_none()
+    }
+
+    fn links(&mut self, ui: &mut Ui, snap: &Snapshot, ask: &mut dyn FnMut(Ask)) {
+        match self.step {
+            FirstRunStep::One => {
+                for (label, page) in [
+                    (t!(snap.lang, SpeakerMissing), Open::SpeakerMissing(None)),
+                    (t!(snap.lang, Settings), Open::Settings),
+                ] {
+                    if page_link(&label).show(ui).clicked() {
+                        ask(Ask::Open(page));
+                    }
+                }
+                let on_pc = snap.scene.situation.place_speaker().is_none();
+                let leave = if on_pc { t!(snap.lang, FirstUsePcForNow) } else { t!(snap.lang, Close) };
+                if page_link(&leave).show(ui).clicked() {
+                    if on_pc { ask(Ask::Command(Command::StayOnThisPc)); }
+                    action(ask, FirstRunAction::Close);
+                }
+            }
+            FirstRunStep::Two { .. } => {
+                if page_link(&t!(snap.lang, ChooseAnotherSpeaker))
+                    .show(ui)
+                    .clicked()
+                {
+                    action(ask, FirstRunAction::ChooseAnother);
+                }
+            }
+            FirstRunStep::Three { .. } => {}
+        }
+    }
+}
+
+impl FirstRunPage {
+    fn content(&mut self, ui: &mut Ui, snap: &Snapshot, ask: &mut dyn FnMut(Ask)) {
         let lang = snap.lang;
         ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
         if let Some(pending) = &snap.welcome_operation {
@@ -364,38 +415,6 @@ impl ViewContent for FirstRunPage {
                     }
                 });
             }
-        }
-    }
-
-    fn has_links(&self, snap: &Snapshot) -> bool {
-        !matches!(self.step, FirstRunStep::Three { .. }) && snap.welcome_operation.is_none()
-    }
-
-    fn links(&mut self, ui: &mut Ui, snap: &Snapshot, ask: &mut dyn FnMut(Ask)) {
-        match self.step {
-            FirstRunStep::One => {
-                for (label, page) in [
-                    (t!(snap.lang, SpeakerMissing), Open::SpeakerMissing(None)),
-                    (t!(snap.lang, Settings), Open::Settings),
-                ] {
-                    if page_link(&label).show(ui).clicked() {
-                        ask(Ask::Open(page));
-                    }
-                }
-                let leave = if snap.scene.situation.place_speaker().is_some() { t!(snap.lang, Close) } else { t!(snap.lang, FirstUsePcForNow) };
-                if page_link(&leave).show(ui).clicked() {
-                    action(ask, FirstRunAction::Close);
-                }
-            }
-            FirstRunStep::Two { .. } => {
-                if page_link(&t!(snap.lang, ChooseAnotherSpeaker))
-                    .show(ui)
-                    .clicked()
-                {
-                    action(ask, FirstRunAction::ChooseAnother);
-                }
-            }
-            FirstRunStep::Three { .. } => {}
         }
     }
 }
