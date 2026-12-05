@@ -177,7 +177,7 @@ impl PlaceDriver {
         }
     }
 
-    fn windows_later(&self, target: Option<WinTarget>) -> Box<dyn FnOnce() + Send> {
+    fn windows_later(&mut self, target: Option<WinTarget>) -> Box<dyn FnOnce() + Send> {
         if self.quitting { return Box::new(|| {}); }
         let Some(target) = target else { return Box::new(|| {}) };
         let decisions = self.windows_decision.clone();
@@ -192,22 +192,36 @@ impl PlaceDriver {
         let tx = self.tx.clone();
         let now = self.clock().mono_ms;
         let at = Instant::now();
+        if target == WinTarget::OurDevice && !returning_default {
+            if let Some(ours) = outputs.our_output() {
+                self.remember_role_outputs(&*outputs, &ours, true);
+                let pc = self.core.kept().last_outputs.first().cloned();
+                self.prepare_handback(pc, Some(ours), self.lang);
+            }
+        }
         Box::new(move || {
             let current = decisions.lock().unwrap();
             if *current != decision { return; }
-            let only_some_apps = app.user_config.lock().unwrap().only_some_apps;
-            let switched = if only_some_apps {
-                if !returning_default || target == WinTarget::OurDevice { return; }
-                let Some(ours) = outputs.our_output() else { return };
-                let mut switched = true;
-                for &role in PLAYBACK_ROLES {
-                    if outputs.default_for(role).as_ref() == Some(&ours) {
-                        switched &= switch_windows(&*outputs, target.clone(), &[role]);
+            let cfg = app.user_config.lock().unwrap();
+            if cfg.only_some_apps && (!returning_default || !matches!(target, WinTarget::Restore(_))) { return; }
+            let saved = cfg.playback_back.clone();
+            drop(cfg);
+            let switched = match target {
+                WinTarget::Restore(fallback) => {
+                    let Some(ours) = outputs.our_output() else { return };
+                    let active = outputs.list();
+                    let original = saved.available(|id| active.iter().any(|o| &o.id == id));
+                    let mut ok = true;
+                    for &role in PLAYBACK_ROLES {
+                        if outputs.default_for(role).as_ref() == Some(&ours) {
+                            let id = original.output(role).unwrap_or(&fallback);
+                            ok &= switch_windows(&*outputs, id, &[role]);
+                        }
                     }
+                    ok
                 }
-                switched
-            } else {
-                switch_windows(&*outputs, target, PLAYBACK_ROLES)
+                WinTarget::OurDevice => outputs.our_output().is_some_and(|id| switch_windows(&*outputs, &id, PLAYBACK_ROLES)),
+                WinTarget::Output(id) => switch_windows(&*outputs, &id, PLAYBACK_ROLES),
             };
             if !switched {
                 let at_ms = now + at.elapsed().as_millis() as u64;
@@ -216,9 +230,23 @@ impl PlaceDriver {
         })
     }
 
+    /// Save each role before taking it, and forget it once Windows has moved it elsewhere.
+    fn remember_role_outputs(&self, outputs: &dyn Outputs, ours: &PcOutputId, taking: bool) {
+        let mut cfg = self.app.user_config.lock().unwrap();
+        let before = cfg.playback_back.clone();
+        for &role in PLAYBACK_ROLES {
+            if let Some(id) = outputs.default_for(role).filter(|id| id != ours) {
+                let saved = if role == Role::Console { &mut cfg.playback_back.console } else { &mut cfg.playback_back.multimedia };
+                *saved = taking.then_some(id);
+            }
+        }
+        if cfg.playback_back != before { cfg.save(); }
+    }
+
     pub(super) fn follow_calls(&mut self, world: &World) {
         let outputs = self.platform.outputs.clone();
         let ours = outputs.our_output();
+        if let Some(id) = &ours { self.remember_role_outputs(&*outputs, id, false); }
         let (play, back) = {
             let cfg = self.app.user_config.lock().unwrap();
             (cfg.play_calls, cfg.calls_back.clone())
@@ -300,6 +328,12 @@ impl PlaceDriver {
             .as_deref()
             .is_none_or(|id| !self.app.is_airplay_newcomer(id) && !crate::airplay::discovery::is_instance_id(id));
         let mut cfg = self.app.user_config.lock().unwrap();
+        if let Some(old) = &cfg.sound_place {
+            if let Some(room) = old.place.as_ref().filter(|room| old.place != kept.place
+                || (old.ways.get(room) == Some(&WayChoice::AirPlayShort) && kept.ways.get(room) != old.ways.get(room))) {
+                self.app.end_realtime_recovery(&self.app_id(room, WayChoice::AirPlayShort));
+            }
+        }
         if can_name {
             cfg.last_speaker_id = named;
         }
@@ -319,23 +353,17 @@ pub(super) struct CallRetry {
     from: Option<PcOutputId>,
 }
 
-fn switch_windows(outputs: &dyn Outputs, target: WinTarget, roles: &[Role]) -> bool {
-    let taking = target == WinTarget::OurDevice;
-    let id = match target {
-        WinTarget::OurDevice => outputs.our_output(),
-        WinTarget::Output(id) => Some(id),
-    };
-    let Some(id) = id else { return false };
-    let previous: Vec<_> = roles.iter().filter(|_| taking).filter_map(|&role| {
-        outputs.default_for(role).filter(|old| *old != id).map(|old| (role, old))
+fn switch_windows(outputs: &dyn Outputs, id: &PcOutputId, roles: &[Role]) -> bool {
+    let previous: Vec<_> = roles.iter().filter_map(|&role| {
+        outputs.default_for(role).filter(|old| old != id).map(|old| (role, old))
     }).collect();
-    if let Err(e) = outputs.set_default(&id, roles) {
+    if let Err(e) = outputs.set_default(id, roles) {
         warn!("couldn't change Windows' default output: {e}");
     }
-    if roles.iter().all(|&role| outputs.default_for(role).as_ref() == Some(&id)) { return true; }
-    // If Windows took the speaker for only one role, return that role to its previous output.
+    if roles.iter().all(|&role| outputs.default_for(role).as_ref() == Some(id)) { return true; }
+    // A partial pick leaves the original assignments intact wherever Windows permits.
     for (role, old) in previous {
-        if outputs.default_for(role).as_ref() == Some(&id) {
+        if outputs.default_for(role).as_ref() == Some(id) {
             let _ = outputs.set_default(&old, &[role]);
         }
     }

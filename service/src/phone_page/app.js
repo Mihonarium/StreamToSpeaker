@@ -472,6 +472,7 @@
   }
 
   function sendVolume(change) {
+    if (level.dataset.place !== status?.place.volume?.owner) return;
     volumeNext = Object.assign({ place: level.dataset.place }, change);
     if (!volumeSending) sendNextVolume();
   }
@@ -514,15 +515,24 @@
     });
   }
 
-  let mutePress = null;
-  const muteTarget = () => status && status.place.volume && { place: status.place.volume.owner, muted: !status.place.volume.muted };
-  $('mute').addEventListener('pointerdown', () => { mutePress = muteTarget(); });
-  $('mute').addEventListener('pointercancel', () => { mutePress = null; });
-  $('mute').addEventListener('click', (event) => {
-    if (!status || !status.place.volume) return;
-    act('/phone/volume', (event.detail && mutePress) || muteTarget(), 5000);
-    mutePress = null;
-  });
+  // A poll may change what a persistent button acts on while a finger is down.
+  function onTargetClick(element, targetOf, activate, keyOf = target => target) {
+    let pressed;
+    element.addEventListener('pointerdown', event => { pressed = targetOf(event); });
+    element.addEventListener('pointercancel', () => { pressed = undefined; });
+    element.addEventListener('click', event => {
+      const current = targetOf(event);
+      const target = event.detail ? pressed : current;
+      pressed = undefined;
+      if (target != null && current != null && keyOf(target) === keyOf(current)) return activate(event, target);
+    });
+  }
+
+  const muteTarget = () => {
+    const v = status?.place.volume;
+    return v && { place: v.owner, muted: !v.muted };
+  };
+  onTargetClick($('mute'), muteTarget, (_, target) => act('/phone/volume', target, 5000), target => target.place);
 
   const placesList = $('places');
   placesList.addEventListener('pointerenter', () => { overPlaces = true; });
@@ -553,30 +563,25 @@
     });
   });
 
-  let delayPress = null;
-  const delayTarget = () => ({ speaker: $('delay').dataset.speaker, connection: $('delay').dataset.connection });
-  $('columns').addEventListener('pointerdown', () => { delayPress = delayTarget(); });
-  $('columns').addEventListener('pointercancel', () => { delayPress = null; });
-  $('columns').addEventListener('click', (ev) => {
+  const delayConnection = () => status?.delay?.connection;
+  onTargetClick($('columns'), delayConnection, (ev, connection) => {
     const b = ev.target.closest('button');
     if (!b || b.disabled) return;
-    const body = (ev.detail && delayPress) || delayTarget();
-    delayPress = null;
+    const body = { speaker: status.delay.speaker_id, connection };
     body[b.dataset.change + '_ms'] = Number(b.dataset.ms);
     act('/phone/delay', body, 10000);
   });
 
   // Every other button is one the app offered by name.
-  document.addEventListener('click', (ev) => {
-    const b = ev.target.closest('button[data-act]');
-    if (!b || b.disabled) return;
-    act('/phone/act', { act: b.dataset.act }, 15000);
+  const offeredAct = ev => ev.target.closest('button[data-act]')?.dataset.act;
+  onTargetClick(document, offeredAct, (ev, actId) => {
+    if (!ev.target.closest('button').disabled) act('/phone/act', { act: actId }, 15000);
   });
 
-  $('exact-open').addEventListener('click', openExact);
+  onTargetClick($('exact-open'), delayConnection, openExact);
   $('exact-close').addEventListener('click', closeExact);
   $('exact-close').setAttribute('aria-label', words.close);
-  $('exact-set').addEventListener('click', setExact);
+  onTargetClick($('exact-set'), () => exactFor?.connection, setExact);
   $('exact-ms').addEventListener('input', () => {
     if (exactFor) exactFor.detail = '';
     validateExact(false);

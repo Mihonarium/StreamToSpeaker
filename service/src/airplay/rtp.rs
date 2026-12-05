@@ -133,6 +133,7 @@ pub fn random_ssrc() -> u32 {
 
 /// Configuration passed into the audio sender thread.
 pub struct RtpSenderConfig {
+    pub samples: Arc<crate::volume_sync::ReceiverAudio>,
     pub traffic: super::loss::MediaTraffic,
     /// Local UDP socket to send audio from. Bound by the session
     /// before the thread starts so its local port can be reported in
@@ -353,6 +354,7 @@ fn run_sender_with(
         let pcm: &[u8] = if sample_ring.len() >= PACKET_BYTES {
             pkt_pcm.copy_from_slice(&sample_ring[..PACKET_BYTES]);
             sample_ring.drain(..PACKET_BYTES);
+            cfg.samples.apply_le(&mut pkt_pcm);
             &pkt_pcm
         } else {
             silence_packets += 1;
@@ -593,6 +595,7 @@ mod tests {
             let resend = ResendBuffer::new(512);
             let handed = Arc::new(std::sync::Mutex::new(Vec::new()));
             let cfg = RtpSenderConfig {
+                samples: Default::default(),
                 traffic: Default::default(),
                 audio_socket: UdpSocket::bind("127.0.0.1:0").unwrap(),
                 receiver_addr: receiver.local_addr().unwrap(),

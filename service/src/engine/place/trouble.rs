@@ -9,8 +9,27 @@ use sound::{Level, SoundChange};
 impl Core {
     /// A sample of every app's level.
     pub(super) fn sound(&mut self, levels: Vec<Level>, w: &World, now: Clock, out: &mut Vec<Do>) {
+        // System sessions do not enter the activity detector or its speaker wake timers.
+        if self.place.is_some() && self.stream == Stream::Off && levels.iter().any(|l|
+            l.system && l.output == OutputRef::Ours && l.peak > LEVEL_THRESHOLD) {
+            self.system_alert.get_or_insert((now.mono_ms, now.mono_ms)).1 = now.mono_ms;
+        }
         let changes = self.detector.sample(now.mono_ms, &levels);
         self.sound_changes(changes, w, now, out);
+    }
+
+    pub(super) fn finish_system_alert(&mut self, w: &World, now: Clock, out: &mut Vec<Do>) {
+        let Some((first, last)) = self.system_alert else { return };
+        if self.place.is_none() || self.device_missing || self.stream != Stream::Off {
+            self.system_alert = None;
+        } else if now.mono_ms.saturating_sub(last) > SOUND_GAP_MS {
+            self.system_alert = None;
+            if last.saturating_sub(first) <= SHORT_SOUND_MS {
+                if let Some(on) = self.pc_target(w) {
+                    out.push(Do::ReplayShort { on, ms: now.mono_ms.saturating_sub(first) + MAX_SAMPLE_MS });
+                }
+            }
+        }
     }
 
     pub(super) fn sound_changes(&mut self, changes: Vec<SoundChange>, w: &World, now: Clock, out: &mut Vec<Do>) {
@@ -387,6 +406,7 @@ impl Core {
             Ended::NeedsSecret(secret) | Ended::WrongSecret(secret) => Cause::NeedsSecret { speaker: speaker.clone(), secret },
             Ended::Busy { who } => Cause::PlayingElse { speaker: speaker.clone(), who },
             Ended::RealtimeFailed => Cause::WayFailed { speaker: speaker.clone(), why: PickWhy::RealtimeFailed },
+            Ended::ReceiverRefusal(reason) => Cause::WayFailed { speaker: speaker.clone(), why: PickWhy::ReceiverRefusal(reason.clone()) },
             Ended::Refused => Cause::WayFailed { speaker: speaker.clone(), why: PickWhy::Refused },
             Ended::CouldntStart => Cause::WayFailed { speaker: speaker.clone(), why: PickWhy::CouldntStart },
             Ended::NotFound => Cause::WayFailed { speaker: speaker.clone(), why: PickWhy::NotFound },
@@ -447,7 +467,7 @@ impl Core {
         if here {
             let target = self.win_pc(w);
             if reachable && self.stream_connected() {
-                self.expect_default = target.as_ref().map(switch::win_ref);
+                self.expect_default = target.clone();
                 out.push(Do::Silence { speaker: k.clone(), then: target });
             } else {
                 if self.stream_connected() {

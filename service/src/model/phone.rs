@@ -347,8 +347,7 @@ fn hash_text(text: &str) -> String {
 
 pub(crate) fn volume_owner(scene: &super::scene::Scene) -> String {
     match &scene.situation.spot {
-        Spot::ThisPc(Some(id)) => format!("{OUTPUT_PREFIX}{}", id.as_str()),
-        Spot::ThisPc(None) => THIS_PC_ID.to_owned(),
+        Spot::ThisPc(_) => scene.situation.pc_volume_output().map_or_else(|| THIS_PC_ID.to_owned(), |id| format!("{OUTPUT_PREFIX}{}", id.as_str())),
         Spot::Speaker(id) => id.as_str().to_owned(),
     }
 }
@@ -956,7 +955,7 @@ mod tests {
             Command::Open(Open::SettingsFolder),
             Command::Open(Open::ShowSettingsCopy),
             Command::Open(Open::Pair(k.clone())),
-            Command::Confirm { yes: true },
+            Command::Confirm { seq: 7, yes: true },
             Command::CloseNote,
             Command::ClosePopup,
             Command::RepairOutput,

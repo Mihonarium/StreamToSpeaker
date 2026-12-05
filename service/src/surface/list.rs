@@ -645,7 +645,7 @@ impl ChimePicker {
             let mut place = PlaceRow::from(row);
             place.action = None;
             place.draw(ui, r.min - vec2(LEFT, 0.0), RowFocus { id, tab: Some(id) == tab }, &theme, &mut out);
-            if matches!(&scene.situation.confirm_in_panel, Some(crate::model::situation::Confirm::ChimeBusy { speaker: target, .. }) if target == &speaker_id)
+            if matches!(scene.situation.confirm_in_panel.as_ref().map(|q| &q.what), Some(crate::model::situation::Confirm::ChimeBusy { speaker: target, .. }) if target == &speaker_id)
                 || scene.situation.pick_failed.as_ref().is_some_and(|p| p.by == crate::model::situation::SwitchBy::FirstRun && p.speaker == speaker_id) {
                 out.commands.extend(question(ui, &speaker_id));
             }

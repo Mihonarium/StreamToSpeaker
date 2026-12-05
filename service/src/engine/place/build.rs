@@ -75,7 +75,8 @@ impl Core {
                 is_place: spot == Spot::Speaker(s.id.clone()),
             })
             .collect();
-        let confirm_in_panel = self.confirm.as_ref().filter(|c| !c.by_clock).map(|c| c.what.clone());
+        let shown = |c: &Confirming| Shown { seq: c.seq, what: c.what.clone(), since_ms: c.since_ms };
+        let confirm_in_panel = self.confirm.as_ref().filter(|c| !c.by_clock).map(shown);
         let mut popups = if self.panel_open {
             Popups::default()
         } else {
@@ -86,7 +87,7 @@ impl Core {
                     .confirm
                     .as_ref()
                     .filter(|c| c.by_clock)
-                    .map(|c| Shown { seq: c.seq, what: c.what.clone(), since_ms: c.since_ms }),
+                    .map(shown),
             }
         };
         popups.missed.clone_from(&self.missed_popup);
@@ -191,7 +192,7 @@ impl Core {
         }
         if let Some((p, _)) = &self.pick_failed {
             if matches!(p.by, SwitchBy::Switch | SwitchBy::TryAgain) {
-                let cause = Cause::DidntGetReady { speaker: p.speaker.clone(), why: p.why };
+                let cause = Cause::DidntGetReady { speaker: p.speaker.clone(), why: p.why.clone() };
                 return Some((Note { cause, at: None, available_again: false, ahead: None }, NoteFrom::FailedSwitch));
             }
         }

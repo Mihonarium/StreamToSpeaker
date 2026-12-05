@@ -165,6 +165,7 @@ pub fn report(
     now: &Snapshot,
     last_error: Option<&str>,
     fault: Option<&Fault>,
+    speaker_ids: &[String],
     speakers: bool,
 ) -> String {
     let mut s = String::new();
@@ -175,22 +176,23 @@ pub fn report(
     let _ = writeln!(s, "Taken at unix {}", now.taken_unix);
     let _ = writeln!(s);
     let _ = writeln!(s, "[now]");
-    write_rows(&mut s, now, speakers);
-    if let Some(e) = last_error.filter(|_| speakers) {
+    write_rows(&mut s, now, speaker_ids, speakers);
+    if let Some(e) = last_error {
         let _ = writeln!(s, "Last message: {}", e);
     }
     let _ = writeln!(s);
     match fault {
-        Some(f) => {
+        Some(f) if f.before.speaker_id.as_ref().is_none_or(|id| speaker_ids.contains(id)) => {
             let _ = writeln!(
                 s,
                 "[last fault, {} s ago] {}",
                 now.taken_unix.saturating_sub(f.when_unix),
-                if speakers { &f.what } else { "connection fault" }
+                if speakers { &f.what } else { report_reason(&f.what) }
             );
             let _ = writeln!(s, "[statistics just before it]");
-            write_rows(&mut s, &f.before, speakers);
+            write_rows(&mut s, &f.before, speaker_ids, speakers);
         }
+        Some(_) => {}
         None => {
             let _ = writeln!(s, "[last fault] none this run");
         }
@@ -198,15 +200,45 @@ pub fn report(
     s
 }
 
-fn write_rows(s: &mut String, snap: &Snapshot, speakers: bool) {
+/// Free-form errors can quote a device, a path or a remote response. Keep
+/// their diagnostic meaning without copying those fields into a report.
+pub(crate) fn report_reason(message: &str) -> &'static str {
+    let lower = message.to_ascii_lowercase();
+    for (needle, reason) in [
+        ("timed out", "Connection timed out"), ("connection refused", "Connection refused"),
+        ("lost connection", "Lost connection"), ("couldn't connect", "Couldn’t connect"),
+        ("couldn't reconnect", "Couldn’t reconnect"), ("discovery", "Speaker discovery failed"),
+        ("audio capture stopped", "Audio capture stopped"), ("lost this pc's sound", "Lost this PC’s sound"),
+        ("lost the sound device's events", "Lost the sound device’s events"),
+        ("pairing", "Pairing failed"), ("password", "Password error"),
+        ("settings", "Settings error"),
+    ] {
+        if lower.contains(needle) { return reason; }
+    }
+    "Error (private details omitted)"
+}
+
+fn write_rows(s: &mut String, snap: &Snapshot, ids: &[String], speakers: bool) {
+    let same = snap.speaker_id.as_ref().is_some_and(|id| ids.contains(id));
     for (k, v) in snap.rows() {
-        // Only counters and fixed audio states can go into a report without speaker details.
-        if !speakers && !matches!(k, "App uptime" | "Session uptime" | "Packets sent"
-            | "  of which idle silence" | "Packets dropped (slow consumer)" | "Audio consumers"
-            | "Windows audio" | "Streaming enabled" | "Speakers listed") {
-            continue;
+        let include = match k {
+            // Both can carry unrelated free text, including the PC's adapter.
+            "Discovery" | "Connecting to" => false,
+            // The inventory row supplies the speaker's own name. A session's
+            // display name may list every room grouped with it.
+            "Speaker" => false,
+            "Speaker id" | "Address" | "Transport" => speakers && same,
+            "AirPlay resend requests / packets" | "AirPlay buffer" => same,
+            "Session uptime" | "Reconnects (this playback)" | "Pending latency adjust" | "End-to-end latency" => same,
+            "Speakers listed" | "Windows audio" | "Packets sent" | "  of which idle silence"
+                | "Packets dropped (slow consumer)" | "Audio consumers" | "Stream format"
+                | "Streaming enabled" | "App uptime" => true,
+            _ => false,
+        };
+        if include {
+            let label = if speakers { k } else { k.strip_prefix("AirPlay ").unwrap_or(k) };
+            let _ = writeln!(s, "{}: {}", label, v);
         }
-        let _ = writeln!(s, "{}: {}", k, v);
     }
 }
 
@@ -235,6 +267,7 @@ mod tests {
         let now = Snapshot {
             taken_unix: 1_000,
             speaker: Some("Kitchen".into()),
+            speaker_id: Some("kitchen".into()),
             transport: Some("AirPlay 2"),
             reconnects: 1,
             resend: Some((3, 40)),
@@ -243,9 +276,9 @@ mod tests {
         };
         let before = Snapshot { packets_published: 777, ..now.clone() };
         let fault = Fault { when_unix: 990, what: "Lost connection to Kitchen".into(), before };
-        let text = report("App", Some("1.2.3"), &now, Some("oops"), Some(&fault), true);
+        let text = report("App", Some("1.2.3"), &now, Some("oops"), Some(&fault), &["kitchen".into()], true);
         assert!(text.starts_with("App v1.2.3 diagnostics"));
-        assert!(text.contains("Speaker: Kitchen"));
+        assert!(text.contains("Speaker id: kitchen"));
         assert!(text.contains("AirPlay resend requests / packets: 3 / 40"));
         assert!(text.contains("Last message: oops"));
         assert!(text.contains("[last fault, 10 s ago] Lost connection to Kitchen"));
@@ -255,9 +288,25 @@ mod tests {
 
     #[test]
     fn report_without_fault() {
-        let text = report("App", Some("1"), &Snapshot::default(), None, None, true);
+        let text = report("App", Some("1"), &Snapshot::default(), None, None, &[], true);
         assert!(text.contains("[last fault] none this run"));
-        assert!(text.contains("Speaker: —"));
+        assert!(!text.contains("Speaker id:"));
+    }
+
+    #[test]
+    fn playback_statistics_follow_the_reported_speaker_with_or_without_its_identifiers() {
+        let kitchen = Snapshot { speaker_id: Some("kitchen".into()), resend: Some((2, 17)), ..Default::default() };
+        let garage = Fault {
+            when_unix: 0, what: "Connection refused".into(),
+            before: Snapshot { speaker_id: Some("garage".into()), resend: Some((3, 26)), ..Default::default() },
+        };
+        for speakers in [true, false] {
+            let text = report("App", None, &kitchen, None, Some(&garage), &["kitchen".into()], speakers);
+            assert!(text.contains("resend requests / packets: 2 / 17"));
+            assert_eq!(text.contains("Speaker id: kitchen"), speakers);
+            assert_eq!(text.contains("AirPlay"), speakers);
+            assert!(!text.contains("3 / 26") && !text.contains("Connection refused"));
+        }
     }
 
     #[test]

@@ -893,12 +893,13 @@ pub(crate) fn details_of_build(lang: Lang, seen: &[SeenEnd], commit: Option<&str
 }
 
 /// Playback history and the output that held calls before the app took them.
-fn saved_outputs(json: &serde_json::Value) -> (Vec<crate::model::PcOutputId>, Option<crate::model::PcOutputId>) {
+fn saved_outputs(json: &serde_json::Value) -> (Vec<crate::model::PcOutputId>, crate::platform::PlaybackBack, Option<crate::model::PcOutputId>) {
     use crate::model::PcOutputId;
     let playback = json.pointer("/sound_place/last_outputs").and_then(|v| v.as_array())
         .into_iter().flatten().filter_map(|v| v.as_str()).map(PcOutputId::new).collect();
     let calls = json.get("calls_back").and_then(|v| v.as_str()).map(PcOutputId::new);
-    (playback, calls)
+    let original = json.get("playback_back").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    (playback, original, calls)
 }
 
 /// The record the watcher leaves when it gives up: the next start begins

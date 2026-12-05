@@ -352,7 +352,7 @@ mod tests {
         let windows = FakePlatform::new();
         windows.choose_in_windows(OURS);
         let pc = Some(PcOutputId::new(SPEAKERS));
-        windows.prepare(&HandbackPlan { our_output: Some(PcOutputId::new(OURS)), playback: pc.clone(),
+        windows.prepare(&HandbackPlan { original: Default::default(), our_output: Some(PcOutputId::new(OURS)), playback: pc.clone(),
             calls: pc.clone(), name: "Stream To Speaker (not running)".into() });
         let (tx, unread) = crossbeam_channel::unbounded();
         let engine = Engine { tx, platform: windows.platform(), opener: Default::default(),

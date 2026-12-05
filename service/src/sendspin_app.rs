@@ -147,7 +147,14 @@ impl MaOutputSession {
 
 impl Drop for MaOutputSession {
     fn drop(&mut self) {
-        self.selected.fetch_sub(1, Ordering::SeqCst);
+        if let Some(app) = self.app.upgrade() {
+            let source = app.sendspin.source.lock().unwrap();
+            if self.selected.fetch_sub(1, Ordering::SeqCst) == 1 {
+                if let Some(source) = source.as_ref() { source.output_changed(false); }
+            }
+        } else {
+            self.selected.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 }
 
@@ -219,7 +226,7 @@ impl SendspinStore for AppStore {
             // A pairing made now that isn't kept has to be made again after a
             // restart: say so where it was made.
             if new && app.settings_unsaved() {
-                app.record_error(
+                app.record_fixed_error(
                     "Paired, but the pairing can't be saved with the settings: you'll need to \
                      pair again after the app restarts.",
                 );
@@ -617,8 +624,13 @@ impl App {
         // cannot unselect the newer one.
         if let Some(level) = crate::engine::cancel::welcome_level() {
             self.set_ma_level(level);
+        } else if let Some(limit) = self.volume_limit(MA_OUTPUT_ID).filter(|l| self.ma_level() > *l) {
+            self.set_ma_level(limit);
         }
-        self.sendspin.ma_output.fetch_add(1, Ordering::SeqCst);
+        let source = self.sendspin.source.lock().unwrap();
+        if self.sendspin.ma_output.fetch_add(1, Ordering::SeqCst) == 0 {
+            if let Some(source) = source.as_ref() { source.output_changed(true); }
+        }
         Ok(ActiveSession::MusicAssistant(MaOutputSession {
             name: "Music Assistant".into(),
             app: Arc::downgrade(self),
@@ -808,13 +820,13 @@ impl App {
             .ok_or_else(|| format!("no Sendspin speaker with id {:?}", id))
     }
 
-    fn sendspin_titles(self: &Arc<Self>, id: &str, title: fn(&App) -> Option<crate::now_playing::NowPlaying>) -> NowPlayingFn {
+    fn sendspin_titles(self: &Arc<Self>, id: &str, title: fn(&App, &str) -> Option<crate::now_playing::NowPlaying>) -> NowPlayingFn {
         let app = Arc::downgrade(self);
         let id = id.to_owned();
         Arc::new(move || {
             let app = app.upgrade()?;
             if !app.song_titles_for(&id) { return None; }
-            title(&app).map(|song| (song.title, song.artist, song.album))
+            title(&app, &id).map(|song| (song.title, song.artist, song.album))
         })
     }
 
@@ -836,11 +848,11 @@ impl App {
             samples_rx: self.hub.subscribe(),
             extra_latency_ms: extra,
             pairing: None,
-            now_playing: Some(self.sendspin_titles(id, App::title_now)),
+            now_playing: Some(self.sendspin_titles(id, App::title_now_for)),
             connect_timeout: Duration::from_secs(5),
         };
         let level = self.sendspin_start_level(id);
-        match PlayerSession::start_with_local_level(cfg, level, self.vsync.is_muted()) {
+        match PlayerSession::start_with_local_level(cfg, level, self.vsync.is_muted(), self.volume_limit(id)) {
             Ok(s) => {
                 // Sendspin may have been turned off while we connected.
                 if !self.is_sendspin_enabled() {
@@ -1041,7 +1053,7 @@ mod tests {
         app.user_config.lock().unwrap().sendspin.enabled = true;
         let port = AppSettings::new(app.clone());
         let row_id = port.speaker(&id).unwrap().row.id;
-        let titles = app.sendspin_titles(&id, |_| Some(crate::now_playing::NowPlaying {
+        let titles = app.sendspin_titles(&id, |_, _| Some(crate::now_playing::NowPlaying {
             title: "Song".into(), artist: "Artist".into(), album: "Album".into(),
         }));
         app.user_config.lock().unwrap().forward_now_playing = true;

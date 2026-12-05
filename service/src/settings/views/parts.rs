@@ -6,7 +6,7 @@
 use crate::ui::button::Button;
 use egui::{Rect, Sense, Ui, Vec2};
 
-use crate::ui::inputs::{DropDown, Switch, TextField};
+use crate::ui::inputs::{DropDown, TextField};
 use crate::ui::text::{Mark, Para, Tone};
 use crate::ui::theme::{size, Theme};
 use crate::ui::volume::Slider;
@@ -18,7 +18,7 @@ const PAD: f32 = 16.0;
 
 /// A sentence that says what turning the switch on does, and the switch.
 pub fn switch_line(ui: &mut Ui, label: &str, on: bool) -> Option<bool> {
-    control_line(ui, label, None, |ui| Switch::new(on, label).without_words().show(ui))
+    crate::settings::widgets::switch_row(ui, label, None, on, false)
 }
 
 /// A sentence (and a grey line under it) with a control at the right,
@@ -61,6 +61,21 @@ pub(super) fn open_sound_settings(ui: &mut Ui, lang: crate::model::Lang, ask: &m
     if page_link(&crate::model::text::t!(lang, OpenWindowsSound)).show(ui).clicked() {
         ask(crate::shell::Ask::Open(crate::model::Open::SoundSettings));
     }
+}
+
+/// A listening check can finish locally even when the chime was in another room.
+pub(super) fn use_this_pc(ui: &mut Ui, snap: &crate::model::Snapshot, ask: &mut dyn FnMut(crate::shell::Ask)) -> bool {
+    use crate::model::{text::t, Command, Place};
+    let situation = &snap.scene.situation;
+    if situation.pc_output.is_none() { return false; }
+    let (label, command) = if situation.place_speaker().is_some() {
+        (t!(snap.lang, SwitchToPc), Command::Switch { place: Place::ThisPc, way: None })
+    } else {
+        (t!(snap.lang, FirstUsePcForNow), Command::StayOnThisPc)
+    };
+    let clicked = page_button(&label).target(&command).show(ui).clicked();
+    if clicked { ask(crate::shell::Ask::Command(command)); }
+    clicked
 }
 
 /// A grey sentence with links after it; the link clicked.
@@ -150,7 +165,9 @@ pub fn edit_field(ui: &mut Ui, st: &mut PageState, key: &str, label: &str, value
         draft.model = value.to_owned();
     }
     let response = TextField::new(&mut draft.text, label).show(ui);
-    if response.lost_focus() && draft.text.trim() != value {
+    if (response.has_focus() || response.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        draft.text = value.to_owned();
+    } else if response.lost_focus() && draft.text.trim() != value {
         let submitted = draft.text.trim().to_owned();
         draft.text = value.to_owned();
         return Some(submitted);

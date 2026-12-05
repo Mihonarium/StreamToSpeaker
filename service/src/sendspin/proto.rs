@@ -474,9 +474,7 @@ pub fn parse_player_state(payload: &Value) -> PlayerState {
             .get("state")
             .or_else(|| payload.get("player").and_then(|p| p.get("state")))
             .and_then(Value::as_str);
-        if let Some(st) = st {
-            s.available = Some(st == "synchronized");
-        }
+        if st == Some("synchronized") { s.available = Some(true); }
     }
     if let Some(p) = payload.get("player") {
         let u = |k: &str| p.get(k).and_then(Value::as_u64).map(|v| v as u32);
@@ -594,6 +592,23 @@ mod tests {
         let v = server_activate(Dialect::V9, true, None, Some(&roles));
         assert_eq!(v["payload"]["activities"], json!(["playback"]));
         assert!(v["payload"].get("pairing").is_none());
+    }
+
+    #[test]
+    fn a_synchronizing_legacy_player_has_not_reported_another_source() {
+        for payload in [json!({"state": "synchronizing"}), json!({"player": {"state": "synchronizing"}})] {
+            let state = parse_player_state(&payload);
+            assert_ne!(state.available, Some(false), "synchronizing was classified as unavailable");
+        }
+    }
+
+    #[test]
+    fn clock_states_do_not_claim_a_competing_source() {
+        for clock in ["synchronizing", "synchronized", "error", "unknown"] {
+            for payload in [json!({"state": clock}), json!({"player": {"state": clock}})] {
+                assert_ne!(parse_player_state(&payload).available, Some(false));
+            }
+        }
     }
 
     #[test]

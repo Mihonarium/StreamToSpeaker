@@ -12,7 +12,7 @@ const OTHERS: [Surface; 5] = [Surface::Tray, Surface::Shortcut, Surface::Phone, 
 struct Case {
     name: &'static str,
     given: fn() -> Rig,
-    cmd: fn() -> Command,
+    cmd: fn(&Rig) -> Command,
     allowed: &'static [Surface],
     /// What the command does from an allowed surface.
     works: fn(&Rig, &[Do]),
@@ -70,7 +70,7 @@ fn cases() -> Vec<Case> {
         Case {
             name: "the answer to a confirmation in the panel",
             given: confirmation_in_panel,
-            cmd: || Command::Confirm { yes: true },
+            cmd: |r| r.answer(true),
             allowed: WINDOW,
             works: |r, dos| {
                 assert!(connects(dos, Purpose::Switch));
@@ -80,7 +80,7 @@ fn cases() -> Vec<Case> {
         Case {
             name: "the answer to a confirmation by the clock",
             given: confirmation_by_the_clock,
-            cmd: || Command::Confirm { yes: true },
+            cmd: |r| r.answer(true),
             allowed: &[Surface::Notification],
             works: |r, dos| {
                 assert!(connects(dos, Purpose::Switch));
@@ -90,14 +90,14 @@ fn cases() -> Vec<Case> {
         Case {
             name: "a confirmation's Cancel",
             given: confirmation_in_panel,
-            cmd: || Command::Confirm { yes: false },
+            cmd: |r| r.answer(false),
             allowed: WINDOW,
             works: |r, _| assert!(r.sit().confirm_in_panel.is_none()),
         },
         Case {
             name: "first run's I heard it",
             given: first_run_on_step_two,
-            cmd: || Command::FirstRunAction(FirstRunAction::Heard),
+            cmd: |_| Command::FirstRunAction(FirstRunAction::Heard),
             allowed: WINDOW,
             works: |r, dos| {
                 assert!(connects(dos, Purpose::Switch));
@@ -107,35 +107,35 @@ fn cases() -> Vec<Case> {
         Case {
             name: "first run's Use Kitchen without checking",
             given: first_run_on_step_two,
-            cmd: || Command::FirstRunAction(FirstRunAction::UseWithoutChecking),
+            cmd: |_| Command::FirstRunAction(FirstRunAction::UseWithoutChecking),
             allowed: WINDOW,
             works: |_, dos| assert!(connects(dos, Purpose::Switch)),
         },
         Case {
             name: "first run's chime",
             given: || Rig::with(Kept::default(), world()),
-            cmd: || Command::FirstRunAction(FirstRunAction::Chime(id(B))),
+            cmd: |_| Command::FirstRunAction(FirstRunAction::Chime(id(B))),
             allowed: WINDOW,
             works: |_, dos| assert!(connects(dos, Purpose::Chime)),
         },
         Case {
             name: "first run's ×",
             given: || Rig::with(Kept::default(), world()),
-            cmd: || Command::FirstRunAction(FirstRunAction::Close),
+            cmd: |_| Command::FirstRunAction(FirstRunAction::Close),
             allowed: WINDOW,
             works: |r, _| assert_eq!(r.sit().first_run, None),
         },
         Case {
             name: "Show the welcome steps again",
             given: Rig::new,
-            cmd: || Command::FirstRunAction(FirstRunAction::ShowAgain),
+            cmd: |_| Command::FirstRunAction(FirstRunAction::ShowAgain),
             allowed: WINDOW,
             works: |r, _| assert_eq!(r.sit().first_run, Some(FirstRunStep::One)),
         },
         Case {
             name: "removing the place's speaker",
             given: Rig::playing_on_kitchen,
-            cmd: || Command::RemoveSpeaker(id(K)),
+            cmd: |_| Command::RemoveSpeaker(id(K)),
             allowed: WINDOW,
             works: |r, dos| {
                 assert!(silenced(dos, K) && asks_no_player(dos));
@@ -149,35 +149,35 @@ fn cases() -> Vec<Case> {
                 r.cmd(Command::ChooseWay { speaker: id(OFFICE), way: WayChoice::AirPlayShort }).unwrap();
                 r
             },
-            cmd: || Command::ResetSpeaker(id(OFFICE)),
+            cmd: |_| Command::ResetSpeaker(id(OFFICE)),
             allowed: WINDOW,
             works: |r, _| assert_eq!(r.sit().speaker(&id(OFFICE)).unwrap().way, WayChoice::AirPlaySteady),
         },
         Case {
             name: "the note's ×",
             given: a_note_by_the_clock,
-            cmd: || Command::CloseNote,
+            cmd: |_| Command::CloseNote,
             allowed: PANEL_OR_POPUP,
             works: |r, _| assert_eq!((note(r), popup(r)), (None, None)),
         },
         Case {
             name: "a pop-up's ×",
             given: a_note_by_the_clock,
-            cmd: || Command::ClosePopup,
+            cmd: |_| Command::ClosePopup,
             allowed: PANEL_OR_POPUP,
             works: |r, _| assert!(popup(r).is_none() && note(r).is_some()),
         },
         Case {
             name: "the panel opening",
             given: a_note_by_the_clock,
-            cmd: || Command::PanelShown(true),
+            cmd: |_| Command::PanelShown(true),
             allowed: WINDOW,
             works: |r, _| assert!(r.core.panel_open),
         },
         Case {
             name: "a switch that has to ask first",
             given: with_screen_reader,
-            cmd: || Command::Switch { place: Place::Speaker(id(K)), way: None },
+            cmd: |_| Command::Switch { place: Place::Speaker(id(K)), way: None },
             allowed: &[Surface::Panel, Surface::Settings, Surface::Tray, Surface::Notification],
             works: |r, dos| {
                 assert!(!connects(dos, Purpose::Switch), "it asks first");
@@ -188,7 +188,7 @@ fn cases() -> Vec<Case> {
         Case {
             name: "the switch that skips every question",
             given: busy_kitchen,
-            cmd: || Command::PlayTakingOver(id(K)),
+            cmd: |_| Command::PlayTakingOver(id(K)),
             allowed: WINDOW,
             works: |r, dos| {
                 assert!(connects(dos, Purpose::Switch));
@@ -198,7 +198,7 @@ fn cases() -> Vec<Case> {
         Case {
             name: "a chime on a busy speaker",
             given: busy_kitchen,
-            cmd: || Command::PlayChime { speaker: id(K), confirmed: false },
+            cmd: |_| Command::PlayChime { speaker: id(K), confirmed: false },
             allowed: WINDOW,
             works: |r, dos| {
                 assert!(!connects(dos, Purpose::Chime), "it asks first");
@@ -209,7 +209,7 @@ fn cases() -> Vec<Case> {
         Case {
             name: "a chime said to be confirmed",
             given: busy_kitchen,
-            cmd: || Command::PlayChime { speaker: id(K), confirmed: true },
+            cmd: |_| Command::PlayChime { speaker: id(K), confirmed: true },
             allowed: WINDOW,
             works: |r, dos| {
                 assert!(connects(dos, Purpose::Chime));
@@ -219,7 +219,7 @@ fn cases() -> Vec<Case> {
         Case {
             name: "Try again where a switch has to ask first",
             given: with_screen_reader,
-            cmd: || Command::TryAgain(id(K)),
+            cmd: |_| Command::TryAgain(id(K)),
             allowed: &[Surface::Panel, Surface::Settings, Surface::Tray, Surface::Notification],
             works: |r, dos| {
                 assert!(!connects(dos, Purpose::TryAgain));
@@ -247,7 +247,7 @@ fn window_only_commands_are_refused_elsewhere_and_change_nothing() {
             let mut r = (case.given)();
             r.take();
             let before = (r.sit(), r.core.kept(), r.jobs.clone());
-            let result = r.cmd_from(from, (case.cmd)());
+            let result = r.cmd_from(from, (case.cmd)(&r));
             let dos = r.take();
             if case.allowed.contains(&from) {
                 assert_eq!(result, Ok(Effect::Done), "{}, from {from:?}", case.name);

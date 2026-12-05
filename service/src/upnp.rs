@@ -441,7 +441,11 @@ impl Fault {
         let text = text.trim_start_matches('\u{feff}').trim_start();
         let (code, description) = match roxmltree::Document::parse(text) {
             Ok(doc) => {
-                let err = doc.descendants().find(|n| n.tag_name().name() == "UPnPError")?;
+                let Some(err) = doc.descendants().find(|n| n.tag_name().name() == "UPnPError") else {
+                    let fault = doc.descendants().find(|n| n.tag_name().name() == "Fault")?;
+                    let text = fault.children().find(|n| n.tag_name().name() == "faultstring")?.text()?.trim();
+                    return (!text.is_empty()).then(|| Fault { code: None, description: Some(text.to_owned()) });
+                };
                 let child = |name: &str| {
                     err.children().find(|n| n.tag_name().name() == name).and_then(|n| n.text()).map(str::to_string)
                 };
@@ -523,11 +527,10 @@ impl ActionError {
 
     /// What the person is told when connecting to `speaker` failed this
     /// way: what happened, the likely cause and what to do, then what the
-    /// speaker itself said. `has_airplay_entry`: the same speaker is also
-    /// in the list as an AirPlay entry, which may work where UPnP didn't.
+    /// speaker itself said. `offers_airplay`: the row offers an AirPlay way of playing.
     /// `formats_tried`: how many stream profiles it was offered.
-    pub fn for_person(&self, speaker: &str, has_airplay_entry: bool, formats_tried: usize) -> String {
-        let airplay = if has_airplay_entry { " Its AirPlay entry may work." } else { "" };
+    pub fn for_person(&self, speaker: &str, offers_airplay: bool, formats_tried: usize) -> String {
+        let airplay = if offers_airplay { " Try AirPlay in the speaker’s settings." } else { "" };
         match &self.failure {
             Failure::NoAnswer(HttpError::Connect(_)) => format!(
                 "{speaker} can't be reached. Check that it's switched on and connected to the same network as this PC."
@@ -629,11 +632,24 @@ fn soap_post(
     let fail = |failure| ActionError { action, failure };
     let resp = device_http::exchange(&request, limits).map_err(|e| fail(Failure::NoAnswer(e)))?;
     debug!("SOAP {}#{} -> {}", service, action, resp.status_text());
-    if resp.status != 200 {
-        return Err(fail(Failure::Refused { status: resp.status_text(), fault: Fault::parse(&resp.body) }));
+    if resp.status != 200 || contains_soap_fault(&resp.body) {
+        let status = if resp.status == 200 { "SOAP fault".into() } else { resp.status_text() };
+        return Err(fail(Failure::Refused { status, fault: Fault::parse(&resp.body) }));
     }
     crate::engine::cancel::speaker_answered();
     Ok(String::from_utf8_lossy(&resp.body).into_owned())
+}
+
+/// A SOAP body can report an action failure under an HTTP success status.
+fn contains_soap_fault(body: &[u8]) -> bool {
+    if !body.windows(5).any(|s| s == b"Fault") { return false; }
+    let Ok(xml) = std::str::from_utf8(body) else { return false };
+    let Ok(doc) = roxmltree::Document::parse(xml.trim_start_matches('\u{feff}').trim_start()) else {
+        return Fault::parse(body).is_some();
+    };
+    let root = doc.root_element();
+    root.tag_name().name() == "Envelope" && root.children().filter(|n| n.tag_name().name() == "Body")
+        .any(|body| body.children().any(|n| n.tag_name().name() == "Fault" && n.tag_name().namespace() == root.tag_name().namespace()))
 }
 
 /// Minimal XML attribute / text escape.
@@ -850,6 +866,30 @@ mod tests {
     }
 
     #[test]
+    fn faults_end_transport_and_volume_actions_regardless_of_http_status() {
+        let xml = r#"<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><soap:Fault><faultstring>Unavailable</faultstring></soap:Fault></soap:Body></soap:Envelope>"#;
+        for status in [200, 500] {
+            let fake = FakeRenderer::start(move |_| Reply::status(status, "Reply", &[], xml));
+            let url = fake.url("/control");
+            for result in [play(&url), stop(&url), set_volume(&url, 50), set_mute(&url, true)] {
+                assert!(matches!(action_error(&result.unwrap_err()).failure, Failure::Refused { .. }));
+            }
+        }
+        assert!(!contains_soap_fault(b"<Envelope><Body><PlayResponse>Fault</PlayResponse></Body></Envelope>"));
+    }
+
+    #[test]
+    fn a_play_fault_in_an_http_success_response_still_refuses_playback() {
+        let body = r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+            <s:Fault><faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring><detail>
+            <UPnPError xmlns="urn:schemas-upnp-org:control-1-0"><errorCode>714</errorCode>
+            <errorDescription>Illegal MIME-type</errorDescription></UPnPError></detail></s:Fault>
+            </s:Body></s:Envelope>"#;
+        let fake = FakeRenderer::start(move |_| Reply::ok(body));
+        assert!(play(&fake.url("/AVTransport/Control")).is_err(), "Play accepted a SOAP Fault inside HTTP 200");
+    }
+
+    #[test]
     fn a_refusal_carries_the_renderers_error_code_and_text() {
         let e = refusal(Reply::soap_fault(714, "Illegal MIME-type"));
         assert_eq!(action_error(&e).fault_code(), Some(714));
@@ -906,7 +946,7 @@ mod tests {
         let told = |reply: Reply, airplay: bool| action_error(&refusal(reply)).for_person("Kitchen", airplay, 1);
         assert_eq!(
             told(Reply::soap_fault(714, "Illegal MIME-type"), true),
-            "Kitchen doesn't accept the audio format Stream To Speaker sent it. Its AirPlay entry may work. \
+            "Kitchen doesn't accept the audio format Stream To Speaker sent it. Try AirPlay in the speaker’s settings. \
              (Kitchen answered: UPnP error 714, \"Illegal MIME-type\".)"
         );
         assert_eq!(
@@ -930,7 +970,7 @@ mod tests {
         }
         assert_eq!(
             told(Reply::soap_fault(402, ""), true),
-            "Kitchen refused the stream. Its AirPlay entry may work. (Kitchen answered: UPnP error 402.)"
+            "Kitchen refused the stream. Try AirPlay in the speaker’s settings. (Kitchen answered: UPnP error 402.)"
         );
         assert_eq!(
             told(Reply::status(503, "Service Unavailable", &[], ""), false),

@@ -237,6 +237,10 @@ function Write-Section([string]$Title) {
     "=== $Title ==="
 }
 
+function Format-FirewallRule($Rule) {
+    "$($Rule.Direction) $($Rule.Action), $(if ($Rule.Enabled -eq 'True') { 'on' } else { 'off' }), networks: $($Rule.Profile)"
+}
+
 function Get-Report {
     $appDir = Get-InstallDirectory
     $elevated = (New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole(
@@ -337,7 +341,7 @@ function Get-Report {
             Get-NetFirewallRule -ErrorAction SilentlyContinue)
         if (-not $rules.Count) { 'No rule for the app: Windows asks at its first start, and speakers may not reach it.' }
         foreach ($r in $rules) {
-            "$($r.DisplayName): $($r.Direction) $($r.Action), $(if ($r.Enabled -eq 'True') { 'on' } else { 'off' }), networks: $($r.Profile)"
+            Format-FirewallRule $r
         }
         if (@($rules | Where-Object { $_.Action -eq 'Block' -and $_.Direction -eq 'Inbound' -and $_.Enabled -eq 'True' }).Count) {
             'A rule blocks the app: speakers on those networks cannot fetch its sound.'

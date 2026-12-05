@@ -288,7 +288,7 @@ fn a_sendspin_code_or_its_token() {
 }
 
 #[test]
-fn the_report_is_made_again_only_when_what_it_includes_changes_or_it_is_old() {
+fn the_report_is_made_again_only_when_what_it_includes_changes_or_it_is_refreshed() {
     // With the log in it, making the report reads the whole log file: not
     // at every frame the dialog draws.
     let mut h = Harness::dialog(Dialog::Report(ReportDialog::default()), ScriptedSettings::new());
@@ -303,11 +303,49 @@ fn the_report_is_made_again_only_when_what_it_includes_changes_or_it_is_old() {
     assert_eq!(made(&h), 1, "one report for 13 frames");
     h.click("The end of the log");
     assert_eq!(made(&h), 2, "made again for what it includes now");
-    // Each frame here is 0.05 s apart: three seconds on, made again once.
+    // Three seconds of repaints leave the preview unchanged.
     for _ in 0..60 {
         h.run(vec![]);
     }
+    assert_eq!(made(&h), 2);
+    h.click("Refresh report");
     assert_eq!(made(&h), 3);
+}
+
+#[test]
+fn copying_saving_and_opening_an_issue_reuse_the_reviewed_snapshot() {
+    let mut h = Harness::dialog(Dialog::Report(ReportDialog::default()), ScriptedSettings::new());
+    let preview = h.texts.iter().find(|t| t.text.contains("Speakers: Kitchen")).unwrap().text.clone();
+    for label in ["Copy report", "Save as a file…", "Open a public GitHub issue"] {
+        h.click(label);
+        assert_eq!(h.clipboard, preview);
+        h.port.set(|s| {
+            assert_eq!(s.reports_made, 1, "{label}");
+            if label == "Save as a file…" { assert_eq!(s.saved_report.as_ref(), Some(&preview)); }
+        });
+    }
+    h.click("Refresh report");
+    h.port.set(|s| assert_eq!(s.reports_made, 2));
+}
+
+#[test]
+fn a_reviewed_report_stays_the_same_until_the_listener_changes_it() {
+    let (app, settings, _) = real();
+    let ctx = preview::context(fonts(), Mode::Light);
+    let mut dialog = Dialog::Report(ReportDialog::default());
+    let mut preview_text = |time| {
+        let out = ctx.run(preview::input(Vec2::new(840.0, 1200.0), 1.0, time), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| { dialog.show_in(ui, &settings); });
+        });
+        let mut drawn = Vec::new();
+        for shape in out.shapes { collect(&shape.shape, shape.clip_rect, &mut drawn); }
+        drawn.into_iter().find(|t| t.text.contains("[now]")).unwrap().text
+    };
+    app.record_error("Audio capture stopped");
+    let reviewed = preview_text(0.0);
+    assert!(reviewed.contains("Audio capture stopped"));
+    app.record_error("Connection refused");
+    assert!(preview_text(30.0) == reviewed, "the preview changed without a listener action");
 }
 
 #[test]
@@ -316,9 +354,9 @@ fn the_report_previews_exactly_what_is_copied() {
     let preview = |h: &Harness| h.texts.iter().find(|t| t.text.contains("Speakers: Kitchen")).unwrap().text.clone();
     assert!(h.shows("You need a free GitHub account"));
     let option = "Speaker names, kinds, addresses and device IDs";
-    assert!(h.shows("Up to 400 recent lines from the app’s log."));
+    assert!(h.shows("Up to 400 recent lines from the app’s log"));
     h.click(option);
-    assert!(h.shows("to include the log."));
+    assert!(h.shows("to include the log. It can contain those details too."));
     h.click(option);
     let with_diagnostics = preview(&h);
     assert!(with_diagnostics.contains("Last message: Kitchen"));
@@ -707,6 +745,40 @@ fn the_phone_section_says_why_its_link_and_key_are_new() {
     app.set_web_ui_enabled(true).unwrap();
     app.stream_server_started(&Listening { port: 5902, refused: None }).unwrap();
     assert_eq!(port.privacy().phone.unwrap().moved, None);
+}
+
+#[test]
+fn revoked_scripts_and_passwords_stay_closed_while_saving_again() {
+    use crate::{app::App, user_config::UserConfig, web_access::WebSecret};
+    let dir = std::env::temp_dir().join(format!("sts-retry-closures-{}", std::process::id()));
+    let folder = dir.join("settings");
+    let saved = dir.join("saved");
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("config.json");
+    let mut cfg = UserConfig::at_path(path.clone());
+    cfg.scripts_key = Some(WebSecret::generate().unwrap().to_hex());
+    cfg.scripts_enabled = true;
+    cfg.airplay_passwords.insert("airplay:id".into(), "private".into());
+    cfg.try_save().unwrap();
+    let app = App::with_settings(App::test_config(), cfg, None, None);
+    let port = AppSettings::new(app.clone());
+    std::fs::rename(&folder, &saved).unwrap();
+    std::fs::write(&folder, b"not a folder").unwrap();
+    port.act(Act::Api(false));
+    port.act(Act::ForgetPassword("airplay:id".into()));
+    assert!(port.privacy().api.unwrap().off_unsaved);
+    assert!(app.settings_unsaved());
+    assert!(!app.web_access.api_enabled());
+    assert_eq!(app.airplay_password("airplay:id"), None);
+    std::fs::remove_file(&folder).unwrap();
+    std::fs::rename(&saved, &folder).unwrap();
+    port.act(Act::SaveAgain);
+    assert!(!port.privacy().api.unwrap().off_unsaved && !app.settings_unsaved());
+    for file in [&path, &crate::settings_file::backup_path(&path)] {
+        let config = UserConfig::load_from(file);
+        assert!(!config.scripts_enabled && config.airplay_passwords.is_empty());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -1245,7 +1317,7 @@ fn the_chime_check_tracks_only_the_chosen_attempt_and_accepts_a_late_fetch() {
     let speaker = crate::model::SpeakerId::new("office");
     let ip = "127.0.0.1".parse().unwrap();
     let play = |age| ChimeEvidence::Play { accepted: Instant::now() - Duration::from_secs(age), ip };
-    *app.hub.chime.lock().unwrap() = Some(ChimeAttempt { gen: 8, speaker: speaker.clone(), fetched: false, evidence: play(1) });
+    *app.hub.chime.lock().unwrap() = Some(ChimeAttempt { samples: Default::default(), gen: 8, speaker: speaker.clone(), fetched: false, evidence: play(1) });
     assert_eq!(settings.chime_check(&crate::model::SpeakerId::new("kitchen")), ChimeCheck::Unknown);
     assert_eq!(settings.chime_check(&speaker), ChimeCheck::Waiting);
     app.hub.chime_evidence(7, play(10));
@@ -1428,6 +1500,42 @@ fn the_playback_check_reads_the_level_and_mute_the_panel_shows() {
 }
 
 #[test]
+fn each_report_choice_applies_independently_to_the_named_speaker() {
+    let (app, port, _) = real();
+    let garage = with_speaker(&app);
+    let kitchen = app.add_manual_speaker(crate::manual_speakers::ManualKind::AirPlay, "Kitchen", "192.0.2.41", "7000").unwrap();
+    app.record_fault("Lost connection: RTSP status 453");
+    app.record_error("Audio capture stopped: status 23");
+    for hidden in [false, true] {
+        if hidden { port.act(Act::HideSpeaker(garage.clone())); }
+        for mask in 0..16 {
+            let parts = ReportParts { speakers: mask & 1 != 0, diagnostics: mask & 2 != 0,
+                versions: mask & 4 != 0, log: mask & 8 != 0 };
+            let text = port.report_for(parts, Some(&kitchen));
+            for other in ["Garage", &garage, "192.0.2.40"] { assert!(!text.contains(other), "{parts:?}: {text}"); }
+            for own in ["Kitchen", kitchen.as_str(), "192.0.2.41"] { assert_eq!(text.contains(own), parts.speakers); }
+            assert_eq!(text.contains("Audio capture stopped"), parts.diagnostics);
+            assert_eq!(text.contains("[statistics just before it]"), parts.diagnostics);
+            assert_eq!(text.contains("Last message: Audio capture stopped: status 23"), parts.speakers && parts.diagnostics);
+            assert_eq!(text.contains("Lost connection: RTSP status 453"), parts.speakers && parts.diagnostics);
+            assert_eq!(text.contains(crate::display_version()), parts.versions);
+        }
+    }
+}
+
+#[test]
+fn a_default_problem_report_omits_other_hidden_speakers() {
+    let (app, port, _) = real();
+    let id = with_speaker(&app);
+    app.add_manual_speaker(crate::manual_speakers::ManualKind::AirPlay, "Kitchen", "192.0.2.41", "7000").unwrap();
+    port.act(Act::HideSpeaker(id.clone()));
+    assert!(!app.speaker_view().speakers.iter().any(|s| s.id == id));
+    let report = port.report(ReportParts::default());
+    assert!(!report.contains("Garage") && !report.contains("192.0.2.40") && !report.contains(&id),
+        "the default report includes the hidden Garage speaker");
+}
+
+#[test]
 fn a_report_without_speaker_details_omits_identifying_text_from_every_part() {
     let (app, port, _) = real();
     let id = with_speaker(&app);
@@ -1447,7 +1555,8 @@ fn a_report_without_speaker_details_omits_identifying_text_from_every_part() {
     h.click("Open a public GitHub issue");
     // The person's own words go as written; the app adds no speaker details.
     assert!(h.clipboard.contains("Bedroom is silent")
-        && ["Kitchen", "Sonos", "192.168", "[log file attached]"].iter().all(|detail| !h.clipboard.contains(detail)));
+        && !h.clipboard.contains("driver: stream start")
+        && ["Kitchen", "Sonos", "192.168"].iter().all(|detail| !h.clipboard.contains(detail)));
 }
 
 #[test]
@@ -1486,6 +1595,14 @@ fn saving_a_report_reports_the_file_and_folder_results() {
         assert!(h.shows(words));
         assert_eq!(h.report_mark(), Some(mark));
     }
+}
+
+#[test]
+fn diagnostics_keep_a_nonidentifying_last_error_when_speakers_are_omitted() {
+    let (app, port, _) = real();
+    app.record_error("Audio capture stopped");
+    let report = port.report(ReportParts { speakers: false, ..ReportParts::default() });
+    assert!(report.contains("Audio capture stopped"), "the selected diagnostics omit the last error");
 }
 
 #[test]
@@ -1531,17 +1648,92 @@ fn skip_takes_effect_on_the_last_check_and_survives_restart() {
 }
 
 #[test]
+fn excluding_versions_also_excludes_the_startup_version_in_the_log() {
+    const PROBE: &str = "STS_REPORT_STARTUP_VERSION_PROBE";
+    if std::env::var_os(PROBE).is_some() {
+        let (_, port, _) = real();
+        let report = port.report(ReportParts { versions: false, log: true, ..ReportParts::default() });
+        assert!(report.contains("Audio started"), "the selected log is missing");
+        assert!(!report.contains("1.2.3"), "the unchecked app version is still in the log");
+        return;
+    }
+
+    // Give the report its own log folder without changing another test's environment.
+    let local = std::env::temp_dir().join(format!("sts-report-startup-{}", std::process::id()));
+    let logs = local.join("StreamToSpeaker");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(logs.join("test.log"), "[INFO stream_to_speaker] Stream To Speaker v1.2.3 entering main()\nAudio started").unwrap();
+    let run = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "settings::tests::excluding_versions_also_excludes_the_startup_version_in_the_log", "--test-threads=1"])
+        .env("LOCALAPPDATA", &local).env(PROBE, "1").output().unwrap();
+    std::fs::remove_dir_all(local).unwrap();
+    let output = String::from_utf8_lossy(&run.stdout);
+    assert!(run.status.success() && output.contains("1 passed"), "{output}");
+}
+
+#[test]
+fn a_support_log_omits_music_assistant_pairing_codes() {
+    let file = std::env::temp_dir().join(format!("sts-report-pairing-{}.log", std::process::id()));
+    std::fs::write(&file, "Sendspin source: pairing code for Home is 123456\nAudio started").unwrap();
+    let report = super::real::report_log(crate::model::text::Lang::English, Some(&file), true);
+    std::fs::remove_file(file).unwrap();
+    assert!(!report.contains("123456"), "the report contains the pairing code");
+}
+
+#[test]
+fn a_support_log_omits_the_artist_and_song_title() {
+    let file = std::env::temp_dir().join(format!("sts-report-song-{}.log", std::process::id()));
+    std::fs::write(&file, "[DEBUG stream_to_speaker::app] now-playing → speaker: Test Artist — Test Song\nAudio started").unwrap();
+    let report = super::real::report_log(crate::model::text::Lang::English, Some(&file), true);
+    std::fs::remove_file(file).unwrap();
+    assert!(!report.contains("Test Artist") && !report.contains("Test Song"), "the report contains track metadata");
+}
+
+#[test]
+fn an_old_logs_ordinary_lines_are_included_word_for_word() {
+    let file = std::env::temp_dir().join(format!("sts-report-choices-{}.log", std::process::id()));
+    let warning = "[WARN app] Kitchen refused SET_PARAMETER: status 453";
+    let clock = "[INFO airplay] clock is 238 µs ahead";
+    let startup = "[INFO app] Stream To Speaker v6.7.8 entering main()";
+    std::fs::write(&file, [startup, warning, "[INFO app] Sendspin source: pairing code for Home", "server is 456789",
+        clock, "[DEBUG app] now-playing → speaker: Private Artist — Private Song", "second title line"].join("\n")).unwrap();
+    for versions in [false, true] {
+        let log = super::real::report_log(crate::model::Lang::English, Some(&file), versions);
+        let mut expected = Vec::new();
+        if versions { expected.push(startup); }
+        expected.extend([warning, clock]);
+        assert_eq!(log, expected.join("\n"));
+    }
+    std::fs::remove_file(file).unwrap();
+}
+
+#[test]
+fn a_general_report_lists_visible_speakers_when_details_are_checked() {
+    let (app, port, _) = real();
+    let garage = with_speaker(&app);
+    let kitchen = app.add_manual_speaker(crate::manual_speakers::ManualKind::AirPlay, "Kitchen", "192.0.2.41", "7000").unwrap();
+    for hide in [false, true] {
+        if hide { port.act(Act::HideSpeaker(garage.clone())); }
+        for speakers in [true, false] {
+            let report = port.report_for(ReportParts { speakers, ..Default::default() }, None);
+            for detail in ["Garage", "192.0.2.40", &garage] { assert_eq!(report.contains(detail), speakers && !hide); }
+            for detail in ["Kitchen", "192.0.2.41", &kitchen] { assert_eq!(report.contains(detail), speakers); }
+        }
+    }
+}
+
+#[test]
 fn a_report_includes_only_the_recent_log_lines_or_the_read_error() {
     use crate::model::text::Lang;
     use super::real::report_log;
     let lang = Lang::English;
-    assert_eq!(report_log(lang, None), "The log couldn’t be read.");
+    assert_eq!(report_log(lang, None, true), "The log couldn’t be read.");
     let file = std::env::temp_dir().join(format!("sts-report-lines-{}.log", std::process::id()));
-    let original: Vec<_> = (1..=450).map(|i| format!("entry {i}")).collect();
+    let original: Vec<_> = (1..=450).map(|i| format!("[2026-12-05T12:00:00.{i:03}Z] driver: stream start")).collect();
     std::fs::write(&file, original.join("\r\n")).unwrap();
-    assert_eq!(report_log(lang, Some(&file)), original[50..].join("\n"));
+    assert_eq!(report_log(lang, Some(&file), true), original[50..].join("\n"));
     std::fs::remove_file(&file).unwrap();
-    assert_eq!(report_log(lang, Some(&file)), "The log couldn’t be read.");
+    assert_eq!(report_log(lang, Some(&file), true), "The log couldn’t be read.");
 }
 
 #[test]

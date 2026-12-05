@@ -159,6 +159,18 @@ Test 'the report asks to be read through before it is posted' {
     Assert-Equal $true ($DiagReadFirst.Contains('networks') -and $DiagReadFirst.Contains('addresses')) 'what to look for'
 }
 
+Test 'firewall rows contain only direction, action, enabled state and profile' {
+    foreach ($action in 'Allow', 'Block') {
+        foreach ($direction in 'Inbound', 'Outbound') {
+            foreach ($enabled in 'True', 'False') {
+                $rule = [pscustomobject]@{ DisplayName = 'Orchid Clinic Wi-Fi'; Description = 'Office'; Action = $action; Direction = $direction; Enabled = $enabled; Profile = 'Private, Public' }
+                $state = if ($enabled -eq 'True') { 'on' } else { 'off' }
+                Assert-Equal "$direction $action, $state, networks: Private, Public" (Format-FirewallRule $rule) 'firewall row'
+            }
+        }
+    }
+}
+
 Test 'test signing is read from the boot options' {
     Assert-Equal $true (Test-TestSigningOn ' TESTSIGNING  NOEXECUTE=OPTIN') 'on'
     Assert-Equal $false (Test-TestSigningOn ' NOEXECUTE=OPTIN') 'off'

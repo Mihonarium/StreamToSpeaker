@@ -448,8 +448,8 @@ pub(crate) fn unseal_with(
 
 /// Move every secret in `root` into a sealed `protected` entry, and write
 /// `locked` entries back unless their slot holds a new value. Without a
-/// protector (or when sealing fails, logged) a value stays in its field.
-pub fn seal(root: &mut Value, locked: &[LockedNode], codec: &dyn SecretCodec) {
+/// protector a value stays in its field. A protection error aborts the save.
+pub fn seal(root: &mut Value, locked: &[LockedNode], codec: &dyn SecretCodec) -> Result<(), String> {
     seal_with(root, locked, codec, SECRET_GROUPS)
 }
 
@@ -459,7 +459,7 @@ pub(crate) fn seal_with(
     locked: &[LockedNode],
     codec: &dyn SecretCodec,
     groups: &[SecretGroup],
-) {
+) -> Result<(), String> {
     let mut out = Map::new();
     // Kept groups whose fields were sealed again here.
     let mut carried: Vec<String> = Vec::new();
@@ -494,39 +494,21 @@ pub(crate) fn seal_with(
             } else {
                 ptr
             };
-            let mut sealed_fields = fields.clone();
+            let mut sealed_fields = fields;
             if let Some(later) = &later {
                 for (k, v) in later {
                     sealed_fields.entry(k.clone()).or_insert_with(|| v.clone());
                 }
             }
-            match seal_value(&Value::Object(sealed_fields), codec) {
-                Ok(text) => {
-                    if later.is_some() {
-                        carried.push(slot.clone());
-                    }
-                    out.insert(slot, text);
-                }
-                Err(e) => {
-                    log::warn!("user_config: can't protect {slot} ({e}); saving it unprotected");
-                    parent.extend(fields);
-                }
+            let text = seal_value(&Value::Object(sealed_fields), codec)?;
+            if later.is_some() {
+                carried.push(slot.clone());
             }
+            out.insert(slot, text);
         }
         for path in present_units(root) {
             let Some(plain) = take_at(root, &path) else { continue };
-            match seal_value(&plain, codec) {
-                Ok(text) => {
-                    out.insert(pointer(&path), text);
-                }
-                Err(e) => {
-                    log::warn!(
-                        "user_config: can't protect {} ({e}); saving it unprotected",
-                        pointer(&path)
-                    );
-                    insert_at(root, &path, plain);
-                }
-            }
+            out.insert(pointer(&path), seal_value(&plain, codec)?);
         }
     }
     let mut passthrough = None;
@@ -551,6 +533,7 @@ pub(crate) fn seal_with(
             obj.insert(PROTECTED_KEY.into(), v);
         }
     }
+    Ok(())
 }
 
 /// Drop kept sealed entries for `path` (a deliberate removal, so a later
@@ -693,7 +676,7 @@ pub(crate) mod tests {
     fn seal_moves_secrets_out_of_their_fields_and_unseal_restores_them() {
         let codec = FakeCodec(0x5A);
         let mut v = sample();
-        seal(&mut v, &[], &codec);
+        seal(&mut v, &[], &codec).unwrap();
         let text = v.to_string();
         assert!(!text.contains("hunter2") && !text.contains(&"11".repeat(32)));
         assert!(!text.contains(&"22".repeat(32)));
@@ -724,7 +707,7 @@ pub(crate) mod tests {
     fn a_plain_value_written_by_an_older_version_wins() {
         let codec = FakeCodec(9);
         let mut v = sample();
-        seal(&mut v, &[], &codec);
+        seal(&mut v, &[], &codec).unwrap();
         // An older version sees no pairing for airplay:cc, re-pairs, and
         // writes it in the plain field next to the sealed copy.
         v["airplay_pairings"]["airplay:cc"] = json!({
@@ -742,7 +725,7 @@ pub(crate) mod tests {
     #[test]
     fn unopenable_and_unknown_entries_are_written_back() {
         let mut v = sample();
-        seal(&mut v, &[], &FakeCodec(7));
+        seal(&mut v, &[], &FakeCodec(7)).unwrap();
         v[PROTECTED_KEY]["/future_section/key"] = json!("dpapi:v1:AAAA");
         let sealed = v.clone();
         // Another user / machine: nothing opens.
@@ -750,12 +733,12 @@ pub(crate) mod tests {
         assert_eq!(r.locked.len(), 5);
         assert!(v["airplay_pairings"].as_object().unwrap().is_empty());
         assert!(v.get("airplay_controller_seed_hex").is_none());
-        seal(&mut v, &r.locked, &FakeCodec(8));
+        seal(&mut v, &r.locked, &FakeCodec(8)).unwrap();
         assert_eq!(v, sealed);
         // Same without any protector (non-Windows builds).
         let mut v2 = sealed.clone();
         let r2 = unseal(&mut v2, &PlatformCodecForTests);
-        seal(&mut v2, &r2.locked, &PlatformCodecForTests);
+        seal(&mut v2, &r2.locked, &PlatformCodecForTests).unwrap();
         assert_eq!(v2, sealed);
     }
 
@@ -776,13 +759,13 @@ pub(crate) mod tests {
     #[test]
     fn new_values_and_deliberate_removals_beat_kept_entries() {
         let mut v = sample();
-        seal(&mut v, &[], &FakeCodec(7));
+        seal(&mut v, &[], &FakeCodec(7)).unwrap();
         let mut v2 = v.clone();
         let mut r = unseal(&mut v2, &FakeCodec(8));
         // New password for aa; password for a/b~c deliberately cleared.
         v2["airplay_passwords"]["airplay:aa"] = json!("new-pw");
         forget(&mut r.locked, &["airplay_passwords".into(), "a/b~c".into()]);
-        seal(&mut v2, &r.locked, &FakeCodec(8));
+        seal(&mut v2, &r.locked, &FakeCodec(8)).unwrap();
         let p = v2[PROTECTED_KEY].as_object().unwrap();
         assert!(!p.contains_key("/airplay_passwords/a~1b~0c"), "removal stays removed");
         assert_ne!(p["/airplay_passwords/airplay:aa"], v[PROTECTED_KEY]["/airplay_passwords/airplay:aa"]);
@@ -807,7 +790,7 @@ pub(crate) mod tests {
         assert_eq!(unseal(&mut v, &FakeCodec(3)).locked.len(), 1);
         let mut v = json!({ PROTECTED_KEY: [1, 2] });
         let r = unseal(&mut v, &FakeCodec(3));
-        seal(&mut v, &r.locked, &FakeCodec(3));
+        seal(&mut v, &r.locked, &FakeCodec(3)).unwrap();
         assert_eq!(v[PROTECTED_KEY], json!([1, 2]));
     }
 
@@ -816,7 +799,7 @@ pub(crate) mod tests {
         let codec = FakeCodec(4);
         let mut v = sample();
         v["web_secret"] = json!("k1");
-        seal(&mut v, &[], &codec);
+        seal(&mut v, &[], &codec).unwrap();
         assert!(v.get("web_secret").is_none());
         assert_eq!(stored_value(&v, "web_secret", &codec), Some(json!("k1")));
         assert_eq!(stored_value(&v, "airplay_controller_seed_hex", &codec), Some(json!("11".repeat(32))));
@@ -840,10 +823,10 @@ pub(crate) mod tests {
             return;
         }
         let mut v = sample();
-        seal(&mut v, &[], &PlatformCodec);
+        seal(&mut v, &[], &PlatformCodec).unwrap();
         assert_eq!(v, sample());
         let mut v = sendspin_sample();
-        seal(&mut v, &[], &PlatformCodec);
+        seal(&mut v, &[], &PlatformCodec).unwrap();
         assert_eq!(v, sendspin_sample());
     }
 
@@ -883,12 +866,36 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn refusal_to_protect_any_secret_aborts_serialization() {
+        struct RefuseAt(usize, std::cell::Cell<usize>);
+        impl SecretCodec for RefuseAt {
+            fn can_protect(&self) -> bool { true }
+            fn protect(&self, plain: &[u8]) -> Option<Result<Vec<u8>, String>> {
+                let index = self.1.get();
+                self.1.set(index + 1);
+                if index == self.0 { Some(Err("test refusal".into())) } else { FakeCodec(7).protect(plain) }
+            }
+            fn unprotect(&self, sealed: &[u8]) -> Result<Vec<u8>, String> { FakeCodec(7).unprotect(sealed) }
+        }
+        let mut original = sample();
+        original["sendspin"] = sendspin_sample()["sendspin"].clone();
+        original["scripts_key"] = json!("scripts");
+        original["web_secret"] = json!("phone");
+        let count = RefuseAt(usize::MAX, Default::default());
+        seal(&mut original.clone(), &[], &count).unwrap();
+        assert_eq!(count.1.get(), SECRET_GROUPS.len() + present_units(&original).len());
+        for slot in 0..count.1.get() {
+            assert!(seal(&mut original.clone(), &[], &RefuseAt(slot, Default::default())).is_err(), "slot {slot}");
+        }
+    }
+
+    #[test]
     fn sendspin_identities_seal_as_one_entry_each() {
         let codec = FakeCodec(0x33);
         let mut v = sendspin_sample();
         let r = unseal(&mut v, &codec);
         assert!(r.needs_save, "plain Sendspin secrets ask for a rewrite");
-        seal(&mut v, &[], &codec);
+        seal(&mut v, &[], &codec).unwrap();
         let text = v.to_string();
         for s in SENDSPIN_SECRETS {
             assert!(!text.contains(s), "{s} in {text}");
@@ -909,7 +916,7 @@ pub(crate) mod tests {
         let mut v = json!({ "sendspin": { "enabled": false, "client_key": null,
             "server_pairings": [], "player_pairings": {} } });
         assert!(!unseal(&mut v, &codec).needs_save);
-        seal(&mut v, &[], &codec);
+        seal(&mut v, &[], &codec).unwrap();
         assert_eq!(v, json!({ "sendspin": { "enabled": false } }));
     }
 
@@ -917,7 +924,7 @@ pub(crate) mod tests {
     fn versions_without_groups_keep_them_and_their_unpaired_identity_gives_way() {
         let codec = FakeCodec(0x44);
         let mut sealed = sendspin_sample();
-        seal(&mut sealed, &[], &codec);
+        seal(&mut sealed, &[], &codec).unwrap();
         // A version without groups: no Sendspin identity in sight, and the
         // group entries are unknown to it.
         let mut old = sealed.clone();
@@ -926,7 +933,7 @@ pub(crate) mod tests {
         assert!(old["sendspin"].get("client_key").is_none());
         // It mints identities of its own and saves them in the plain fields.
         mint_unpaired(&mut old, 2);
-        seal_with(&mut old, &r.locked, &codec, &[]);
+        seal_with(&mut old, &r.locked, &codec, &[]).unwrap();
         assert_eq!(old["sendspin"]["client_key"], "ck-2");
         assert_eq!(old[PROTECTED_KEY], sealed[PROTECTED_KEY], "groups kept byte for byte");
         // Back here: nothing was paired with the minted identities, so the
@@ -940,14 +947,14 @@ pub(crate) mod tests {
     fn a_group_paired_again_by_an_older_version_wins() {
         let codec = FakeCodec(0x45);
         let mut v = sendspin_sample();
-        seal(&mut v, &[], &codec);
+        seal(&mut v, &[], &codec).unwrap();
         let original = v[PROTECTED_KEY].clone();
         let r = unseal_with(&mut v, &codec, &[]);
         mint_unpaired(&mut v, 2);
         // The client role is paired again; the server role is not.
         v["sendspin"]["server_pairings"] =
             json!([{ "server_id": "srv-2", "psk": "lt-s2", "last_used_unix": 9 }]);
-        seal_with(&mut v, &r.locked, &codec, &[]);
+        seal_with(&mut v, &r.locked, &codec, &[]).unwrap();
         let r = unseal(&mut v, &codec);
         assert!(r.needs_save);
         let s = &v["sendspin"];
@@ -958,7 +965,7 @@ pub(crate) mod tests {
         assert_eq!(s["player_pairings"], sendspin_sample()["sendspin"]["player_pairings"]);
         // The replaced group is gone; the server group is untouched.
         assert!(r.locked.is_empty());
-        seal(&mut v, &r.locked, &codec);
+        seal(&mut v, &r.locked, &codec).unwrap();
         let p = v[PROTECTED_KEY].as_object().unwrap();
         assert_eq!(p.len(), 2);
         assert_ne!(p[CLIENT_GROUP], original[CLIENT_GROUP], "replaced");
@@ -973,10 +980,10 @@ pub(crate) mod tests {
         let r = unseal_with(&mut back, &codec, &[]);
         back["sendspin"]["client_key"] = json!("ck-3");
         back["sendspin"]["server_pairings"] = json!([{ "server_id": "srv-3", "psk": "lt-s3" }]);
-        seal_with(&mut back, &r.locked, &codec, &[]);
+        seal_with(&mut back, &r.locked, &codec, &[]).unwrap();
         let r = unseal(&mut back, &codec);
         assert_eq!(back["sendspin"]["client_key"], "ck-3");
-        seal(&mut back, &r.locked, &codec);
+        seal(&mut back, &r.locked, &codec).unwrap();
         assert_eq!(back[PROTECTED_KEY].as_object().unwrap().len(), 2);
     }
 
@@ -984,7 +991,7 @@ pub(crate) mod tests {
     fn fields_a_later_version_adds_to_a_group_are_kept() {
         let codec = FakeCodec(0x48);
         let mut v = sendspin_sample();
-        seal(&mut v, &[], &codec);
+        seal(&mut v, &[], &codec).unwrap();
         let mut group = open_group(&v[PROTECTED_KEY][CLIENT_GROUP], &codec).unwrap();
         group.insert("server_cert".into(), json!("cert-1"));
         v[PROTECTED_KEY][CLIENT_GROUP] = seal_value(&Value::Object(group), &codec).unwrap();
@@ -993,26 +1000,26 @@ pub(crate) mod tests {
         let r = unseal(&mut v, &codec);
         assert_eq!(v, sendspin_sample());
         let mut saved = v.clone();
-        seal(&mut saved, &r.locked, &codec);
+        seal(&mut saved, &r.locked, &codec).unwrap();
         assert_eq!(reopen(&saved)["server_cert"], "cert-1");
         assert_eq!(saved[PROTECTED_KEY].as_object().unwrap().len(), 2, "nothing kept aside");
         // A change to the group keeps it too.
         v["sendspin"]["server_pairings"][0]["last_used_unix"] = json!(6);
-        seal(&mut v, &r.locked, &codec);
+        seal(&mut v, &r.locked, &codec).unwrap();
         let g = reopen(&v);
         assert_eq!(g["server_cert"], "cert-1");
         assert_eq!(g["server_pairings"][0]["last_used_unix"], 6);
         assert_eq!(v[PROTECTED_KEY].as_object().unwrap().len(), 2);
         // And through the next load and save.
         let r = unseal(&mut v, &codec);
-        seal(&mut v, &r.locked, &codec);
+        seal(&mut v, &r.locked, &codec).unwrap();
         assert_eq!(reopen(&v)["server_cert"], "cert-1");
     }
 
     #[test]
     fn an_unopenable_group_is_kept_until_a_paired_one_replaces_it() {
         let mut sealed = sendspin_sample();
-        seal(&mut sealed, &[], &FakeCodec(7));
+        seal(&mut sealed, &[], &FakeCodec(7)).unwrap();
         // Another user / machine: the groups don't open, so it mints its
         // own identities. Saving keeps the stored groups as they are, and
         // the unpaired identities beside them.
@@ -1021,7 +1028,7 @@ pub(crate) mod tests {
         assert_eq!(r.locked.len(), 2);
         mint_unpaired(&mut v, 3);
         let mut saved = v.clone();
-        seal(&mut saved, &r.locked, &FakeCodec(8));
+        seal(&mut saved, &r.locked, &FakeCodec(8)).unwrap();
         let p = saved[PROTECTED_KEY].as_object().unwrap();
         assert_eq!(p[CLIENT_GROUP], sealed[PROTECTED_KEY][CLIENT_GROUP]);
         assert_eq!(p[SERVER_GROUP], sealed[PROTECTED_KEY][SERVER_GROUP]);
@@ -1034,19 +1041,19 @@ pub(crate) mod tests {
         assert_eq!(next["sendspin"]["client_key"], "ck-3");
         assert_eq!(next["sendspin"]["server_key"], "sk-3");
         let mut resaved = next.clone();
-        seal(&mut resaved, &r3.locked, &FakeCodec(8));
+        seal(&mut resaved, &r3.locked, &FakeCodec(8)).unwrap();
         assert_eq!(resaved[PROTECTED_KEY][CLIENT_GROUP], sealed[PROTECTED_KEY][CLIENT_GROUP]);
         // Where the stored groups open, they win and the minted ones go.
         let mut home = saved.clone();
         let r4 = unseal(&mut home, &FakeCodec(7));
         assert!(r4.locked.is_empty());
         assert_eq!(home, sendspin_sample());
-        seal(&mut home, &r4.locked, &FakeCodec(7));
+        seal(&mut home, &r4.locked, &FakeCodec(7)).unwrap();
         assert_eq!(home[PROTECTED_KEY].as_object().unwrap().len(), 2);
         // Once a server pairs with the new client identity, its group
         // replaces the stored one; the server role's group stays.
         v["sendspin"]["server_pairings"] = json!([{ "server_id": "srv-3", "psk": "lt-s3" }]);
-        seal(&mut v, &r.locked, &FakeCodec(8));
+        seal(&mut v, &r.locked, &FakeCodec(8)).unwrap();
         let p = v[PROTECTED_KEY].as_object().unwrap();
         assert_ne!(p[CLIENT_GROUP], sealed[PROTECTED_KEY][CLIENT_GROUP]);
         assert_eq!(p[SERVER_GROUP], sealed[PROTECTED_KEY][SERVER_GROUP]);
@@ -1058,7 +1065,7 @@ pub(crate) mod tests {
         let mut later = v.clone();
         let r2 = unseal(&mut later, &FakeCodec(8));
         assert_eq!(r2.locked.len(), 1, "only the server group is kept");
-        seal(&mut later, &r2.locked, &FakeCodec(8));
+        seal(&mut later, &r2.locked, &FakeCodec(8)).unwrap();
         assert_eq!(later[PROTECTED_KEY], v[PROTECTED_KEY]);
         let mut back = v.clone();
         unseal(&mut back, &FakeCodec(8));
@@ -1067,7 +1074,7 @@ pub(crate) mod tests {
         let mut v2 = sealed.clone();
         let r2 = unseal(&mut v2, &PlatformCodecForTests);
         mint_unpaired(&mut v2, 4);
-        seal(&mut v2, &r2.locked, &PlatformCodecForTests);
+        seal(&mut v2, &r2.locked, &PlatformCodecForTests).unwrap();
         assert_eq!(v2[PROTECTED_KEY], sealed[PROTECTED_KEY]);
         assert_eq!(v2["sendspin"]["client_key"], "ck-4");
     }
@@ -1088,7 +1095,7 @@ pub(crate) mod tests {
         // but whatever is sealed must open again).
         players["pl-1"]["name"] = json!("n".repeat(3 << 20));
         let want = v.clone();
-        seal(&mut v, &[], &codec);
+        seal(&mut v, &[], &codec).unwrap();
         assert!(v[PROTECTED_KEY][SERVER_GROUP].as_str().unwrap().len() > 4 << 20);
         let r = unseal(&mut v, &codec);
         assert!(r.locked.is_empty());
@@ -1099,11 +1106,11 @@ pub(crate) mod tests {
     fn removed_pairings_stay_removed() {
         let codec = FakeCodec(0x46);
         let mut v = sendspin_sample();
-        seal(&mut v, &[], &codec);
+        seal(&mut v, &[], &codec).unwrap();
         let r = unseal(&mut v, &codec);
         // The only server pairing is revoked; the identity stays.
         v["sendspin"]["server_pairings"] = json!([]);
-        seal(&mut v, &r.locked, &codec);
+        seal(&mut v, &r.locked, &codec).unwrap();
         let r = unseal(&mut v, &codec);
         assert!(r.locked.is_empty());
         assert_eq!(v["sendspin"]["client_key"], "ck-1");
@@ -1121,7 +1128,7 @@ pub(crate) mod tests {
             let r = unseal(&mut v, &codec);
             assert_eq!(r.locked.len(), 2, "{bad}");
             assert_eq!(v["sendspin"]["client_key"], "ck-9");
-            seal(&mut v, &r.locked, &codec);
+            seal(&mut v, &r.locked, &codec).unwrap();
             assert_eq!(v[PROTECTED_KEY].get(CLIENT_GROUP), Some(&bad));
             assert_eq!(v[PROTECTED_KEY].get(SERVER_GROUP), Some(&bad));
             assert!(v["sendspin"].get("client_key").is_none());

@@ -993,7 +993,7 @@ fn install_crash_handback(windows: &Windows) {
 /// `name`. Nothing is paused. Returns where Windows plays afterwards;
 /// `None`, having changed nothing more, once `alone` says a copy of the app
 /// runs again (a person started one meanwhile: the sound is that copy's).
-pub(crate) fn hand_back_for_watcher(used_last: &[PcOutputId], saved_calls: Option<PcOutputId>, name: &str, alone: &dyn Fn() -> bool) -> Option<crate::watcher::SoundAfter> {
+pub(crate) fn hand_back_for_watcher(used_last: &[PcOutputId], original: super::PlaybackBack, saved_calls: Option<PcOutputId>, name: &str, alone: &dyn Fn() -> bool) -> Option<crate::watcher::SoundAfter> {
     use crate::watcher::SoundAfter;
     let Some(shared) = Shared::start() else { return Some(SoundAfter::MayBeOnApp) };
     // Shared::start waits for the worker's first look only so long: until
@@ -1016,7 +1016,7 @@ pub(crate) fn hand_back_for_watcher(used_last: &[PcOutputId], saved_calls: Optio
         return None;
     }
     if !held.is_empty() {
-        let plan = super::HandbackPlan::for_outputs(&w, used_last, saved_calls, name.to_string());
+        let plan = super::HandbackPlan::for_outputs(&w, used_last, original, saved_calls, name.to_string());
         return_roles(&plan);
     }
     if !alone() {

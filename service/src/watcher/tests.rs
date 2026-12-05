@@ -492,6 +492,29 @@ fn a_clean_requested_restart_opens_one_fresh_copy_unless_windows_or_another_copy
 }
 
 #[test]
+fn crash_handback_restores_each_owned_role_and_keeps_new_windows_choices() {
+    use crate::platform::{fake::{FakePlatform, HEADPHONES, MONITOR, OURS, SPEAKERS}, Handback, HandbackPlan, Outputs, PcOutputId, ALL_ROLES};
+    let windows = FakePlatform::new();
+    windows.set_output_on(MONITOR, true);
+    let settings = serde_json::json!({
+        "playback_back": { "console": SPEAKERS, "multimedia": MONITOR },
+        "sound_place": { "last_outputs": [HEADPHONES] }, "calls_back": HEADPHONES
+    });
+    for &manual in ALL_ROLES {
+        windows.choose_in_windows(OURS);
+        windows.set_default(&PcOutputId::new(OURS), ALL_ROLES).unwrap();
+        windows.set_default(&PcOutputId::new(HEADPHONES), &[manual]).unwrap();
+        let (last, saved, calls) = saved_outputs(&settings);
+        windows.prepare(&HandbackPlan::for_outputs(&*windows, &last, saved, calls, String::new()));
+        windows.hand_back_now();
+        for (&role, original) in ALL_ROLES.iter().zip([SPEAKERS, MONITOR, HEADPHONES]) {
+            let expected = if role == manual { HEADPHONES } else { original };
+            assert_eq!(windows.default_for(role), Some(PcOutputId::new(expected)));
+        }
+    }
+}
+
+#[test]
 fn giving_up_returns_calls_to_the_saved_headset_when_it_is_present() {
     use crate::platform::{fake::{FakePlatform, HEADPHONES, OURS, SPEAKERS}, Handback, HandbackPlan, Outputs, PcOutputId};
     let windows = FakePlatform::new();
@@ -499,8 +522,8 @@ fn giving_up_returns_calls_to_the_saved_headset_when_it_is_present() {
         windows.choose_in_windows(OURS);
         windows.set_output_on(HEADPHONES, present);
         let settings = serde_json::json!({ "sound_place": { "last_outputs": [SPEAKERS] }, "calls_back": HEADPHONES });
-        let (playback, calls) = saved_outputs(&settings);
-        let plan = HandbackPlan::for_outputs(&*windows, &playback, calls, String::new());
+        let (playback, original, calls) = saved_outputs(&settings);
+        let plan = HandbackPlan::for_outputs(&*windows, &playback, original, calls, String::new());
         windows.prepare(&plan);
         windows.hand_back_now();
         assert_eq!(windows.default_output(), Some(PcOutputId::new(SPEAKERS)));

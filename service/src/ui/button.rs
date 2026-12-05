@@ -35,11 +35,12 @@ pub struct Button<'a> {
     name: Option<String>,
     max_width: Option<f32>,
     grid_padding: Option<f32>,
+    target: Option<egui::Id>,
 }
 
 impl<'a> Button<'a> {
     fn new(text: &'a str, kind: Kind) -> Self {
-        Button { text, kind, small: false, icon: None, enabled: true, default: false, initial_focus: false, width: None, text_size: None, name: None, max_width: None, grid_padding: None }
+        Button { text, kind, small: false, icon: None, enabled: true, default: false, initial_focus: false, width: None, text_size: None, name: None, max_width: None, grid_padding: None, target: None }
     }
 
     pub fn primary(text: &'a str) -> Self {
@@ -71,6 +72,12 @@ impl<'a> Button<'a> {
 
     pub fn enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
+        self
+    }
+
+    /// Bind the press to the item or command this button currently acts on.
+    pub(crate) fn target(mut self, target: impl std::hash::Hash) -> Self {
+        self.target = Some(egui::Id::new(target));
         self
     }
 
@@ -166,7 +173,13 @@ impl Widget for Button<'_> {
         let natural = galley.size().x + icon_w + 2.0 * pad;
         let width = self.width.unwrap_or(natural);
         let sense = if self.enabled { Sense::click() } else { Sense::hover() };
-        let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), sense);
+        let size = Vec2::new(width, height);
+        let (rect, response) = if let Some(target) = self.target {
+            let (id, space) = ui.allocate_space(size);
+            (ui.layout().align_size_within_rect(size, space), ui.interact(space, id.with(target), sense))
+        } else {
+            ui.allocate_exact_size(size, sense)
+        };
         if self.initial_focus && self.enabled {
             response.request_focus();
             super::look::set_focus_visible(ui.ctx(), true);
