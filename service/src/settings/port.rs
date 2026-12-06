@@ -77,7 +77,8 @@ pub trait SettingsPort: Send + Sync {
     /// A speaker's tone, for the tone dialog.
     fn tone(&self, id: &str) -> Option<ToneView>;
     /// The report's text with these parts, exactly as it would be copied.
-    fn report(&self, parts: ReportParts) -> String;
+    fn report(&self, parts: ReportParts) -> String { self.report_for(parts, None) }
+    fn report_for(&self, parts: ReportParts, speaker: Option<&str>) -> String;
     fn save_report(&self, text: &str) -> crossbeam_channel::Receiver<ReportSave>;
     fn open_report_issue(&self) -> Result<(), String>;
     /// Do something. Returns at once; what changed shows in the next read.
@@ -187,6 +188,7 @@ pub struct Date {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SpeakerView {
     pub saved_password: bool,
+    pub password_removal_unsaved: bool,
     pub saved_pairing: bool,
     pub row: SpeakerRow,
     /// The volume limit (0–100; 100 = none); `None` where the app can't
@@ -209,6 +211,7 @@ pub struct SpeakerView {
 /// The rooms of a Sonos group, for its page.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GroupRooms {
+    pub group_volume: bool,
     /// The room that leads it: the page's settings are this room's.
     pub leader: String,
     /// The rooms that play along with it.
@@ -328,6 +331,7 @@ pub struct Elsewhere {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PrivacyView {
+    pub speaker_addresses: Vec<std::net::IpAddr>,
     pub blocked: Vec<Allowed>,
     pub notices: Vec<crate::model::facts::ListeningNotice>,
     pub permissions: Vec<ListeningPermission>,
@@ -383,6 +387,7 @@ pub struct Phone {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Api {
+    pub off_unsaved: bool,
     /// Where scripts reach the app: this PC's address and the port the app
     /// listens on now.
     pub address: String,

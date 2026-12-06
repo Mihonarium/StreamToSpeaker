@@ -17,13 +17,16 @@ pub(super) type MakeButton = for<'a> fn(&'a str) -> Button<'a>;
 
 /// A device as the lines name it: its name where the search knows one,
 /// and its address.
-#[derive(Clone, Copy)]
 pub(super) struct Device<'a> {
     pub name: Option<&'a str>,
     pub address: &'a str,
     pub scope: ListeningScope,
     pub ambiguous: bool,
     pub part_of: bool,
+    mode: crate::user_config::ListeningMode,
+    other_permission: Option<String>,
+    speaker_address: bool,
+    blocked: bool,
 }
 
 impl Device<'_> {
@@ -45,7 +48,11 @@ pub(super) fn device<'a>(name: Option<&'a str>, address: &'a str, speaker: &str,
     };
     let part_of = p.refused.iter().flatten().any(|r| r.part_of && r.address == address
         && r.group_of.as_ref().is_some_and(|(id, _)| id == speaker));
-    Device { name, address, scope, ambiguous, part_of }
+    let other_permission = p.permissions.iter().find(|r| r.speaker != speaker && r.device.address == address
+        && !r.unsaved && r.scope != ListeningScope::AwaitingIdentity).map(|r| r.speaker_name.clone());
+    let speaker_address = address.parse().is_ok_and(|ip| p.speaker_addresses.contains(&ip));
+    let blocked = p.blocked.iter().any(|d| d.address == address);
+    Device { name, address, scope, ambiguous, part_of, mode: p.mode, other_permission, speaker_address, blocked }
 }
 
 pub(super) fn listening_choices(ui: &mut Ui, port: &dyn crate::settings::SettingsPort, p: &crate::settings::port::PrivacyView) {
@@ -96,7 +103,7 @@ pub(super) fn until_close(device: &Device, speaker: &str) -> bool {
 /// app refused it because only the picked speaker gets the sound, and what
 /// allowing it does; then the button, which names the device. Whether it
 /// was clicked.
-pub(super) fn refused(ui: &mut Ui, lang: Lang, device: Device, at: Seen, speaker: &str, button: MakeButton) -> bool {
+pub(super) fn refused(ui: &mut Ui, lang: Lang, device: &Device, at: Seen, speaker: &str, button: MakeButton) -> bool {
     let when = when(lang, at);
     let title = match device.name {
         Some(name) if !(device.part_of && name.eq_ignore_ascii_case(speaker)) => w!(lang, SetCheckRefused, device = name, address = device.address, when = &when),
@@ -145,8 +152,24 @@ pub(super) fn allowed(ui: &mut Ui, lang: Lang, device: Device, speaker: &str, de
     } else if device.scope == ListeningScope::AwaitingIdentity {
         w!(lang, ListeningUnconfirmed, device = &who, speaker = speaker)
     } else { title };
+    use crate::user_config::ListeningMode::*;
+    let remaining = match device.mode {
+        _ if device.blocked => None,
+        AlwaysAllow => Some(w!(lang, SetListeningStillAllowed, mode = &w!(lang, ListeningAlwaysAllow))),
+        TellMe => Some(w!(lang, SetListeningStillAllowed, mode = &w!(lang, ListeningTellMe))),
+        AlwaysBlock if device.speaker_address => Some(w!(lang, SetListeningStillGrouped)),
+        AlwaysBlock => device.other_permission.as_ref().map(|other| if other.is_empty() {
+            w!(lang, ListeningRunAllowed, device = &who)
+        } else {
+            w!(lang, SetListeningStillBeside, speaker = other)
+        }),
+    };
+    let detail = match (detail, remaining) {
+        (Some(line), Some(remaining)) => Some(format!("{line} {remaining}")),
+        (line, remaining) => remaining.or_else(|| line.map(str::to_owned)),
+    };
     let mut clicked = AllowedClick::Nothing;
-    ui.push_id(("allowed", speaker, device.address), |ui| check_line(ui, Found::Good, &title, detail, |ui| {
+    ui.push_id(("allowed", speaker, device.address), |ui| check_line(ui, Found::Good, &title, detail.as_deref(), |ui| {
         let label = w!(lang, SetStopAllowingNamed, who = device.short());
         let short = w!(lang, SetStopAllowing);
         // The two buttons are alternatives: they share a line, the second

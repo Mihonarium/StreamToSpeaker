@@ -20,7 +20,15 @@ pub struct PopupView {
 
 pub fn popup(scene: &Scene) -> Option<Shown<PopupView>> {
     let shown = scene.situation.popups.popup.as_ref()?;
-    Some(Shown { seq: shown.seq, since_ms: shown.since_ms, what: popup_words(scene, &shown.what) })
+    let mut what = popup_words(scene, &shown.what);
+    if let Popup::PlayingOn { speaker } = &shown.what {
+        let place = place_part(scene);
+        if scene.situation.place_speaker() != Some(speaker) || !place.whole_pc_is_playing(scene) {
+            what.title = place.name;
+            what.sentence = Some(place.state.text);
+        }
+    }
+    Some(Shown { seq: shown.seq, since_ms: shown.since_ms, what })
 }
 
 pub(super) fn popup_words(scene: &Scene, what: &Popup) -> PopupView {
@@ -64,8 +72,8 @@ pub(super) fn popup_words(scene: &Scene, what: &Popup) -> PopupView {
             None,
         ),
         Popup::DidntGetReady { speaker, why } => {
-            let (title, sentence) = notes::didnt_get_ready(scene, speaker, *why);
-            let button = notes::buffered_after_failure(scene, speaker, Some(*why)).or_else(|| {
+            let (title, sentence) = notes::didnt_get_ready(scene, speaker, why);
+            let button = notes::buffered_after_failure(scene, speaker, Some(why)).or_else(|| {
                 use super::situation::PickWhy;
                 matches!(why, PickWhy::NotResponding | PickWhy::BlockedHere | PickWhy::NeedsSecret(_) | PickWhy::WrongSecret(_))
                     .then(|| Act::open(t!(lang, OpenShort), Open::Panel))
@@ -87,7 +95,7 @@ pub(super) fn popup_words(scene: &Scene, what: &Popup) -> PopupView {
 
 pub fn confirmation(scene: &Scene) -> Option<Shown<QuestionView>> {
     let shown = scene.situation.popups.confirmation.as_ref()?;
-    let mut question = notes::question(scene, &shown.what);
+    let mut question = notes::question(scene, shown);
     if !scene.situation.only_some_apps && !matches!(scene.situation.spot, Spot::ThisPc(None)) && !matches!(shown.what, Confirm::ChimeBusy { .. }) {
         question.sentence = t!(
             scene.lang,

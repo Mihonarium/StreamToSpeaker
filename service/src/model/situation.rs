@@ -387,8 +387,9 @@ pub struct Picking {
 }
 
 /// Why a switch didn't get ready.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PickWhy {
+    ReceiverRefusal(String),
     RealtimeFailed,
     NotResponding,
     /// This PC refused the connection: see [`Away::BlockedHere`], and
@@ -669,7 +670,7 @@ pub struct Situation {
     pub speakers: Vec<SpeakerNow>,
     /// A confirmation in the panel, under its speaker's row (or under the
     /// bar of that speaker's view).
-    pub confirm_in_panel: Option<Confirm>,
+    pub confirm_in_panel: Option<Shown<Confirm>>,
     /// The routing setting also shows this question.
     pub confirm_under_routing: Option<RoutingQuestion>,
     pub popups: Popups,
@@ -678,6 +679,15 @@ pub struct Situation {
 }
 
 impl Situation {
+    /// The output whose level accompanies this PC's playback status.
+    pub(crate) fn pc_volume_output(&self) -> Option<&PcOutputId> {
+        let Spot::ThisPc(current) = &self.spot else { return self.pc_output.as_ref() };
+        self.standing.iter().find_map(|s| match s {
+            Standing::SoundOnOutput(id) => Some(id),
+            _ => None,
+        }).or(current.as_ref())
+    }
+
     pub(crate) fn can_cancel_connection(&self) -> bool {
         self.picking.as_ref().map_or_else(|| self.can_switch_to_pc() && matches!(self.doing, Doing::Connecting | Doing::Trying), |p| p.can_cancel)
     }
@@ -685,12 +695,12 @@ impl Situation {
     /// The password or code the speaker asked for after a pick or a move to this PC.
     pub(crate) fn secret_failure(&self, id: &SpeakerId) -> Option<PickWhy> {
         if let Some(PickFailed { speaker, why: why @ (PickWhy::WrongSecret(_) | PickWhy::NeedsSecret(_)), .. }) = &self.pick_failed {
-            if speaker == id { return Some(*why); }
+            if speaker == id { return Some(why.clone()); }
         }
         match &self.note.as_ref()?.cause {
             Cause::NeedsSecret { speaker, secret } if speaker == id => Some(PickWhy::NeedsSecret(*secret)),
             Cause::DidntGetReady { speaker, why: why @ (PickWhy::WrongSecret(_) | PickWhy::NeedsSecret(_)) }
-                if speaker == id => Some(*why),
+                if speaker == id => Some(why.clone()),
             _ => None,
         }
     }

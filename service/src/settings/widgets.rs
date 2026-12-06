@@ -52,6 +52,16 @@ pub fn buttons<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
 /// A line: an optional icon, a sentence and a grey line under it on the
 /// left, a control on the right (right to left, at its own width).
 pub fn row<R>(ui: &mut Ui, icon: Option<Icon>, title: &str, description: Option<&str>, control: impl FnOnce(&mut Ui) -> R) -> R {
+    row_with_rect(ui, icon, title, description, |ui, _| control(ui))
+}
+
+pub(super) fn switch_row(ui: &mut Ui, title: &str, description: Option<&str>, on: bool, focus: bool) -> Option<bool> {
+    row_with_rect(ui, None, title, description, |ui, rect| {
+        crate::ui::inputs::Switch::new(on, title).without_words().show_in_row(ui, rect, focus)
+    })
+}
+
+fn row_with_rect<R>(ui: &mut Ui, icon: Option<Icon>, title: &str, description: Option<&str>, control: impl FnOnce(&mut Ui, Rect) -> R) -> R {
     let t = Theme::of(ui.ctx());
     let id = ui.next_auto_id().with("settings-row");
     let width = ui.available_width();
@@ -78,7 +88,7 @@ pub fn row<R>(ui: &mut Ui, icon: Option<Icon>, title: &str, description: Option<
     let room = (width - icon_w - 140.0 - 14.0).max(0.0);
     let c_rect = Rect::from_min_max(egui::pos2(rect.right() - room, rect.top()), rect.max);
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(c_rect).layout(egui::Layout::right_to_left(egui::Align::Center)));
-    let out = control(&mut child);
+    let out = control(&mut child, rect);
     let used = child.min_rect();
     let size = if used.is_positive() { (used.width(), used.height()) } else { (0.0, 0.0) };
     if (size.0 - control_w).abs() > 0.5 || (size.1 - control_h).abs() > 0.5 {

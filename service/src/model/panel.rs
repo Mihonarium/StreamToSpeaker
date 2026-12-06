@@ -18,7 +18,7 @@ pub enum RowIcon {
 
 use super::scene::{RepairNow, Scene, SpeakerSeen, WaySeen};
 use super::situation::{
-    Ahead, Away, Cause, Doing, Picking, RowState, Spot, Standing, SwitchBy, WayChoice,
+    Ahead, Away, Cause, Doing, Picking, Popup, RowState, Spot, Standing, SwitchBy, WayChoice,
 };
 use super::state::{Place, SpeakerId};
 use super::text::{t, Lang, Number};
@@ -50,6 +50,12 @@ pub struct PlacePart {
     pub output: Option<String>,
     pub state: StateLine,
     pub volume: Option<VolumeView>,
+}
+impl PlacePart {
+    pub(crate) fn whole_pc_is_playing(&self, scene: &Scene) -> bool {
+        self.state.sign == Sign::Bars && !scene.situation.only_some_apps
+            && !scene.situation.standing.iter().any(|s| matches!(s, Standing::AppElsewhere { .. }))
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VolumeView {
@@ -260,7 +266,7 @@ pub(super) fn place_part(scene: &Scene) -> PlacePart {
         Spot::ThisPc(id) => (
             t!(lang, ThisPc),
             scene.output(id.as_ref()).map(|o| scene.output_label(o)),
-            id.clone().map(VolumeOwner::PcOutput),
+            scene.situation.pc_volume_output().cloned().map(VolumeOwner::PcOutput),
             scene.volume.pc,
         ),
         Spot::Speaker(id) => (
@@ -274,6 +280,7 @@ pub(super) fn place_part(scene: &Scene) -> PlacePart {
             scene.volume.place,
         ),
     };
+    let volume_name = scene.volume.room_only.as_deref().unwrap_or(&name);
     let volume = level.map(|level| VolumeView {
         dimmed: owner.is_none(),
         owner,
@@ -285,19 +292,19 @@ pub(super) fn place_part(scene: &Scene) -> PlacePart {
         spoken: if scene.situation.place_speaker().is_some_and(SpeakerId::is_music_assistant) {
             t!(lang, MaLevelSpoken)
         } else if let Some(limit) = level.limit {
-            t!(lang, PlaceVolumeLimited, place = &name, limit = limit)
-        } else { t!(lang, PlaceVolume, place = &name) },
+            t!(lang, PlaceVolumeLimited, place = volume_name, limit = limit)
+        } else { t!(lang, PlaceVolume, place = volume_name) },
         tip: if scene.situation.place_speaker().is_some_and(SpeakerId::is_music_assistant) {
             Some(t!(lang, MaLevelSpoken))
         } else { level.limit.map(|limit| {
-            if scene.situation.place_speaker().and_then(|id| scene.speaker(id)).is_some_and(|s| s.kind == SpeakerKind::SonosGroup) {
-                t!(lang, VolumeLimitGroupTip, speaker = &name, limit = limit)
-            } else { t!(lang, VolumeLimitTip, speaker = &name, limit = limit) }
+            if scene.volume.room_only.is_none() && scene.situation.place_speaker().and_then(|id| scene.speaker(id)).is_some_and(|s| s.kind == SpeakerKind::SonosGroup) {
+                t!(lang, VolumeLimitGroupTip, speaker = volume_name, limit = limit)
+            } else { t!(lang, VolumeLimitTip, speaker = volume_name, limit = limit) }
         }) },
         mute_spoken: if level.muted {
-            t!(lang, UnmutePlace, place = &name)
+            t!(lang, UnmutePlace, place = volume_name)
         } else {
-            t!(lang, MutePlace, place = &name)
+            t!(lang, MutePlace, place = volume_name)
         },
     });
     let mut state = state_line(scene);
@@ -385,14 +392,18 @@ fn state_line(scene: &Scene) -> StateLine {
                 },
             );
         }
-        if sit.doing == Doing::Playing {
-            if let Some(Standing::RoomJoined { room }) = sit
-                .standing
-                .iter()
-                .find(|s| matches!(s, Standing::RoomJoined { .. }))
-            {
-                return line(Sign::Bars, t!(lang, PlayingInJoinedRoom, room = room));
-            }
+        if let Some(issue) = &scene.playback_issue {
+            use super::scene::PlaybackIssue;
+            let name = scene.speaker_name(id);
+            let text = match issue {
+                PlaybackIssue::Disconnected => t!(lang, RowNotConnected),
+                PlaybackIssue::NoReader | PlaybackIssue::ClockNotReached => t!(lang, NotPlayingYet),
+                PlaybackIssue::OtherReader => t!(lang, SetCheckConnected, speaker = &name),
+            };
+            return StateLine { sign: Sign::Warn, text, link: Some(Act::open(t!(lang, Why), Open::CantHear(Some(id.clone())))) };
+        }
+        if sit.doing == Doing::Playing && scene.speaker(id).is_some_and(|s| s.reported_silent(s.way)) {
+            return line(Sign::Still, t!(lang, SetCheckCantTell, speaker = &scene.speaker_name(id)));
         }
         if let Some(Standing::AppElsewhere { app, .. }) = sit
             .standing
@@ -427,6 +438,11 @@ fn state_line(scene: &Scene) -> StateLine {
                     _ => t!(lang, PlayingChosenApps),
                 };
                 return line(Sign::Bars, words);
+            }
+        }
+        if sit.doing == Doing::Playing {
+            if let Some(Standing::RoomJoined { room }) = sit.standing.iter().find(|s| matches!(s, Standing::RoomJoined { .. })) {
+                return line(Sign::Bars, t!(lang, PlayingInJoinedRoom, room = room));
             }
         }
     }
@@ -513,7 +529,15 @@ impl SpeakerSeen {
     }
 
     pub(super) fn adjustable_way(&self) -> Option<WayChoice> {
-        self.ways.iter().find(|w| w.applies != Applies::Fixed).map(|w| w.way)
+        self.ways.iter().find(|w| w.applies != Applies::Fixed && !self.reported_silent(w.way)).map(|w| w.way)
+    }
+
+    pub(super) fn fixed_delay_line(&self, lang: Lang, name: &str) -> String {
+        if self.ways.iter().any(|w| w.applies != Applies::Fixed && self.reported_silent(w.way)) {
+            t!(lang, FixedDelayOnWay, speaker = name, way = &self.way_name(lang, self.way))
+        } else {
+            t!(lang, FixedSpeakerDelay, speaker = name)
+        }
     }
 
     pub(crate) fn way_name(&self, lang: Lang, way: WayChoice) -> String {
@@ -756,8 +780,13 @@ fn notice(scene: &Scene, place: &PlacePart, list: &ListPart, about: &About) -> O
         let mut then = scene.clone();
         then.situation.spot = missed.place.clone().map_or(Spot::ThisPc(None), Spot::Speaker);
         then.situation.only_some_apps = missed.only_some_apps;
-        let words = super::by_clock::popup_words(&then, &missed.what);
-        let message = lang.join_parts(&std::iter::once(words.title).chain(words.sentence).collect::<Vec<_>>());
+        let message = if let Popup::PlayingOn { speaker } = &missed.what {
+            // A held notice remembers the connection but has no reading of that room's stream.
+            t!(lang, SetCheckConnected, speaker = &scene.speaker_name(speaker))
+        } else {
+            let words = super::by_clock::popup_words(&then, &missed.what);
+            lang.join_parts(&std::iter::once(words.title).chain(words.sentence).collect::<Vec<_>>())
+        };
         return Some(NoticeLine {
             kind: NoticeKind::MissedPopup, mark: Some(Mark::Info),
             text: t!(lang, MissedPopupAt, time = &lang.time(missed.at), message = &message),
@@ -931,8 +960,9 @@ fn about(scene: &Scene, list: &ListPart) -> About {
             return delay_about(scene, &p.speaker);
         }
         let speaker = scene.speaker_name(&p.speaker);
+        let released = sit.place_speaker().is_some() && sit.doing == Doing::NothingPlaying && scene.connection == 0;
         return About::Line {
-            text: if sit.only_some_apps || matches!(sit.spot, Spot::ThisPc(None)) { t!(lang, ConnectingToSpeaker, speaker = &speaker) } else { t!(
+            text: if sit.only_some_apps || matches!(sit.spot, Spot::ThisPc(None)) || released { t!(lang, ConnectingToSpeaker, speaker = &speaker) } else { t!(
                 lang,
                 ConnectingFromPlace,
                 speaker = &speaker,
@@ -1114,7 +1144,7 @@ pub(crate) fn delay_about(scene: &Scene, id: &SpeakerId) -> About {
             };
             Some(match other_line {
                 Some(l) => t!(lang, FixedWayDelay, way = &l.name),
-                None => t!(lang, FixedSpeakerDelay, speaker = &name),
+                None => speaker.fixed_delay_line(lang, &name),
             })
         }
         Progress::Settled if lower => Some(lower_limit(lang, &name, current)),
@@ -1176,7 +1206,7 @@ fn delay_head(
                 let way_name = speaker.way_name(lang, w.way);
                 let mut history = Vec::new();
                 if w.way == WayChoice::AirPlayShort {
-                    if speaker.realtime.heard == Some(crate::airplay::record::Heard::Silent) {
+                    if speaker.reported_silent(w.way) {
                         history.push(t!(lang, SilentLastTime, speaker = name));
                     }
                     if speaker.realtime.failed {

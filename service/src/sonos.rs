@@ -984,6 +984,7 @@ fn verified_coordinator(
         None => location_host_addr(&m.location)?,
     };
     lookup(coord_id)
+        .filter(|c| c.udn.as_deref().map(bare_uuid) == Some(group.coordinator_uuid.as_str()))
         .filter(|c| c.ip == expected || c.host_addrs.contains(&expected))
         .or_else(|| {
             fetch(&m.location)
@@ -1082,9 +1083,9 @@ mod tests {
             av_transport_control_url: "http://192.168.1.10:1400/MediaRenderer/AVTransport/Control"
                 .into(),
             rendering_control_control_url:
-                "http://192.168.1.10:1400/MediaRenderer/RenderingControl/Control".into(),
+                Some("http://192.168.1.10:1400/MediaRenderer/RenderingControl/Control".into()),
             rendering_control_event_url:
-                "http://192.168.1.10:1400/MediaRenderer/RenderingControl/Event".into(),
+                Some("http://192.168.1.10:1400/MediaRenderer/RenderingControl/Event".into()),
             av_transport_event_url: None,
             connection_manager_control_url: None,
             udn: Some(udn.to_string()),
@@ -1343,8 +1344,8 @@ mod tests {
         r.ip = ip.parse().unwrap();
         r.host_addrs = vec![r.ip];
         r.av_transport_control_url = format!("{base}/MediaRenderer/AVTransport/Control");
-        r.rendering_control_control_url = format!("{base}/MediaRenderer/RenderingControl/Control");
-        r.rendering_control_event_url = format!("{base}/MediaRenderer/RenderingControl/Event");
+        r.rendering_control_control_url = Some(format!("{base}/MediaRenderer/RenderingControl/Control"));
+        r.rendering_control_event_url = Some(format!("{base}/MediaRenderer/RenderingControl/Event"));
         r.zone_group_topology_control_url = Some(format!("{base}/ZoneGroupTopology/Control"));
         r.group_rendering_control_control_url = Some(format!("{base}/MediaRenderer/GroupRenderingControl/Control"));
         r.group_rendering_control_event_url = Some(format!("{base}/MediaRenderer/GroupRenderingControl/Event"));
@@ -1737,6 +1738,18 @@ mod tests {
     }
 
     #[test]
+    fn a_known_member_requires_matching_coordinator_identity_and_address() {
+        let group = group_with_coordinator_at("http://192.168.1.10:1400/device.xml");
+        let wrong = renderer_at("uuid:RINCON_OTHER", "Other", "192.168.1.10");
+        let home = home();
+        for reach in [None, Some(home.reach())] {
+            let member = renderer_at("uuid:RINCON_BBB", "Kitchen", "192.168.1.11");
+            let target = resolve_with(member, &|_| Some(wrong.clone()), reach, &|_| Ok(group.clone()), &|_| Some(wrong.clone()));
+            assert_eq!(target.udn.as_deref(), Some("uuid:RINCON_BBB"));
+        }
+    }
+
+    #[test]
     fn a_discovered_speaker_is_redirected_only_to_a_coordinator_on_our_networks() {
         let home = home();
         for (i, location) in [
@@ -1876,12 +1889,12 @@ mod tests {
         // Standalone: plain RenderingControl even though the device
         // advertises GroupRenderingControl.
         assert!(r.group_volume_control_url().is_none());
-        assert!(r.volume_event_url().contains("/RenderingControl/"));
+        assert!(r.volume_event_url().unwrap().contains("/RenderingControl/"));
         r.group_members = vec!["Kitchen".into()];
         assert!(r
             .group_volume_control_url()
             .unwrap()
             .contains("/GroupRenderingControl/"));
-        assert!(r.volume_event_url().contains("/GroupRenderingControl/"));
+        assert!(r.volume_event_url().unwrap().contains("/GroupRenderingControl/"));
     }
 }

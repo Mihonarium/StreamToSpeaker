@@ -120,7 +120,8 @@ impl<'a> Slider<'a> {
             }
         }
         if resp.has_focus() {
-            ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, egui::EventFilter { horizontal_arrows: true, ..Default::default() }));
+            ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() }));
+            if resp.gained_focus() { ui.ctx().request_discard("install the slider’s arrow-key filter"); }
             let steps: f32 = ui.input(|i| {
                 let mut s = 0.0;
                 if i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::ArrowDown) {
@@ -297,4 +298,48 @@ pub fn volume_row(ui: &mut Ui, v: &VolumeView) -> Option<VolumeAction> {
         ui.label(egui::RichText::new(label).font(t.font(size::CAPTION)).color(t.c.text_secondary));
     }
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::{preview, theme::Mode};
+
+    #[test]
+    fn every_adjustment_arrow_keeps_focus_on_the_slider() {
+        for flyout in [false, true] {
+            let ctx = preview::context(crate::fonts::definitions(&[], &mut |_| None).0, Mode::Light);
+            let mut level = 50.0;
+            let mut time = 0.0;
+            let mut frame = |key: Option<Key>, focus| {
+                time += 0.05;
+                let mut input = preview::input(egui::vec2(280.0, 150.0), 1.0, time);
+                if let Some(key) = key {
+                    input.events.extend([true, false].map(|pressed| egui::Event::Key {
+                        key, pressed, repeat: false, physical_key: None, modifiers: egui::Modifiers::NONE,
+                    }));
+                }
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = ui.button("Above");
+                        let slider = Slider::new(level, 0.0..=100.0, "Level");
+                        let slider = if flyout { slider.flyout() } else { slider };
+                        if let Some(to) = slider.show_with_focus(ui, focus) { level = to; }
+                        let _ = ui.button("Below");
+                    });
+                });
+                (level, ctx.memory(|m| m.focused()))
+            };
+            let (_, id) = frame(None, true);
+            assert!(id.is_some());
+            let mut expected = 50.0;
+            for (key, change) in [(Key::ArrowDown, -1.0), (Key::ArrowLeft, -1.0), (Key::ArrowUp, 1.0), (Key::ArrowRight, 1.0)] {
+                for _ in 0..2 {
+                    expected += change;
+                    assert_eq!(frame(Some(key), false), (expected, id), "{key:?}, flyout={flyout}");
+                }
+            }
+            assert_ne!(frame(Some(Key::Tab), false).1, id);
+        }
+    }
 }

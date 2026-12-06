@@ -61,6 +61,9 @@ pub fn scenes() -> Vec<Scene> {
             p.saved_password = true;
             p.saved_pairing = true;
         }, |view| view)),
+        s("view-speaker-password-removal-unsaved", 0.0, |ui, _| speaker_view(ui, "password-removal-unsaved", "kitchen-playing", Names::Usual, "kitchen", |s| {
+            s.pages.iter_mut().find(|p| p.row.id == "kitchen").unwrap().password_removal_unsaved = true;
+        }, |view| view)),
         s("view-speaker-needs-password", 1220.0, speaker_needs_password),
         s("view-speaker-not-found", 1120.0, speaker_garage),
         s("view-speaker-homepod-pair", 1220.0, speaker_bedroom),
@@ -101,6 +104,15 @@ pub fn scenes() -> Vec<Scene> {
         s("view-settings-phone-link-moved", 0.0, |ui, _| settings_view(ui, "settings-phone-link-moved", |s| {
             let phone = s.privacy.phone.as_mut().unwrap();
             phone.moved = Some(crate::model::text::t!(crate::model::Lang::English, SetLinkMoved, old = 5900, new = 5901));
+        })),
+        s("view-settings-other-permissions", 0.0, |ui, _| settings_view(ui, "other-permissions", |s| {
+            s.privacy.refused = None;
+            s.privacy.api.as_mut().unwrap().off_unsaved = true;
+            s.privacy.speaker_addresses.push("192.168.1.51".parse().unwrap());
+            for (speaker, name, address) in [("kitchen", "Sub", "192.168.1.51"), ("kitchen", "Radio", "192.168.1.80"), ("den", "Radio", "192.168.1.80")] {
+                s.privacy.permissions.push(ListeningPermission { speaker: speaker.into(), speaker_name: if speaker == "den" { "Den" } else { "Kitchen" }.into(),
+                    device: Allowed { name: Some(name.into()), address: address.into() }, scope: ListeningScope::Remembered, unsaved: false });
+            }
         })),
         s("view-settings-listening", 0.0, |ui, _| settings_view(ui, "settings-listening", |s| {
             s.general.shortcuts.as_mut().unwrap().on = false;
@@ -426,7 +438,7 @@ fn speaker_view(
         v.exact_delay.as_mut().unwrap().1.show_nearest(way.shown_bounds().0);
     }
     if key == "busy" {
-        scene.situation.confirm_in_panel = Some(Confirm::ChimeBusy { speaker: sid, who: None });
+        scene.situation.confirm_in_panel = Some(crate::model::samples::shown(Confirm::ChimeBusy { speaker: sid, who: None }));
     }
     let snapshot = crate::model::view::view(scene, None, false, 1);
     frame(ui, key, &mut v, &snapshot);
@@ -678,9 +690,9 @@ fn apps_screen_reader(ui: &mut Ui, _: &mut Stage) {
     use crate::model::situation::{Confirm, WayChoice};
     let mut view = SettingsView::new(port(Names::Usual, starting));
     let mut scene = snap("kitchen-playing").scene.clone();
-    scene.situation.confirm_in_panel = Some(Confirm::ScreenReader {
+    scene.situation.confirm_in_panel = Some(crate::model::samples::shown(Confirm::ScreenReader {
         speaker: crate::model::SpeakerId::new("kitchen"), way: WayChoice::Native,
-    });
+    }));
     scene.situation.confirm_under_routing = Some(crate::model::situation::RoutingQuestion::TakePlayback);
     frame(ui, "apps-settings-screen-reader", &mut view, &crate::model::view::view(scene, None, false, 1));
 }

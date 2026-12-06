@@ -156,6 +156,7 @@ pub struct PcmFrame(pub Arc<Vec<u8>>);
 
 /// Hub used by the audio thread to push PCM and by HTTP workers to pull.
 pub struct StreamHub {
+    levels: Mutex<std::collections::HashMap<IpAddr, std::sync::Weak<crate::volume_sync::ReceiverAudio>>>,
     subscribers: Mutex<Vec<HubSubscriber>>,
     next_subscriber: std::sync::atomic::AtomicU64,
     /// Frames a subscriber's full queue had no room for (dropped for that
@@ -171,6 +172,7 @@ pub struct StreamHub {
 /// The URI belongs to one attempt. A renderer may GET it before Play
 /// returns, and a grouped room may send its coordinator to fetch it.
 pub(crate) struct ChimeAttempt {
+    pub samples: Arc<crate::volume_sync::ReceiverAudio>,
     pub gen: u64,
     pub speaker: crate::model::SpeakerId,
     pub evidence: ChimeEvidence,
@@ -185,6 +187,12 @@ pub(crate) enum ChimeEvidence {
 }
 
 impl StreamHub {
+    pub(crate) fn speaker_levels(&self, peers: &[IpAddr], samples: &Arc<crate::volume_sync::ReceiverAudio>) {
+        let mut levels = self.levels.lock().unwrap();
+        levels.retain(|_, s| s.strong_count() > 0);
+        for peer in peers { levels.insert(*peer, Arc::downgrade(samples)); }
+    }
+
     pub(crate) fn chime_evidence(&self, gen: u64, evidence: ChimeEvidence) {
         if let Some(a) = self.chime.lock().unwrap().as_mut().filter(|a| a.gen == gen) {
             a.evidence = evidence;
@@ -255,6 +263,7 @@ impl StreamHub {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             subscribers: Mutex::new(Vec::new()),
+            levels: Default::default(),
             next_subscriber: Default::default(),
             dropped: std::sync::atomic::AtomicU64::new(0),
             fetches: Mutex::new(std::collections::VecDeque::new()),
@@ -967,11 +976,16 @@ impl Ctx {
             // no sound of this PC's, so no stream gate.
             ("GET" | "HEAD", crate::app::CHIME_PATH, _) => {
                 self.hub.chime_request(&head.method, query);
+                let mut body = chime_wav();
+                let gen = query.strip_prefix("play=").and_then(|s| s.parse().ok());
+                if let Some(a) = self.hub.chime.lock().unwrap().as_ref().filter(|a| Some(a.gen) == gen) {
+                    a.samples.apply_le(&mut body[44..]);
+                }
                 Reply {
                     status: 200,
                     content_type: Some("audio/wav"),
                     headers: vec![("Cache-Control", "no-store".into())],
-                    body: chime_wav(),
+                    body,
                 }
             }
             // `/`, `/app.js` and everything under the link's prefix,
@@ -1356,6 +1370,7 @@ impl Ctx {
         // if no explicit prune ran.
         let recheck = self.stream_goes_on.clone().or_else(|| self.stream_client_allowed.clone()).map(|cb| (cb, peer));
         let mut reader = StreamReader::new(rx, recheck, profile);
+        reader.samples = self.hub.levels.lock().unwrap().get(&peer.ip).and_then(|s| s.upgrade());
         reader.speaker = speaker;
 
         // The active speaker may stop reading for as long as it is
@@ -1365,7 +1380,7 @@ impl Ctx {
         let _ = conn.stream.set_write_timeout(write_timeout);
         let mut out = BufWriter::with_capacity(1024, &conn.stream);
         let result = write_stream_head(&mut out, head.minor, profile, StreamRequest::Get, from_start(head, profile))
-            .and_then(|_| std::io::copy(&mut reader, &mut out).map(|_| ()))
+            .and_then(|_| reader.write_audio(&mut out))
             .and_then(|_| out.flush());
         self.hub.end_fetch(id);
         if let Err(e) = result {
@@ -2405,6 +2420,7 @@ const GATE_RECHECK: Duration = Duration::from_secs(1);
 /// up to 30 s for a frame; if none arrives it returns EOF, which closes
 /// the stream.
 struct StreamReader {
+    samples: Option<Arc<crate::volume_sync::ReceiverAudio>>,
     rx: Receiver<PcmFrame>,
     /// Bytes not yet returned from the last received frame.
     leftover: Vec<u8>,
@@ -2425,12 +2441,34 @@ struct StreamReader {
 }
 
 impl StreamReader {
+    fn write_audio(&mut self, out: &mut impl Write) -> std::io::Result<()> {
+        // A GET and a WAV header alone do not establish delivery. Flush the first
+        // captured frame through the socket before recording it for this session.
+        if let Some(samples) = self.samples.clone().filter(|s| !s.has_delivered()) {
+            let mut header = self.leftover.len();
+            let mut buf = [0; 8192];
+            loop {
+                let n = self.read(&mut buf)?;
+                if n == 0 { return Ok(()); }
+                out.write_all(&buf[..n])?;
+                if n > header {
+                    out.flush()?;
+                    samples.delivered();
+                    break;
+                }
+                header -= n;
+            }
+        }
+        std::io::copy(self, out).map(|_| ())
+    }
+
     fn new(
         rx: Receiver<PcmFrame>,
         gate: Option<(StreamClientAllowedCallback, Peer)>,
         profile: StreamProfile,
     ) -> Self {
         Self {
+            samples: None,
             rx,
             gate,
             last_gate_check: std::time::Instant::now(),
@@ -2502,6 +2540,7 @@ impl Read for StreamReader {
             match frame {
                 Some(frame) => {
                     self.leftover = (*frame.0).clone();
+                    if let Some(samples) = &self.samples { samples.apply_le(&mut self.leftover); }
                     if let Some((listener, queue)) = self.speaker.as_mut() {
                         queue.taken(frame.0.len() / 4);
                         let dropped = queue.dropped_frames();
@@ -2622,7 +2661,7 @@ mod tests {
     #[test]
     fn only_a_get_for_this_chime_counts_even_when_it_precedes_the_play_reply() {
         let (port, hub, _server) = minimal();
-        *hub.chime.lock().unwrap() = Some(ChimeAttempt { gen: 17, speaker: crate::model::SpeakerId::new("kitchen"),
+        *hub.chime.lock().unwrap() = Some(ChimeAttempt { samples: Default::default(), gen: 17, speaker: crate::model::SpeakerId::new("kitchen"),
             evidence: ChimeEvidence::Unknown, fetched: false });
         for (method, play, expected) in [("HEAD", 17, false), ("GET", 16, false), ("GET", 17, true)] {
             let req = format!("{method} /chime.wav?play={play} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");

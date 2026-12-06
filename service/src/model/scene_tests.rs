@@ -804,6 +804,14 @@ fn status_lines_follow_precedence_and_link_to_the_right_page() {
             ],
             None,
             Sign::Bars,
+            "Playing · Chrome on this PC",
+            Some(("Why?", Open::CantHear(Some(k.clone())))),
+        ),
+        (
+            Doing::Playing,
+            vec![Standing::RoomJoined { room: "Bedroom".into() }],
+            None,
+            Sign::Bars,
             "Playing · now also in Bedroom",
             None,
         ),
@@ -995,10 +1003,10 @@ fn part_three_chooses_one_thing_in_order() {
     ];
     s.situation.picking = Some(pick(id("other")));
     s.situation.note = Some(note(stopped()));
-    s.situation.confirm_in_panel = Some(Confirm::MayBeInUse {
+    s.situation.confirm_in_panel = Some(shown(Confirm::MayBeInUse {
         speaker: kitchen(),
         way: WayChoice::Native,
-    });
+    }));
     assert!(matches!(view(&s).about, About::Question(_)));
     s.situation.confirm_in_panel = None;
     let title = |s: &Scene| match view(s).about {
@@ -1042,6 +1050,54 @@ fn way_lines(s: &Scene) -> Vec<WayLine> {
     );
     lines
 }
+#[test]
+fn video_sync_advice_respects_the_listeners_last_report_of_silence() {
+    let d = delay(panel(&named("airplay-silence")).about);
+    let DelayHead::Ways { lines, .. } = d.head else { panic!("missing connection choices") };
+    let short = lines.iter().find(|l| l.way == WayChoice::AirPlayShort).unwrap();
+    assert!(short.history.iter().any(|line| line.contains("Played nothing")));
+    if let Some(advice) = d.line {
+        let recommends_short = advice.contains(&short.name) && advice.to_lowercase().contains("choose");
+        assert!(!recommends_short || advice.contains("played nothing") || advice.contains("silent"),
+            "the advice recommends the connection that played nothing: {advice}");
+    }
+}
+
+#[test]
+fn only_a_way_the_listener_has_not_reported_silent_is_suggested() {
+    use crate::airplay::record::Heard;
+    use WayChoice::{AirPlayShort, AirPlaySteady, Native};
+    for answer in [None, Some(Heard::Plays), Some(Heard::Silent)] {
+        for native in [false, true] {
+            let mut s = named("airplay-silence");
+            let row = s.speakers.iter_mut().find(|s| s.id == kitchen()).unwrap();
+            row.realtime.heard = answer;
+            if native { row.ways.push(way(Native, 150)); }
+            let suggested = if answer != Some(Heard::Silent) { Some(AirPlayShort) } else { native.then_some(Native) };
+            assert_eq!(row.adjustable_way(), suggested);
+            let expected_name = suggested.map(|w| row.way_name(s.lang, w));
+            let snap = super::view::view(s.clone(), None, false, 1);
+            let cli = super::view::refusal_text(s.lang, &Refusal::FixedOnSteady { speaker: kitchen() }, &snap);
+            let text = delay(snap.panel.about.clone()).line.unwrap();
+            assert_eq!(super::phone::status(&snap).delay.unwrap().line.as_deref(), Some(text.as_str()));
+            if let Some(name) = expected_name {
+                assert!(text.contains(&name) && cli.contains(&name));
+            } else {
+                assert_eq!(text, "Kitchen’s delay can’t be changed on AirPlay · Buffered.");
+                assert_eq!(cli, text);
+            }
+            let row = s.speakers.iter_mut().find(|s| s.id == kitchen()).unwrap();
+            row.way = Native;
+            row.airplay = Some(AirPlayShort);
+            for buffered in [true, false] {
+                if !buffered { row.ways.retain(|w| w.way != AirPlaySteady); }
+                assert_eq!(row.airplay_way(), if answer == Some(Heard::Silent) { buffered.then_some(AirPlaySteady) } else { Some(AirPlayShort) });
+            }
+            assert!(row.offers(AirPlayShort));
+        }
+    }
+}
+
 #[test]
 fn airplay_controls_say_what_the_listener_can_do() {
     let make = |name| delay(super::panel::panel(&super::samples::named(name)).about);
@@ -1606,7 +1662,7 @@ fn the_donation_line_waits_while_a_problem_shows_and_during_first_run() {
     assert_eq!(view(&s).notice, None, "Garage is missing");
     s.situation.speakers.iter_mut().find(|r| r.id == id("garage")).unwrap().state = RowState::Plain;
     assert_eq!(view(&s).notice.map(|n| n.kind), Some(K::Donation));
-    s.situation.confirm_in_panel = Some(Confirm::ChimeBusy { speaker: kitchen(), who: None });
+    s.situation.confirm_in_panel = Some(shown(Confirm::ChimeBusy { speaker: kitchen(), who: None }));
     assert_eq!(view(&s).notice, None);
     s.situation.confirm_in_panel = None;
     s.situation.first_run = Some(FirstRunStep::One);
@@ -1804,20 +1860,20 @@ fn confirmations_share_words_and_answers() {
         (Confirm::MayBeInUse { speaker: k.clone(), way }, "Kitchen may be in use", "The app can’t tell whether another device is playing on Kitchen. Switching to Kitchen stops anything playing on it.", "Switch to Kitchen"),
         (Confirm::ScreenReader { speaker: k.clone(), way }, "Your screen reader’s voice would play on Kitchen too", "It would be late there. To keep it on this PC, choose this PC’s output in the screen reader’s own settings.", "Switch to Kitchen"),
     ] {
-        let chime = matches!(confirm, Confirm::ChimeBusy { .. }); s.situation.confirm_in_panel = Some(confirm.clone()); s.situation.popups.confirmation = Some(shown(confirm));
+        let chime = matches!(confirm, Confirm::ChimeBusy { .. }); s.situation.confirm_in_panel = Some(shown(confirm.clone())); s.situation.popups.confirmation = Some(shown(confirm));
         let About::Question(q) = view(&s).about else { panic!() };
-        assert_eq!((q.title.as_str(),q.sentence.as_str()), (title,body)); assert_button(Some(&q.yes), Some((yes,Command::Confirm { yes:true })));
-        assert_button(Some(&q.no), Some(("Cancel",Command::Confirm { yes:false })));
+        assert_eq!((q.title.as_str(),q.sentence.as_str()), (title,body)); assert_button(Some(&q.yes), Some((yes,Command::Confirm { seq: 7, yes:true })));
+        assert_button(Some(&q.no), Some(("Cancel",Command::Confirm { seq: 7, yes:false })));
         let clock = by_clock::confirmation(&s).unwrap(); assert_eq!((clock.seq, clock.since_ms), (7,2000));
         assert_eq!(clock.what, QuestionView { sentence: if chime { body.into() } else { format!("{body} Until you switch, the sound stays on this PC.") }, ..q });
     }
-    s.situation.confirm_in_panel = Some(Confirm::ScreenReader { speaker: k, way });
+    s.situation.confirm_in_panel = Some(shown(Confirm::ScreenReader { speaker: k, way }));
     s.situation.popups.confirmation = None;
     for (routing, yes) in [(RoutingQuestion::StartSwitch, "Switch to Kitchen"), (RoutingQuestion::TakePlayback, "Play this PC’s sound on Kitchen")] {
         s.situation.confirm_under_routing = Some(routing);
         let About::Question(q) = view(&s).about else { panic!() };
-        assert_button(Some(&q.yes), Some((yes, Command::Confirm { yes: true })));
-        assert_button(Some(&q.no), Some(("Cancel", Command::Confirm { yes: false })));
+        assert_button(Some(&q.yes), Some((yes, Command::Confirm { seq: 7, yes: true })));
+        assert_button(Some(&q.no), Some(("Cancel", Command::Confirm { seq: 7, yes: false })));
     }
 }
 
@@ -2018,7 +2074,7 @@ fn a_refused_devices_link_only_uses_a_distinct_name() {
 #[test]
 fn a_held_reminder_names_its_original_place_after_a_switch() {
     let notice = panel(&named("notice-quiet-popup")).notice.unwrap();
-    assert_eq!(notice.text, "Pop-up held at 14:05 · Playing on Kitchen");
+    assert_eq!(notice.text, "Pop-up held at 14:05 · Connected to Kitchen.");
     assert_eq!(notice.close.unwrap().command, Command::DismissNotice(NoticeKind::MissedPopup));
 }
 
@@ -2259,6 +2315,21 @@ fn every_pickable_speaker_and_pc_output_has_its_own_tray_command() {
     assert!(two < ten);
     for (entry,row) in speakers.iter().zip(rows) {
         assert_eq!((&entry.label, &entry.status, &entry.command), (&row.name, &row.text, &row.command));
+    }
+}
+
+#[test]
+fn the_group_slider_names_the_room_or_group_that_accepts_its_command() {
+    let mut scene = named("kitchen-volume-limit");
+    scene.speakers.iter_mut().find(|s| s.id == kitchen()).unwrap().kind = SpeakerKind::SonosGroup;
+    scene.volume.place.as_mut().unwrap().limit = Some(30);
+    for room in [None, Some("East room")] {
+        scene.volume.room_only = room.map(str::to_owned);
+        let volume = view(&scene).place.volume.unwrap();
+        assert_eq!(volume.tip.as_ref().unwrap().contains("group as a whole"), room.is_none());
+        if let Some(room) = room {
+            assert!(volume.spoken.contains(room) && volume.mute_spoken.contains(room));
+        }
     }
 }
 

@@ -36,7 +36,7 @@ fn away_title(lang: Lang, name: &str, why: Away, ma: bool) -> String {
 pub(crate) fn didnt_get_ready(
     scene: &Scene,
     speaker: &SpeakerId,
-    why: PickWhy,
+    why: &PickWhy,
 ) -> (String, String) {
     let title = failure_title(scene.lang, &scene.speaker_name(speaker), why, speaker.is_music_assistant());
     let sentence = if matches!(scene.situation.spot, super::situation::Spot::ThisPc(None)) { t!(scene.lang, NothingToPlayOn) }
@@ -45,7 +45,7 @@ pub(crate) fn didnt_get_ready(
     (title, sentence)
 }
 
-fn failure_title(lang: Lang, name: &str, why: PickWhy, ma: bool) -> String {
+fn failure_title(lang: Lang, name: &str, why: &PickWhy, ma: bool) -> String {
     match why {
         PickWhy::NotResponding => away_title(lang, name, Away::NotResponding, ma),
         PickWhy::BlockedHere => away_title(lang, name, Away::BlockedHere, ma),
@@ -57,6 +57,7 @@ fn failure_title(lang: Lang, name: &str, why: PickWhy, ma: bool) -> String {
         PickWhy::WrongSecret(Secret::Password) => t!(lang, PasswordDidntWork),
         PickWhy::CouldntStart => t!(lang, CouldntStartPlaying, speaker = name),
         PickWhy::RealtimeFailed => t!(lang, RealtimeFailedTitle, speaker = name),
+        PickWhy::ReceiverRefusal(words) => words.clone(),
         PickWhy::Refused => t!(lang, RefusedConnection, speaker = name),
     }
 }
@@ -192,14 +193,14 @@ fn words(scene: &Scene, n: &Note, name: &str) -> (String, String) {
             t!(lang, QuietForThirty),
             t!(lang, MovedFromSpeaker, speaker = name, when = &when),
         ),
-        Cause::WayFailed { why, .. } => (failure_title(lang, name, *why, ma), moved()),
-        Cause::DidntGetReady { speaker, why } => didnt_get_ready(scene, speaker, *why),
+        Cause::WayFailed { why, .. } => (failure_title(lang, name, why, ma), moved()),
+        Cause::DidntGetReady { speaker, why } => didnt_get_ready(scene, speaker, why),
     }
 }
 
-pub(super) fn buffered_after_failure(scene: &Scene, id: &SpeakerId, why: Option<PickWhy>) -> Option<Act> {
+pub(super) fn buffered_after_failure(scene: &Scene, id: &SpeakerId, why: Option<&PickWhy>) -> Option<Act> {
     let buffered = super::situation::WayChoice::AirPlaySteady;
-    (why == Some(PickWhy::RealtimeFailed) && scene.speaker(id)?.offers(buffered)).then(|| Act::new(
+    (why == Some(&PickWhy::RealtimeFailed) && scene.speaker(id)?.offers(buffered)).then(|| Act::new(
         t!(scene.lang, PlayWithWay, speaker = &scene.speaker_name(id), way = &t!(scene.lang, Buffered)),
         Command::Switch { place: Place::of_speaker(id), way: Some(buffered) },
     ))
@@ -212,7 +213,7 @@ pub fn note(scene: &Scene, n: &Note) -> NoteView {
     if scene.situation.pc_output.is_none() && (n.ahead.is_some() || scene.situation.place_speaker().is_none()) {
         sentence = t!(lang, NothingToPlayOn);
     }
-    let button = buffered_after_failure(scene, n.cause.speaker(), match n.cause {
+    let button = buffered_after_failure(scene, n.cause.speaker(), match &n.cause {
         Cause::WayFailed { why, .. } | Cause::DidntGetReady { why, .. } if n.ahead.is_none() => Some(why), _ => None,
     }).or_else(|| n.button().filter(|b| *b != NoteButton::SwitchToThisPc || scene.situation.can_switch_to_pc()).map(|b| match b {
         // Trying can't connect Music Assistant: its server connects to this
@@ -420,7 +421,8 @@ pub(super) fn standing(scene: &Scene) -> Option<NoteView> {
     })
 }
 
-pub fn question(scene: &Scene, confirm: &Confirm) -> QuestionView {
+pub fn question(scene: &Scene, shown: &super::situation::Shown<Confirm>) -> QuestionView {
+    let confirm = &shown.what;
     let lang = scene.lang;
     let name = scene.speaker_name(confirm.speaker());
     let switch = || t!(lang, SwitchToSpeaker, speaker = &name);
@@ -453,7 +455,7 @@ pub fn question(scene: &Scene, confirm: &Confirm) -> QuestionView {
     QuestionView {
         title,
         sentence,
-        yes: Act::new(yes, Command::Confirm { yes: true }),
-        no: Act::new(t!(lang, Cancel), Command::Confirm { yes: false }),
+        yes: Act::new(yes, Command::Confirm { seq: shown.seq, yes: true }),
+        no: Act::new(t!(lang, Cancel), Command::Confirm { seq: shown.seq, yes: false }),
     }
 }

@@ -65,6 +65,8 @@ impl Core {
                 if self.ask_for_connecting_switch(w, out) { return; }
                 if let Some(speaker) = self.place.clone().filter(|_| w.our_device) {
                     self.take_playback_for_place(speaker, w, out);
+                } else if let Some(id) = self.pc_choice.clone().filter(|id| w.outputs.iter().any(|o| o.id == *id)) {
+                    self.win(WinTarget::Output(id), w, out);
                 } else if let Some(target) = self.win_pc(w) {
                     self.win(target, w, out);
                 }
@@ -83,7 +85,7 @@ impl Core {
                 outputs::used(&mut self.last_outputs, id, OUTPUTS_REMEMBERED);
             }
             if let OutputEvent::NotTaken { .. } = e {
-                self.windows_not_taken(w, now, out);
+                self.windows_not_taken(w, out);
                 if let Some(retry) = &mut self.pc_return {
                     retry.attempt += 1;
                     if retry.attempt == PC_RETURN_AT_MS.len() { self.pc_return = None; }
@@ -126,7 +128,7 @@ impl Core {
                     self.pending_default = None;
                     self.last_default = w.default_output.clone();
                     self.pending_headphones = None;
-                    self.headphones_connected(id, w, now, out);
+                    self.headphones_connected(id, now, out);
                 }
             }
             OutputEvent::Removed { id, at_ms } => {
@@ -137,11 +139,11 @@ impl Core {
                 // A change of the default that came just before this is
                 // Windows' doing.
                 let pending = match &self.pending_default {
-                    Some(p) if self.moved_near(p.at_ms) => self.pending_default.take(),
+                    Some(p) if self.moved_near(p.at_ms, &p.prev, &p.to) => self.pending_default.take(),
                     _ => None,
                 };
                 if let Some(p) = pending {
-                    self.windows_doing(p.to, w, now, out);
+                    self.windows_doing(p.to, p.at_ms, w, now, out);
                 }
                 if self.pc_choice.as_ref() == Some(&id) {
                     self.pc_choice = None;
@@ -152,7 +154,7 @@ impl Core {
                 self.detector.forget_output(&OutputRef::Pc(id));
             }
             OutputEvent::DefaultChanged { at_ms } => self.default_changed(w.default_output.clone(), at_ms, w, now, out),
-            OutputEvent::NotTaken { .. } => self.windows_not_taken(w, now, out),
+            OutputEvent::NotTaken { .. } => self.windows_not_taken(w, out),
             OutputEvent::DeviceChanged { .. } => {}
         }
     }
@@ -164,8 +166,10 @@ impl Core {
     }
 
     /// An output came or went within the window of `at_ms`.
-    fn moved_near(&self, at_ms: u64) -> bool {
-        self.moves.iter().any(|(_, _, t)| {
+    fn moved_near(&self, at_ms: u64, prev: &Option<OutputRef>, to: &Option<OutputRef>) -> bool {
+        self.moves.iter().any(|(id, added, t)| {
+            let endpoint = if *added { to } else { prev };
+            if !matches!(endpoint, Some(OutputRef::Pc(output)) if output == id) { return false; }
             if trials::T1_OUTPUT_CHANGE_EITHER_SIDE {
                 t.abs_diff(at_ms) <= WINDOWS_DOING_MS
             } else {
@@ -187,8 +191,11 @@ impl Core {
         if let Some(OutputRef::Pc(o)) = &to {
             outputs::used(&mut self.last_outputs, o, OUTPUTS_REMEMBERED);
         }
-        if self.expect_default.is_some() && self.expect_default == to {
-            if !to.as_ref().is_some_and(|target| w.playback_on(target)) { return; }
+        if let Some(target) = &self.expect_default {
+            // A Console notification can precede the Multimedia change.
+            if !target.reached(w) && to.as_ref() == Some(&switch::win_ref(target)) { return; }
+        }
+        if self.expect_default.as_ref().is_some_and(|target| target.reached(w)) {
             // The change the app asked for.
             self.expect_default = None;
             if to == Some(OutputRef::Ours) {
@@ -199,10 +206,10 @@ impl Core {
         }
         if to == Some(OutputRef::Ours) && self.in_repair_window(at_ms) {
             self.pending_default = None;
-            return self.windows_doing(to, w, now, out);
+            return self.windows_doing(to, at_ms, w, now, out);
         }
-        if self.moved_near(at_ms) {
-            return self.windows_doing(to, w, now, out);
+        if self.moved_near(at_ms, &prev, &to) {
+            return self.windows_doing(to, at_ms, w, now, out);
         }
         // On this PC the new default is already where the sound plays.
         if self.place.is_none() && prev != to && matches!(to, Some(OutputRef::Pc(_))) {
@@ -236,16 +243,16 @@ impl Core {
         if self.pc_return.as_ref().is_some_and(|retry| now.mono_ms >= retry.due())
             && self.expect_default.is_none() && w.uses_app_output() {
             if let Some(pc) = self.pc_target(w) {
-                self.expect_default = Some(OutputRef::Pc(pc.clone()));
-                out.push(Do::Windows(WinTarget::Output(pc)));
+                self.expect_default = Some(WinTarget::Restore(pc.clone()));
+                out.push(Do::Windows(WinTarget::Restore(pc)));
             } else {
                 self.pc_return = None;
             }
         }
         if self.pending_default.as_ref().is_some_and(|p| now.mono_ms >= p.at_ms + WINDOWS_DOING_MS) {
             let p = self.pending_default.take().expect("checked");
-            if self.moved_near(p.at_ms) {
-                self.windows_doing(p.to, w, now, out);
+            if self.moved_near(p.at_ms, &p.prev, &p.to) {
+                self.windows_doing(p.to, p.at_ms, w, now, out);
             } else {
                 self.person_chose(p.to, p.prev, w, now, out);
             }
@@ -256,7 +263,7 @@ impl Core {
             if connected && w.default_output != Some(OutputRef::Pc(id.clone())) {
                 // Windows kept to the output it was on: the app switches to
                 // the headphones itself.
-                self.headphones_connected(id.clone(), w, now, out);
+                self.headphones_connected(id.clone(), now, out);
                 self.win(WinTarget::Output(id), w, out);
             }
         }
@@ -264,15 +271,15 @@ impl Core {
 
     /// A change of Windows' output that Windows made because an output
     /// came or went.
-    fn windows_doing(&mut self, to: Option<OutputRef>, w: &World, now: Clock, out: &mut Vec<Do>) {
+    fn windows_doing(&mut self, to: Option<OutputRef>, at_ms: u64, w: &World, now: Clock, out: &mut Vec<Do>) {
         match to {
             Some(OutputRef::Pc(o)) => {
-                let just_came = self.moves.iter().any(|(id, added, _)| *added && *id == o);
+                let just_came = self.moved_near(at_ms, &None, &Some(OutputRef::Pc(o.clone())));
                 if just_came {
                     if self.pending_headphones.as_ref().is_some_and(|(id, _)| *id == o) {
                         self.pending_headphones = None;
                     }
-                    self.headphones_connected(o, w, now, out);
+                    self.headphones_connected(o, now, out);
                 } else if self.place.is_some() && !self.device_missing {
                     // An output went and Windows moved off the app's device:
                     // the sound stays on the speaker.
@@ -288,7 +295,7 @@ impl Core {
                     // another output went away: to the PC's own output.
                     if let Some(t) = self.pc_target(w) {
                         self.expect_default = None;
-                        self.win(WinTarget::Output(t), w, out);
+                        self.win(WinTarget::Restore(t), w, out);
                     }
                 }
             }
@@ -304,7 +311,7 @@ impl Core {
         let picked = self
             .pending_default
             .as_ref()
-            .is_some_and(|p| matches!(p.to, Some(OutputRef::Pc(_))) && !self.moved_near(p.at_ms));
+            .is_some_and(|p| matches!(p.to, Some(OutputRef::Pc(_))) && !self.moved_near(p.at_ms, &p.prev, &p.to));
         if picked {
             let p = self.pending_default.take().expect("checked");
             self.person_chose(p.to, p.prev, w, now, out);
@@ -314,6 +321,7 @@ impl Core {
 
     /// A person chose an output in Windows' list.
     fn person_chose(&mut self, to: Option<OutputRef>, prev: Option<OutputRef>, w: &World, now: Clock, out: &mut Vec<Do>) {
+        if to.is_some() { self.start_look = None; }
         let prev_pc = match &prev {
             Some(OutputRef::Pc(o)) => Some(o.clone()),
             _ => self.pc_target(w),
@@ -353,7 +361,7 @@ impl Core {
             }
             Some(OutputRef::Pc(o)) => {
                 // A switch to This PC, on that output.
-                self.cancel_switch(w, out);
+                self.supersede_switch(out);
                 self.confirm = None;
                 if let Some(k) = self.place.clone() {
                     out.push(Do::PickedOutput);
@@ -374,10 +382,22 @@ impl Core {
         }
     }
 
+    /// Drop a saved PC choice that Windows has displaced.
+    fn reconcile_pc_choice(&mut self, w: &World, out: &mut Vec<Do>) {
+        if w.settings.only_some_apps { return; }
+        if let Some(id) = w.physical_default() {
+            outputs::used(&mut self.last_outputs, id, OUTPUTS_REMEMBERED);
+            if self.pc_choice.as_ref().is_some_and(|choice| choice != id) {
+                self.pc_choice = None;
+                out.push(Do::Save);
+            }
+        }
+    }
+
     /// Windows didn't take the app's device: the sound stays where it was.
-    fn windows_not_taken(&mut self, w: &World, now: Clock, out: &mut Vec<Do>) {
-        let _ = (w, now);
-        if self.expect_default != Some(OutputRef::Ours) {
+    fn windows_not_taken(&mut self, w: &World, out: &mut Vec<Do>) {
+        self.reconcile_pc_choice(w, out);
+        if self.expect_default != Some(WinTarget::OurDevice) {
             self.expect_default = None;
             return;
         }
@@ -397,10 +417,11 @@ impl Core {
     /// connected: This PC is the place, on them, as a click on This PC's
     /// row would make it. The app remembers the speaker that was the place,
     /// for the way back when they go.
-    pub(super) fn headphones_connected(&mut self, o: PcOutputId, w: &World, now: Clock, out: &mut Vec<Do>) {
+    fn headphones_connected(&mut self, o: PcOutputId, now: Clock, out: &mut Vec<Do>) {
         out.push(Do::PickedOutput);
         // Being connected cancels a switch connecting or waiting.
-        self.cancel_switch(w, out);
+        self.supersede_switch(out);
+        self.start_look = None;
         self.confirm = None;
         outputs::used(&mut self.last_outputs, &o, OUTPUTS_REMEMBERED);
         self.pc_choice = None;
@@ -437,7 +458,7 @@ impl Core {
                 // note offers the way back.
                 if w.uses_app_output() && self.expect_default.is_none() {
                     if let Some(t) = self.pc_target(w) {
-                        self.win(WinTarget::Output(t), w, out);
+                        self.win(WinTarget::Restore(t), w, out);
                     }
                 }
                 let cause = Cause::HeadphonesGone { before: h.before, name: h.name };
@@ -476,6 +497,7 @@ impl Core {
         if let Some(OutputRef::Pc(o)) = &w.default_output {
             outputs::used(&mut self.last_outputs, o, OUTPUTS_REMEMBERED);
         }
+        self.reconcile_pc_choice(w, out);
         if kind == StartKind::AfterGivingUp && self.place.is_some() {
             // The watcher gave Windows the PC's own output: the start
             // begins on this PC.
@@ -508,7 +530,7 @@ impl Core {
                 if w.uses_app_output() {
                     if let Some(t) = self.pc_target(w) {
                         if self.first_run != FirstRun::Off { self.no_speaker_chosen = true; }
-                        self.win(WinTarget::Output(t), w, out);
+                        self.win(WinTarget::Restore(t), w, out);
                     }
                 }
             }
@@ -524,9 +546,8 @@ impl Core {
     /// The look at a start is over. Sound that already plays on this PC
     /// stays where it plays, This PC is the place, and the note offers the
     /// way to the speaker; else Windows goes to the app's device.
-    pub(super) fn start_look_ends(&mut self, w: &World, now: Clock, out: &mut Vec<Do>) {
+    pub(super) fn start_look_ends(&mut self, since: u64, w: &World, now: Clock, out: &mut Vec<Do>) {
         let Some(k) = self.place.clone() else { return };
-        let since = now.mono_ms.saturating_sub(START_LOOK_MS);
         let playing = !self.detector.heard_since(since, |o| matches!(o, OutputRef::Pc(_))).is_empty();
         if !playing {
             self.win(WinTarget::OurDevice, w, out);
@@ -571,7 +592,7 @@ impl Core {
         match self.place.clone() {
             Some(k) if !self.device_missing => {
                 if self.stream_connected() {
-                    self.expect_default = target.as_ref().map(switch::win_ref);
+                    self.expect_default = target.clone();
                     out.push(Do::Silence { speaker: k, then: target });
                 } else if let Some(t) = target {
                     self.win(t, w, out);
@@ -587,6 +608,7 @@ impl Core {
     /// A note that already stands (This PC being the place) stays for the
     /// next start.
     pub(super) fn quit(&mut self, w: &World, now: Clock, out: &mut Vec<Do>) {
+        self.retire_routing_observations();
         self.cancel_switch(w, out);
         self.cancel_chime(out);
         self.confirm = None;

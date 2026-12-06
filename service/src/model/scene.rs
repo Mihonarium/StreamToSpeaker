@@ -15,6 +15,7 @@ use super::text::{t, Lang};
 pub struct Scene {
     pub lang: Lang,
     pub connection: u64,
+    pub(crate) playback_issue: Option<PlaybackIssue>,
     pub attempt: Option<u64>,
     pub situation: Situation,
     /// The Windows sign-in entry, read while the final welcome page is visible.
@@ -38,6 +39,15 @@ pub struct Scene {
     pub repair: RepairNow,
     /// What the notice line can say.
     pub notices: NoticeFacts,
+}
+
+/// What the current connection tells us while Windows has sound for this speaker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PlaybackIssue {
+    Disconnected,
+    NoReader,
+    OtherReader,
+    ClockNotReached,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,6 +124,10 @@ impl WaySeen {
 }
 
 impl SpeakerSeen {
+    pub(crate) fn reported_silent(&self, way: WayChoice) -> bool {
+        way == WayChoice::AirPlayShort && self.realtime.heard == Some(crate::airplay::record::Heard::Silent)
+    }
+
     pub fn offers(&self, way: WayChoice) -> bool {
         self.ways.iter().any(|w| w.way == way)
     }
@@ -151,7 +165,7 @@ impl SpeakerSeen {
         if self.way != WayChoice::Native {
             return None;
         }
-        let offers = |way: WayChoice| self.ways.iter().any(|w| w.way == way);
+        let offers = |way: WayChoice| self.offers(way) && !self.reported_silent(way);
         self.airplay
             .filter(|way| offers(*way))
             .or_else(|| [WayChoice::AirPlaySteady, WayChoice::AirPlayShort].into_iter().find(|way| offers(*way)))

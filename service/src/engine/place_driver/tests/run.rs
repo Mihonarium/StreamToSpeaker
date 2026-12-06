@@ -142,6 +142,7 @@ fn names_and_handback_follow_only_changes_of_their_inputs() {
     assert_eq!(
         r.windows.handback(),
         Some(crate::platform::HandbackPlan {
+            original: Default::default(),
             our_output: Some(output(OURS)),
             playback: Some(output(SPEAKERS)), calls: Some(output(SPEAKERS)), name: "Stream To Speaker (not running)".into()
         })
@@ -164,6 +165,7 @@ fn names_and_handback_follow_only_changes_of_their_inputs() {
     assert_eq!(
         r.windows.handback(),
         Some(crate::platform::HandbackPlan {
+            original: Default::default(),
             our_output: Some(output(OURS)),
             playback: Some(output(HEADPHONES)), calls: Some(output(HEADPHONES)), name: "Stream To Speaker (not running)".into()
         })
@@ -209,6 +211,27 @@ fn the_level_meter_shows_only_sound_that_reaches_the_place() {
     assert!(sends_to_place(&sit, Some(&ma)));
 }
 
+fn receive_pcm(app: &App) {
+    use std::io::{Read, Write};
+    let mut socket = std::net::TcpStream::connect(app.config.bind).unwrap();
+    socket.set_read_timeout(Some(WAIT)).unwrap();
+    write!(socket, "GET {} HTTP/1.0\r\n\r\n", crate::stream_profile::StreamProfile::Legacy.path()).unwrap();
+    let end = Instant::now() + WAIT;
+    while !app.hub.has_listener_from(&[app.config.bind.ip()]) {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let pcm = 12345i16.to_le_bytes().repeat(882);
+    app.hub.publish(crate::http_server::PcmFrame(Arc::new(pcm.clone())));
+    let mut bytes = Vec::new();
+    while !bytes.ends_with(&pcm) {
+        let mut buf = [0; 4096];
+        let n = socket.read(&mut buf).unwrap();
+        assert!(n > 0 && Instant::now() < end);
+        bytes.extend_from_slice(&buf[..n]);
+    }
+}
+
 #[test]
 fn the_level_and_last_played_follow_the_speaker_that_became_the_place() {
     let fake = FakeRenderer::start(answer);
@@ -223,7 +246,10 @@ fn the_level_and_last_played_follow_the_speaker_that_became_the_place() {
     })
     .0
     .unwrap();
-    let v = r.wait_view(|v| v.scene.situation.place_speaker() == Some(&id()));
+    r.wait_view(|v| v.scene.situation.place_speaker() == Some(&id()));
+    assert_eq!(host.app.speaker_settings(DEN).last_played, None);
+    receive_pcm(&host.app);
+    let v = r.wait_view(|v| v.scene.speakers[0].last_used.is_some());
     let stamp = host.app.speaker_settings(DEN).last_played.unwrap();
     assert_eq!(v.scene.speakers[0].last_used, Some(stamp));
     assert_eq!(
@@ -321,6 +347,8 @@ fn levels_set_outside_the_panel_settle_and_song_titles_follow_other_sound() {
     let fake = FakeRenderer::start(answer);
     let mut r = Rig::new(&fake, UserConfig::in_memory());
     r.playing();
+    receive_pcm(&r.app);
+    r.driver.look();
     let played = r.app.speaker_settings(DEN).last_played.unwrap();
     r.app.vsync.window_changed(47);
     r.windows.app_plays("Music", OURS, None);

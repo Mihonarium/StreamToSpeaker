@@ -306,6 +306,7 @@ impl Drawn {
         let text_room = r.width();
         let r = ui.painter().round_rect_to_pixels(r);
         let mut b = Button::standard(&a.label)
+            .target(&a.command)
             .width(r.width())
             .max_width(text_room)
             .enabled(enabled)
@@ -604,9 +605,111 @@ pub fn show(ui: &mut Ui, panel: &Panel, state: &mut PanelUi, max_height: f32) ->
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{model::samples, ui::{preview, theme::Mode}};
+
+    fn frames(ctx: &egui::Context) -> impl FnMut(&Panel, Vec<egui::Event>) -> Drawn + '_ {
+        let mut state = PanelUi::default();
+        let mut time = 0.0;
+        move |panel, events| {
+            time += 0.05;
+            let mut input = preview::input(vec2(WIDTH, 900.0), 1.0, time);
+            input.events = events;
+            let mut drawn = None;
+            let mut commands = Vec::new();
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
+                    let mut out = show(ui, panel, &mut state, 900.0);
+                    commands.append(&mut out.commands);
+                    drawn = Some(out);
+                });
+            });
+            let mut out = drawn.unwrap();
+            out.commands = commands;
+            out
+        }
+    }
+
+    /// Press the named control, publish the next panel while the button is
+    /// down, then release at the same point. Keep commands from every frame.
+    pub(crate) fn click_across_update(before: &Panel, control: &str, update: impl FnOnce() -> Panel) -> Vec<Command> {
+        let ctx = preview::context(crate::fonts::definitions(&[], &mut |_| None).0, Mode::Light);
+        let mut draw = frames(&ctx);
+        let pos = draw(before, vec![]).controls.iter().find(|c| c.name == control && c.enabled).unwrap().rect.center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        draw(before, vec![egui::Event::PointerMoved(pos)]);
+        let mut commands = draw(before, vec![button(true)]).commands;
+        let after = update();
+        commands.extend(draw(&after, vec![]).commands);
+        commands.extend(draw(&after, vec![button(false)]).commands);
+        commands
+    }
+
+    #[test]
+    fn muting_a_speaker_never_mutes_the_pc_after_fallback() {
+        let panel = crate::model::panel::panel(&samples::named("kitchen-playing"));
+        let owner = VolumeOwner::Speaker(samples::kitchen());
+        assert_eq!(click_across_update(&panel, "Mute Kitchen", || panel.clone()),
+            [Command::SetMuted { owner, muted: true }]);
+        let commands = click_across_update(&panel, "Mute Kitchen", || {
+            crate::model::panel::panel(&samples::named("pc-kitchen-stopped-responding"))
+        });
+        assert!(!commands.iter().any(|c| matches!(c, Command::SetMuted { owner: VolumeOwner::PcOutput(_), .. })),
+            "Mute Kitchen retargeted after fallback: {commands:?}");
+    }
+
+    #[test]
+    fn a_mute_press_requires_the_same_output_and_an_answer_the_same_question() {
+        let mut p = crate::model::panel::panel(&samples::named("kitchen-playing"));
+        let owners = [VolumeOwner::Speaker(samples::kitchen()), VolumeOwner::Speaker(crate::model::SpeakerId::new("bedroom")),
+            VolumeOwner::PcOutput(crate::model::PcOutputId::new("speakers")), VolumeOwner::PcOutput(crate::model::PcOutputId::new("headphones")),
+            VolumeOwner::MusicAssistant];
+        for (i, owner) in owners.iter().enumerate() {
+            p.place.volume.as_mut().unwrap().owner = Some(owner.clone());
+            let mut next = p.clone();
+            next.place.volume.as_mut().unwrap().owner = Some(owners[(i + 1) % owners.len()].clone());
+            assert!(click_across_update(&p, "Mute Kitchen", || next).is_empty(), "{owner:?}");
+            assert_eq!(click_across_update(&p, "Mute Kitchen", || p.clone()), [Command::SetMuted { owner: owner.clone(), muted: true }]);
+        }
+        for sample in ["question", "pc-welcome-busy", "pc-welcome-confirm-switch"] {
+            let mut scene = samples::named(sample);
+            let before = crate::model::panel::panel(&scene);
+            let crate::model::panel::About::Question(q) = &before.about else { panic!("{sample}") };
+            scene.situation.confirm_in_panel.as_mut().unwrap().seq += 1;
+            for answer in [&q.yes, &q.no] {
+                assert!(click_across_update(&before, &answer.label, || crate::model::panel::panel(&scene)).is_empty());
+                assert_eq!(click_across_update(&before, &answer.label, || before.clone()), [answer.command.clone()]);
+            }
+        }
+    }
+
+    #[test]
+    fn consecutive_down_presses_keep_adjusting_the_speaker_volume() {
+        let panel = crate::model::panel::panel(&samples::named("kitchen-playing"));
+        let volume = panel.place.volume.as_ref().unwrap();
+        let ctx = preview::context(crate::fonts::definitions(&[], &mut |_| None).0, Mode::Light);
+        let mut draw = frames(&ctx);
+        let key = |key| [true, false].map(|pressed| egui::Event::Key {
+            key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE,
+        }).to_vec();
+        draw(&panel, vec![]);
+        for _ in 0..2 {
+            draw(&panel, key(egui::Key::Tab));
+            draw(&panel, vec![]);
+        }
+        for step in 1..=2 {
+            let commands = draw(&panel, key(egui::Key::ArrowDown)).commands;
+            let after = draw(&panel, vec![]);
+            let focused = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id));
+            let name = focused.and_then(|r| after.controls.iter().find(|c| c.rect == r.rect)).map(|c| c.name.as_str());
+            let level = volume.level - step;
+            assert_eq!(commands, [Command::SetVolume { owner: volume.owner.clone().unwrap(), level }],
+                "Down press {step} should set Kitchen volume to {level}, got {commands:?} with focus on {name:?}");
+        }
+    }
 
     #[test]
     fn a_donation_waiting_under_the_pointer_does_not_use_its_month() {

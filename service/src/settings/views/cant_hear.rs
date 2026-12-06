@@ -195,6 +195,13 @@ impl ViewContent for CantHearView {
     }
 
     fn show(&mut self, ui: &mut Ui, snap: &Snapshot, ask: &mut dyn FnMut(Ask)) {
+        let id = egui::Id::new((&snap.scene.situation.spot, &self.target));
+        ui.push_id(id, |ui| self.check(ui, snap, ask));
+    }
+}
+
+impl CantHearView {
+    fn check(&mut self, ui: &mut Ui, snap: &Snapshot, ask: &mut dyn FnMut(Ask)) {
         self.visible = true;
         let lang = self.port.lang();
         ui.spacing_mut().item_spacing.y = 8.0;
@@ -269,7 +276,7 @@ impl ViewContent for CantHearView {
                     ask(Ask::Command(Command::FirstRunAction(FirstRunAction::ChimeAgain)));
                 }
                 if standard(&w!(lang, SetWriteReport)).show(ui).clicked() {
-                    super::open_dialog(&self.port, Dialog::Report(ReportDialog::default()), ask);
+                    super::open_dialog(&self.port, Dialog::Report(ReportDialog::for_speaker(Some(speaker))), ask);
                 }
                 sentence(ui, &w!(lang, FirstUseAnywayLine, speaker = &name));
                 buttons(ui, |ui| {
@@ -282,10 +289,15 @@ impl ViewContent for CantHearView {
                         ask(Ask::Back);
                     }
                 });
+                if super::parts::use_this_pc(ui, snap, ask) {
+                    ask(Ask::Command(Command::FirstRunAction(FirstRunAction::Close)));
+                    ask(Ask::Back);
+                }
                 return;
             }
         }
         let scene = &snap.scene;
+        if scene.situation.can_switch_to_pc() { super::parts::use_this_pc(ui, snap, ask); }
         if let Some(target) = self.target.as_ref().filter(|id| Some(*id) != scene.situation.place_speaker()) {
             check_other_speaker(ui, snap, target, self.port.as_ref(), ask);
             return;
@@ -408,13 +420,7 @@ impl ViewContent for CantHearView {
                 Ok(_) => check_line(ui, Found::Good, &w!(lang, SetCheckWindows), None, |_| ()),
                 Err(WindowsSends::InputLost) => {
                     all_good = false;
-                    // The way to hear the sound meanwhile: what plays on
-                    // this PC's own output doesn't pass through the app.
-                    check_line(ui, Found::Bad, &w!(lang, SetCheckInputLost), Some(&w!(lang, SetCheckInputLostLine, speaker = &speaker)), |ui| {
-                        if scene.situation.can_switch_to_pc() && Button::standard(&w!(lang, SwitchToPc)).show(ui).clicked() {
-                            send(ask, Command::Switch { place: crate::model::state::Place::ThisPc, way: None });
-                        }
-                    });
+                    check_line(ui, Found::Bad, &w!(lang, SetCheckInputLost), Some(&w!(lang, SetCheckInputLostLine, speaker = &speaker)), |_| ());
                 }
                 Err(WindowsSends::ToUs) => {}
             }
@@ -476,7 +482,7 @@ impl ViewContent for CantHearView {
                     let device = devices::device(t.device.as_deref(), &t.address, id.as_str(), t.allowed, &self.port.privacy(), snap);
                     let target = || id.as_str().to_owned();
                     if !t.allowed {
-                        if devices::refused(ui, lang, device, t.at, owner, standard) {
+                        if devices::refused(ui, lang, &device, t.at, owner, standard) {
                             self.port.act(Act::Allow { address: t.address.clone(), speaker: target(), until_close: devices::until_close(&device, id.as_str()) });
                         }
                     } else {
@@ -610,12 +616,10 @@ impl ViewContent for CantHearView {
                         }
                         buttons(ui, |ui| {
                             reconnect(ui, ask);
-                            let way_name = airplay.map_or_else(|| w!(lang, KindAirPlay), |(s, way)| s.way_name(lang, way));
-                            if *two_ways && Button::standard(&w!(lang, SwitchByWay, speaker = &speaker, way = &way_name))
-                                .max_width(ui.max_rect().width()).show(ui).clicked() {
-                                match airplay {
-                                    Some((s, way)) => send(ask, Command::ChooseWay { speaker: s.id.clone(), way }),
-                                    None => self.port.act(Act::TryAirPlay),
+                            if let Some((s, way)) = airplay.filter(|_| *two_ways) {
+                                let label = w!(lang, SwitchByWay, speaker = &speaker, way = &s.way_name(lang, way));
+                                if Button::standard(&label).max_width(ui.max_rect().width()).show(ui).clicked() {
+                                    send(ask, Command::ChooseWay { speaker: s.id.clone(), way });
                                 }
                             }
                         });
@@ -630,9 +634,6 @@ impl ViewContent for CantHearView {
                                 if Button::standard(&w!(lang, PlayOnSpeaker, speaker = &speaker)).max_width(ui.max_rect().width()).show(ui).clicked() {
                                     send(ask, Command::PlayOnSpeaker(id.clone()));
                                 }
-                            }
-                            if scene.situation.can_switch_to_pc() && Button::standard(&w!(lang, SwitchToPc)).show(ui).clicked() {
-                                send(ask, Command::Switch { place: crate::model::state::Place::ThisPc, way: None });
                             }
                         });
 
@@ -692,7 +693,7 @@ impl ViewContent for CantHearView {
             buttons(ui, |ui| {
                 let report = |ui: &mut Ui, ask: &mut dyn FnMut(Ask)| {
                     if Button::standard(&w!(lang, SetWriteReport)).show(ui).clicked() {
-                        super::open_dialog(&self.port, Dialog::Report(ReportDialog::default()), ask);
+                        super::open_dialog(&self.port, Dialog::Report(ReportDialog::for_speaker(id.as_ref())), ask);
                     }
                 };
                 if c.untested { report(ui, ask); }

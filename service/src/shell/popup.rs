@@ -130,7 +130,7 @@ pub fn card(ui: &mut Ui, content: Contents<'_>, lang: crate::model::Lang) -> (f3
     let mut clicked = None;
     let frame = egui::Frame::none().fill(t.c.surface).stroke(t.card_stroke()).rounding(8.0)
         .inner_margin(egui::Margin { left: 15.0, right: 15.0, top: 6.0, bottom: 15.0 });
-    let response = frame.show(ui, |ui| {
+    let response = ui.push_id((content.kind, content.seq), |ui| frame.show(ui, |ui| {
         ui.set_width(WIDTH - 32.0);
         ui.spacing_mut().item_spacing.y = 0.0;
         ui.allocate_ui_with_layout(Vec2::new(WIDTH - 32.0, 32.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -185,7 +185,7 @@ pub fn card(ui: &mut Ui, content: Contents<'_>, lang: crate::model::Lang) -> (f3
                 }
             });
         }
-    });
+    })).inner;
     (response.response.rect.height(), clicked)
 }
 
@@ -267,10 +267,44 @@ mod tests {
         engine.publish(scene);
         assert!(slots.current(&engine.snapshot()).is_none());
         assert_eq!(engine.received(), [
-            (Surface::Notification, Command::Confirm { yes: false }),
+            (Surface::Notification, Command::Confirm { seq: 7, yes: false }),
             (Surface::Notification, samples::to_pc()),
             (Surface::Notification, Command::ClosePopup),
         ]);
+    }
+
+    #[test]
+    fn replacing_the_clock_question_cancels_a_press_on_either_answer_or_close() {
+        use crate::{model::{samples, view::view}, ui::{preview, theme::Mode}};
+        let scene = samples::named("question");
+        let before = view(scene.clone(), None, false, 1);
+        let mut next = scene;
+        next.situation.popups.confirmation.as_mut().unwrap().seq += 1;
+        let after = view(next, None, false, 2);
+        for label in ["Switch to Kitchen", "Cancel", "Close"] {
+            let ctx = preview::context(crate::fonts::definitions(&[], &mut |_| None).0, Mode::Light);
+            ctx.enable_accesskit();
+            let mut time = 0.0;
+            let mut frame = |snapshot: &Snapshot, events| {
+                time += 0.05;
+                let mut input = preview::input(egui::vec2(WIDTH, 300.0), 1.0, time);
+                input.events = events;
+                let mut passes = super::super::passes::Passes::default();
+                let output = ctx.run(input, |ctx| {
+                    popup_pass(ctx, &mut passes, Contents::from_view(snapshot).unwrap(), snapshot.lang);
+                });
+                (passes.commands, output.platform_output.accesskit_update.unwrap())
+            };
+            let (_, tree) = frame(&before, vec![]);
+            let bounds = tree.nodes.iter().find(|(_, n)| n.name() == Some(label)).unwrap().1.bounds().unwrap();
+            let pos = egui::pos2((bounds.x0 + bounds.x1) as f32 * 0.5, (bounds.y0 + bounds.y1) as f32 * 0.5);
+            let button = |pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: Default::default() };
+            frame(&before, vec![egui::Event::PointerMoved(pos), button(true)]);
+            assert!(frame(&after, vec![button(false)]).0.is_empty(), "{label}");
+            frame(&after, vec![button(true)]);
+            let seq = after.confirmation.as_ref().unwrap().seq;
+            assert_eq!(frame(&after, vec![button(false)]).0, [Command::Confirm { seq, yes: label == "Switch to Kitchen" }]);
+        }
     }
 
     #[test]

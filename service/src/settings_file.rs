@@ -4,18 +4,12 @@
 //! ones after it.
 //!
 //! A save:
-//! 1. writes the new text to a temporary file with a name of its own
-//!    (`config.json.<process>-<n>.tmp`: the app and `--web-link` may save
-//!    at the same moment) and flushes it to the disk;
-//! 2. renames it over `config.json`;
-//! 3. writes the same text to `config.json.bak` the same way: a temporary
-//!    file of its own, flushed, then renamed.
+//! 1. writes and flushes new bytes to a unique temporary file beside the backup,
+//!    then renames it over `config.json.bak`;
+//! 2. replaces `config.json` the same way.
 //!
-//! `config.json` is complete and on the disk at every moment, because a
-//! rename only takes the place of a file whose data is already flushed;
-//! so is the backup. Before step 2 both hold the settings before the save,
-//! between steps 2 and 3 `config.json` holds the new ones and the backup
-//! the old, afterwards both hold the new. The backup is a mirror of what
+//! Between replacements the primary still loads the old settings. Once
+//! it holds the new settings the backup already holds them too. The backup is a mirror of what
 //! this app last saved, not a history: it never holds raw bytes from
 //! elsewhere (a broken file, secrets an older version left unsealed), and
 //! a secret removed from the settings leaves the backup with the same
@@ -177,50 +171,14 @@ pub(crate) fn replace_file(fs: &dyn FileOps, path: &Path, bytes: &[u8]) -> Resul
     })
 }
 
-/// Replace `path` with `bytes`, then the backup with the same, by the
-/// steps in the module docs. The save has succeeded once `path` is
-/// replaced: a backup that can't be written is logged (once each time
-/// that changes) and doesn't make it fail. Nothing temporary is left
-/// behind, whatever happens.
+/// Mirror the new settings before committing the primary file. Once the
+/// primary is replaced, loss of that file can only restore the same keys.
 pub fn replace(fs: &dyn FileOps, path: &Path, bytes: &[u8]) -> Result<(), WriteError> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         fs.create_dir_all(dir).map_err(WriteError::Folder)?;
     }
-    replace_file(fs, path, bytes)?;
-    let backup = backup_path(path);
-    let mirrored = write_temp(fs, &backup, bytes).and_then(|bak_tmp| {
-        rename_patiently(fs, &bak_tmp, &backup).inspect_err(|_| {
-            let _ = fs.remove(&bak_tmp);
-        })
-    });
-    note_backup(&backup, mirrored);
-    Ok(())
-}
-
-/// The last backup failure logged, so a failure that repeats at every
-/// save is logged once (and its end once).
-static BACKUP_FAILURE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-
-fn note_backup(backup: &Path, result: io::Result<()>) {
-    let Ok(mut last) = BACKUP_FAILURE.lock() else { return };
-    match result {
-        Ok(()) => {
-            if last.take().is_some() {
-                log::info!("user_config: the backup {} is written again", backup.display());
-            }
-        }
-        Err(e) => {
-            let why = e.to_string();
-            if last.as_deref() != Some(why.as_str()) {
-                log::warn!(
-                    "user_config: the settings are saved, but their backup {} couldn't be \
-                     written ({why})",
-                    backup.display()
-                );
-                *last = Some(why);
-            }
-        }
-    }
+    replace_file(fs, &backup_path(path), bytes)?;
+    replace_file(fs, path, bytes)
 }
 
 /// Unix seconds now (0 if the clock is before 1970).

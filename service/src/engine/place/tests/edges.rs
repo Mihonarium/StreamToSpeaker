@@ -466,7 +466,7 @@ fn sending_everything_again_asks_the_screen_reader_and_explains_a_refusal() {
     assert_eq!(r.sit().doing, Doing::Playing);
     assert!(r.take().iter().all(|a| !matches!(a, Do::Connect(_) | Do::StopSending { .. } | Do::Silence { .. })));
     r.obliging = false;
-    r.cmd(Command::Confirm { yes: true }).unwrap();
+    r.cmd(r.answer(true)).unwrap();
     let actions = r.take();
     assert!(to_ours(&actions));
     assert!(actions.iter().all(|a| !matches!(a, Do::Connect(_) | Do::StopSending { .. } | Do::Silence { .. })));
@@ -553,7 +553,7 @@ fn turning_off_chosen_apps_during_a_switch_asks_before_taking_playback() {
         assert_eq!(r.w.default_output, Some(OutputRef::Pc(out("speakers"))));
         assert_eq!(r.sit().confirm_under_routing, Some(crate::model::situation::RoutingQuestion::StartSwitch));
         assert!(matches!(r.core.confirm.as_ref().map(|c| &c.what), Some(Confirm::ScreenReader { speaker, .. }) if *speaker == id(K)));
-        r.cmd_from(Surface::Settings, Command::Confirm { yes }).unwrap();
+        r.cmd_from(Surface::Settings, r.answer(yes)).unwrap();
         if yes {
             r.end(Purpose::Switch, Ended::Ready);
             assert_eq!(r.w.default_output, Some(OutputRef::Ours));

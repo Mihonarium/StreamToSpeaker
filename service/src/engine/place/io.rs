@@ -76,6 +76,14 @@ pub struct World {
 }
 
 impl World {
+    /// The physical playback default, preferring Console when the roles differ.
+    pub(super) fn physical_default(&self) -> Option<&PcOutputId> {
+        [&self.default_output, &self.multimedia_output].into_iter().find_map(|role| match role {
+            Some(OutputRef::Pc(id)) if self.outputs.iter().any(|o| o.id == *id) => Some(id),
+            _ => None,
+        })
+    }
+
     pub(super) fn playback_on(&self, target: &OutputRef) -> bool {
         self.default_output.as_ref() == Some(target) && self.multimedia_output.as_ref() == Some(target)
     }
@@ -242,6 +250,7 @@ pub enum Event {
 /// How a connection ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ended {
+    ReceiverRefusal(String),
     /// The requested Real time connection failed during bring-up.
     RealtimeFailed,
     /// The speaker is ready and plays this PC's stream (or the chime).
@@ -401,4 +410,6 @@ pub enum WinTarget {
     OurDevice,
     /// One of the PC's outputs.
     Output(PcOutputId),
+    /// Return only the roles on our device, using this output as a fallback.
+    Restore(PcOutputId),
 }

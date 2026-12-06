@@ -16,11 +16,17 @@ pub struct ScriptedEngine {
     close_popup_at: Mutex<Option<std::time::Instant>>,
 }
 
+fn latest_seq(scene: &Scene) -> u64 {
+    let sit = &scene.situation;
+    [sit.popups.popup.as_ref().map(|p| p.seq), sit.popups.confirmation.as_ref().map(|q| q.seq),
+        sit.confirm_in_panel.as_ref().map(|q| q.seq)].into_iter().flatten().max().unwrap_or(0)
+}
+
 impl ScriptedEngine {
     pub fn new(sample: &str) -> Self {
         let scene = samples::named(sample);
         Self {
-            popup_seq: AtomicU64::new(scene.situation.popups.popup.as_ref().map_or(0, |p| p.seq)),
+            popup_seq: AtomicU64::new(latest_seq(&scene)),
             port: PortCore::new(view(scene, None, false, 1)),
             commands: Mutex::default(),
             close_explained: false.into(),
@@ -29,7 +35,7 @@ impl ScriptedEngine {
     }
 
     pub fn publish(&self, scene: Scene) {
-        if let Some(p) = &scene.situation.popups.popup { self.popup_seq.fetch_max(p.seq, Ordering::Relaxed); }
+        self.popup_seq.fetch_max(latest_seq(&scene), Ordering::Relaxed);
         self.port
             .publish(view(scene, None, false, self.port.next_version()));
     }
@@ -63,12 +69,14 @@ impl ScriptedEngine {
                     if !row.can_chime || matches!(row.state, RowState::Plain | RowState::MayBeInUse) {
                         sit.first_run = Some(Step::Two { speaker: id.clone(), level: row.can_chime.then_some(25), limit: 100 });
                     } else if row.state == RowState::PlayingElse {
-                        sit.confirm_in_panel = Some(Confirm::ChimeBusy { speaker: id.clone(), who: None });
+                        sit.confirm_in_panel = Some(super::situation::Shown {
+                            seq: self.popup_seq.fetch_add(1, Ordering::Relaxed) + 1, since_ms: 0, what: Confirm::ChimeBusy { speaker: id.clone(), who: None },
+                        });
                     }
                 }
             }
-            (Command::Confirm { yes }, Some(Step::One)) => {
-                if let Some(Confirm::ChimeBusy { speaker, .. }) = sit.confirm_in_panel.take() {
+            (Command::Confirm { seq, yes }, Some(Step::One)) => {
+                if let Some(Confirm::ChimeBusy { speaker, .. }) = sit.confirm_in_panel.take_if(|q| q.seq == *seq).map(|q| q.what) {
                     if *yes {
                         if let Some(row) = sit.speakers.iter_mut().find(|s| s.id == speaker) { row.state = RowState::Plain; }
                         sit.first_run = Some(Step::Two { speaker, level: Some(25), limit: 100 });

@@ -532,8 +532,8 @@ impl Host for WindowsHost {
     fn hand_back(&mut self) -> Option<SoundAfter> {
         let name = crate::model::view::device_name_not_running(Lang::English);
         let alone = || !crate::single_instance::session_copy_runs();
-        let (playback, calls) = saved_outputs();
-        let sound = crate::platform::win::hand_back_for_watcher(&playback, calls, &name, &alone);
+        let (playback, original, calls) = saved_outputs();
+        let sound = crate::platform::win::hand_back_for_watcher(&playback, original, calls, &name, &alone);
         match &sound {
             Some(sound) => self.log(&format!("gave the sound back: {sound:?}")),
             None => self.log("a copy of the app runs again: the sound is left to it"),
@@ -573,7 +573,7 @@ impl Host for WindowsHost {
 
 /// The outputs Windows used last, other than the app's, as the app kept
 /// them in its settings: where the sound goes back to.
-fn saved_outputs() -> (Vec<crate::model::PcOutputId>, Option<crate::model::PcOutputId>) {
+fn saved_outputs() -> (Vec<crate::model::PcOutputId>, crate::platform::PlaybackBack, Option<crate::model::PcOutputId>) {
     let json = crate::folders::settings_dir()
         .and_then(|d| std::fs::read(d.join("config.json")).ok())
         .and_then(|b| serde_json::from_slice(&b).ok());

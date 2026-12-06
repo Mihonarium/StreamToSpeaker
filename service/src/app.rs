@@ -135,6 +135,9 @@ impl TopologyWatch {
 /// One running renderer session: the speaker we've handed our stream URL
 /// to and its GENA subscription on RenderingControl.
 pub struct RendererSession {
+    /// Its latest topology identifies another room as coordinator.
+    member: Arc<AtomicBool>,
+    pub samples: Arc<crate::volume_sync::ReceiverAudio>,
     pub renderer: Renderer,
     pub gena: Arc<GenaManager>,
     /// The stream URI this speaker was given (it carries this PC's
@@ -266,6 +269,7 @@ impl ActiveSession {
         match self {
             ActiveSession::Upnp(s) => {
                 unsubscribe_all(&s);
+                if s.member.load(Ordering::Acquire) { return true; }
                 match upnp::stop(&s.renderer.av_transport_control_url) {
                     Ok(()) => true,
                     Err(e) => {
@@ -310,7 +314,7 @@ impl ActiveSession {
     /// keeps its own volume per speaker.
     pub fn volume_control(&self) -> Option<VolumeControl> {
         match self {
-            ActiveSession::Upnp(s) => Some(VolumeControl::upnp(&s.renderer)),
+            ActiveSession::Upnp(s) => Some(VolumeControl::upnp(&s.renderer, &s.samples)),
             ActiveSession::AirPlay(s) => Some(VolumeControl::AirPlay(s.volume_control())),
             ActiveSession::AirPlay2(s) => Some(VolumeControl::AirPlay2(s.volume_control())),
             ActiveSession::Sendspin(s) => Some(VolumeControl::Sendspin(s.volume_control())),
@@ -324,8 +328,8 @@ impl ActiveSession {
     /// with fixed volume. A UPnP speaker has to be asked separately.
     pub fn level_on_connect(&self) -> Option<u32> {
         match self {
-            ActiveSession::AirPlay(s) => Some(s.volume_pct()),
-            ActiveSession::AirPlay2(s) => Some(s.volume_pct()),
+            ActiveSession::AirPlay(s) => s.start_volume_known.then(|| s.volume_pct()),
+            ActiveSession::AirPlay2(s) => s.start_volume_known.then(|| s.volume_pct()),
             ActiveSession::Sendspin(s) => s.volume(),
             ActiveSession::Upnp(_) | ActiveSession::MusicAssistant(_) => None,
         }
@@ -353,14 +357,6 @@ impl ActiveSession {
                 Some(ENDED_WHILE_REACHABLE.into())
             }
             _ => None,
-        }
-    }
-
-    /// The speaker says it plays another source now (Sendspin reports it).
-    pub fn reports_busy(&self) -> bool {
-        match self {
-            ActiveSession::Sendspin(s) => s.reports_busy(),
-            _ => false,
         }
     }
 
@@ -468,26 +464,43 @@ pub struct WindowsSlider {
 #[derive(Clone)]
 pub enum VolumeControl {
     /// RenderingControl on the speaker itself.
-    Upnp(String),
+    Upnp(Option<String>, Arc<crate::volume_sync::ReceiverAudio>),
     /// GroupRenderingControl on a Sonos group's coordinator.
-    UpnpGroup(String),
+    UpnpGroup(String, Arc<crate::volume_sync::ReceiverAudio>),
     AirPlay(crate::airplay::session::VolumeHandle),
     AirPlay2(crate::airplay::ap2_session::VolumeHandle),
     Sendspin(crate::sendspin::server::VolumeHandle),
 }
 
 impl VolumeControl {
-    fn upnp(r: &Renderer) -> Self {
+    fn upnp(r: &Renderer, samples: &Arc<crate::volume_sync::ReceiverAudio>) -> Self {
         match r.group_volume_control_url() {
-            Some(url) => Self::UpnpGroup(url.to_owned()),
-            None => Self::Upnp(r.rendering_control_control_url.clone()),
+            Some(url) => Self::UpnpGroup(url.to_owned(), samples.clone()),
+            None => Self::Upnp(r.rendering_control_control_url.clone(), samples.clone()),
+        }
+    }
+
+    fn samples(&self) -> &crate::volume_sync::ReceiverAudio {
+        match self {
+            Self::Upnp(_, samples) | Self::UpnpGroup(_, samples) => samples,
+            Self::AirPlay(h) => &h.samples,
+            Self::AirPlay2(h) => &h.samples,
+            Self::Sendspin(h) => h.samples(),
         }
     }
 
     pub fn set_volume_pct(&self, pct: u32) -> Result<()> {
         match self {
-            VolumeControl::Upnp(url) => upnp::set_volume(url, pct),
-            VolumeControl::UpnpGroup(url) => upnp::set_group_volume(url, pct),
+            VolumeControl::Upnp(url, samples) => {
+                let result = url.as_deref().map_or(Ok(()), |url| upnp::set_volume(url, pct));
+                samples.write_result(pct, url.is_some() && result.is_ok());
+                result
+            }
+            VolumeControl::UpnpGroup(url, samples) => {
+                let result = upnp::set_group_volume(url, pct);
+                samples.write_result(pct, result.is_ok());
+                result
+            }
             VolumeControl::AirPlay(h) => h.set_volume_pct(pct),
             VolumeControl::AirPlay2(h) => h.set_volume_pct(pct),
             VolumeControl::Sendspin(h) => h.set_volume_pct(pct),
@@ -495,9 +508,18 @@ impl VolumeControl {
     }
 
     pub fn set_mute(&self, muted: bool) -> Result<()> {
+        self.samples().mute(muted);
         match self {
-            VolumeControl::Upnp(url) => upnp::set_mute(url, muted),
-            VolumeControl::UpnpGroup(url) => upnp::set_group_mute(url, muted),
+            VolumeControl::Upnp(None, _) => Ok(()),
+            VolumeControl::Upnp(Some(url), samples) | VolumeControl::UpnpGroup(url, samples) => {
+                let result = if matches!(self, VolumeControl::UpnpGroup(..)) {
+                    upnp::set_group_mute(url, muted)
+                } else {
+                    upnp::set_mute(url, muted)
+                };
+                if muted && result.is_ok() { samples.mute_accepted(); }
+                result
+            }
             VolumeControl::AirPlay(h) => h.set_mute(muted),
             VolumeControl::AirPlay2(h) => h.set_mute(muted),
             VolumeControl::Sendspin(h) => h.set_mute(muted),
@@ -763,12 +785,14 @@ pub(crate) enum TakenOff {
 }
 
 /// Access the person closed (see [`App::unsaved_closures`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Closing {
     /// The person chose Always block it.
     AnyDevice,
     /// *Control from your phone* turned off.
     Phone,
+    Scripts,
+    Password(String),
 }
 
 /// What [`App::play_held_stream`] found.
@@ -798,7 +822,7 @@ pub(crate) const ENDED_WHILE_REACHABLE: &str = "ended_while_reachable";
 
 pub(crate) const CODE_WINDOW_CLOSED: &str = "The code window closed before the speaker was paired.";
 
-/// The apps whose song titles go to a speaker, by the start of their
+/// The apps whose song titles go to a speaker, by their
 /// program or app name, lower case: music players. Browsers, video
 /// players and every other app are left out, whatever they play.
 pub const MUSIC_APPS: &[&str] = &[
@@ -830,15 +854,16 @@ pub fn is_music_app(app: &str) -> bool {
 /// and its program's name (`AppleMusic.exe`) give the same answer, so that
 /// a media session and the sound of its own program are one app.
 fn music_app(app: &str) -> Option<&'static str> {
-    let app = app.trim().to_ascii_lowercase();
-    let app = app.rsplit(['\\', '/']).next().unwrap_or_default();
-    let entry = MUSIC_APPS.iter().copied().find(|m| app.starts_with(m))?;
-    Some(match entry {
-        "appleinc.applemusic" => "applemusic",
+    let key = crate::platform::app_key(app);
+    let package = key.split_once('!').and_then(|(family, _)| family.rsplit_once('_')).map(|(name, _)| name);
+    let name = match package.unwrap_or(&key) {
+        "spotifyab.spotifymusic" => "spotify",
+        "appleinc.applemusicwin" | "appleinc.applemusic" | "apple music" => "applemusic",
         "appleinc.itunes" => "itunes",
         "amazon music" => "amazonmusic",
         other => other,
-    })
+    };
+    MUSIC_APPS.iter().copied().find(|&music| music == name)
 }
 
 /// One player, as song titles see it.
@@ -852,7 +877,7 @@ pub use crate::now_playing::Session as TitleSource;
 pub fn title_to_send(sources: &[TitleSource], sounding_apps: &[String]) -> Option<crate::now_playing::NowPlaying> {
     sources.iter().filter(|s| s.playing).find_map(|s| {
         let source = music_app(s.app.as_deref()?)?;
-        if sounding_apps.iter().any(|app| music_app(app) != Some(source)) {
+        if sounding_apps.is_empty() || sounding_apps.iter().any(|app| music_app(app) != Some(source)) {
             return None;
         }
         s.title.clone().filter(|t| !t.is_empty())
@@ -1182,7 +1207,7 @@ pub struct App {
     /// Most recent user-facing error message and when it was recorded.
     /// Surfaced by the GUI as a transient inline banner for ~8 s, so a
     /// failed action is seen, not only written to the log file.
-    pub last_error: Mutex<Option<(String, Instant)>>,
+    last_error: Mutex<Option<(std::borrow::Cow<'static, str>, Instant)>>,
 
     /// Friendly name of the speaker a background connect is currently
     /// running for (None when idle). Session bring-up does seconds of
@@ -1197,6 +1222,8 @@ pub struct App {
     /// this count as it handles a pending `--player` request, before
     /// starting its switch. That request does not itself advance the count.
     user_picks: AtomicU64,
+    /// AirPlay speaker and monotonic deadline of the listener’s current Real time trial.
+    pub(crate) realtime_recovery: Mutex<Option<(String, u64)>>,
 
     /// Where a `--player` wait stands (see [`App::connect_when_listed`]).
     player_wish: Mutex<Option<PlayerWish>>,
@@ -1674,6 +1701,14 @@ impl App {
         title_to_send(&title_sources(), &self.sounding_apps.lock().unwrap())
     }
 
+    /// Metadata workers can outlive a switch or start before their speaker
+    /// is bound. Check its identity after reading Windows' media session.
+    pub(crate) fn title_now_for(&self, id: &str) -> Option<crate::now_playing::NowPlaying> {
+        let track = self.title_now()?;
+        let bound = self.session.try_lock().ok()?;
+        bound.as_ref().filter(|s| s.stable_id() == id).map(|_| track)
+    }
+
     /// The app with the settings saved in `config.json`.
     pub fn new(
         config: AppConfig,
@@ -1811,6 +1846,7 @@ impl App {
             connecting: Mutex::new(None),
             connect_detail: Mutex::new(None),
             user_picks: AtomicU64::new(0),
+            realtime_recovery: Mutex::new(None),
             player_wish: Mutex::new(None),
             pin_ceremony: Mutex::new(None),
             sendspin: crate::sendspin_app::SendspinAppState {
@@ -1859,7 +1895,15 @@ impl App {
     /// to surface as a transient inline banner. Callers should use
     /// short, plain-language messages — the GUI shows them verbatim.
     pub fn record_error(&self, msg: impl Into<String>) {
-        let msg = msg.into();
+        self.store_error(std::borrow::Cow::Owned(msg.into()));
+    }
+
+    /// A fixed app sentence contains no fields from a device or the PC.
+    pub(crate) fn record_fixed_error(&self, msg: &'static str) {
+        self.store_error(std::borrow::Cow::Borrowed(msg));
+    }
+
+    fn store_error(&self, msg: std::borrow::Cow<'static, str>) {
         warn!("{}", msg);
         *self.last_error.lock().unwrap() = Some((msg, Instant::now()));
     }
@@ -1870,7 +1914,7 @@ impl App {
     pub fn current_error(&self) -> Option<String> {
         let le = self.last_error.lock().unwrap();
         match le.as_ref() {
-            Some((msg, when)) if when.elapsed() < ERROR_BANNER_TTL => Some(msg.clone()),
+            Some((msg, when)) if when.elapsed() < ERROR_BANNER_TTL => Some(msg.to_string()),
             _ => None,
         }
     }
@@ -2323,7 +2367,7 @@ impl App {
         if spawned.is_err() {
             // Nothing will finish the check: don't leave "Checking…" up.
             self.update.lock().unwrap().checking = false;
-            self.record_error("Couldn't check for updates (no thread available). Try again in a moment.");
+            self.record_fixed_error("Couldn't check for updates (no thread available). Try again in a moment.");
         }
     }
 
@@ -2372,7 +2416,7 @@ impl App {
         // Written as the lock goes.
         drop(uc);
         if self.settings_unsaved() && !pw.is_empty() {
-            self.record_error(
+            self.record_fixed_error(
                 "The password can't be saved with the settings, so you'll need to enter it again \
                  after the app restarts.",
             );
@@ -2440,7 +2484,7 @@ impl App {
 
     /// A password typed for one connection lives until the connect it was
     /// typed for ends, used or not.
-    fn forget_typed_password(&self, id: &str) {
+    pub(crate) fn forget_typed_password(&self, id: &str) {
         self.typed_airplay_passwords.lock().unwrap().remove(id);
     }
 
@@ -3118,6 +3162,9 @@ impl App {
     /// its actual transport. Buffered can use a realtime transport at a longer delay.
     pub(crate) fn record_airplay_answer(&self, id: &str, way: Option<crate::airplay::record::AirPlayWay>,
         realtime_choice: bool, says: crate::airplay::record::Heard) {
+        if realtime_choice && says == crate::airplay::record::Heard::Plays {
+            self.end_realtime_recovery(id);
+        }
         if crate::airplay::discovery::is_instance_id(id) { return; }
         let firmware = self.announced_firmware(id);
         let mut cfg = self.user_config.lock().unwrap();
@@ -3127,6 +3174,10 @@ impl App {
         let choice_changed = realtime_choice && entry.realtime_answer != Some(says);
         if choice_changed { entry.realtime_answer = Some(says); }
         if changed || choice_changed { cfg.save(); }
+    }
+
+    pub(crate) fn end_realtime_recovery(&self, id: &str) {
+        self.realtime_recovery.lock().unwrap().take_if(|(speaker, _)| speaker == id);
     }
 
     /// What speaker `id` announces about its software now: the bound
@@ -3401,7 +3452,7 @@ impl App {
         {
             *self.connecting.lock().unwrap() = None;
             self.forget_typed_password(requested);
-            self.record_error("Couldn't start connecting (no thread available).");
+            self.record_fixed_error("Couldn't start connecting (no thread available).");
         }
     }
 
@@ -3443,12 +3494,12 @@ impl App {
                     let receiver = app.session.lock().unwrap().as_ref().and_then(|s| {
                         s.metadata_handle().map(|handle| (s.stable_id(), handle))
                     });
-                    let Some((_, handle)) = receiver.filter(|(id, _)| app.song_titles_for(id)) else {
+                    let Some((id, handle)) = receiver.filter(|(id, _)| app.song_titles_for(id)) else {
                         last_sent = None;
                         continue;
                     };
 
-                    let np = app.title_now();
+                    let np = app.title_now_for(&id);
                     if np == last_sent {
                         continue; // unchanged (incl. both None)
                     }
@@ -3456,15 +3507,15 @@ impl App {
                     if let Some(track) = &np {
                         match handle.send(&track.title, &track.artist, &track.album) {
                             Ok(()) => {
-                                debug!("now-playing → speaker: {} — {}", track.artist, track.title);
+                                debug!("Song details updated on the speaker");
                             }
-                            Err(e) => {
+                            Err(_) => {
                                 // Non-fatal — the receiver may not support
                                 // metadata. Record it as attempted anyway so
                                 // we don't re-send the SAME track every tick
                                 // (which, on a receiver that hangs on it,
                                 // could otherwise churn reconnects).
-                                debug!("now-playing send failed (non-fatal): {:#}", e);
+                                debug!("Couldn’t update song details on the speaker");
                             }
                         }
                         // Mark this track attempted regardless of outcome.
@@ -3853,10 +3904,13 @@ impl App {
         // The level of the speaker being bound, when known now (a UPnP
         // speaker is asked below).
         let new_level = new_session.level_on_connect();
-        let new_airplay = matches!(&new_session, ActiveSession::AirPlay(_) | ActiveSession::AirPlay2(_));
-        if let ActiveSession::Sendspin(s) = &new_session {
-            s.inherit_local_mute(self.vsync.is_muted());
-        }
+        let mute_on_bind = new_session.volume_control().and_then(|control| {
+            let muted = self.vsync.is_muted();
+            let samples = control.samples();
+            let needs_write = samples.muted() != muted;
+            samples.mute(muted);
+            needs_write.then_some(muted)
+        });
         let session_number = self.bind_session(&mut guard, new_session, listeners);
         // CRITICAL: drop the session-mutex guard before calling any
         // method that re-locks it. std::sync::Mutex is NOT re-entrant
@@ -3922,18 +3976,22 @@ impl App {
                 // slider will be driving.
                 let level = match r.group_volume_control_url() {
                     Some(url) => upnp::get_group_volume(url),
-                    None => upnp::get_volume(&r.rendering_control_control_url),
+                    None => r.rendering_control_control_url.as_deref().ok_or_else(|| anyhow!("no volume control")).and_then(upnp::get_volume),
                 };
                 if let Ok(level) = level {
+                    {
+                        let bound = app.session.lock().unwrap();
+                        if app.session_number() == session_number {
+                            if let Some(ActiveSession::Upnp(s)) = bound.as_ref() { s.samples.reported(level); }
+                        }
+                    }
                     app.speaker_level_on_connect(session_number, level);
                 }
             });
         }
-        // An AirPlay session starts at a level, never muted: carry over a
-        // mute set in Windows. (Mute on a UPnP speaker is its own state,
-        // which its events report.)
-        if new_airplay && self.vsync.is_muted() {
-            self.speaker_control.send(SpeakerCommand::Mute(true));
+        // Carry a Windows mute into the session; its samples cover the wait.
+        if let Some(muted) = mute_on_bind {
+            self.speaker_control.send(SpeakerCommand::Mute(muted));
         }
         Ok(())
     }
@@ -3975,6 +4033,15 @@ impl App {
         number
     }
 
+    fn upnp_coordinator(&self, renderer: Renderer, manual: bool) -> Renderer {
+        if renderer.zone_group_topology_control_url.is_none() { return renderer; }
+        let discovery = self.discovery.as_ref();
+        let lan = crate::discovery_net::LanTargets::current();
+        let reach = discovery.filter(|_| !manual).map(|d| crate::discovery_net::Reach { lan: &lan, reported: &d.memory().reported });
+        let events = discovery.and_then(|d| d.memory().topology_events());
+        crate::sonos::resolve_group_coordinator(renderer, &|id| discovery.and_then(|d| d.find_by_id(id)), reach, events)
+    }
+
     fn start_upnp(&self, id: &str) -> Result<(ActiveSession, DeviceUse), String> {
         let discovery = self
             .discovery
@@ -3992,20 +4059,7 @@ impl App {
             return Err(format!("no UPnP speaker with id {:?}", id));
         };
         self.allow_picked_room(&new_r);
-        // Sonos: the discovery list can be minutes stale, and streaming
-        // to a zone that has since been grouped would silently rip it
-        // out of its group. Re-check topology from the device itself and
-        // stream to the group coordinator (= the whole group) instead.
-        // No-op for non-Sonos renderers; fails open on network errors.
-        // Discovery found this speaker, so the coordinator its topology
-        // names is followed only to where discovery's own requests go.
-        let new_r = {
-            let d = discovery.clone();
-            let lan = crate::discovery_net::LanTargets::current();
-            let reach = crate::discovery_net::Reach { lan: &lan, reported: &discovery.memory().reported };
-            let events_to = discovery.memory().topology_events();
-            crate::sonos::resolve_group_coordinator(new_r, &move |cid| d.find_by_id(cid), Some(reach), events_to)
-        };
+        let new_r = self.upnp_coordinator(new_r, false);
         let settings_id = new_r.stable_id();
         let (session, device) = self.start_upnp_session(new_r, &settings_id)?;
         Ok((ActiveSession::Upnp(session), device))
@@ -4030,13 +4084,20 @@ impl App {
         let grant = self.grant_session(settings_id, r.stream_peers());
         // What was removed from or added to its delay applies from its
         // first fetch, which can come before Play is answered.
+        let samples = crate::volume_sync::ReceiverAudio::new(self.volume_limit(settings_id).map(u32::from), false);
+        if self.vsync.is_muted() {
+            if let Err(e) = VolumeControl::upnp(&r, &samples).set_mute(true) {
+                warn!("UPnP initial mute failed: {e:#}");
+            }
+        }
+        self.hub.speaker_levels(&r.stream_peers(), &samples);
         self.delay_for_upnp(settings_id);
         // The URLs the speaker calls back on carry the address this PC
         // has on the speaker's network, not the default-route one.
         let local_ip = self.local_ip_toward(r.ip).map_err(|e| e.to_string())?;
         let (stream_base, callback_url) = local_urls(local_ip, self.stream_port());
         let offer = self.stream_offer(&r, settings_id, stream_base);
-        let (name, ip, peers) = (r.room_name().to_owned(), r.ip, r.own_addresses().collect());
+        let (name, peers) = (r.room_name().to_owned(), r.own_addresses().collect());
         struct ClearDetail<'a>(&'a Mutex<Option<String>>);
         impl Drop for ClearDetail<'_> {
             fn drop(&mut self) {
@@ -4048,10 +4109,11 @@ impl App {
         if let Some(level) = crate::engine::cancel::welcome_level() {
             check_job()?;
             let level = level.min(self.volume_limit(settings_id).unwrap_or(100));
-            VolumeControl::upnp(&r).set_volume_pct(level.into()).map_err(|e| format!("{e:#}"))?;
+            let _ = VolumeControl::upnp(&r, &samples).set_volume_pct(level.into());
         }
-        let Started { session, remember } = start_session(r, &offer, &callback_url, Some(grant), &progress)
-            .map_err(|e| self.upnp_failure_message(&name, ip, &e))?;
+        let Started { mut session, remember } = start_session(r, &offer, &callback_url, Some(grant), &progress)
+            .map_err(|e| self.upnp_failure_message(&name, settings_id, &e))?;
+        session.samples = samples;
         let mut settings = self.speaker_settings(settings_id);
         if settings.upnp_stream_profile != remember {
             settings.upnp_stream_profile = remember;
@@ -4124,17 +4186,7 @@ impl App {
         let r = self.describe_manual(m)?;
         self.allow_picked_room(&r);
         let own_udn = r.udn.clone();
-        // A Sonos that's grouped streams via its coordinator, as for a
-        // discovered one; the coordinator is looked up in discovery. Its
-        // group may sit wherever it does (another subnet, a VLAN, this
-        // PC), so the coordinator is followed wherever its topology says.
-        let r = match self.discovery.clone() {
-            Some(d) => {
-                let events_to = d.memory().topology_events();
-                crate::sonos::resolve_group_coordinator(r, &move |cid| d.find_by_id(cid), None, events_to)
-            }
-            None => r,
-        };
+        let r = self.upnp_coordinator(r, true);
         let redirected = r.udn != own_udn;
         let settings_id = if redirected { r.stable_id() } else { m.id() };
         let (mut session, device) = self.start_upnp_session(r, &settings_id)?;
@@ -4147,7 +4199,7 @@ impl App {
     /// What the person is told when starting the UPnP speaker `name` at
     /// `ip` failed with `e`: the app's own words for what the speaker said
     /// (see [`upnp::ActionError::for_person`]), or that it was too slow.
-    fn upnp_failure_message(&self, name: &str, ip: IpAddr, e: &StartError) -> String {
+    fn upnp_failure_message(&self, name: &str, id: &str, e: &StartError) -> String {
         if let Some(budget) = e.out_of_time {
             return format!(
                 "{name} was too slow to answer, so Stream To Speaker stopped trying after {}. Try again in a \
@@ -4156,17 +4208,20 @@ impl App {
             );
         }
         match e.error.downcast_ref::<upnp::ActionError>() {
-            Some(failure) => failure.for_person(name, self.has_airplay_entry_at(ip), e.formats_tried),
+            Some(failure) => {
+                let speakers = crate::engine::facts::speaker_list(self);
+                let twin = speakers.iter().find(|s| s.id.as_str() == id).and_then(|s| s.twin.as_ref());
+                let airplay = speakers.iter().any(|s| Some(&s.id) == twin && s.id.as_str().starts_with("airplay:") && s.presence == crate::model::facts::Presence::Found);
+                let words = failure.for_person(name, airplay, e.formats_tried);
+                if matches!(&failure.failure, upnp::Failure::Refused { .. }) {
+                    if let Some(job) = crate::engine::cancel::binding() {
+                        let _ = job.receiver_refusal.set(words.clone());
+                    }
+                }
+                words
+            }
             None => format!("{:#}", e.error),
         }
-    }
-
-    /// Whether the speaker list has a usable AirPlay entry at `ip` (the
-    /// same device, reachable over AirPlay too).
-    fn has_airplay_entry_at(&self, ip: IpAddr) -> bool {
-        self.airplay_discovery
-            .as_ref()
-            .is_some_and(|d| d.renderers().iter().any(|r| r.ip == ip && r.transport().is_some()))
     }
 
     /// AirPlay session to a discovered receiver (`manual` None) or to one
@@ -4406,6 +4461,7 @@ impl App {
         hub: &crate::http_server::StreamHub,
     ) -> Result<ActiveSession, AttemptError> {
         let (start_volume, adopt_volume_up_to) = self.airplay_start_volume(&renderer.stable_id());
+        let volume_limit = self.volume_limit(&renderer.stable_id()).or_else(|| crate::engine::cancel::binding().and_then(|b| self.volume_limit(b.speaker.as_str()))).map(u32::from);
         match transport {
             Transport::RaopLegacy => {
                 let samples_rx = hub.subscribe();
@@ -4446,6 +4502,8 @@ impl App {
                         routes,
                         samples_rx,
                         initial_volume: Some(start_volume),
+                        initially_muted: self.vsync.is_muted(),
+                        volume_limit,
                         adopt_volume_up_to,
                         timeouts: crate::airplay::session::RaopTimeouts::STANDARD,
                         mfi_encryption,
@@ -4519,6 +4577,8 @@ impl App {
                     local_ip,
                     samples_rx,
                     initial_volume: Some(start_volume),
+                    initially_muted: self.vsync.is_muted(),
+                    volume_limit,
                     adopt_volume_up_to,
                     prefer_realtime: route.prefer_realtime,
                     latency_ms: delay.latency_ms,
@@ -5018,7 +5078,7 @@ impl App {
         // which is then already the new one.
         self.speaker_control.send(SpeakerCommand::Volume(level));
         if unmute {
-            self.speaker_control.send(SpeakerCommand::Mute(false));
+            self.send_to_speaker(SpeakerCommand::Mute(false));
         }
     }
 
@@ -5105,14 +5165,25 @@ impl App {
     /// (see [`Self::note_transport`]); a speaker played before, whose
     /// subscription ends a moment after a switch, doesn't move it.
     pub fn speaker_reported_level(&self, volume: Option<u32>, mute: Option<bool>) {
-        if let Some((sid, from)) = crate::gena::delivery() {
-            let ours = matches!(self.session.lock().unwrap().as_ref(),
-                Some(ActiveSession::Upnp(s)) if s.gena.sid().as_deref() == Some(sid.as_str()));
-            if !ours {
-                debug!("volume event from {from} on a subscription of no session bound now: ignored");
-                return;
+        let mute = {
+            let session = self.session.lock().unwrap();
+            let speaker = match session.as_ref() {
+                Some(ActiveSession::Upnp(s)) => Some(s),
+                _ => None,
+            };
+            if let Some((sid, from)) = crate::gena::delivery() {
+                if speaker.and_then(|s| s.gena.sid()).as_deref() != Some(sid.as_str()) {
+                    debug!("volume event from {from} on a subscription of no session bound now: ignored");
+                    return;
+                }
             }
-        }
+            if let Some(s) = speaker {
+                if let Some(level) = volume { s.samples.reported(level); }
+                mute.map(|reported| s.samples.reported_mute(reported))
+            } else {
+                mute
+            }
+        };
         if let Some((mb, muted)) = self.vsync.speaker_event(volume, mute) {
             push_windows_level(&self.windows_volume, crate::volume_sync::millibels_to_sonos(mb), muted);
         }
@@ -5133,9 +5204,8 @@ impl App {
     /// Mute or unmute the bound speaker from the app, as
     /// [`Self::set_speaker_volume`] sets its level.
     pub fn set_speaker_muted(&self, muted: bool) {
-        if !self.session.lock().unwrap().as_ref().is_some_and(ActiveSession::has_volume_control) {
-            return;
-        }
+        let Some(control) = self.session.lock().unwrap().as_ref().and_then(ActiveSession::volume_control) else { return };
+        control.samples().mute(muted);
         self.vsync.note_muted(muted);
         if let Some(level) = self.vsync.current_level() {
             push_windows_level(&self.windows_volume, level, muted);
@@ -5146,6 +5216,11 @@ impl App {
     /// Queue a volume or mute change from Windows for the bound speaker.
     /// Returns at once; the send happens on the volume thread.
     pub fn send_to_speaker(&self, cmd: SpeakerCommand) {
+        if let SpeakerCommand::Mute(muted) = cmd {
+            if let Some(control) = self.session.lock().unwrap().as_ref().and_then(ActiveSession::volume_control) {
+                control.samples().mute(muted);
+            }
+        }
         // Above the speaker's limit: the limit goes to the speaker, and
         // Windows' slider springs back to it.
         if let (SpeakerCommand::Volume(level), Some(limit)) = (&cmd, self.bound_limit()) {
@@ -5507,13 +5582,13 @@ impl App {
         // out the dispatch, but don't hold the lock during the slow
         // network calls.
         enum Kind {
-            Upnp(Renderer, DeviceUse),
+            Upnp(Renderer, Arc<AtomicBool>, DeviceUse, u64),
             AirPlay(String),
         }
         let kind = {
             let guard = self.session.lock().unwrap();
             match guard.as_ref() {
-                Some(session @ ActiveSession::Upnp(s)) => Kind::Upnp(s.renderer.clone(), self.stopping_device(session, None)),
+                Some(session @ ActiveSession::Upnp(s)) => Kind::Upnp(s.renderer.clone(), s.member.clone(), self.stopping_device(session, None), self.session_number()),
                 Some(ActiveSession::AirPlay(s)) => {
                     Kind::AirPlay(s.renderer.stable_id())
                 }
@@ -5531,13 +5606,15 @@ impl App {
             }
         };
         match kind {
-            Kind::Upnp(r, _device) => {
+            Kind::Upnp(r, member, _device, number) => {
+                if member.load(Ordering::Acquire) { return Err(SUPERSEDED.into()); }
                 info!("resync: UPnP Stop + Play on {}", r.friendly_name);
                 if let Err(e) = upnp::stop(&r.av_transport_control_url) {
                     debug!("resync stop ignored: {}", e);
                 }
                 std::thread::sleep(Duration::from_millis(100));
-                let played = upnp::play(&r.av_transport_control_url).map_err(|e| format!("play failed: {:#}", e));
+                if member.load(Ordering::Acquire) { return Err(SUPERSEDED.into()); }
+                let played = self.play_current_upnp(&r.av_transport_control_url, number).map_err(|e| format!("play failed: {:#}", e));
                 // The speaker starts over at its own delay: what was removed
                 // or added applies again.
                 self.delay.catch_up().restarted();
@@ -5647,7 +5724,7 @@ impl App {
 
     /// `closed`: access of the kind `what` closed just now, and whether
     /// that was saved; else it opened again, and nothing of it waits.
-    fn note_closing(&self, what: Closing, closed: bool, saved: Result<(), String>) {
+    pub(crate) fn note_closing(&self, what: Closing, closed: bool, saved: Result<(), String>) {
         let mut pending = self.unsaved_closures.lock().unwrap();
         match saved {
             Err(e) if closed => {
@@ -5767,22 +5844,27 @@ impl App {
     /// A separate bearer key for scripts. Rotating it never invalidates a phone link.
     pub(crate) fn set_scripts_access(&self, enabled: bool, renew: bool) -> Result<(), String> {
         let mut cfg = self.user_config.lock().unwrap();
-        let key = if enabled {
-            Some(match cfg.scripts_key.as_deref().and_then(WebSecret::parse).filter(|_| !renew) {
-                Some(key) => key,
-                None => WebSecret::generate()?,
-            })
-        } else { None };
+        if !enabled {
+            self.web_access.set_scripts_key(None);
+            cfg.scripts_enabled = false;
+            let saved = cfg.try_save();
+            self.note_closing(Closing::Scripts, true, saved.clone());
+            return saved;
+        }
+        let key = match cfg.scripts_key.as_deref().and_then(WebSecret::parse).filter(|_| !renew) {
+            Some(key) => key,
+            None => WebSecret::generate()?,
+        };
         let was = cfg.scripts_enabled;
         let old = cfg.scripts_key.clone();
         cfg.scripts_enabled = enabled;
-        if let Some(key) = &key { cfg.scripts_key = Some(key.to_hex()); }
+        cfg.scripts_key = Some(key.to_hex());
         if let Err(e) = cfg.try_save() {
             cfg.scripts_enabled = was;
             cfg.scripts_key = old;
             return Err(e.to_string());
         }
-        self.web_access.set_scripts_key(key);
+        self.web_access.set_scripts_key(Some(key));
         Ok(())
     }
 
@@ -5905,7 +5987,7 @@ impl App {
         // themselves tell the status.
         self.stream_active.store(true, Ordering::Release);
         self.record_fault(&format!("Lost the sound device's events: {}", why));
-        self.record_error(
+        self.record_fixed_error(
             "Lost touch with the sound device: Windows volume changes won't reach the speaker until it \
              reconnects.",
         );
@@ -6013,15 +6095,21 @@ impl App {
 
     /// Plain-text diagnostics for the clipboard.
     pub fn diagnostics_report(&self, speakers: bool, versions: bool) -> String {
-        let last_error = self.last_error.lock().unwrap().as_ref().map(|(m, _)| m.clone());
-        crate::diagnostics::report(
-            PRODUCT_NAME,
-            versions.then(crate::display_version),
-            &self.diagnostics_snapshot(),
-            last_error.as_deref(),
-            self.last_fault().as_ref(),
-            speakers,
-        )
+        let now = self.diagnostics_snapshot();
+        let ids: Vec<_> = now.speaker_id.iter().cloned().collect();
+        self.report_snapshot(now, &ids, speakers, versions)
+    }
+
+    pub(crate) fn report_snapshot(&self, now: Snapshot, ids: &[String], speakers: bool, versions: bool) -> String {
+        let last_error = self.last_error.lock().unwrap();
+        let message = last_error.as_ref().map(|(text, _)| match text {
+            // Without speaker details, a free-form message contributes its short reason.
+            std::borrow::Cow::Borrowed(text) => *text,
+            std::borrow::Cow::Owned(text) if speakers => text.as_str(),
+            std::borrow::Cow::Owned(text) => crate::diagnostics::report_reason(text),
+        });
+        crate::diagnostics::report(PRODUCT_NAME, versions.then(crate::display_version), &now,
+            message, self.last_fault().as_ref(), ids, speakers)
     }
 
     /// The AirPlay buffer used when connecting to `id`.
@@ -6566,10 +6654,12 @@ impl App {
             if let Some(grant) = &mut s.stream_grant {
                 grant.include_rooms(&crate::sonos::room_addresses(group));
             }
+            s.member.store(group.coordinator_uuid != uuid, Ordering::Release);
             if group.coordinator_uuid != uuid { return; }
-            let events = s.renderer.volume_event_url().to_string();
+            let events = s.renderer.volume_event_url().map(str::to_owned);
             let followed = crate::sonos::follow_group(&mut s.renderer, group);
-            let now = s.renderer.volume_event_url().to_string();
+            self.hub.speaker_levels(&s.renderer.stream_peers(), &s.samples);
+            let now = s.renderer.volume_event_url().map(str::to_owned);
             (followed, (now != events).then(|| (s.gena.clone(), now)), s.renderer.display_name())
         };
         if !followed {
@@ -6582,11 +6672,12 @@ impl App {
         let app = Arc::clone(self);
         let spawned = std::thread::Builder::new().name("stream-to-speaker-group-volume".into()).spawn(move || {
             let new = GenaManager::new(old.callback_url().to_string());
-            if let Err(e) = new.subscribe(&url) {
-                warn!("Sonos: no volume events from the group: {e:#}");
-                return;
+            if let Some(url) = url {
+                match new.subscribe(&url) {
+                    Ok(_) => { new.clone().spawn_renewer(); }
+                    Err(e) => warn!("Sonos: no volume events from the group: {e:#}"),
+                }
             }
-            new.clone().spawn_renewer();
             let replaced = match app.session.lock().unwrap().as_mut() {
                 Some(ActiveSession::Upnp(s)) if app.session_number() == number => Some(std::mem::replace(&mut s.gena, new.clone())),
                 _ => None,
@@ -6680,7 +6771,7 @@ impl App {
                 }
             }
         };
-        let gena = subscribe(to.volume_event_url()).unwrap_or_else(|| GenaManager::new(callback.clone()));
+        let gena = to.volume_event_url().and_then(subscribe).unwrap_or_else(|| GenaManager::new(callback.clone()));
         let transport = to.av_transport_event_url.as_deref().and_then(subscribe);
         let topology = to.zone_group_topology_control_url.as_deref().and_then(crate::sonos::topology_event_url).and_then(|url| subscribe(&url));
         let id = to.stable_id();
@@ -6690,7 +6781,10 @@ impl App {
                 Some(ActiveSession::Upnp(mut old)) if self.session_number() == number => {
                     let mut grant = self.grant_session(&id, to.stream_peers());
                     if let Some(before) = &old.stream_grant { grant.continue_from(before); }
+                    self.hub.speaker_levels(&to.stream_peers(), &old.samples);
                     let session = RendererSession {
+                        member: Default::default(),
+                        samples: old.samples.clone(),
                         renderer: to,
                         gena,
                         transport,
@@ -6955,14 +7049,14 @@ impl App {
     /// and let go (connected again when sound starts). Others keep their
     /// stream. What was done; None for nothing.
     pub(crate) fn take_stream_off_number(self: &Arc<Self>, number: Option<u64>) -> Option<TakenOff> {
-        let (avt, name, _device) = {
+        let (avt, name, member, _device) = {
             let guard = self.session.lock().unwrap();
             if number.is_some_and(|n| n != self.session_number()) {
                 return None;
             }
             let session = guard.as_ref()?;
             match session {
-                ActiveSession::Upnp(r) => (r.renderer.av_transport_control_url.clone(), r.renderer.friendly_name.clone(), self.stopping_device(session, None)),
+                ActiveSession::Upnp(r) => (r.renderer.av_transport_control_url.clone(), r.renderer.friendly_name.clone(), r.member.clone(), self.stopping_device(session, None)),
                 ActiveSession::AirPlay(_) | ActiveSession::AirPlay2(_) => {
                     let id = guard.as_ref()?.stable_id();
                     let number = self.session_number();
@@ -6976,6 +7070,7 @@ impl App {
                 ActiveSession::Sendspin(_) | ActiveSession::MusicAssistant(_) => return None,
             }
         };
+        if member.load(Ordering::Acquire) { return None; }
         if let Err(e) = upnp::stop(&avt) {
             warn!("UPnP Stop on {} failed: {}", name, e);
             return None;
@@ -6988,27 +7083,35 @@ impl App {
     /// A speaker that holds another source now (someone started something
     /// else there while this PC's stream was paused) is left as it is.
     pub(crate) fn play_held_stream(&self, number: u64) -> HeldStream {
-        let (avt, uri) = {
+        let (avt, uri, member) = {
             let guard = self.session.lock().unwrap();
             let Some(ActiveSession::Upnp(r)) = guard.as_ref().filter(|_| self.session_number() == number) else { return HeldStream::NotPlayed };
-            (r.renderer.av_transport_control_url.clone(), r.stream_uri.clone())
+            (r.renderer.av_transport_control_url.clone(), r.stream_uri.clone(), r.member.clone())
         };
         let _asking = crate::engine::cancel::asking_speaker();
         let Ok((current, title)) = upnp::get_media_info(&avt) else { return HeldStream::NotPlayed };
         if current != uri && !current.trim().is_empty() && !same_origin(&current, &uri) {
             return HeldStream::OtherSource { who: title.as_deref().and_then(upnp::other_pc_in_title) };
         }
-        if current != uri || crate::engine::cancel::cancelled() || self.session_number() != number {
+        if member.load(Ordering::Acquire) || current != uri || crate::engine::cancel::cancelled() || self.session_number() != number {
             return HeldStream::NotPlayed;
         }
-        if upnp::play(&avt).is_ok() { HeldStream::Played } else { HeldStream::NotPlayed }
+        if self.play_current_upnp(&avt, number).is_ok() { HeldStream::Played } else { HeldStream::NotPlayed }
+    }
+
+    fn play_current_upnp(&self, avt: &str, number: u64) -> Result<()> {
+        upnp::play(avt)?;
+        if let Some(ActiveSession::Upnp(room)) = self.session.lock().unwrap().as_mut().filter(|_| self.session_number() == number) {
+            room.played_at = Instant::now();
+        }
+        Ok(())
     }
 
     /// Give the bound UPnP speaker its stream again from the start: the
     /// same address with its metadata, then Play, so that nothing it held
     /// from before (a long pause, the stream taken off) plays first.
     pub(crate) fn restart_upnp_stream_number(&self, expected: Option<u64>) -> Result<(), String> {
-        let (avt, uri, profile, number) = {
+        let (avt, uri, profile, number, member) = {
             let guard = self.session.lock().unwrap();
             let Some(ActiveSession::Upnp(r)) = guard.as_ref() else {
                 return Err("not playing on a UPnP speaker".into());
@@ -7020,13 +7123,14 @@ impl App {
             if let Some(job) = crate::engine::cancel::binding() {
                 job.number.store(number, Ordering::Release);
             }
-            (r.renderer.av_transport_control_url.clone(), r.stream_uri.clone(), r.profile, number)
+            (r.renderer.av_transport_control_url.clone(), r.stream_uri.clone(), r.profile, number, r.member.clone())
         };
         let didl = upnp::didl_lite_metadata(&uri, PRODUCT_NAME, self.config.initial_buffer_ms, profile);
         let given_at = Instant::now();
         let _asking = crate::engine::cancel::asking_speaker();
+        if member.load(Ordering::Acquire) { return Err(SUPERSEDED.into()); }
         upnp::set_av_transport_uri(&avt, &uri, &didl, &upnp::TRANSPORT).map_err(|e| format!("{e:#}"))?;
-        if crate::engine::cancel::cancelled() || self.session_number() != number {
+        if member.load(Ordering::Acquire) || crate::engine::cancel::cancelled() || self.session_number() != number {
             return Err(SUPERSEDED.into());
         }
         upnp::play(&avt).map_err(|e| format!("{e:#}"))?;
@@ -7307,11 +7411,22 @@ impl App {
         let limit = self.volume_limit(id);
         let level = match (asked, limit) {
             (Some(level), _) => level.min(limit.unwrap_or(100)),
-            (None, Some(limit)) if current().map_err(|e| format!("{e:#}"))? > u32::from(limit) => limit,
+            (None, Some(limit)) => match current() {
+                Ok(level) => {
+                    control.samples().reported(level);
+                    if level <= u32::from(limit) { return Ok(()); }
+                    limit
+                }
+                // The chime's samples already enforce the ceiling.
+                Err(_) => return Ok(()),
+            },
             _ => return Ok(()),
         };
         check_job()?;
-        control.set_volume_pct(u32::from(level)).map_err(|e| format!("{e:#}"))
+        if let Err(e) = control.set_volume_pct(u32::from(level)) {
+            warn!("test chime: speaker refused level {level}: {e:#}");
+        }
+        Ok(())
     }
 
     /// Play the test chime on speaker `id`, which isn't the place, while
@@ -7335,19 +7450,27 @@ impl App {
                 .and_then(|m| self.manual_renderer(&m).map(|r| (m.id(), r)))
         });
         if let Some((speaker, r)) = upnp {
+            let own_udn = r.udn.clone();
+            let r = self.upnp_coordinator(r, self.find_manual_speaker(id).is_some());
+            let speaker = if own_udn == r.udn { speaker } else { r.stable_id() };
             let _device = self.wait_for_release(&speaker, Some(&r))?;
             let local = self.local_ip_toward(r.ip)?;
             let uri = format!("http://{}{}?play={gen}", SocketAddr::new(local, self.stream_port()), CHIME_PATH);
             let didl = chime_didl(&uri);
             let avt = &r.av_transport_control_url;
-            self.set_chime_level(&speaker, level, &VolumeControl::upnp(&r), || match r.group_volume_control_url() {
+            let samples = crate::volume_sync::ReceiverAudio::new(self.volume_limit(&speaker).map(u32::from), false);
+            if let Some(a) = self.hub.chime.lock().unwrap().as_mut().filter(|a| a.gen == gen) {
+                a.samples = samples.clone();
+            }
+            self.set_chime_level(&speaker, level, &VolumeControl::upnp(&r, &samples), || match r.group_volume_control_url() {
                 Some(url) => upnp::get_group_volume(url),
-                None => upnp::get_volume(&r.rendering_control_control_url),
+                None => r.rendering_control_control_url.as_deref().ok_or_else(|| anyhow!("no volume control")).and_then(upnp::get_volume),
             })?;
             check_job()?;
-            upnp::set_av_transport_uri(avt, &uri, &didl, &upnp::TRANSPORT).map_err(|e| format!("{e:#}"))?;
+            let refused = |error| self.upnp_failure_message(&name, &speaker, &StartError { error, formats_tried: 1, out_of_time: None });
+            upnp::set_av_transport_uri(avt, &uri, &didl, &upnp::TRANSPORT).map_err(&refused)?;
             check_job()?;
-            upnp::play(avt).map_err(|e| format!("{e:#}"))?;
+            upnp::play(avt).map_err(refused)?;
             self.hub.chime_evidence(gen, crate::http_server::ChimeEvidence::Play { accepted: Instant::now(), ip: r.ip });
             info!("test chime on {name} beside the place");
             return Ok(());
@@ -7729,6 +7852,19 @@ impl App {
 
     pub fn allow_device(&self, address: IpAddr) { self.allow_for("", address, self.speaker_name_at(address)); }
 
+    /// Give a speaker time to start fetching after Play, including on resume.
+    pub(crate) fn playback_starting(&self, connection: u64) -> bool {
+        const STARTING: Duration = Duration::from_secs(5);
+        let session = self.session.lock().unwrap();
+        if self.session_number() != connection { return false; }
+        match session.as_ref() {
+            Some(ActiveSession::Upnp(room)) => room.played_at.elapsed() < STARTING,
+            Some(s) => self.session_started.lock().unwrap().as_ref()
+                .is_some_and(|(id, at)| *id == s.stable_id() && at.elapsed() < STARTING),
+            None => false,
+        }
+    }
+
     /// One observation of the bound renderer and the HTTP readers. A changed
     /// session cannot provide evidence for the connection shown in the panel.
     pub(crate) fn upnp_reception(&self, connection: u64) -> Option<UpnpReception> {
@@ -7853,7 +7989,7 @@ impl App {
 
     /// Set the level this PC sends to Music Assistant; remembered.
     pub fn set_ma_level(&self, level: u8) {
-        let level = level.min(100);
+        let level = level.min(self.volume_limit(crate::sendspin_app::MA_OUTPUT_ID).unwrap_or(100));
         self.sendspin.ma_level.store(level, Ordering::Relaxed);
         let mut uc = self.user_config.lock().unwrap();
         if uc.ma_level != Some(level) {
@@ -7873,7 +8009,9 @@ impl App {
         let Some(session) = bound.as_ref() else { return };
         let id = session.stable_id();
         if !edited.contains(&id) { return; }
-        let Some(limit) = self.volume_limit(&id) else { return };
+        let limit = self.volume_limit(&id);
+        if let Some(control) = session.volume_control() { control.samples().limit(limit.map(u32::from)); }
+        let Some(limit) = limit else { return };
         if matches!(session, ActiveSession::MusicAssistant(_)) {
             if self.ma_level() > limit { self.set_ma_level(limit); }
         } else if self.current_volume().is_some_and(|v| v > u32::from(limit)) {
@@ -8178,12 +8316,10 @@ pub fn start_session(
     let gena = GenaManager::new(callback_url.to_string());
     // Groups subscribe to GroupRenderingControl (GroupVolume events —
     // the group slider), standalone speakers to RenderingControl.
-    match gena.subscribe(renderer.volume_event_url()) {
-        Ok(_) => {
-            gena.clone().spawn_renewer();
-        }
-        Err(e) => {
-            warn!("GENA subscribe failed (continuing without volume sync): {}", e);
+    if let Some(url) = renderer.volume_event_url() {
+        match gena.subscribe(url) {
+            Ok(_) => { gena.clone().spawn_renewer(); }
+            Err(e) => warn!("GENA subscribe failed (continuing without volume sync): {}", e),
         }
     }
 
@@ -8225,6 +8361,8 @@ pub fn start_session(
         });
 
     let session = RendererSession {
+        member: Default::default(),
+        samples: Default::default(),
         renderer,
         gena,
         transport,
@@ -8275,6 +8413,7 @@ fn unsubscribe_all(session: &RendererSession) {
 
 pub fn stop_session(session: &RendererSession) {
     unsubscribe_all(session);
+    if session.member.load(Ordering::Acquire) { return; }
     if let Err(e) = upnp::stop(&session.renderer.av_transport_control_url) {
         debug!("UPnP Stop on {} failed: {}", session.renderer.friendly_name, e);
     }
@@ -9063,6 +9202,18 @@ mod tests {
     }
 
     #[test]
+    fn a_default_problem_report_omits_the_pcs_adapter_name_and_address() {
+        use crate::settings::{real::AppSettings, SettingsPort};
+        let app = App::with_settings(App::test_config(), UserConfig::in_memory(), Some(DiscoveryState::new()), None);
+        *app.discovery_scope.lock().unwrap() = Resolved::Active {
+            name: "Office Ethernet".into(), ip: Ipv4Addr::new(192, 0, 2, 42),
+        };
+        let report = AppSettings::new(app).report(Default::default());
+        assert!(!report.contains("Office Ethernet") && !report.contains("192.0.2.42"),
+            "the default report contains the PC's discovery adapter");
+    }
+
+    #[test]
     fn a_different_network_on_the_same_address_starts_one_new_search() {
         let config = AppConfig { ssdp_iface: Some(Ipv4Addr::LOCALHOST), ..App::test_config() };
         let app = App::with_settings(config, UserConfig::in_memory(), Some(DiscoveryState::new()), None);
@@ -9212,6 +9363,55 @@ mod tests {
     }
 
     #[test]
+    fn the_panel_does_not_report_playing_when_the_connected_speaker_is_not_fetching() {
+        use crate::engine::{place::{io::{AppKey, Event, OutputRef}, sound::Level},
+            place_driver::{PlaceDriver, PlaceInput}};
+        use crate::model::{panel::panel, Command, Place, SpeakerId};
+        use crate::settings::{port::{SettingsPort, Taking}, real::AppSettings};
+        let session = upnp_session("");
+        let speaker = SpeakerId::new(&session.stable_id());
+        let found = DiscoveryState::new();
+        if let ActiveSession::Upnp(room) = &session { found.replace(vec![room.renderer.clone()]); }
+        let app = App::with_settings(App::test_config(), UserConfig::in_memory(), Some(found), None);
+        bind(&app, session);
+        let windows = crate::platform::fake::FakePlatform::new();
+        let mut driver = PlaceDriver::new(app.clone(), windows.platform(), Default::default(), Instant::now());
+        driver.connect_in_memory(Command::Switch { place: Place::Speaker(speaker), way: None });
+        driver.input(PlaceInput::Event(Event::Sound(vec![Level {
+            app: AppKey::new("Music"), output: OutputRef::Ours, peak: 0.5, system: false,
+        }])));
+        let after_play = |seconds| {
+            let mut session = app.session.lock().unwrap();
+            let Some(ActiveSession::Upnp(room)) = session.as_mut() else { unreachable!() };
+            room.played_at = Instant::now() - Duration::from_secs(seconds);
+        };
+        assert_eq!(panel(&driver.scene()).place.state.text, "Playing");
+        after_play(2);
+        assert_eq!(panel(&driver.scene()).place.state.text, "Playing");
+        after_play(5);
+        let scene = driver.scene();
+        let settings = AppSettings::new(app.clone());
+        let check = settings.playback_check(&scene);
+        assert!(matches!(check.taking, Some(Taking::NotAsking { .. })), "{check:?}");
+        assert_ne!(panel(&scene).place.state.text, "Playing", "the connected speaker has no stream reader");
+        let _other = app.hub.subscribe_from(IpAddr::from([192, 0, 2, 17]));
+        let scene = driver.scene();
+        assert!(matches!(settings.playback_check(&scene).taking, Some(Taking::OtherReader(_))));
+        assert_ne!(panel(&scene).place.state.text, "Playing");
+        // A fresh Play grants a new window to fetch, even on the same connection.
+        after_play(0);
+        assert_eq!(panel(&driver.scene()).place.state.text, "Playing");
+        after_play(2);
+        assert_eq!(panel(&driver.scene()).place.state.text, "Playing");
+        let _renderer = app.hub.subscribe_from(app.current_renderer().unwrap().ip);
+        assert_eq!(panel(&driver.scene()).place.state.text, "Playing");
+        after_play(6);
+        let scene = driver.scene();
+        assert_eq!(settings.playback_check(&scene).taking, Some(Taking::Yes));
+        assert_eq!(panel(&scene).place.state.text, "Playing");
+    }
+
+    #[test]
     fn truth_only_the_bound_renderers_addresses_confirm_its_reception() {
         for (octet, own) in [(1, true), (2, true), (3, false), (4, false), (5, false)] {
             let app = App::for_tests();
@@ -9237,13 +9437,15 @@ mod tests {
     fn upnp_session(control_url: &str) -> ActiveSession {
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
         ActiveSession::Upnp(RendererSession {
+            member: Default::default(),
+            samples: Default::default(),
             renderer: Renderer {
                 friendly_name: "Kitchen".into(),
                 ip,
                 base_url: String::new(),
                 av_transport_control_url: String::new(),
-                rendering_control_control_url: control_url.into(),
-                rendering_control_event_url: String::new(),
+                rendering_control_control_url: Some(control_url.into()),
+                rendering_control_event_url: None,
                 av_transport_event_url: None,
                 connection_manager_control_url: None,
                 udn: Some("uuid:kitchen".into()),
@@ -9603,7 +9805,7 @@ mod tests {
         );
         let group_volume = |app: &App| {
             let guard = app.session.lock().unwrap();
-            matches!(guard.as_ref().and_then(|s| s.volume_control()), Some(VolumeControl::UpnpGroup(_)))
+            matches!(guard.as_ref().and_then(|s| s.volume_control()), Some(VolumeControl::UpnpGroup(..)))
         };
         let name = |app: &App| app.session.lock().unwrap().as_ref().map(|s| s.friendly_name());
         let here: IpAddr = "127.0.0.1".parse().unwrap();
@@ -9624,7 +9826,7 @@ mod tests {
         Renderer {
             base_url: fake.url(""),
             av_transport_control_url: fake.url("/AVTransport/Control"),
-            rendering_control_event_url: fake.url("/RenderingControl/Event"),
+            rendering_control_event_url: Some(fake.url("/RenderingControl/Event")),
             zone_group_topology_control_url: Some(fake.url("/ZoneGroupTopology/Control")),
             ..s.renderer
         }
@@ -9678,7 +9880,7 @@ mod tests {
         assert_eq!(e.out_of_time, Some(Duration::from_millis(1500)), "{:#}", e.error);
         let app = test_app();
         assert_eq!(
-            app.upnp_failure_message("Kitchen", "127.0.0.1".parse().unwrap(), &e),
+            app.upnp_failure_message("Kitchen", "uuid:kitchen", &e),
             "Kitchen was too slow to answer, so Stream To Speaker stopped trying after 1.5 seconds. Try again in a \
              moment; if it keeps happening, restart Kitchen."
         );
@@ -10265,6 +10467,49 @@ mod tests {
     }
 
     #[test]
+    fn an_accepted_mute_leaves_the_samples_alone_so_an_unmute_is_heard_at_once() {
+        use crate::fake_renderer::{FakeRenderer, Reply};
+        let fake = FakeRenderer::start(|req| Reply::soap_ok(
+            "urn:schemas-upnp-org:service:RenderingControl:1", req.soap_action().unwrap(), &[]));
+        let url = fake.url("/Control");
+        for control in [VolumeControl::Upnp(Some(url.clone()), Default::default()),
+            VolumeControl::UpnpGroup(url.clone(), Default::default())] {
+            for muted in [true, false] {
+                control.set_mute(muted).unwrap();
+                let mut pcm = [30_000, -30_000];
+                control.samples().apply(&mut pcm);
+                assert_eq!(pcm, [30_000, -30_000]);
+            }
+        }
+        assert_eq!(fake.soap_actions(), ["SetMute", "SetMute", "SetGroupMute", "SetGroupMute"]);
+    }
+
+    #[test]
+    fn a_rejected_mute_keeps_the_outgoing_speaker_audio_silent() {
+        use crate::fake_renderer::{FakeRenderer, Reply};
+        let (sent, received) = crossbeam_channel::unbounded();
+        let fake = FakeRenderer::start(move |req| {
+            let action = req.soap_action().unwrap();
+            sent.send(action.to_owned()).unwrap();
+            if action == "SetMute" { Reply::soap_fault(501, "Mute refused") }
+            else { Reply::soap_ok("urn:schemas-upnp-org:service:RenderingControl:1", action, &[]) }
+        });
+        let app = test_app();
+        bind(&app, upnp_session(&fake.url("/RenderingControl/Control")));
+        let wait = Duration::from_secs(5);
+        app.set_speaker_muted(true);
+        assert_eq!(received.recv_timeout(wait).unwrap(), "SetMute");
+        // The same worker can send another level only after handling the rejection.
+        app.send_to_speaker(SpeakerCommand::Volume(32));
+        assert_eq!(received.recv_timeout(wait).unwrap(), "SetVolume");
+        app.speaker_reported_level(None, Some(false));
+        assert!(app.vsync.is_muted());
+        let mut pcm = [12_000, -12_000];
+        app.session.lock().unwrap().as_ref().unwrap().volume_control().unwrap().samples().apply(&mut pcm);
+        assert_eq!(pcm, [0, 0]);
+    }
+
+    #[test]
     fn moving_the_window_slider_unmutes() {
         let app = test_app();
         let pushed = record_windows_pushes(&app);
@@ -10779,6 +11024,17 @@ mod tests {
         assert_eq!(app.current_volume(), before, "another session's event");
         crate::gena::delivering("uuid:kitchen-volume", from, || app.speaker_reported_level(Some(43), None));
         assert_eq!(app.current_volume(), Some(43));
+    }
+
+    #[test]
+    fn disabling_scripts_with_unsaveable_settings_withdraws_live_access() {
+        let mut cfg = UserConfig::unsaveable();
+        cfg.scripts_enabled = true;
+        cfg.scripts_key = Some(WebSecret::generate().unwrap().to_hex());
+        let app = App::with_settings(App::test_config(), cfg, None, None);
+        assert!(app.web_access.api_enabled());
+        let _ = app.set_scripts_access(false, false);
+        assert!(!app.web_access.api_enabled(), "the live scripts key is still enabled");
     }
 
     #[test]
@@ -12235,6 +12491,26 @@ mod tests {
         assert_eq!(forget_pairing_hint("Kitchen", app.has_airplay_pairing(kitchen)), "");
     }
 
+    #[test]
+    fn a_silent_speaker_output_has_no_song_title_to_forward() {
+        let song = crate::now_playing::NowPlaying { title: "Song".into(), ..Default::default() };
+        let playing = TitleSource::from_report(Some("Spotify.exe".into()), Some(true), Some(song));
+        assert!(title_to_send(&[playing], &[]).is_none(), "a silent output still has a song title");
+    }
+
+    #[test]
+    fn titles_require_the_music_players_own_sound_for_every_supported_app() {
+        for name in MUSIC_APPS {
+            let track = crate::now_playing::NowPlaying { title: "Song".into(), ..Default::default() };
+            let source = TitleSource::from_report(Some(name.to_string()), Some(true), Some(track.clone()));
+            let sources = std::slice::from_ref(&source);
+            assert_eq!(title_to_send(sources, &[format!("{name}.exe")]), Some(track));
+            for apps in [vec![], vec![format!("{name}-helper.exe")], vec!["browser".into(), name.to_string()]] {
+                assert_eq!(title_to_send(sources, &apps), None, "{name}: {apps:?}");
+            }
+        }
+    }
+
     /// Song titles go only from music apps that play, and never while
     /// another app's sound plays too: a browser's title never goes out.
     #[test]
@@ -12242,7 +12518,7 @@ mod tests {
         let track = |t: &str| crate::now_playing::NowPlaying { title: t.into(), artist: "A".into(), album: "B".into() };
         let source = |app: Option<&str>, playing, t: &str| TitleSource::from_report(app.map(Into::into), playing, Some(track(t)));
         let spotify = source(Some("Spotify.exe"), Some(true), "Song");
-        assert_eq!(title_to_send(&[spotify.clone()], &[]), Some(track("Song")));
+        assert_eq!(title_to_send(&[spotify.clone()], &["Spotify.exe".into()]), Some(track("Song")));
         for browser in ["chrome.exe", "msedge.exe", "firefox.exe", "C:\\Program Files\\Opera\\opera.exe", "brave"] {
             assert_eq!(title_to_send(&[source(Some(browser), Some(true), "A video")], &[]), None, "{browser}");
         }
@@ -12256,7 +12532,7 @@ mod tests {
         }
         // A browser first and Spotify playing: Spotify's.
         assert_eq!(
-            title_to_send(&[source(Some("chrome.exe"), Some(true), "A video"), spotify], &[]),
+            title_to_send(&[source(Some("chrome.exe"), Some(true), "A video"), spotify], &["Spotify.exe".into()]),
             Some(track("Song"))
         );
         assert!(is_music_app("AppleInc.AppleMusicWin_nzyj5cx40ttqa!App"));
@@ -12814,6 +13090,24 @@ mod tests {
             set_den_buffered_failure(&app, &den, why, now_secs());
             assert_eq!(app.airplay_route(&den).buffered_refused, kept_off, "{why:?}");
         }
+    }
+
+    #[test]
+    fn a_temporary_setup_failure_keeps_buffered_playback_available() {
+        use crate::airplay::{ap2_session::tests::evidence_after_a_temporary_buffered_setup_failure, record};
+        let (app, den) = buffered_den();
+        assert!(!app.airplay_route(&den).buffered_refused);
+        bind_den_evidence(&app, &den, evidence_after_a_temporary_buffered_setup_failure());
+        app.learn_from_airplay_session();
+        // Reconnect the next day, still on the same firmware.
+        let mut settings = app.speaker_settings(DEN);
+        for way in &mut settings.airplay_ways {
+            if let Some(failure) = &mut way.failed {
+                failure.at = record::now_secs() - 24 * 60 * 60;
+            }
+        }
+        app.set_speaker_settings(DEN, settings);
+        assert!(!app.airplay_route(&den).buffered_refused, "yesterday's 503 still rules out buffered playback");
     }
 
     /// A refusal keeps the speaker off the buffered stream for

@@ -163,7 +163,7 @@ impl ViewContent for SettingsView {
                     sentence(ui, &q.sentence);
                     super::parts::buttons(ui, |ui| {
                         for answer in [&q.yes, &q.no] {
-                            if page_button(&answer.label).show(ui).clicked() {
+                            if page_button(&answer.label).target(&answer.command).show(ui).clicked() {
                                 ask(Ask::Command(answer.command.clone()));
                             }
                         }
@@ -174,7 +174,7 @@ impl ViewContent for SettingsView {
             if !some && self.just_turned_off_apps {
                 sentence(ui, &w!(lang, SetSomeAppsStillSet));
             }
-            if (some || self.just_turned_off_apps) && page_button(&w!(lang, ChooseApps)).show(ui).clicked() { ask(Ask::Open(Open::VolumeMixer)); }
+            if page_button(&w!(lang, ChooseApps)).show(ui).clicked() { ask(Ask::Open(Open::VolumeMixer)); }
             gap(ui);
         }
         if let Some(on) = g.play_calls.filter(|_| g.what_plays != Some(WhatPlays::OnlySentApps)) {
@@ -189,9 +189,7 @@ impl ViewContent for SettingsView {
         if let Some(k) = &g.shortcuts {
             let label = w!(lang, SetShortcutsSwitch);
             let focus = std::mem::take(&mut self.focus_shortcuts);
-            let changed = control_line(ui, &label, None, |ui| {
-                crate::ui::inputs::Switch::new(k.on, &label).without_words().show_focused(ui, focus)
-            });
+            let changed = crate::settings::widgets::switch_row(ui, &label, None, k.on, focus);
             crate::settings::widgets::note(ui, &w!(lang, SetKeysHelp));
             if let Some(on) = changed {
                 self.port.act(Act::Shortcuts(on));
@@ -206,7 +204,7 @@ impl ViewContent for SettingsView {
             // One that asked while no speaker played is listed beside none.
             let (id, name) = r.group_of.as_ref().map_or(("", ""), |(id, name)| (id.as_str(), name.as_str()));
             let device = super::devices::device(r.name.as_deref(), &r.address, id, false, &p, snap);
-            if super::devices::refused(ui, lang, device, r.at, name, page_button) {
+            if super::devices::refused(ui, lang, &device, r.at, name, page_button) {
                 self.port.act(Act::Allow { address: r.address.clone(), speaker: id.into(), until_close: super::devices::until_close(&device, id) });
             }
         }
@@ -289,6 +287,7 @@ impl ViewContent for SettingsView {
                 self.key_replaced = None;
                 self.port.act(Act::Api(on));
             }
+            if api.off_unsaved { super::devices::save_again(ui, self.port.as_ref(), &w!(lang, SetScriptsOffUnsaved)); }
             if api.on && !api.usable {
                 // On, and no key scripts can use: the one saved for them
                 // can't be read here. The way out is a new one.
@@ -326,7 +325,7 @@ impl ViewContent for SettingsView {
 
         thin(ui);
         super::parts::buttons(ui, |ui| {
-            if page_link(&w!(lang, SetReportProblem)).show(ui).clicked() { super::open_dialog(&self.port, Dialog::Report(ReportDialog::default()), ask); }
+            if page_link(&w!(lang, SetReportProblem)).show(ui).clicked() { super::open_dialog(&self.port, Dialog::Report(ReportDialog::for_speaker(snap.scene.situation.place_speaker())), ask); }
             // Room between two links, which otherwise read as one phrase.
             ui.add_space(12.0);
             if page_link(&w!(lang, SetNavAbout)).show(ui).clicked() { ask(Ask::View(Box::new(AboutView::new(self.port.clone())))); }

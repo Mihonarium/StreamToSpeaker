@@ -4,6 +4,74 @@
 use super::rig::*;
 
 #[test]
+fn welcome_only_claims_playback_after_the_listener_confirms_it() {
+    use crate::{model::{samples, view::view}, settings::views::FirstRunPage, shell::ViewContent};
+    let mut r = Rig::with(Kept::default(), world());
+    r.cmd(Command::FirstRunAction(FirstRunAction::Chime(id(OFFICE)))).unwrap();
+    r.end(Purpose::Chime, Ended::Ready);
+    r.cmd(Command::FirstRunAction(FirstRunAction::UseWithoutChecking)).unwrap();
+    r.end(Purpose::Switch, Ended::Ready);
+    let mut scene = samples::named("kitchen-welcome-done");
+    scene.situation = r.sit();
+    assert_eq!(scene.situation.spot, Spot::Speaker(id(OFFICE)));
+    let page = FirstRunPage::new(scene.situation.first_run.clone().unwrap());
+    let title = page.bar(&view(scene, None, false, 1)).title;
+    assert!(!title.contains("now plays"), "unchecked AirPlay connection: {title}");
+}
+
+#[test]
+fn confirming_one_busy_room_cannot_take_over_its_replacement() {
+    use crate::{model::{panel::panel, samples}, surface::panel::tests::click_across_update};
+    let mut r = Rig::new();
+    r.core.ask_before_taking(true);
+    for room in [K, B] {
+        r.speaker(room, SpeakerSignal::PlayingElse { who: None });
+    }
+    r.open_panel();
+    let request = |room| Command::Switch { place: Place::Speaker(id(room)), way: None };
+    let question = |r: &Rig, room| {
+        let mut scene = samples::named("pc-plain");
+        scene.situation = r.sit();
+        assert_eq!(scene.situation.confirm_in_panel.as_ref().unwrap().what.speaker(), &id(room));
+        panel(&scene)
+    };
+    r.cmd(request(K)).unwrap();
+    let kitchen = question(&r, K);
+    let answers = click_across_update(&kitchen, "Switch to Kitchen", || {
+        r.cmd_from(Surface::Tray, request(B)).unwrap();
+        question(&r, B)
+    });
+    for answer in answers {
+        let _ = r.cmd(answer); // A stale answer may also be refused by the engine.
+    }
+    let destination = r.sit().picking.map(|p| p.speaker);
+    assert_ne!(destination, Some(id(B)), "Releasing Switch to Kitchen started a switch to {destination:?}");
+}
+
+#[test]
+fn only_the_displayed_question_can_be_answered_even_when_the_room_is_the_same() {
+    for surface in [Surface::Panel, Surface::Settings, Surface::Notification] {
+        let mut r = Rig::new();
+        r.speaker(K, SpeakerSignal::PlayingElse { who: None });
+        r.core.ask_before_taking(true);
+        let from = if surface == Surface::Notification { Surface::Tray } else { surface };
+        let pick = Command::Switch { place: Place::Speaker(id(K)), way: None };
+        r.cmd_from(from, pick.clone()).unwrap();
+        let stale = [r.answer(false), r.answer(true)];
+        r.cmd_from(from, pick).unwrap();
+        let current = r.answer(true);
+        assert_ne!(stale[1], current);
+        for answer in stale {
+            assert_eq!(r.cmd_from(surface, answer), Err(Refusal::ControlChanged));
+            assert_eq!(r.answer(true), current);
+            assert!(!r.has_job(Purpose::Switch));
+        }
+        r.cmd_from(surface, current).unwrap();
+        assert!(r.has_job(Purpose::Switch));
+    }
+}
+
+#[test]
 fn a_switch_stays_however_long_nothing_plays() {
     let mut rig = Rig::on_kitchen();
     // A day without sound, a sleep, a restart of the app.
@@ -69,7 +137,7 @@ fn a_switch_tries_once_and_the_last_switch_wins() {
                 assert!(!to_ours(dos));
                 let s = r.sit();
                 assert_eq!(s.spot, Spot::ThisPc(Some(out("speakers"))));
-                assert_eq!(s.pick_failed.as_ref().map(|p| p.why), Some(PickWhy::NotResponding));
+                assert_eq!(s.pick_failed.as_ref().map(|p| p.why.clone()), Some(PickWhy::NotResponding));
                 assert_eq!(row(r, K), RowState::NotResponding, "the row shows what its try found");
                 assert!(popup(r).is_none(), "no pop-up for a switch from the panel");
             },
@@ -106,7 +174,7 @@ fn a_switch_tries_once_and_the_last_switch_wins() {
                 r.cmd(Command::Switch { place: Place::ThisPc, way: None }).unwrap();
             },
             then: |r, dos| {
-                assert!(dos.iter().any(|d| matches!(d, Do::Silence { speaker, then: Some(WinTarget::Output(o)) } if *speaker == id(K) && *o == out("speakers"))));
+                assert!(dos.iter().any(|d| matches!(d, Do::Silence { speaker, then: Some(WinTarget::Restore(o)) } if *speaker == id(K) && *o == out("speakers"))));
                 assert!(asks_no_player(dos), "a switch pauses nothing");
                 assert_eq!(r.sit().spot, Spot::ThisPc(Some(out("speakers"))));
             },
@@ -212,9 +280,9 @@ fn a_busy_speaker_is_taken_without_a_question() {
                 r
             },
             when: |r| {
-                assert!(matches!(r.sit().confirm_in_panel, Some(Confirm::ScreenReader { .. })));
+                assert!(matches!(r.sit().confirm_in_panel.map(|q| q.what), Some(Confirm::ScreenReader { .. })));
                 assert!(!r.has_job(Purpose::Switch), "nothing connects until it is answered");
-                r.cmd(Command::Confirm { yes: true }).unwrap();
+                r.cmd(r.answer(true)).unwrap();
                 assert!(!r.job(Purpose::Switch).look_first);
                 r.end(Purpose::Switch, Ended::Ready);
                 r.cmd(Command::Switch { place: Place::ThisPc, way: None }).unwrap();
@@ -281,7 +349,7 @@ fn a_switch_can_ask_before_it_takes_a_busy_speaker() {
                 assert!(!connects(dos, Purpose::Switch));
                 let s = r.sit();
                 assert_eq!(
-                    s.confirm_in_panel,
+                    s.confirm_in_panel.map(|q| q.what),
                     Some(Confirm::Busy { speaker: id(K), way: WayChoice::Native, who: Some("LAPTOP-7Q2K".into()) })
                 );
                 assert!(s.popups.confirmation.is_none());
@@ -298,7 +366,7 @@ fn a_switch_can_ask_before_it_takes_a_busy_speaker() {
                 r
             },
             when: |r| {
-                r.cmd(Command::Confirm { yes: true }).unwrap();
+                r.cmd(r.answer(true)).unwrap();
             },
             then: |r, _| {
                 let j = r.job(Purpose::Switch);
@@ -316,7 +384,7 @@ fn a_switch_can_ask_before_it_takes_a_busy_speaker() {
                 r
             },
             when: |r| {
-                r.cmd(Command::Confirm { yes: false }).unwrap();
+                r.cmd(r.answer(false)).unwrap();
             },
             then: |r, dos| {
                 assert!(dos.iter().all(|d| !matches!(d, Do::Connect(_) | Do::Windows(_))));
@@ -351,7 +419,7 @@ fn a_switch_can_ask_before_it_takes_a_busy_speaker() {
             when: |r| r.end(Purpose::Switch, Ended::Busy { who: None }),
             then: |r, dos| {
                 assert!(!to_ours(dos));
-                assert!(matches!(r.sit().confirm_in_panel, Some(Confirm::Busy { .. })));
+                assert!(matches!(r.sit().confirm_in_panel.map(|q| q.what), Some(Confirm::Busy { .. })));
             },
         },
         Row {
@@ -384,7 +452,7 @@ fn a_switch_can_ask_before_it_takes_a_busy_speaker() {
                 r.cmd(Command::Switch { place: Place::Speaker(id(OFFICE)), way: None }).unwrap();
             },
             then: |r, _| {
-                assert!(matches!(r.sit().confirm_in_panel, Some(Confirm::MayBeInUse { .. })));
+                assert!(matches!(r.sit().confirm_in_panel.map(|q| q.what), Some(Confirm::MayBeInUse { .. })));
             },
         },
         Row {
@@ -398,10 +466,10 @@ fn a_switch_can_ask_before_it_takes_a_busy_speaker() {
                 r
             },
             when: |r| {
-                assert!(matches!(r.sit().confirm_in_panel, Some(Confirm::Busy { .. })), "busy first");
-                r.cmd(Command::Confirm { yes: true }).unwrap();
-                assert!(matches!(r.sit().confirm_in_panel, Some(Confirm::ScreenReader { .. })), "then the screen reader");
-                r.cmd(Command::Confirm { yes: true }).unwrap();
+                assert!(matches!(r.sit().confirm_in_panel.map(|q| q.what), Some(Confirm::Busy { .. })), "busy first");
+                r.cmd(r.answer(true)).unwrap();
+                assert!(matches!(r.sit().confirm_in_panel.map(|q| q.what), Some(Confirm::ScreenReader { .. })), "then the screen reader");
+                r.cmd(r.answer(true)).unwrap();
                 r.end(Purpose::Switch, Ended::Ready);
                 r.cmd(Command::Switch { place: Place::ThisPc, way: None }).unwrap();
                 r.speaker(K, SpeakerSignal::Free);
@@ -467,13 +535,13 @@ fn ways_are_chosen_per_speaker_and_switching_way_is_a_switch() {
                 r.w.screen_reader = true;
                 r.open_panel();
                 r.cmd(Command::Switch { place: Place::Speaker(id(OFFICE)), way: None }).unwrap();
-                assert!(matches!(r.sit().confirm_in_panel, Some(Confirm::ScreenReader { way: WayChoice::AirPlaySteady, .. })));
+                assert!(matches!(r.sit().confirm_in_panel.map(|q| q.what), Some(Confirm::ScreenReader { way: WayChoice::AirPlaySteady, .. })));
                 r
             },
             when: |r| {
                 r.cmd(Command::ChooseWay { speaker: id(OFFICE), way: WayChoice::AirPlayShort }).unwrap();
-                assert!(matches!(r.sit().confirm_in_panel, Some(Confirm::ScreenReader { way: WayChoice::AirPlayShort, .. })));
-                r.cmd(Command::Confirm { yes: true }).unwrap();
+                assert!(matches!(r.sit().confirm_in_panel.map(|q| q.what), Some(Confirm::ScreenReader { way: WayChoice::AirPlayShort, .. })));
+                r.cmd(r.answer(true)).unwrap();
             },
             then: |r, _| {
                 assert_eq!(r.job(Purpose::Switch).way, WayChoice::AirPlayShort);
@@ -658,7 +726,7 @@ fn first_run_rows_only_play_a_chime() {
             },
             then: |r, dos| {
                 assert!(!connects(dos, Purpose::Chime));
-                assert!(matches!(r.sit().confirm_in_panel, Some(Confirm::ChimeBusy { .. })));
+                assert!(matches!(r.sit().confirm_in_panel.map(|q| q.what), Some(Confirm::ChimeBusy { .. })));
                 assert_eq!(r.sit().first_run, Some(FirstRunStep::One));
             },
         },
@@ -741,6 +809,20 @@ fn a_chime_plays_on_one_speaker_and_leaves_the_place() {
 }
 
 #[test]
+fn using_this_pc_from_welcome_keeps_a_late_tray_pick_on_this_pc() {
+    let mut r = Rig::with(Kept::default(), world());
+    r.cmd_from(Surface::Tray, Command::Switch { place: Place::Speaker(id(K)), way: None }).unwrap();
+    let pending = r.job(Purpose::Switch);
+    for command in crate::settings::views::tests::use_this_pc_for_now(r.sit()) {
+        r.cmd_from(Surface::Settings, command).unwrap();
+    }
+    assert_eq!(r.sit().first_run, None);
+    r.event(Event::Connected { gen: pending.gen, ended: Ended::Ready });
+    assert_eq!(r.core.kept().place, None, "the late tray pick replaced This PC");
+    assert!(r.w.playback_on(&OutputRef::Pc(out("speakers"))));
+}
+
+#[test]
 fn welcome_checks_only_the_chime_then_switches_or_closes() {
     use FirstRunAction as A;
     let start = || Rig::with(Kept::default(), world());
@@ -796,10 +878,10 @@ fn welcome_chime_errors_and_busy_answers_belong_to_the_row() {
         let mut r = Rig::with(Kept::default(), world());
         r.cmd(Command::FirstRunAction(A::Chime(id(K)))).unwrap();
         r.end(Purpose::Chime, Ended::Busy { who: None });
-        r.cmd(Command::Confirm { yes: false }).unwrap();
+        r.cmd(r.answer(false)).unwrap();
         assert!(!r.has_job(Purpose::Chime));
         r.cmd(Command::FirstRunAction(A::Chime(id(K)))).unwrap();
-        r.cmd(Command::Confirm { yes: true }).unwrap();
+        r.cmd(r.answer(true)).unwrap();
         assert!(!r.job(Purpose::Chime).look_first);
         assert_eq!(r.sit().first_run, Some(FirstRunStep::One));
         r.end(Purpose::Chime, error);
@@ -878,7 +960,7 @@ fn first_run_keeps_the_chime_failure_until_another_choice_or_close() {
         r.cmd(Command::FirstRunAction(A::Chime(id(K)))).unwrap();
         r.end(Purpose::Chime, end.clone());
         assert_eq!(r.sit().first_run, Some(FirstRunStep::One));
-        assert_eq!(r.sit().pick_failed.map(|p| (p.speaker, p.why)), Some((id(K), why)));
+        assert_eq!(r.sit().pick_failed.map(|p| (p.speaker, p.why)), Some((id(K), why.clone())));
         assert_eq!(r.core.recs[&id(K)].last_try, Some(why));
         r.cmd(Command::FirstRunAction(A::Chime(id(B)))).unwrap();
         assert!(r.sit().pick_failed.is_none());
@@ -898,9 +980,9 @@ fn the_welcome_switch_takes_the_level_when_confirmation_is_answered() {
     r.end(Purpose::Chime, Ended::Ready);
     r.cmd(Command::FirstRunAction(A::ChimeVolume(40))).unwrap();
     r.cmd(Command::FirstRunAction(A::Heard)).unwrap();
-    assert!(matches!(r.sit().confirm_in_panel, Some(Confirm::ScreenReader { .. })));
+    assert!(matches!(r.sit().confirm_in_panel.map(|q| q.what), Some(Confirm::ScreenReader { .. })));
     r.cmd(Command::FirstRunAction(A::ChimeVolume(10))).unwrap();
-    r.cmd(Command::Confirm { yes: true }).unwrap();
+    r.cmd(r.answer(true)).unwrap();
     assert_eq!(r.job(Purpose::Switch).welcome_level, Some(10));
     assert!(!r.core.kept().levels.contains_key(&id(K)));
     r.cmd(Command::FirstRunAction(A::ChimeVolume(30))).unwrap();

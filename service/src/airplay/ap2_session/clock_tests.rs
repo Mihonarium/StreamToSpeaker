@@ -111,7 +111,7 @@ fn serving_starts_the_stream_then_remembers_the_clock_and_limits_failed_locks() 
             local_ip: local,
             samples_rx,
             initial_volume: Some(25),
-            adopt_volume_up_to: None,
+            volume_limit: None, initially_muted: false, adopt_volume_up_to: None,
             prefer_realtime: true,
             latency_ms: 200,
             stored_pairing: None,

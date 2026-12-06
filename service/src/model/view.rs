@@ -23,7 +23,7 @@ impl WelcomeOperation {
     fn current(scene: &Scene, panel: &Panel) -> Option<Self> {
         let sit = &scene.situation;
         let Some(FirstRunStep::Two { speaker, .. }) = &sit.first_run else { return None };
-        if sit.confirm_in_panel.as_ref().is_some_and(|q| q.speaker() == speaker) {
+        if sit.confirm_in_panel.as_ref().is_some_and(|q| q.what.speaker() == speaker) {
             if let About::Question(words) = &panel.about { return Some(Self::Confirm(words.clone())); }
         }
         let picking = sit.picking.as_ref().filter(|p| &p.speaker == speaker)?;
@@ -234,9 +234,10 @@ pub fn refusal_text(lang: Lang, refusal: &Refusal, snap: &View) -> String {
         Refusal::MusicAssistantDelay => t!(lang, RefuseMaDelay, status = &snap.status),
         Refusal::FixedOnSteady { speaker } => {
             let name = snap.scene.speaker_name(speaker);
-            match snap.scene.speaker(speaker).and_then(|s| s.adjustable_way().map(|way| s.way_name(lang, way))) {
-                Some(way) => t!(lang, RefuseSteady, speaker = &name, way = &way),
-                None => t!(lang, FixedSpeakerDelay, speaker = &name),
+            let Some(row) = snap.scene.speaker(speaker) else { return t!(lang, FixedSpeakerDelay, speaker = &name) };
+            match row.adjustable_way() {
+                Some(way) => t!(lang, RefuseSteady, speaker = &name, way = &row.way_name(lang, way)),
+                None => row.fixed_delay_line(lang, &name),
             }
         }
         Refusal::UnknownPlace { name } => t!(lang, RefuseUnknownPlace, name = name.as_str()),

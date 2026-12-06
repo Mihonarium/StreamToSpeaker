@@ -74,7 +74,6 @@ pub(crate) struct PlaceDriver {
     started: Instant,
     #[cfg(test)]
     offset: u64,
-    realtime_until: HashMap<SpeakerId, u64>,
     panel_open: bool,
     donation_showing: bool,
     list: Vec<SpeakerFacts>,
@@ -210,7 +209,6 @@ impl PlaceDriver {
             bound_as: None,
             recent_bindings: VecDeque::new(),
             seen: None,
-            realtime_until: HashMap::new(),
             panel_open: false,
             donation_showing: false,
             session: Default::default(),
@@ -274,9 +272,14 @@ impl PlaceDriver {
         let mut lost_binding = None;
         let event = match input {
             PlaceInput::Command(from, cmd, reply) => {
-                if matches!(cmd, Command::PlayWhenListed { .. } | Command::PlayAfterPairing { .. }) && self.core.deciding_output() {
-                    self.held.push_back((from, cmd, reply));
-                    return None;
+                if matches!(cmd, Command::PlayWhenListed { .. } | Command::PlayAfterPairing { .. }) {
+                    let now = self.clock();
+                    let obs = self.observe(now, false);
+                    self.observe_pending_outputs(&obs.world, now);
+                    if self.core.deciding_output() {
+                        self.held.push_back((from, cmd, reply));
+                        return None;
+                    }
                 }
                 let result = self.command(from, &cmd);
                 return reply.map(|answer| (answer, result));
@@ -356,6 +359,7 @@ impl PlaceDriver {
         let now = self.clock();
         let obs = self.observe(now, false);
         let finished = if let Event::Connected { gen, .. } = &event { Some(*gen) } else { None };
+        if finished.is_some() { self.observe_pending_outputs(&obs.world, now); }
         self.event(event, &obs.world, now);
         if let Some(gen) = finished { self.jobs.remove(&gen); }
         if let Some(speaker) = lost_binding {

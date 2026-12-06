@@ -55,6 +55,53 @@ fn at_a_start_the_app_looks_at_what_plays_on_this_pc() {
 }
 
 #[test]
+fn a_windows_pick_at_the_end_of_startup_keeps_its_output() {
+    let mut r = Rig::starting(kept_on_kitchen(), world(), StartKind::Normal, false);
+    r.wait(2_900);
+    let monitor = out("monitor");
+    r.w.outputs.push(OutputWorld { id: monitor.clone(), kind: OutputKind::Display, name: "Monitor".into() });
+    r.take();
+    r.choose_in_windows(OutputRef::Pc(monitor.clone()));
+    assert!(!to_ours(&r.take()));
+    assert_eq!(r.sit().spot, Spot::ThisPc(Some(monitor.clone())));
+    assert!(r.w.playback_on(&OutputRef::Pc(monitor)));
+}
+
+#[test]
+fn the_latest_place_choice_wins_on_every_surface() {
+    for surface in [Surface::Panel, Surface::Settings, Surface::Tray, Surface::Shortcut,
+        Surface::Notification, Surface::Phone, Surface::CommandLine, Surface::Api] {
+        let mut r = Rig::starting(kept_on_kitchen(), world(), StartKind::Normal, false);
+        r.sound("Music");
+        r.wait(250);
+        r.cmd_from(surface, Command::Switch { place: Place::Speaker(id(B)), way: None }).unwrap();
+        let earlier = r.job(Purpose::Switch);
+        r.plug_headphones(false);
+        r.w.set_playback(OutputRef::Pc(out("headphones")));
+        r.event(Event::Output(OutputEvent::DefaultChanged { at_ms: r.now.mono_ms }));
+        r.cmd_from(surface, Command::Switch { place: Place::Speaker(id(OFFICE)), way: None }).unwrap();
+        r.event(Event::Connected { gen: earlier.gen, ended: Ended::Ready });
+        r.end(Purpose::Switch, Ended::Ready);
+        r.wait(4_000);
+        assert_eq!(r.sit().spot, Spot::Speaker(id(OFFICE)), "{surface:?}");
+        assert!(r.w.playback_on(&OutputRef::Ours));
+    }
+}
+
+#[test]
+fn a_speaker_chosen_during_the_startup_sound_check_stays_the_place() {
+    let mut r = Rig::starting(kept_on_kitchen(), world(), StartKind::Normal, false);
+    r.play(SPOTIFY);
+    r.wait(500);
+    r.switch_to(OFFICE);
+    assert!(r.w.playback_on(&OutputRef::Ours));
+    r.wait(3_000);
+    assert_eq!(r.sit().spot, Spot::Speaker(id(OFFICE)));
+    assert_eq!(r.core.kept().place, Some(id(OFFICE)));
+    assert!(r.sit().note.is_none());
+}
+
+#[test]
 fn after_a_crash_or_update_the_app_goes_on_at_the_speaker_after_a_look() {
     fn after(kind: StartKind) -> Rig {
         let mut w = world();
@@ -123,7 +170,7 @@ fn quit_signout_shutdown_put_windows_on_the_pcs_own_output() {
             },
             then: |r, dos| {
                 assert!(asks_no_player(dos));
-                assert!(dos.iter().any(|d| matches!(d, Do::Silence { then: Some(WinTarget::Output(o)), .. } if *o == out("speakers"))));
+                assert!(dos.iter().any(|d| matches!(d, Do::Silence { then: Some(WinTarget::Restore(o)), .. } if *o == out("speakers"))));
                 assert_eq!(r.core.kept().place, None, "quitting ends the switch");
             },
         },

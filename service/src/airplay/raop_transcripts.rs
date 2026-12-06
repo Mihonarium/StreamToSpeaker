@@ -57,7 +57,7 @@ pub(crate) fn config(renderer: AirPlayRenderer, samples: crossbeam_channel::Rece
         routes,
         samples_rx: samples,
         initial_volume: Some(80),
-        adopt_volume_up_to: None,
+        volume_limit: None, initially_muted: false, adopt_volume_up_to: None,
         timeouts: RaopTimeouts::STANDARD,
         opener_hint: None,
         mfi_encryption: false,
@@ -292,6 +292,80 @@ fn raop_preserves_a_reported_start_volume_and_handles_an_old_zero() {
         assert!(requests.iter().all(|r| r.uri != "/info"));
         let levels: Vec<_> = requests.iter().filter(|r| r.method == "SET_PARAMETER").map(|r| r.body.as_slice()).collect();
         assert_eq!(levels, writes);
+    }
+}
+
+#[test]
+fn an_accepted_mute_leaves_the_samples_alone_so_an_unmute_is_heard_at_once() {
+    let rx = FakeRaop::start(|_| Answer::Normal);
+    let (_input, frames) = samples();
+    let mut cfg = config(receiver(&rx, "0A00000000F2", &[0]), frames);
+    cfg.initial_volume = Some(50);
+    cfg.volume_limit = Some(50);
+    cfg.initially_muted = true;
+    let session = AirPlaySession::start(cfg).unwrap();
+    let mut initial = [30_000, -30_000];
+    session.samples.apply(&mut initial);
+    assert_eq!(initial, [30_000, -30_000]);
+    for muted in [false, true, false] {
+        session.set_mute(muted).unwrap();
+        let mut pcm = [30_000, -30_000];
+        session.samples.apply(&mut pcm);
+        assert_eq!(pcm, [30_000, -30_000]);
+    }
+    session.stop();
+    let levels: Vec<_> = rx.requests().into_iter().filter(|r| r.method == "SET_PARAMETER").map(|r| r.body).collect();
+    let expected = [50, 0, 50, 0, 50].map(|pct| format!("volume: {:.6}\r\n", super::session::volume_pct_to_raop_db(pct)).into_bytes());
+    assert_eq!(levels, expected);
+}
+
+#[test]
+fn a_limited_airplay_speaker_gets_unchanged_samples_once_it_accepted_a_level() {
+    let rx = FakeRaop::start(|_| Answer::Normal);
+    let (_input, frames) = samples();
+    let mut cfg = config(receiver(&rx, "0A00000000F2", &[0]), frames);
+    cfg.initial_volume = Some(50);
+    cfg.volume_limit = Some(50);
+    let session = AirPlaySession::start(cfg).unwrap();
+    for change in [None, Some(30), Some(50)] {
+        if let Some(level) = change { session.set_volume_pct(level).unwrap(); }
+        let mut pcm = [30_000, -30_000];
+        session.samples.apply(&mut pcm);
+        assert_eq!(pcm, [30_000, -30_000], "after {change:?}");
+    }
+    session.stop();
+    let levels: Vec<_> = rx.requests().into_iter().filter(|r| r.method == "SET_PARAMETER").map(|r| r.body).collect();
+    let expected = [50, 30, 50].map(|pct| format!("volume: {:.6}\r\n", super::session::volume_pct_to_raop_db(pct)).into_bytes());
+    assert_eq!(levels, expected);
+}
+
+#[test]
+fn raop_audio_respects_a_refused_starting_limit() {
+    use crate::airplay::fake_raop::UdpPorts;
+    let media = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = media.local_addr().unwrap().port();
+    let rx = FakeRaop::start(move |r| match r.method.as_str() {
+        "OPTIONS" => {
+            let mut d = plist::Dictionary::new();
+            d.insert("initialVolume".into(), plist::Value::Real(0.0));
+            let mut info = Vec::new();
+            plist::to_writer_binary(&mut info, &plist::Value::Dictionary(d)).unwrap();
+            Answer::Reply(Reply::ok().body(&info))
+        }
+        "SETUP" => Answer::Reply(FakeRaop::normal_reply(r, UdpPorts { audio: port, control: port, timing: port })),
+        "SET_PARAMETER" if r.body.starts_with(b"volume:") => Answer::Reply(Reply::status(500, "Refused")),
+        _ => Answer::Normal,
+    });
+    let (input, frames) = samples();
+    let mut cfg = config(receiver(&rx, "0A00000000F1", &[0]), frames);
+    cfg.initial_volume = Some(15);
+    cfg.adopt_volume_up_to = Some(15);
+    let session = AirPlaySession::start(cfg);
+    let request = format!("volume: {:.6}\r\n", super::session::volume_pct_to_raop_db(15));
+    assert!(rx.requests().iter().any(|r| r.method == "SET_PARAMETER" && r.body == request.as_bytes()));
+    if let Ok(session) = session {
+        super::test_audio::check_refused_limit(&media, &input, |p| p[12..].to_vec());
+        session.stop();
     }
 }
 
