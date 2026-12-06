@@ -224,6 +224,40 @@ impl PtpTimeline {
             drift_ppm: map.filter(|m| m.rate_measured).map(|m| m.ppm) }
     }
 
+    /// The session's clocks in one line, for the log: who keeps the time
+    /// and what the receiver did about it. A refused anchor's answer says
+    /// neither.
+    pub fn describe_clocks(&self, now: Instant) -> String {
+        if self.mode() == ClockMode::Follow {
+            let status = self.clock_status(now);
+            return match status.grandmaster {
+                Some(gm) => format!(
+                    "this PC follows the receiver's clock {gm:#018x} ({})",
+                    if status.ready { "locked" } else { "not locked yet" }
+                ),
+                None => "this PC follows the receiver's clock, and nothing of it has arrived".to_string(),
+            };
+        }
+        let role = format!("this PC serves clock {:#018x}", self.clock_id);
+        if !self.heard_from_receiver() {
+            return format!("{role}; nothing arrived from the receiver on the clock ports");
+        }
+        let took_it_up = match self.peer_contact(now) {
+            PtpContact::Follows => "the receiver asks for delay measurements, so it follows that clock",
+            PtpContact::KeepsOwn => "the receiver keeps a clock of its own and asked for no delay measurement",
+            PtpContact::Neither => "the receiver has not taken that clock up",
+        };
+        let announced = match self.peer_clock_id.load(Ordering::Acquire) {
+            0 => "it announced no clock".to_string(),
+            id if id == self.clock_id => "it announced this PC's clock as its source".to_string(),
+            id => match self.receiver_ns_at(now) {
+                Some((_, ns)) => format!("it announced clock {id:#018x}, which reads {:.3} s", ns as f64 / 1e9),
+                None => format!("it announced clock {id:#018x}, whose time signals have not arrived"),
+            },
+        };
+        format!("{role}; {took_it_up}; {announced}")
+    }
+
     pub(crate) fn followed_map(&self, at: Instant) -> (Option<ClockMap>, bool) {
         let e = lock(&self.estimate);
         (e.map, e.ready(self.our_ns_at(at)))
@@ -1901,6 +1935,42 @@ mod tests {
         assert!(b > a);
         // Session-relative, not wall-clock: well under an hour at start.
         assert!(a < 3_600_000_000_000);
+    }
+
+    /// The line a failed anchor leaves in the log tells the cases apart:
+    /// nothing heard, the receiver follows this PC's clock, the receiver
+    /// keeps its own.
+    #[test]
+    fn the_clocks_are_described_for_the_log() {
+        let receiver: IpAddr = "192.0.2.7".parse().unwrap();
+        let served = || {
+            PtpTimeline::new(PtpMasterClock::new(), 0x42)
+                .served_since(&[receiver], Instant::now() - crate::airplay::evidence::KEEPS_OWN_CLOCK_AFTER)
+        };
+        assert_eq!(
+            served().describe_clocks(Instant::now()),
+            "this PC serves clock 0x0000000000000042; nothing arrived from the receiver on the clock ports"
+        );
+
+        let follows = served();
+        follows.note_delay_req_for_tests(receiver);
+        assert_eq!(
+            follows.describe_clocks(Instant::now()),
+            "this PC serves clock 0x0000000000000042; the receiver asks for delay measurements, so it follows that \
+             clock; it announced no clock"
+        );
+
+        let own = served();
+        own.note_announce_for_tests(receiver, 0x77);
+        assert_eq!(
+            own.describe_clocks(Instant::now()),
+            "this PC serves clock 0x0000000000000042; the receiver keeps a clock of its own and asked for no delay \
+             measurement; it announced clock 0x0000000000000077, whose time signals have not arrived"
+        );
+        let received = own.our_now_ns();
+        own.note_peer_sync(received + 2_531_000_000_000, received);
+        let line = own.describe_clocks(Instant::now());
+        assert!(line.ends_with("s") && line.contains("it announced clock 0x0000000000000077, which reads 2531."), "{line}");
     }
 
     #[test]

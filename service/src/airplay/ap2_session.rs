@@ -402,10 +402,11 @@ impl AirPlay2Session {
         // already being served when the receiver processes it.
         let use_ptp = cfg.renderer.expects_ptp();
         info!(
-            "AirPlay 2: timing for {} = {} (model {:?})",
+            "AirPlay 2: timing for {} = {} (model {:?}, software {:?})",
             cfg.renderer.friendly_name,
             if use_ptp { "PTP (we serve as grandmaster)" } else { "NTP" },
             cfg.renderer.model.as_deref().unwrap_or("?"),
+            cfg.renderer.firmware.as_deref().unwrap_or("?"),
         );
         // Over NTP the receiver asks this PC for the time from the moment it
         // learns the timing port, while SETUP is still in flight: answer it
@@ -935,11 +936,12 @@ impl AirPlay2Session {
         let model_floor = crate::delay::homepod_floor_ms(members.iter().all(AirPlayRenderer::is_homepod_mini), cfg.prior_need_ms);
         let latency_samples = crate::airplay::timing::latency_ms_to_samples(cfg.homepod_latency_ms.max(model_floor));
         info!(
-            "AirPlay 2: starting HomePod realtime session to {} ({} member(s), {} ms, {})",
+            "AirPlay 2: starting HomePod realtime session to {} ({} member(s), {} ms, {}, software {:?})",
             label,
             members.len(),
             cfg.homepod_latency_ms,
-            codec.label()
+            codec.label(),
+            cfg.renderer.firmware.as_deref().unwrap_or("?")
         );
 
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -1902,12 +1904,12 @@ struct BufferedSenderConfig {
 /// refuses anchors on any other clock); falls back to our own timeline
 /// for receivers that follow the sender instead. Anchors are rounded up
 /// to a whole second so networkTimeFrac is 0. Returns the timeline the
-/// anchor named.
+/// anchor named; a failure comes with the anchor that was sent, if one was.
 fn try_anchor_buffered(
     rtsp: &Arc<Mutex<Ap2Rtsp>>,
     timeline: &PtpTimeline,
     rtp_time: u32,
-) -> std::result::Result<u64, AnchorFailure> {
+) -> std::result::Result<u64, (AnchorFailure, Option<SentAnchor>)> {
     // Take the connection first: another request (volume, read-back) may
     // hold it for a while, and an anchor computed before that wait could
     // already be in the past when it is sent.
@@ -1922,15 +1924,52 @@ fn try_anchor_buffered(
         .checked_add(ANCHOR_LEAD_NS)
         .and_then(|ns| ns.div_ceil(1_000_000_000).checked_mul(1_000_000_000))
     else {
-        return Err(AnchorFailure::BadClock(format!(
-            "the receiver's clock reads {base_ns} ns, too far ahead to schedule playback on"
-        )));
+        return Err((
+            AnchorFailure::BadClock(format!(
+                "the receiver's clock reads {base_ns} ns, too far ahead to schedule playback on"
+            )),
+            None,
+        ));
     };
+    let sent = SentAnchor { rtp_time, network_ns: anchor_ns, timeline_id, receivers_clock: timeline_id != timeline.clock_id };
     match conn.set_rate_anchor_time(1, rtp_time, anchor_ns, timeline_id) {
         Ok(Ok(())) => Ok(timeline_id),
-        Ok(Err(refused)) => Err(refused),
-        Err(e) => Err(AnchorFailure::NoAnswer(format!("{e:#}"))),
+        Ok(Err(refused)) => Err((refused, Some(sent))),
+        Err(e) => Err((AnchorFailure::NoAnswer(format!("{e:#}")), Some(sent))),
     }
+}
+
+/// The anchor one SETRATEANCHORTIME carried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SentAnchor {
+    rtp_time: u32,
+    /// Always a whole second (see [`try_anchor_buffered`]).
+    network_ns: u64,
+    timeline_id: u64,
+    /// The timeline is the receiver's clock; this PC's otherwise.
+    receivers_clock: bool,
+}
+
+impl std::fmt::Display for SentAnchor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "rtpTime {} at {} s on timeline {:#018x} ({})",
+            self.rtp_time,
+            self.network_ns / 1_000_000_000,
+            self.timeline_id,
+            if self.receivers_clock { "the receiver's clock" } else { "our clock" }
+        )
+    }
+}
+
+/// What a failed anchor carried and what the clocks were doing, for the
+/// log. The receiver's answer alone ("400 Bad Request") says neither which
+/// clock the anchor named nor whether the receiver had taken up a clock, and
+/// those two decide what to change.
+fn anchor_evidence(sent: Option<SentAnchor>, timeline: &PtpTimeline) -> String {
+    let sent = sent.map_or_else(|| "no anchor was sent".to_string(), |anchor| format!("sent {anchor}"));
+    format!("{sent}; {}", timeline.describe_clocks(Instant::now()))
 }
 
 /// Frame one sealed RTP packet for the buffered TCP stream: a 2-byte
@@ -2169,10 +2208,16 @@ fn run_ap2_buffered_sender(mut cfg: BufferedSenderConfig) {
                             if tid == cfg.timeline.clock_id { " (our clock)" } else { " (receiver's clock)" }
                         );
                     }
-                    Err(failure) => match cfg.anchor_retry.on_failure(&failure, Instant::now()) {
-                        AnchorAction::Retry { warn: true } => warn!("AirPlay 2 anchor failed (will retry): {failure}"),
+                    Err((failure, sent)) => match cfg.anchor_retry.on_failure(&failure, Instant::now()) {
+                        AnchorAction::Retry { warn: true } => {
+                            warn!("AirPlay 2 anchor failed (will retry): {failure}");
+                            warn!("AirPlay 2 anchor: {}", anchor_evidence(sent, &cfg.timeline));
+                        }
                         AnchorAction::Retry { warn: false } => debug!("AirPlay 2 anchor failed again: {failure}"),
                         AnchorAction::GiveUp => {
+                            // The clocks may have changed since the first
+                            // failure was logged: say how the last try stood.
+                            warn!("AirPlay 2 anchor, last try: {}", anchor_evidence(sent, &cfg.timeline));
                             let clock = ClockEvidence {
                                 heard: cfg.timeline.heard_from_receiver(),
                                 announced: cfg.timeline.receiver_announced_clock(),
@@ -2605,6 +2650,20 @@ fn append_samples(ring: &mut Vec<i16>, frame: &PcmFrame) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A failed anchor's log line says which clock the anchor named and
+    /// what the clocks were doing: the receiver's answer says neither.
+    #[test]
+    fn a_failed_anchor_is_logged_with_what_was_sent_and_the_clocks() {
+        let timeline = PtpTimeline::new(crate::airplay::ap2_ptp::PtpMasterClock::new(), 0x42);
+        let sent = SentAnchor { rtp_time: 9, network_ns: 2_533_000_000_000, timeline_id: 0x77, receivers_clock: true };
+        assert_eq!(
+            anchor_evidence(Some(sent), &timeline),
+            "sent rtpTime 9 at 2533 s on timeline 0x0000000000000077 (the receiver's clock); this PC serves clock \
+             0x0000000000000042; nothing arrived from the receiver on the clock ports"
+        );
+        assert!(anchor_evidence(None, &timeline).starts_with("no anchor was sent; this PC serves clock "));
+    }
 
     /// With a stored pairing, a failed pair-verify ends the attempt with
     /// the outcome that says what happened — and never moves on to
