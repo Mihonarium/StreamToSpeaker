@@ -1,0 +1,12 @@
+name: Stream To Speaker code scanning
+
+# Third-party crates kept in the tree. Their findings belong upstream.
+paths-ignore:
+  - service/vendor
+
+# This rule reports every fixed key, salt, nonce and PIN. Here those are test
+# vectors and values that the AirPlay, HomeKit and Sendspin pairing protocols
+# fix for every device, so the rule only produces false alarms.
+query-filters:
+  - exclude:
+      id: rust/hard-coded-cryptographic-value
