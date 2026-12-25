@@ -230,6 +230,11 @@ fn receive_pcm(app: &App) {
         assert!(n > 0 && Instant::now() < end);
         bytes.extend_from_slice(&buf[..n]);
     }
+    // The server records the delivery after the bytes are out.
+    while !matches!(app.session.lock().unwrap().as_ref(), Some(crate::app::ActiveSession::Upnp(s)) if s.samples.has_delivered()) {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 #[test]

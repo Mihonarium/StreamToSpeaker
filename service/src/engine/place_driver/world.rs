@@ -20,6 +20,11 @@ impl Ids {
         self.native.as_deref() == Some(app_id) || self.airplay.as_deref() == Some(app_id)
     }
 
+    /// One speaker, listed with and without its other way.
+    fn shares_a_way(&self, other: &Ids) -> bool {
+        (self.native.is_some() && self.native == other.native) || (self.airplay.is_some() && self.airplay == other.airplay)
+    }
+
     fn for_way(&self, way: WayChoice) -> &str {
         let preferred = match way {
             WayChoice::Native => self.native.as_ref(),
@@ -167,6 +172,40 @@ impl PlaceDriver {
                 SpeakerWorld { shows_doing: false, can_chime: false, found: ma_found, ..SpeakerWorld::found(MA_OUTPUT_ID) },
             ));
         }
+        // The speaker this PC's stream is bound to keeps its row, and stays
+        // found, until that stream ends. A search can miss a speaker, or
+        // one of the two ways to it, at any time; the stream it takes says
+        // more about it than a search does, and one that broke says so
+        // itself. (A dock whose UPnP side answered only some searches lost
+        // its AirPlay stream at each change, and its row changed its id.)
+        // Music Assistant is not found by a search: its row says whether
+        // its server is connected, which is all its stream is.
+        let was = self.bound_row.as_ref().filter(|(ids, _)| bound.as_deref().is_some_and(|id| ids.has(id)));
+        let place = bound_place.cloned().or_else(|| was.map(|(ids, _)| ids.id.clone())).filter(|k| !k.is_music_assistant());
+        if let (Some(app_id), Some(place)) = (bound.as_deref(), place) {
+            let was = was.filter(|(ids, _)| ids.id == place);
+            // Its row now: under its id, or, when one of its two ways came
+            // or went, under the id of the way that is listed.
+            let at = rows.iter().position(|(ids, _)| ids.id == place).or_else(|| {
+                rows.iter().position(|(ids, _)| ids.has(app_id) || was.is_some_and(|(w, _)| w.shares_a_way(ids)))
+            });
+            match (at, was) {
+                (Some(at), was) => {
+                    rows[at].0.id = place.clone();
+                    rows[at].1.id = place;
+                    // Listed without the way the stream goes by, or as a
+                    // speaker that cannot play now (a search missed one
+                    // HomePod of its pair, say): its row as it was.
+                    if let Some(row) = was.filter(|_| !rows[at].0.has(app_id) || !rows[at].1.available()) {
+                        rows[at] = row.clone();
+                    }
+                }
+                // No search lists it now. (A Sonos room that another
+                // room's group took in is told apart further down.)
+                (None, Some(row)) if !self.grouped.contains_key(&place) => rows.push(row.clone()),
+                _ => {}
+            }
+        }
         let kept = self.core.kept();
         self.ids.clear();
         let mut speakers = Vec::new();
@@ -174,6 +213,9 @@ impl PlaceDriver {
             s.only_from_window = ids.airplay.as_deref().is_some_and(|id| app.is_airplay_newcomer(id));
             let plays_here =
                 bound_place.map_or_else(|| bound.as_deref().is_some_and(|id| ids.has(id)), |k| *k == ids.id);
+            if plays_here && bound.is_some() && s.available() {
+                self.bound_row = Some((ids.clone(), s.clone()));
+            }
             if let Some(id) = bound.as_deref().filter(|_| plays_here) {
                 // Music Assistant can play a chime only while it plays
                 // this PC's sound.
@@ -197,6 +239,7 @@ impl PlaceDriver {
         }
         if bound.is_none() {
             self.bound_ids = None;
+            self.bound_row = None;
         }
         let bound_speaker = bound.as_deref().map(|id| self.speaker_of(id));
         let net = connections.iter().find(|c| c.kind != ConnKind::Other).map(|c| &c.net);
@@ -251,7 +294,7 @@ impl PlaceDriver {
             let mut absent: Vec<_> = cfg.speaker_settings.iter().filter(|(_, s)| s.network.is_some())
                 .map(|(k, _)| k.as_str())
                 .chain(kept.place.iter().chain(kept.named.iter()).map(SpeakerId::as_str))
-                .filter(|id| !self.ids.iter().any(|s| s.has(id)) && *id != MA_OUTPUT_ID)
+                .filter(|id| !self.ids.iter().any(|s| s.has(id) || s.id.as_str() == *id) && *id != MA_OUTPUT_ID)
                 .collect();
             absent.sort_unstable();
             absent.dedup();

@@ -1539,3 +1539,148 @@ fn the_other_way_of_a_silenced_speaker_waits_for_its_stop() {
     assert_eq!(r.driver.bound().unwrap().0, "airplay:0A1B2C3D4E5F");
     assert_eq!(r.driver.situation().place_speaker(), Some(&id()));
 }
+
+/// A search that misses the speaker that is playing changes nothing: the
+/// stream it takes says it is there. (Issue 116: a dock slow to answer
+/// searches lost its sound at each search that missed it.)
+#[test]
+fn a_search_that_misses_the_playing_speaker_leaves_the_sound_there() {
+    let fake = FakeRenderer::start(answer);
+    let mut r = Rig::new(&fake, UserConfig::in_memory());
+    r.advance(60_001);
+    r.playing();
+    let _fetch = r.app.hub.subscribe_from("127.0.0.1".parse().unwrap());
+    r.driver.look();
+    let bound = r.driver.bound();
+    let gives = || fake.soap_actions().iter().filter(|a| *a == "SetAVTransportURI").count();
+    let before = gives();
+    r.app.discovery.as_ref().unwrap().replace(Vec::new());
+    for _ in 0..40 {
+        r.advance(250);
+        r.settle();
+    }
+    assert_eq!(r.driver.bound(), bound, "the session that was playing");
+    assert_eq!(gives(), before, "no new connection");
+    let s = r.driver.situation();
+    assert_eq!(s.place_speaker(), Some(&id()));
+    assert_eq!(s.doing, Doing::Playing);
+    assert!(s.note.is_none());
+    assert_eq!(r.default(), output(OURS));
+}
+
+/// A speaker with two ways plays by AirPlay. A search misses its other
+/// way, and a later one finds it again: the stream that plays is left
+/// alone both times, and the speaker stays one row. (Issue 116.)
+#[test]
+fn an_airplay_stream_outlasts_searches_that_lose_and_find_the_speakers_other_way() {
+    let den = FakeRenderer::start(answer);
+    let found = DiscoveryState::new();
+    let upnp = crate::ssdp::fetch_and_parse_device(&den.url("/description.xml"), WAIT, ServiceUrls::AsGiven).unwrap();
+    found.replace(vec![upnp.clone()]);
+    let receiver = FakeRaop::start(|_| Answer::Normal);
+    let mut r = airplay_rig(&receiver, UserConfig::in_memory(), Some(found.clone()));
+    r.advance(60_001);
+    r.send(Command::Switch { place: Place::Speaker(id()), way: Some(WayChoice::AirPlaySteady) });
+    r.settle();
+    r.windows.app_plays("Music", OURS, Some(0.5));
+    r.windows.player("Music", Some(Status::Playing));
+    r.driver.look();
+    let bound = r.driver.bound();
+    assert_eq!(bound.as_ref().unwrap().0, "airplay:0A1B2C3D4E5F");
+    let records = || receiver.requests().into_iter().filter(|q| q.method == "RECORD").count();
+    let before = records();
+    for (list, what) in [(Vec::new(), "its other way is missed"), (vec![upnp], "its other way is found again")] {
+        found.replace(list);
+        for _ in 0..40 {
+            r.advance(250);
+            r.settle();
+        }
+        assert_eq!(r.driver.bound(), bound, "the session that was playing, when {what}");
+        assert_eq!(records(), before, "no new connection when {what}");
+        let s = r.driver.situation();
+        assert_eq!(s.place_speaker(), Some(&id()), "{what}");
+        assert_eq!(s.doing, Doing::Playing, "{what}");
+        assert!(s.note.is_none(), "{what}");
+        assert_eq!(r.driver.scene().speakers.len(), 1, "one device, one row, when {what}");
+    }
+    r.send(Command::StayOnThisPc);
+    r.settle();
+}
+
+/// A pair that plays is listed as waiting for one of its speakers, as
+/// after a search that found only the other: the stream is left alone.
+#[test]
+fn a_search_that_misses_one_speaker_of_the_playing_pair_leaves_the_sound_there() {
+    let receiver = FakeRaop::start(|_| Answer::Normal);
+    let mut r = airplay_rig(&receiver, UserConfig::in_memory(), None);
+    let speaker = SpeakerId::new("airplay:0A1B2C3D4E5F");
+    r.advance(60_001);
+    r.send(Command::Switch { place: Place::Speaker(speaker.clone()), way: None });
+    r.settle();
+    r.windows.app_plays("Music", OURS, Some(0.5));
+    r.windows.player("Music", Some(Status::Playing));
+    r.driver.look();
+    let bound = r.driver.bound();
+    assert!(bound.is_some());
+    let row = r.driver.situation().speaker(&speaker).unwrap().state;
+    let records = || receiver.requests().into_iter().filter(|q| q.method == "RECORD").count();
+    let before = records();
+    r.driver.list.iter_mut().find(|s| s.id == speaker).unwrap().presence = Presence::WaitingForPair { found: 1, of: 2 };
+    r.driver.list_at = Some(r.driver.clock().mono_ms);
+    for _ in 0..3 {
+        r.advance(250);
+        r.settle();
+    }
+    assert_eq!(r.driver.bound(), bound, "the session that was playing");
+    assert_eq!(records(), before, "no new connection");
+    let s = r.driver.situation();
+    assert_eq!(s.place_speaker(), Some(&speaker));
+    assert_eq!(s.doing, Doing::Playing);
+    assert!(s.note.is_none());
+    assert_eq!(s.speaker(&speaker).unwrap().state, row, "its row says what it said");
+    r.send(Command::StayOnThisPc);
+    r.settle();
+}
+
+/// A speaker with two ways plays by UPnP. A search misses its UPnP side
+/// while its AirPlay side stays listed, and a later one finds it again:
+/// the stream goes on, and the speaker stays one row with both ways.
+#[test]
+fn a_upnp_stream_outlasts_a_search_that_misses_that_side_of_a_two_way_speaker() {
+    let den = FakeRenderer::start(answer);
+    let found = DiscoveryState::new();
+    let upnp = crate::ssdp::fetch_and_parse_device(&den.url("/description.xml"), WAIT, ServiceUrls::AsGiven).unwrap();
+    found.replace(vec![upnp.clone()]);
+    let receiver = FakeRaop::start(|_| Answer::Normal);
+    let mut r = airplay_rig(&receiver, UserConfig::in_memory(), Some(found.clone()));
+    r.advance(60_001);
+    r.send(Command::Switch { place: Place::Speaker(id()), way: Some(WayChoice::Native) });
+    r.settle();
+    r.windows.app_plays("Music", OURS, Some(0.5));
+    r.windows.player("Music", Some(Status::Playing));
+    let _fetch = r.app.hub.subscribe_from("127.0.0.1".parse().unwrap());
+    r.driver.look();
+    let bound = r.driver.bound();
+    assert_eq!(bound.as_ref().unwrap().0, DEN);
+    let ways = r.driver.scene().speakers[0].ways.len();
+    let gives = || den.soap_actions().iter().filter(|a| *a == "SetAVTransportURI").count();
+    let before = gives();
+    for (list, what) in [(Vec::new(), "its UPnP side is missed"), (vec![upnp], "its UPnP side is found again")] {
+        found.replace(list);
+        for _ in 0..40 {
+            r.advance(250);
+            r.settle();
+        }
+        assert_eq!(r.driver.bound(), bound, "the session that was playing, when {what}");
+        assert_eq!(gives(), before, "no new connection when {what}");
+        let s = r.driver.situation();
+        assert_eq!(s.place_speaker(), Some(&id()), "{what}");
+        assert_eq!(s.doing, Doing::Playing, "{what}");
+        assert!(s.note.is_none(), "{what}");
+        let scene = r.driver.scene();
+        assert_eq!(scene.speakers.len(), 1, "one device, one row, when {what}");
+        assert_eq!(scene.speakers[0].ways.len(), ways, "the ways it had, when {what}");
+    }
+    r.send(Command::StayOnThisPc);
+    r.settle();
+}

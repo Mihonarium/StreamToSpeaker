@@ -83,6 +83,8 @@ pub(crate) struct PlaceDriver {
     list_at: Option<u64>,
     ids: Vec<world::Ids>,
     bound_ids: Option<world::Ids>,
+    /// The row of the speaker the bound stream plays on, as last listed.
+    bound_row: Option<(world::Ids, SpeakerWorld)>,
     /// A Sonos connect can bind the group's coordinator under another id.
     bound_as: Option<(u64, String, SpeakerId)>,
     /// A release can arrive after another session has taken the coordinator's id.
@@ -114,6 +116,26 @@ pub(crate) struct PlaceDriver {
     held: VecDeque<(Surface, Command, Option<run::Answer>)>,
     /// The answer to a held request, once it was carried out.
     held_answers: Vec<(run::Answer, Result<Effect, Refusal>)>,
+}
+
+/// The log's words for a signal that can stop or interrupt the stream on
+/// the speaker that plays; `None` for the others.
+fn said_of_the_stream(signal: &SpeakerSignal) -> Option<&'static str> {
+    Some(match signal {
+        SpeakerSignal::NotResponding => "it stopped answering",
+        SpeakerSignal::BlockedHere => "this PC refused the connection to it",
+        SpeakerSignal::AirPlaySendFailed => "the AirPlay stream could not be sent",
+        SpeakerSignal::EndedStream { reachable: true } => "it ended the stream, and still answers",
+        SpeakerSignal::EndedStream { reachable: false } => "it ended the stream, and no longer answers",
+        SpeakerSignal::Unannounced => "it is no longer found",
+        SpeakerSignal::PausedAtSpeaker => "paused on the speaker",
+        SpeakerSignal::StoppedAtSpeaker => "stopped on the speaker",
+        SpeakerSignal::PlayingElse { .. } => "it plays something else",
+        SpeakerSignal::AsksSecret(_) => "it asks for its code or password",
+        SpeakerSignal::GroupedInto { .. } => "it was taken into another room's group",
+        SpeakerSignal::MovedTo { .. } => "the sound goes on in another room of its group",
+        _ => return None,
+    })
 }
 
 fn clock_since(started: Instant) -> Clock {
@@ -206,6 +228,7 @@ impl PlaceDriver {
             list_at: Some(clock.mono_ms),
             ids: rows.into_iter().map(|(s, _)| s).collect(),
             bound_ids: None,
+            bound_row: None,
             bound_as: None,
             recent_bindings: VecDeque::new(),
             seen: None,
@@ -370,6 +393,13 @@ impl PlaceDriver {
     }
 
     fn event(&mut self, e: Event, world: &World, now: Clock) {
+        // What is said of the speaker that plays goes into the log before
+        // the engine acts on it: its stream never stops there unexplained.
+        if let Event::Speaker { id, signal } = &e {
+            if let Some(said) = said_of_the_stream(signal).filter(|_| self.core.connected_speaker() == Some(id)) {
+                info!("{}: {}", self.app.speaker_name(id.as_str()).unwrap_or_else(|| id.as_str().to_owned()), said);
+            }
+        }
         let follows_output = matches!(e, Event::Started(_) | Event::Output(OutputEvent::DefaultChanged { .. }));
         let mut actions = self.core.event(e, world, now);
         // Windows can choose an output without changing the place (including at launch).
