@@ -20,6 +20,11 @@ impl Ids {
         self.native.as_deref() == Some(app_id) || self.airplay.as_deref() == Some(app_id)
     }
 
+    /// One speaker, listed with and without its other way.
+    fn shares_a_way(&self, other: &Ids) -> bool {
+        (self.native.is_some() && self.native == other.native) || (self.airplay.is_some() && self.airplay == other.airplay)
+    }
+
     fn for_way(&self, way: WayChoice) -> &str {
         let preferred = match way {
             WayChoice::Native => self.native.as_ref(),
@@ -178,17 +183,23 @@ impl PlaceDriver {
         let was = self.bound_row.as_ref().filter(|(ids, _)| bound.as_deref().is_some_and(|id| ids.has(id)));
         let place = bound_place.cloned().or_else(|| was.map(|(ids, _)| ids.id.clone())).filter(|k| !k.is_music_assistant());
         if let (Some(app_id), Some(place)) = (bound.as_deref(), place) {
+            let was = was.filter(|(ids, _)| ids.id == place);
+            // Its row now: under its id, or, when one of its two ways came
+            // or went, under the id of the way that is listed.
             let at = rows.iter().position(|(ids, _)| ids.id == place).or_else(|| {
-                // Its other way came or went: the same speaker.
-                let at = rows.iter().position(|(ids, _)| ids.has(app_id))?;
-                rows[at].0.id = place.clone();
-                rows[at].1.id = place.clone();
-                Some(at)
+                rows.iter().position(|(ids, _)| ids.has(app_id) || was.is_some_and(|(w, _)| w.shares_a_way(ids)))
             });
-            match (at, was.filter(|(ids, _)| ids.id == place)) {
-                // Listed, but not as a speaker that can play now (a search
-                // missed one HomePod of its pair, say): its row as it was.
-                (Some(at), Some((_, row))) if !rows[at].1.available() => rows[at].1 = row.clone(),
+            match (at, was) {
+                (Some(at), was) => {
+                    rows[at].0.id = place.clone();
+                    rows[at].1.id = place;
+                    // Listed without the way the stream goes by, or as a
+                    // speaker that cannot play now (a search missed one
+                    // HomePod of its pair, say): its row as it was.
+                    if let Some(row) = was.filter(|_| !rows[at].0.has(app_id) || !rows[at].1.available()) {
+                        rows[at] = row.clone();
+                    }
+                }
                 // No search lists it now. (A Sonos room that another
                 // room's group took in is told apart further down.)
                 (None, Some(row)) if !self.grouped.contains_key(&place) => rows.push(row.clone()),

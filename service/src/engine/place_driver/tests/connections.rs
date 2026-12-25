@@ -1641,3 +1641,46 @@ fn a_search_that_misses_one_speaker_of_the_playing_pair_leaves_the_sound_there()
     r.send(Command::StayOnThisPc);
     r.settle();
 }
+
+/// A speaker with two ways plays by UPnP. A search misses its UPnP side
+/// while its AirPlay side stays listed, and a later one finds it again:
+/// the stream goes on, and the speaker stays one row with both ways.
+#[test]
+fn a_upnp_stream_outlasts_a_search_that_misses_that_side_of_a_two_way_speaker() {
+    let den = FakeRenderer::start(answer);
+    let found = DiscoveryState::new();
+    let upnp = crate::ssdp::fetch_and_parse_device(&den.url("/description.xml"), WAIT, ServiceUrls::AsGiven).unwrap();
+    found.replace(vec![upnp.clone()]);
+    let receiver = FakeRaop::start(|_| Answer::Normal);
+    let mut r = airplay_rig(&receiver, UserConfig::in_memory(), Some(found.clone()));
+    r.advance(60_001);
+    r.send(Command::Switch { place: Place::Speaker(id()), way: Some(WayChoice::Native) });
+    r.settle();
+    r.windows.app_plays("Music", OURS, Some(0.5));
+    r.windows.player("Music", Some(Status::Playing));
+    let _fetch = r.app.hub.subscribe_from("127.0.0.1".parse().unwrap());
+    r.driver.look();
+    let bound = r.driver.bound();
+    assert_eq!(bound.as_ref().unwrap().0, DEN);
+    let ways = r.driver.scene().speakers[0].ways.len();
+    let gives = || den.soap_actions().iter().filter(|a| *a == "SetAVTransportURI").count();
+    let before = gives();
+    for (list, what) in [(Vec::new(), "its UPnP side is missed"), (vec![upnp], "its UPnP side is found again")] {
+        found.replace(list);
+        for _ in 0..40 {
+            r.advance(250);
+            r.settle();
+        }
+        assert_eq!(r.driver.bound(), bound, "the session that was playing, when {what}");
+        assert_eq!(gives(), before, "no new connection when {what}");
+        let s = r.driver.situation();
+        assert_eq!(s.place_speaker(), Some(&id()), "{what}");
+        assert_eq!(s.doing, Doing::Playing, "{what}");
+        assert!(s.note.is_none(), "{what}");
+        let scene = r.driver.scene();
+        assert_eq!(scene.speakers.len(), 1, "one device, one row, when {what}");
+        assert_eq!(scene.speakers[0].ways.len(), ways, "the ways it had, when {what}");
+    }
+    r.send(Command::StayOnThisPc);
+    r.settle();
+}
