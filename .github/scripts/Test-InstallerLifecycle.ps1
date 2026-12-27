@@ -1194,7 +1194,9 @@ function Start-TestApp([string]$app, [pscredential]$Credential = $null) {
         if ($Credential) {
             $run.app = Start-Process $exe -ArgumentList ($argsForApp + "--headless", "--port", "59012") -Credential $Credential -LoadUserProfile -PassThru -WorkingDirectory $app
         } else {
-            $mesa = "C:\msys64\mingw64\bin"
+            # Where the workflow's software-opengl action put Mesa.
+            $mesa = $env:STS_MESA_BIN
+            if (-not $mesa) { throw "Mesa wasn't installed: STS_MESA_BIN is not set" }
             $gl = Join-Path $mesa "opengl32.dll"
             if (-not (Test-Path -LiteralPath $gl)) { throw "Mesa's OpenGL library is missing at $gl" }
             # Windows resolves the app's OpenGL imports beside the executable
