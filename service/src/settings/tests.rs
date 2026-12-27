@@ -1598,6 +1598,18 @@ fn saving_a_report_reports_the_file_and_folder_results() {
 }
 
 #[test]
+fn the_report_form_only_promises_the_last_error_when_it_is_included() {
+    let (app, port, _) = real();
+    app.record_error("Audio capture stopped");
+    let parts = ReportParts { speakers: false, ..ReportParts::default() };
+    let report = port.report(parts);
+    let mut h = Harness::dialog(Dialog::Report(ReportDialog::default()), ScriptedSettings::new());
+    h.click("Speaker names, kinds, addresses and device IDs");
+    assert!(!h.has("Playback statistics and the last error") || report.contains("Audio capture stopped"),
+        "the form promises the last error but the report omits Audio capture stopped");
+}
+
+#[test]
 fn diagnostics_keep_a_nonidentifying_last_error_when_speakers_are_omitted() {
     let (app, port, _) = real();
     app.record_error("Audio capture stopped");
@@ -1792,6 +1804,43 @@ fn a_small_pairing_window_opens_with_the_code_in_reach() {
     let h = Harness::with(Dialog::MaCode(Default::default()), port, Vec2::new(360.0, 300.0), 2.0);
     let button = h.find("Copy code").unwrap();
     assert!(button.height() > 10.0 && button.bottom() < 228.0);
+}
+
+#[test]
+fn the_default_preview_draws_a_clear_gap_between_the_pairing_code_groups() {
+    let port = ScriptedSettings::new();
+    port.set(|s| s.wanted = Some(Wanted::MaCode(MaCodeShow {
+        server: "Home server".into(), code: "482917".into(), seconds_left: Some(102),
+    })));
+    let h = Harness::with(Dialog::MaCode(Default::default()), port, Vec2::new(360.0, 300.0), 2.0);
+    let Some(code) = h.texts.iter().find(|t| t.text.split_whitespace().collect::<String>() == "482917") else {
+        let left = h.find("482").expect("the first three digits");
+        let right = h.find("917").expect("the last three digits");
+        assert!(left.right() < right.left() && left.y_range().contains(right.center().y));
+        return;
+    };
+    let row = &code.galley.rows[0];
+    // A fallback box contributes a textured quad between 2 and 9. A real
+    // space (or an equivalent layout gap) has no painted area there.
+    let left = row.glyphs.iter().find(|g| g.chr == '2').unwrap();
+    let right = row.glyphs.iter().find(|g| g.chr == '9').unwrap();
+    let middle = (left.pos.x + left.advance_width + right.pos.x) / 2.0;
+    let mesh = &row.visuals.mesh;
+    let ink = mesh.indices.chunks_exact(3).any(|tri| {
+        let mut xs = tri.iter().map(|&i| mesh.vertices[i as usize].pos.x);
+        xs.clone().any(|x| x < middle) && xs.any(|x| x > middle)
+    });
+    assert!(!ink, "the default preview paints a glyph between the two digit groups");
+}
+
+#[test]
+fn the_compact_public_issue_action_shows_the_included_device_details() {
+    let h = Harness::with(Dialog::Report(Default::default()), ScriptedSettings::new(), Vec2::new(360.0, 300.0), 1.0);
+    if ReportParts::default().speakers && h.find("Open a public GitHub issue").is_some_and(|r| r.height() > 8.0) {
+        let disclosed = h.texts.iter().any(|t| t.text.to_ascii_lowercase().contains("address")
+            && t.text.to_ascii_lowercase().contains("id") && t.rect.height() >= t.galley.size().y - 1.0);
+        assert!(disclosed, "the public issue action is visible while included addresses and device IDs are below the fold");
+    }
 }
 
 #[test]

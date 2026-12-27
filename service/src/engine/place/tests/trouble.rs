@@ -799,6 +799,51 @@ fn the_app_asks_a_speaker_that_couldnt_play_for_thirty_minutes() {
 }
 
 #[test]
+fn a_continuously_playing_quiet_track_keeps_its_speaker_connection() {
+    let mut r = Rig::playing_on_kitchen();
+    r.w.settings.switch_back_after_quiet = false;
+    for _ in 0..(31 * 60 * 2) {
+        r.now = r.now.later(500);
+        r.event(Event::Sound(vec![Level { app: AppKey::new(SPOTIFY), output: OutputRef::Ours,
+            peak: 0.001, system: false }]));
+    }
+    assert!(!r.take().iter().any(|d| matches!(d, Do::StopSending { speaker, .. } if speaker == &id(K))),
+        "Kitchen disconnected during a continuous -60 dBFS track");
+}
+
+#[test]
+fn a_short_alert_from_a_selected_app_stays_off_the_pc_speakers() {
+    let mut r = rested();
+    r.w.settings.only_some_apps = true;
+    r.sources.push(Source { app: AppKey::new("Mail"), player: None, output: Some(OutputRef::Ours) });
+    r.wait(1_000);
+    r.silence("Mail");
+    r.wait(2_000);
+    assert_eq!(r.sit().spot, Spot::Speaker(id(K)));
+    assert!(!r.take().iter().any(|d| matches!(d, Do::ReplayShort { .. })),
+        "Mail's selected-speaker alert was replayed on this PC");
+}
+
+#[test]
+fn the_time_of_a_fallback_is_when_the_sound_moves() {
+    use crate::model::{panel::{panel, About}, samples};
+    let mut r = Rig::playing_on_kitchen();
+    // Start retrying with five seconds left in this minute.
+    r.wait((55_000 - r.now.wall.0).rem_euclid(60_000) as u64);
+    r.speaker(K, SpeakerSignal::NotResponding);
+    let began = r.now.local;
+    r.wait(numbers::TRIES_DURING_PLAY_MS);
+    assert_ne!(r.now.local, began);
+    assert_eq!(r.sit().spot, this_pc());
+    let mut scene = samples::named("pc-kitchen-stopped-responding");
+    scene.situation = r.sit();
+    let About::Note(note) = panel(&scene).about else { panic!("missing fallback notice") };
+    let time = scene.lang.time(began);
+    assert!(!(note.sentence.contains("moved") && note.sentence.contains(&time)),
+        "fallback occurred at {}, notice says: {}", scene.lang.time(r.now.local), note.sentence);
+}
+
+#[test]
 fn a_short_sound_is_played_on_this_pc() {
     run(&[
         Row {

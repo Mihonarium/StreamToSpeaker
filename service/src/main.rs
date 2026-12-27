@@ -1601,6 +1601,14 @@ mod tests {
     }
 
     #[test]
+    fn the_bind_help_names_the_panel_page_for_adding_a_speaker_by_address() {
+        let help = argument_message(&parse_error(&["--help"]));
+        let bind = help.split_once("--bind <BIND>").unwrap().1.split("\n      --").next().unwrap();
+        let page = stream_to_speaker::model::Lang::English.get(stream_to_speaker::model::text::Key::SpeakerMissing, &[]);
+        assert!(bind.contains(&page), "loopback help does not name {page}: {}", bind.split_whitespace().collect::<Vec<_>>().join(" "));
+    }
+
+    #[test]
     fn help_and_the_version_are_shown_as_they_are() {
         let help = argument_message(&parse_error(&["--help"]));
         assert!(help.contains("--list-speakers") && !help.contains("couldn't start"), "{help}");

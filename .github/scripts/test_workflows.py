@@ -10,6 +10,7 @@ SHA cannot. Local actions (./...) run from this repository's own commit.
 import os
 import re
 import unittest
+from pathlib import PureWindowsPath
 from unittest.mock import mock_open, patch
 
 GITHUB_DIR = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir))
@@ -339,6 +340,15 @@ NOT_ON_TAGS = "!startsWith(github.ref,'refs/tags/v')"
 
 @unittest.skipUnless(HAVE_WORKFLOWS, "the workflow files are not checked out next to this script")
 class ReleaseBuild(unittest.TestCase):
+    def test_the_install_guide_does_not_promise_certification_for_an_attested_driver(self):
+        with open(os.path.join(GITHUB_DIR, "scripts", "Get-AttestedDriver.ps1"), encoding="utf-8") as fh:
+            lookup = fh.read()
+        with open(os.path.join(os.path.dirname(GITHUB_DIR), "README.md"), encoding="utf-8") as fh:
+            guide = fh.read().split("## Install\n", 1)[1].split("\n## ", 1)[0]
+        if "$certified -or $m.attested -eq $true" in lookup:
+            self.assertFalse("Microsoft has certified the driver." in " ".join(guide.split()),
+                             "the guide promises certification for a stable installer that accepts attestation alone")
+
     def test_the_release_exe_is_compiled_without_a_restored_rust_cache(self):
         # The job that compiles the service exe a tag run hands to signing
         # restores no Rust cache on v* tags: an entry an earlier run wrote
@@ -597,6 +607,17 @@ class WhereTheseChecksRun(unittest.TestCase):
 
 @unittest.skipUnless(HAVE_WORKFLOWS, "workflows not checked out")
 class InstallerLifecycle(unittest.TestCase):
+    def test_uninstall_file_rules_preserve_personal_logs_in_the_install_folder(self):
+        path = os.path.join(os.path.dirname(GITHUB_DIR), "installer", "StreamToSpeaker.iss")
+        with open(path, encoding="utf-8") as fh:
+            rules = fh.read().partition("[UninstallDelete]\n")[2].split("\n[", 1)[0]
+        masks = re.findall(r'^\s*Type:\s*files;\s*Name:\s*"([^"]+)"\s*$', rules, re.IGNORECASE | re.MULTILINE)
+        for name in ("repair-output-notes.log", "reinstall-driver-notes.log"):
+            with self.subTest(name=name):
+                personal = PureWindowsPath("{app}", "logs", name)
+                for mask in masks:
+                    self.assertFalse(personal.match(mask), f"{mask} selects {name} for deletion")
+
     def test_job_fields_read_plain_and_quoted_keys(self):
         for quote in ("", "'", '"'):
             workflow = (f"jobs:\n  lifecycle:\n    {quote}if{quote}: false\n"

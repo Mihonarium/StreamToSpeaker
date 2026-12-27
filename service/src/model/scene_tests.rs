@@ -958,6 +958,17 @@ fn status_lines_follow_precedence_and_link_to_the_right_page() {
 }
 
 #[test]
+fn a_missing_device_without_repair_points_to_an_action_that_can_install_it() {
+    let mut s = pc();
+    s.situation.standing.push(Standing::OutputMissing);
+    s.repair = RepairNow::Unavailable;
+    let About::Note(note) = view(&s).about else { panic!("missing repair notice") };
+    assert!(!note.sentence.contains("Turn it back on")
+        && note.button.as_ref().is_none_or(|a| a.command != Command::Open(Open::SoundSettings)),
+        "missing device: {} ({:?})", note.sentence, note.button);
+}
+
+#[test]
 fn lasting_notes_and_repairs() {
     for (state, mark, title, body, button) in [
         (RepairNow::Unavailable, Mark::Warn, "The Stream To Speaker output device is missing", "Turn it back on in Windows’ sound settings, or reinstall the app.", Some(("Open Windows’ sound settings", Command::Open(Open::SoundSettings)))),
@@ -1233,6 +1244,36 @@ fn figures_ways_and_a_press() {
     assert_eq!(lines[0].name, "AirPlay · Real time");
     assert_eq!(lines[1].name, "AirPlay · Buffered");
     assert!(lines[1].chosen);
+}
+
+#[test]
+fn a_delay_button_near_the_sonos_limit_names_the_change_it_makes() {
+    use crate::delay::{setting, Kind, Request};
+    let mut native = setting(Kind::Upnp, &Default::default(), &Default::default(), &Default::default());
+    native.change_ms = -150;
+    let mut s = scene();
+    let way = &mut s.speakers[0].ways[0];
+    way.delay = SpeakerDelay::asked(native.own_ms);
+    way.delay.change_ms = native.change_ms;
+    let limits = native.limits.unwrap();
+    way.range = DelayRange { max_removed_ms: limits.remove_ms, max_added_ms: limits.add_ms };
+    let controls = delay(view(&s).about);
+    let less = &controls.rows[0];
+    if less.enabled {
+        let Command::ChangeDelay { step: DelayStep::Remove(ms), .. } = less.large.command else { panic!("expected Less delay") };
+        let (after, _) = native.after(Request::Remove(ms)).unwrap();
+        let removed = native.change_ms - after;
+        let before = native.change_ms;
+        native.change_ms = after;
+        s.speakers[0].ways[0].delay.change_ms = after;
+        let more = &delay(view(&s).about).rows[1];
+        if more.enabled && more.large.label == less.large.label {
+            let Command::ChangeDelay { step: DelayStep::Add(ms), .. } = more.large.command else { panic!("expected More delay") };
+            assert_eq!(native.after(Request::Add(ms)).unwrap().0, before,
+                "opposite buttons both labelled {} did not restore the starting delay", less.large.label);
+        }
+        assert_eq!(less.large.label, format!("{removed} ms"), "the enabled Less delay button overstates the remaining step");
+    }
 }
 
 #[test]

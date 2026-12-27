@@ -146,6 +146,20 @@ mod tests {
     }
 
     #[test]
+    fn a_phone_connected_to_a_windowless_app_has_a_way_to_pair() {
+        use crate::model::PortCore;
+        let app = App::for_tests();
+        let port = Arc::new(PortCore::new(snapshot("pc-den-needs-code")));
+        assert!(app.engine_port.set(Arc::downgrade(&port)).is_ok());
+        // Like the headless launch, provide the remote and no window opener.
+        let note = for_app(app).status().unwrap().message.unwrap();
+        let guidance = format!("{} {}", note.text, note.offers.on_pc.as_deref().unwrap_or_default());
+        assert!(!note.offers.buttons.is_empty() || ["headless", "service", "without a window", "stop", "restart"]
+            .iter().any(|word| guidance.to_lowercase().contains(word)),
+            "windowless pairing instruction: {guidance}");
+    }
+
+    #[test]
     fn the_volume_goes_to_the_place_the_asker_saw_and_nowhere_else() {
         let v = snapshot("kitchen-playing");
         let kitchen = VolumeOwner::Speaker(samples::kitchen());
@@ -167,6 +181,19 @@ mod tests {
         );
         // The place changed since the page drew: nothing changes.
         assert!(volume_commands(&v, Some(phone::THIS_PC_ID), Some(40), None).is_err());
+    }
+
+    #[test]
+    fn the_place_id_read_on_speakers_cannot_turn_up_newly_selected_headphones() {
+        let speakers = snapshot("pc-plain");
+        let saved = phone::status(&speakers).place;
+        assert_eq!(saved.output.as_deref(), Some("Speakers"));
+        assert!(volume_commands(&speakers, Some(&saved.id), Some(64), None).is_ok());
+
+        let headphones = snapshot("pc-headphones-connected");
+        assert_eq!(phone::status(&headphones).place.output.as_deref(), Some("Headphones"));
+        let result = volume_commands(&headphones, Some(&saved.id), Some(64), None);
+        assert!(matches!(result, Err(Declined::Refused(_))), "saved place {} on Headphones: {result:?}", saved.id);
     }
 
     #[test]

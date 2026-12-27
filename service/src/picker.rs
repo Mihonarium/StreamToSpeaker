@@ -360,6 +360,20 @@ mod tests {
     }
 
     #[test]
+    fn the_printed_speaker_list_identifies_each_way_for_api_selection() {
+        let speakers = [
+            speaker("airplay:AABBCCDDEEFF", "Kitchen", "192.0.2.30"),
+            speaker("uuid:RINCON_A", "Kitchen", "192.0.2.30"),
+        ];
+        let mut text = Vec::new();
+        write_speaker_list(&mut text, &speakers, None);
+        let printed = String::from_utf8(text).unwrap();
+        for s in speakers {
+            assert!(printed.contains(&s.id), "no {} in speaker list: {printed}", s.id);
+        }
+    }
+
+    #[test]
     fn the_speaker_used_last_time_is_listed_first() {
         let ids = |v: Vec<SpeakerInfo>| v.into_iter().map(|s| s.id).collect::<Vec<_>>();
         assert_eq!(ids(saved_first(two(), Some("uuid:RINCON_A"))), ["uuid:RINCON_A", "airplay:AABBCCDDEEFF"]);

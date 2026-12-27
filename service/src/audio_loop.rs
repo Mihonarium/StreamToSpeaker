@@ -637,6 +637,17 @@ mod feed_tests {
     }
 
     #[test]
+    fn the_first_frame_of_resumed_sound_survives_the_silence_handover() {
+        let stop = Instant::now();
+        let mut feed = Feed::new(stop);
+        feed.source_stopped(stop, PACE);
+        assert_eq!(due_at(&mut feed, stop + PACE), 1);
+        // The only attack is at frame zero of the next 10 ms of real audio.
+        let handover = feed.source_packet(stop + PACE + ms(1), 441, PACE);
+        assert_eq!(handover.trim, 0, "handover discards {} real frames from the attack", handover.trim);
+    }
+
+    #[test]
     fn a_stop_from_the_source_starts_the_silence_straight_away() {
         let t0 = Instant::now();
         let mut feed = Feed::new(t0);
@@ -803,6 +814,38 @@ mod tests {
 
     fn first_sample(frame: &PcmFrame) -> i16 {
         i16::from_le_bytes([frame.0[0], frame.0[1]])
+    }
+
+    #[test]
+    fn publishing_with_no_audio_consumers_reports_no_packets_sent() {
+        let app = App::for_tests();
+        let mut out = Output::new(&app);
+        assert_eq!(app.hub.subscriber_count(), 0);
+        out.publish(&app, sound(), PacketOrigin::Source(LocalPlayback::Any, Instant::now()));
+        let report = app.diagnostics_report(true, false);
+        assert!(!report.lines().any(|line| line == "Packets sent: 1"),
+            "the report says Packets sent: 1 with zero audio consumers");
+    }
+
+    #[test]
+    fn clock_drift_applies_all_due_frames_before_a_lower_setting_takes_effect() {
+        let app = App::for_tests();
+        let hub = app.hub.subscribe();
+        let mut out = Output::new(&app);
+        let mut one_second = |ppm| {
+            app.set_rate_fudge_ppm(ppm);
+            let mut frames = 0usize;
+            for _ in 0..100 {
+                out.publish(&app, sound(), PacketOrigin::Source(LocalPlayback::Any, Instant::now()));
+                frames += hub.try_recv().unwrap().0.len() / 4;
+            }
+            frames
+        };
+        let high = one_second(10_000);
+        let low = one_second(20);
+        // Allow one fractional frame at either boundary.
+        assert!(high.abs_diff(44_541) <= 1 && (44_100..=44_101).contains(&low),
+            "one second at +10000 ppm delivered {high} frames, the next at +20 ppm delivered {low}");
     }
 
     const PATIENCE: Duration = Duration::from_secs(5);

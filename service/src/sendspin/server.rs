@@ -1434,12 +1434,58 @@ mod tests {
     }
 
     #[test]
+    fn a_smaller_buffer_report_shows_the_delay_of_the_running_stream() {
+        let (session, player) = test_player::connect(&[], None);
+        player.report(serde_json::json!({"min_buffer_ms": 800}));
+        assert!(test_player::eventually(|| (measured_lead_ms(&player) - 800).abs() < 80));
+        player.report(serde_json::json!({"min_buffer_ms": 200}));
+        assert!(test_player::eventually(|| session.shared.state.lock().unwrap().min_buffer_ms == Some(200)));
+        let actual = measured_lead_ms(&player);
+        let shown = i64::from(session.delay_bounds().0);
+        assert!((actual - shown).abs() < 80, "delay figure {shown} ms, median packet lead {actual} ms");
+    }
+
+    #[test]
     fn audio_chunks_reach_the_player_with_its_required_lead_time() {
         let (session, player) = test_player::connect(&[], None);
         player.report(serde_json::json!({"required_lead_time_ms": 1000}));
         assert!(test_player::eventually(|| session.shared.state.lock().unwrap().required_lead_time_ms == Some(1000)));
         let lead = measured_lead_ms(&player);
         assert!(lead >= 920, "player requested 1000 ms, median packet lead {lead} ms");
+    }
+
+    #[test]
+    fn a_short_first_sound_reaches_the_player_without_more_input() {
+        let (_session, player) = test_player::connect(&[], None);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let first = next_audio(&player, deadline); // The startup drain has finished.
+        let timestamp = |chunk: &[u8]| i64::from_be_bytes(chunk[1..9].try_into().unwrap());
+        let impulse = [24_000i16.to_le_bytes(), (-12_000i16).to_le_bytes()].concat();
+        let mut input = vec![0; 441 * 4];
+        input[..4].copy_from_slice(&impulse);
+        player.samples.send(PcmFrame(Arc::new(input))).unwrap();
+        loop {
+            let chunk = next_audio(&player, deadline);
+            if chunk[9..].chunks_exact(4).any(|s| s == impulse.as_slice()) { return; }
+            assert!(timestamp(&chunk) - timestamp(&first) < 500_000,
+                "the receiver got half a second of audio without the isolated stereo impulse");
+        }
+    }
+
+    #[test]
+    fn level_fifty_applies_comparable_gain_on_both_sendspin_software_controls() {
+        let tone = 12_000i16;
+        let peaks = |level| {
+            let mut player = [tone; 2];
+            PlayerVolume::new(&PlayerHello::default(), &PlayerState::default(), level).apply(&mut player, 100, false);
+            let mut input = tone.to_le_bytes();
+            crate::sendspin::source::scale_to_level(&mut input, level);
+            (player[0], i16::from_le_bytes(input))
+        };
+        assert_eq!(peaks(100), (tone, tone));
+        let (player, input) = peaks(50);
+        let difference_db = 20.0 * (f64::from(player) / f64::from(input)).log10();
+        assert!(difference_db.abs() < 1.0, "level 50 peaks: fixed player {player}, Music Assistant input {input} ({difference_db:.1} dB apart)");
     }
 
     #[test]

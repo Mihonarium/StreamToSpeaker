@@ -778,6 +778,21 @@ mod tests {
     }
 
     #[test]
+    fn the_phone_names_the_pc_help_for_a_missing_speaker() {
+        let v = view_of("pc-plain");
+        let row = v.panel.list.rows.iter().find(|row| row.name == "Garage").unwrap();
+        let help = row.link.as_ref().expect("Garage has a help action on the PC");
+        assert_eq!(help.command, Command::Open(Open::SpeakerMissing(row.place.speaker())));
+        let s = status(&v);
+        let garage = s.places.iter().find(|p| p.name == row.name).unwrap();
+        let mut visible = serde_json::to_value(garage).unwrap();
+        visible.as_object_mut().unwrap().remove("spoken");
+        let guidance = format!("{visible} {}", serde_json::to_string(&s.message).unwrap());
+        assert!(guidance.contains(&help.label) || guidance.contains("Speaker missing?"),
+            "no visible route to Garage’s help: {guidance}");
+    }
+
+    #[test]
     fn every_speaker_is_listed() {
         for sample in ["twelve-speakers", "many-speakers"] {
             let v = view(samples::named(sample), None, false, 1);

@@ -581,6 +581,14 @@ mod tests {
     }
 
     #[test]
+    fn clicking_the_tray_right_after_clicking_another_window_reopens_the_panel() {
+        use Ev::*;
+        // The click in the other window has finished before this tray press.
+        assert!(after(true, &[LostFocus(10.0), Down(10.2), Up(10.3)]),
+            "the separate tray click left the panel closed");
+    }
+
+    #[test]
     fn a_click_on_the_icon_among_the_hidden_icons_works_as_one_on_the_taskbar() {
         use Ev::*;
         // The click on the button that shows the hidden icons sends the app

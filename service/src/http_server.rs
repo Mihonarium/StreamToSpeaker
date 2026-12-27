@@ -3314,6 +3314,32 @@ mod tests {
     }
 
     #[test]
+    fn a_stalled_speaker_reader_keeps_the_newest_audio_when_its_queue_overflows() {
+        let hub = StreamHub::new();
+        let (rx, queue) = hub.subscribe_speaker("192.0.2.40".parse::<IpAddr>().unwrap());
+        let reference = hub.subscribe();
+        let catch_up = crate::delay::catch_up::CatchUp::new(Arc::new(std::sync::atomic::AtomicU32::new(4)));
+        let mut reader = StreamReader::new(rx, None, StreamProfile::L16);
+        reader.speaker = Some((catch_up.listener(), queue));
+        for tag in 1..=320i16 {
+            let frame = PcmFrame(Arc::new(tag.to_le_bytes().repeat(441 * 2)));
+            hub.publish(frame.clone());
+            assert_eq!(reference.try_recv().unwrap().0, frame.0);
+        }
+        let mut first_packet = [0; 441 * 4];
+        reader.read_exact(&mut first_packet).unwrap();
+        let resumed_at = i16::from_be_bytes([first_packet[0], first_packet[1]]);
+        hub.publish(PcmFrame(Arc::new(321i16.to_le_bytes().repeat(441 * 2))));
+        drop(hub);
+        let mut bytes = first_packet.to_vec();
+        reader.read_to_end(&mut bytes).unwrap();
+        let mut tags = bytes.chunks_exact(4).map(|f| i16::from_be_bytes([f[0], f[1]]));
+        assert_eq!(tags.next_back(), Some(321), "live input reaches the reader again");
+        let before_live = tags.filter(|&tag| tag < 321).last();
+        assert_eq!(before_live, Some(320), "reader resumed at {resumed_at} and jumped from {before_live:?} to 321");
+    }
+
+    #[test]
     fn a_speakers_fetch_queues_three_seconds_however_the_packets_are_cut() {
         let hub = StreamHub::new();
         let peer: IpAddr = "192.168.1.40".parse().unwrap();
@@ -4275,6 +4301,41 @@ mod tests {
     }
 
     #[test]
+    fn reloading_the_phone_link_while_control_is_off_keeps_automatic_recovery() {
+        let srv = api_server();
+        let path = format!("/r/{KEY}/");
+        let live = get(srv.port, &path, "");
+        assert!(live.starts_with("HTTP/1.1 200"));
+        srv.access.set_enabled(false);
+        // Reload is a normal link back to this URL. After navigation only the
+        // returned document can arrange another request.
+        let reloaded = get(srv.port, &path, "").to_ascii_lowercase();
+        srv.access.set_enabled(true);
+        assert!(get(srv.port, &path, "").starts_with("HTTP/1.1 200"));
+        let still_navigates = live.contains(r#"id="reload" class="reload" href="./""#);
+        let can_retry = reloaded.contains("refresh") || reloaded.contains("<script");
+        assert!(!still_navigates || can_retry,
+            "Reload navigates away and its disabled-link response has no automatic retry");
+    }
+
+    #[test]
+    fn disabled_and_replaced_phone_links_use_the_width_of_the_phone() {
+        let srv = api_server();
+        let replaced = get(srv.port, "/r/retired/", "");
+        assert!(replaced.starts_with("HTTP/1.1 401"));
+        srv.access.set_enabled(false);
+        let off = get(srv.port, &format!("/r/{KEY}/"), "");
+        assert!(off.starts_with("HTTP/1.1 404"));
+        let missing: Vec<_> = [("disabled", off), ("replaced", replaced)].into_iter()
+            .filter(|(_, response)| !response.to_ascii_lowercase().split('<').any(|part| {
+                let tag = part.split('>').next().unwrap_or_default();
+                tag.starts_with("meta ") && tag.contains("viewport") && tag.contains("width=device-width")
+            }))
+            .map(|(state, _)| state).collect();
+        assert!(missing.is_empty(), "recovery pages missing a device-width viewport: {missing:?}");
+    }
+
+    #[test]
     fn with_the_web_ui_off_nothing_answers_even_with_the_key() {
         let srv = api_server();
         srv.access.set_enabled(false);
@@ -4321,6 +4382,26 @@ mod tests {
         .starts_with("HTTP/1.1 200"));
         assert!(post("Content-Type: application/json\r\n", body).starts_with("HTTP/1.1 200"));
         assert_eq!(*srv.picked.lock().unwrap(), vec!["uuid:abc".to_string(), "uuid:abc".to_string()]);
+    }
+
+    #[test]
+    fn the_legacy_delay_route_reports_the_same_no_speaker_refusal_as_delay() {
+        use crate::model::{samples, view::view, PortCore};
+        let app = crate::app::App::for_tests();
+        let port = Arc::new(PortCore::new(view(samples::named("pc-plain"), None, false, 1)));
+        assert!(app.engine_port.set(Arc::downgrade(&port)).is_ok());
+        let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), app.hub.clone());
+        let access = WebAccess::with_secret(crate::web_access::WebSecret::parse(KEY).unwrap());
+        access.set_scripts_key(crate::web_access::WebSecret::parse(SCRIPT_KEY));
+        cfg.web_access = Some(access);
+        cfg.remote = Some(crate::remote::for_app(app.clone()));
+        cfg.latency_adjust = Some(Arc::new(move |ms| app.adjust_latency(ms)));
+        let (http, _server) = start(cfg);
+        let current = post_json(http, "/api/delay", r#"{"remove_ms":25}"#);
+        assert!(current.starts_with("HTTP/1.1 409"), "{current}");
+        let legacy = post_json(http, "/api/latency/adjust?ms=25", "");
+        assert!(legacy.starts_with("HTTP/1.1 409"), "legacy delay replied {}", legacy.lines().next().unwrap());
+        assert_eq!(json_of(&legacy)["error"], json_of(&current)["error"]);
     }
 
     #[test]

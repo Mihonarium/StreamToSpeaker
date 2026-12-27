@@ -299,6 +299,63 @@ fn a_silent_renderer_does_not_hold_open_cancel_or_quit() {
 }
 
 #[test]
+fn a_successful_script_selection_has_already_published_the_new_volume_target() {
+    use crate::model::Port;
+    let (fake, playing, finish_play) = held_renderer("Play");
+    let host = TestApp::with_speaker(&fake, UserConfig::in_memory());
+    let engine = crate::engine::Engine::start(host.app.clone(), FakePlatform::new().platform()).unwrap();
+    let remote = crate::remote::for_app(host.app.clone());
+    let (sent, received) = bounded(1);
+    let client = std::thread::spawn(move || {
+        let selected = remote.select(DEN, false);
+        let place = remote.status().unwrap().place;
+        sent.send((selected, place)).unwrap();
+    });
+    playing.recv_timeout(WAIT).unwrap();
+    // Hold the engine in its current turn while the renderer finishes Play.
+    let (entered, in_opener) = bounded(1);
+    let (resume, paused) = bounded(1);
+    engine.on_open(Box::new(move |_| {
+        entered.send(()).unwrap();
+        paused.recv_timeout(WAIT).unwrap();
+    }));
+    engine.send(Surface::Panel, Command::Open(Open::Panel));
+    in_opener.recv_timeout(WAIT).unwrap();
+    finish_play.send(()).unwrap();
+    let early = received.recv_timeout(Duration::from_secs(1)).ok();
+    resume.send(()).unwrap();
+    let (selected, place) = early.unwrap_or_else(|| received.recv_timeout(WAIT).unwrap());
+    client.join().unwrap();
+    engine.quit();
+    selected.unwrap();
+    assert_eq!(place.id, DEN, "status immediately after successful selection: {}", place.name);
+    assert!(place.volume.is_some_and(|v| v.enabled && v.owner == DEN));
+}
+
+#[test]
+fn the_selecting_client_gets_the_named_reason_for_an_unreachable_speaker() {
+    let app = App::for_tests();
+    // A speaker saved by address is still listed when its description server goes away.
+    let address = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let speaker = app.add_manual_speaker(crate::manual_speakers::ManualKind::Upnp, "Kitchen",
+        &format!("http://{address}/description.xml"), "").unwrap();
+    let engine = crate::engine::Engine::start(app.clone(), FakePlatform::new().platform()).unwrap();
+    let remote = crate::remote::for_app(app);
+    let refusal = remote.select(&speaker, false).unwrap_err().into_text();
+    let until = Instant::now() + WAIT;
+    let reason = loop {
+        if let Some(title) = remote.status().unwrap().message.and_then(|m| m.title) {
+            if title.contains("Kitchen") { break title; }
+        }
+        assert!(Instant::now() < until, "the failure never appeared in status");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    engine.quit();
+    assert!(refusal.contains("Kitchen") && ["reach", "respond", "answer", "network", "switched on"]
+        .iter().any(|word| refusal.contains(word)), "status says {reason:?}, selection says {refusal:?}");
+}
+
+#[test]
 fn a_second_pick_answers_with_the_connection_it_joined() {
     for from in [Surface::CommandLine, Surface::Api] {
         let (fake, reached, go) = held_renderer("Play");

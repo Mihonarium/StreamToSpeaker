@@ -249,6 +249,27 @@ mod tests {
     }
 
     #[test]
+    fn a_quiet_left_channel_tone_survives_keep_alive_with_its_right_channel_silent() {
+        let mut detector = SilenceDetector::new(DEFAULT_QUIESCENT_AFTER_PACKETS, true);
+        let (mut changed_left, mut changed_right) = (0, 0);
+        for block in 0..55 {
+            let mut p = silent_packet(441);
+            for (i, frame) in p.samples.chunks_exact_mut(2).enumerate() {
+                let phase = std::f64::consts::TAU * 440.0 * (block * 441 + i) as f64 / 44_100.0;
+                frame[0] = (7.0 * phase.sin()).round() as i16;
+            }
+            let original = p.samples.clone();
+            detector.process(&mut p);
+            for (out, input) in p.samples.chunks_exact(2).zip(original.chunks_exact(2)) {
+                changed_left += usize::from(out[0] != input[0]);
+                changed_right += usize::from(out[1] != input[1]);
+            }
+        }
+        assert_eq!((changed_left, changed_right), (0, 0),
+            "keep-alive changed {changed_left} tone samples and {changed_right} silent right-channel samples");
+    }
+
+    #[test]
     fn no_injection_when_disabled() {
         let mut det = SilenceDetector::new(2, false);
         for _ in 0..3 {

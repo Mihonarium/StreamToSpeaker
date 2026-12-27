@@ -5,6 +5,7 @@ const vm = require('node:vm');
 const fs = require('node:fs');
 const path = require('node:path');
 const source = fs.readFileSync(path.join(__dirname, '../src/phone_page/app.js'), 'utf8');
+const markup = fs.readFileSync(path.join(__dirname, '../src/phone_page/page.html'), 'utf8');
 
 function phone(postReply) {
   const ids = new Map();
@@ -16,15 +17,30 @@ function phone(postReply) {
     if (!ids.has(id)) {
       const listeners = {};
       const attributes = new Map();
+      let content = '';
       ids.set(id, {
         dataset: {}, style: {}, classList: { toggle() {}, add() {} }, children: [],
-        focus() {}, select() {},
+        focus() { document.activeElement = this; }, select() {},
+        contains(node) { return this === node || this.children.some(child => child.contains(node)); },
+        get visible() { return !this.hidden && (!this.parentElement || this.parentElement.visible); },
+        get max() { return attributes.get('max') || ''; },
+        set max(value) { attributes.set('max', String(value)); },
+        get textContent() { return content + this.children.map(child => child.textContent).join(''); },
+        get innerText() { return this.hidden ? '' : [content, ...this.children.map(child => child.innerText)].join(' ').trim(); },
+        set textContent(value) {
+          if (this.children.some(child => child.contains(document.activeElement))) document.body.focus();
+          this.children = [];
+          content = value ?? '';
+        },
         addEventListener(type, f) { listeners[type] = f; },
         fire(type, event = {}) { return listeners[type](event); },
         setAttribute(name, value) { attributes.set(name, value); },
         getAttribute(name) { return attributes.get(name); },
         removeAttribute(name) { attributes.delete(name); },
-        append(...children) { this.children.push(...children); },
+        append(...children) {
+          for (const child of children) child.parentElement = this;
+          this.children.push(...children);
+        },
         get firstChild() { return this.children[0]; },
       });
     }
@@ -32,6 +48,26 @@ function phone(postReply) {
   }
   const document = element('document');
   document.body = element('body');
+  document.body.focus();
+  // Keep the template's nesting and hidden sections in the text a person sees.
+  const stack = [document.body];
+  const body = markup.match(/<body[^>]*>([\s\S]*)<\/body>/)[1];
+  for (const part of body.match(/<[^>]+>|[^<]+/g)) {
+    if (part.startsWith('</')) { stack.pop(); continue; }
+    if (!part.startsWith('<')) {
+      if (part.trim()) {
+        const text = element(Symbol());
+        text.textContent = part.trim();
+        stack.at(-1).append(text);
+      }
+      continue;
+    }
+    const child = element(part.match(/\bid="([^"]+)"/)?.[1] || Symbol());
+    child.hidden = /\shidden\b/.test(part);
+    if (part.startsWith('<input')) child.max = part.match(/\bmax="([^"]+)"/)?.[1] || '';
+    stack.at(-1).append(child);
+    if (!part.endsWith('/>') && !/^<(?:input|hr|br|img)\b/.test(part)) stack.push(child);
+  }
   Object.assign(document.body.dataset, {
     cantReach: 'Last update {time}', cantReachYet: 'Can’t reach Desktop.',
     noAnswer: 'Desktop didn’t answer.', actionFailed: 'That didn’t work. Try again.', waiting: 'Waiting for Desktop…', reload: 'Reload',
@@ -60,10 +96,10 @@ function phone(postReply) {
     scheduled.delete(entry[0]);
     entry[1].fn();
   }
-  async function healthy(owner, places = [], delay = null) {
+  async function healthy(owner, places = [], delay = null, { volume, message = null } = {}) {
     requests.shift().resolve(response({
-      place: { id: owner, volume: { owner, max: 100, level: 50, enabled: true }, offers: { buttons: [] } },
-      places, delay, message: null,
+      place: { id: owner, name: owner, volume: { owner, max: 100, level: 50, enabled: true, ...volume }, offers: { buttons: [] } },
+      places, delay, message,
     }));
     await new Promise(setImmediate);
   }
@@ -80,7 +116,8 @@ function phone(postReply) {
     requests.shift().resolve({ status: code, ok: false, text: async () => '' });
     await new Promise(setImmediate);
   }
-  return { timer, healthy, stalled, statusCode, element, posts };
+  const shownText = () => document.body.innerText.replace(/\s+/g, ' ').trim();
+  return { timer, healthy, stalled, statusCode, element, posts, shownText };
 }
 
 test('partial status bodies time out and the next healthy poll restores controls', async () => {
@@ -272,4 +309,95 @@ test('a speaker that became busy before the tap keeps playing', async () => {
   assert.equal(row.disabled, true);
   list.fire('click', { target: { closest: () => row } });
   assert.deepEqual(p.posts, []);
+});
+
+test('cancelling a pending selection leaves the phone showing the successful cancellation', async () => {
+  let finishSelection;
+  const p = phone(() => p.posts.length === 1
+    ? new Promise(resolve => { finishSelection = resolve; })
+    : Promise.resolve({ status: 200, ok: true, text: async () => '{"ok":true}' }));
+  const office = { id: 'office', name: 'Office', spoken: 'Office', can_switch: true };
+  await p.healthy('This PC', [office]);
+  const list = p.element('places');
+  list.fire('click', { target: { closest: () => list.firstChild.firstChild } });
+  p.timer(1000);
+  await p.healthy('This PC', [office], null, { message: { text: 'Connecting to Office…',
+    offers: { buttons: [{ label: 'Cancel', act: 'cancel-office' }] } } });
+  const cancel = p.element('message-offers').firstChild;
+  await p.element('document').fire('click', { target: { closest: () => cancel } });
+  assert.deepEqual(p.posts, [{ id: 'office' }, { act: 'cancel-office' }]);
+  await new Promise(setImmediate);
+  await p.healthy('This PC', [office]);
+  finishSelection({ status: 500, ok: false, text: async () => '{"error":"superseded by a newer choice"}' });
+  await new Promise(setImmediate);
+  assert.equal(p.element('error').hidden, true, p.element('error-text').textContent);
+});
+
+test('the phone shows where the speaker volume stops', async () => {
+  const p = phone();
+  await p.healthy('Kitchen', [], null, {
+    volume: { level: 60, max: 60, number: '60', label: 'Kitchen volume, limited to 60' },
+  });
+  const slider = p.element('level');
+  const visible = p.shownText();
+  assert.ok(Number(slider.max) === Number(slider.value) || /(?:limit|max|out of|of|\/)\D*60/i.test(visible),
+    `thumb at ${slider.value} of ${slider.max}, visible text: ${visible.trim()}`);
+});
+
+function exactDelay(speaker) {
+  return { connection: speaker + '-connection', speaker_id: speaker, columns: [],
+    exact: { ms: 200, min_ms: 0, max_ms: 2000, open: 'Type an exact delay…', set: 'Set' } };
+}
+
+test('a late delay reply leaves the next speaker’s draft open', async () => {
+  let finish;
+  const p = phone(() => new Promise(resolve => { finish = resolve; }));
+  await p.healthy('Kitchen', [], exactDelay('Kitchen'));
+  p.element('exact-open').fire('click');
+  const input = p.element('exact-ms');
+  input.value = '220';
+  const submitted = p.element('exact-set').fire('click');
+  assert.deepEqual(p.posts, [{ speaker: 'Kitchen', connection: 'Kitchen-connection', delay_ms: 220 }]);
+  p.timer(1000);
+  await p.healthy('Office', [], exactDelay('Office'));
+  p.element('exact-open').fire('click');
+  input.value = '245';
+  input.fire('input');
+  assert.equal(p.element('exact-form').hidden, false);
+  finish({ status: 200, ok: true, text: async () => '{"ok":true}' });
+  await submitted;
+  assert.equal(input.visible, true, 'Kitchen’s reply closed Office’s draft');
+  assert.equal(input.value, '245');
+});
+
+test('switching away explains what happened to the unfinished exact delay', async () => {
+  const p = phone();
+  const kitchen = exactDelay('Kitchen');
+  await p.healthy('Kitchen', [], kitchen);
+  p.element('exact-open').fire('click');
+  p.element('exact-ms').value = '240';
+  p.element('exact-ms').fire('input');
+  p.timer(1000);
+  await p.healthy('Kitchen', [], kitchen);
+  assert.equal(p.element('exact-form').hidden, false);
+  assert.equal(p.element('exact-ms').value, '240');
+  p.timer(1000);
+  await p.healthy('Speakers');
+  const visible = p.shownText();
+  assert.ok(p.element('exact-ms').visible || /not (applied|set|saved|changed)|wasn.t (applied|set|saved|changed)|discard|cancel|unsaved/i.test(visible),
+    `unfinished 240 ms draft disappeared: ${visible.trim()}`);
+  assert.deepEqual(p.posts, []);
+});
+
+test('removing another output preserves keyboard focus on the available speaker', async () => {
+  const p = phone();
+  const output = { id: 'pc-output:headphones', name: 'Headphones', can_switch: true };
+  const office = { id: 'office', name: 'Office', can_switch: true };
+  await p.healthy('Kitchen', [output, office]);
+  const list = p.element('places');
+  list.children[1].firstChild.focus();
+  p.timer(1000);
+  await p.healthy('Kitchen', [office]);
+  assert.equal(list.firstChild.firstChild.dataset.id, 'office');
+  assert.equal(p.element('document').activeElement.dataset.id, 'office', 'focus left the still-available Office row');
 });

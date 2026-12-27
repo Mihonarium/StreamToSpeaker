@@ -742,6 +742,18 @@ fn quitting_explains_the_silence_only_for_chosen_apps() {
 }
 
 #[test]
+fn the_restricted_listening_choice_accounts_for_readers_on_this_pc() {
+    use crate::user_config::ListeningMode::AlwaysBlock;
+    let port = scripted(|s| s.privacy.mode = AlwaysBlock);
+    let h = H::new(port.clone(), Box::new(SettingsView::new(port)), snap("kitchen-playing"));
+    let words: Vec<_> = h.texts.iter().skip_while(|t| t.text != "Always block it").skip(1)
+        .take_while(|t| !t.text.contains("Music Assistant") && !t.text.contains("Control from your phone"))
+        .map(|t| t.text.to_lowercase()).collect();
+    assert!(words.iter().any(|s| s.contains("this pc") || s.contains("locally")),
+        "restricted listener description omits this PC: {words:?}");
+}
+
+#[test]
 fn listening_choices_are_visible_in_order_on_both_pages() {
     use crate::user_config::ListeningMode::*;
     let speaker = speaker_in("kitchen", "kitchen-playing", |_| ());
@@ -1997,6 +2009,18 @@ fn about_takes_an_update_from_the_download_to_setup() {
 }
 
 #[test]
+fn about_does_not_promise_a_relaunch_when_setup_may_need_the_start_menu() {
+    let port = scripted(|s| {
+        s.about.updates.installs_here = true;
+        s.about.updates.state = UpdateState::SetupOpen { version: "0.2.1".into() };
+    });
+    let h = H::new(port.clone(), Box::new(super::AboutView::new(port)), snap("kitchen-playing"));
+    assert!(h.has("Setup for version 0.2.1 is running."));
+    assert!(!h.shows("Setup then closes Stream To Speaker for a moment, installs the update and starts it again.")
+        || h.shows("Start menu"), "About promises an automatic relaunch even when Setup requires a manual start");
+}
+
+#[test]
 fn each_update_stop_offers_the_actions_its_sentence_names() {
     use UpdateStopped::*;
     let lang = crate::model::text::Lang::English;
@@ -2028,6 +2052,26 @@ fn each_update_stop_offers_the_actions_its_sentence_names() {
         if downloads { assert!(lines[2].starts_with("Update now downloads Setup")); }
         assert_eq!(words.buttons.into_iter().map(|(label, _)| label).collect::<Vec<_>>(), expected, "{:?}", u.stopped);
     }
+}
+
+#[test]
+fn a_ready_update_in_settings_offers_a_choice_before_installing() {
+    let port = scripted(|s| {
+        s.about.updates.installs_here = true;
+        s.about.updates.state = UpdateState::ReadyToInstall { version: "0.2.1".into() };
+    });
+    let mut h = H::new(port.clone(), Box::new(SettingsView::new(port)), snap("kitchen-playing"));
+    let first_group = h.find("General").unwrap().top();
+    let choices: Vec<_> = h.texts.iter().filter(|t| t.rect.bottom() <= first_group)
+        .map(|t| (t.text.clone(), t.rect.center())).collect();
+    for (label, at) in choices {
+        if label == "Install" { continue; }
+        h.click_at(at);
+        let acts = h.acts();
+        if acts == [Act::CancelInstall] { return; }
+        if acts.is_empty() && h.asks().contains(&Asked::View("About".into())) { return; }
+    }
+    panic!("the ready-update notice has no discard or review action before Install");
 }
 
 #[test]
@@ -2335,6 +2379,23 @@ fn a_speaker_with_no_known_way_of_playing_has_no_delay_part() {
     // A found speaker that isn't playing has both.
     let h = speaker("office");
     assert!(h.has("Delay") && h.shows("Office isn’t playing now"));
+}
+
+#[test]
+fn an_inactive_rooms_route_is_identified_before_its_settings() {
+    use crate::model::{samples::way, situation::WayChoice};
+    let mut scene = snap("kitchen-playing").scene.clone();
+    let office = scene.speakers.iter_mut().find(|s| s.id == sid("office")).unwrap();
+    office.ways = vec![way(WayChoice::Native, 150), way(WayChoice::AirPlaySteady, 2000)];
+    office.way = WayChoice::AirPlaySteady;
+    let port = scripted(|_| ());
+    let page = SpeakerOptions::new(port.clone(), "office");
+    let h = H::new(port, Box::new(page), Arc::new(crate::model::view::view(scene, None, false, 1)));
+    if let Some(live_heading) = h.find("How this PC sends sound to Office") {
+        let context = h.texts.iter().filter(|t| t.rect.top() <= live_heading.top()).any(|t|
+            t.text.contains("Kitchen") || t.text.contains("isn’t playing") || t.text.to_lowercase().contains("next time"));
+        assert!(context, "Office is described as the live route before the page explains where sound plays");
+    }
 }
 
 #[test]
@@ -2794,6 +2855,157 @@ pub(in crate::settings) fn say_everything() -> Vec<String> {
 
 fn welcome_page(snap: Arc<Snapshot>) -> H {
     H::new(scripted(|_| ()), Box::new(FirstRunPage::new(snap.scene.situation.first_run.clone().unwrap())), snap)
+}
+
+pub(crate) fn retry_from_welcome_help(situation: crate::model::situation::Situation) -> Command {
+    let mut scene = snap("pc-welcome-pick").scene.clone();
+    scene.situation = situation;
+    let snap = Arc::new(crate::model::view::view(scene, None, false, 1));
+    let mut picker = welcome_page(snap.clone());
+    picker.click("Why?");
+    let page = match picker.asks().as_slice() {
+        [Asked::Open(page)] => page.clone(),
+        asks => panic!("Why? should open Help, got {asks:?}"),
+    };
+    let views = SettingsViews::new(picker.port.clone());
+    let mut help = H::new(picker.port, views.view(&page, &snap).unwrap(), snap);
+    let retry = help.texts.iter().find(|t| {
+        let label = t.text.to_lowercase();
+        label.contains("again") || label.starts_with("retry") || label.starts_with("play the chime")
+    }).expect("a retry action").text.clone();
+    help.click(&retry);
+    help.asks().into_iter().find_map(|a| match a {
+        Asked::Command(c) => Some(c),
+        _ => None,
+    }).expect("retry should contact the speaker")
+}
+
+pub(crate) fn den_tv_after_reopening(situation: crate::model::situation::Situation) -> Command {
+    let mut scene = snap("pc-welcome-code").scene.clone();
+    scene.situation = situation;
+    let snap = Arc::new(crate::model::view::view(scene, None, false, 1));
+    if snap.scene.situation.first_run.is_some() {
+        let mut picker = welcome_page(snap);
+        picker.click("Den TV");
+        if let [Asked::Command(c)] = picker.asks().as_slice() { return c.clone(); }
+        panic!("selecting Den TV did not start its test");
+    }
+    let row = snap.panel.list.rows.iter().find(|row| row.place == Place::Speaker(sid("den"))).unwrap();
+    row.command.clone().expect("Den TV should remain selectable")
+}
+
+#[test]
+fn help_for_an_unheard_first_chime_addresses_the_test_speakers_mute() {
+    let port = scripted(|s| s.chime = ChimeCheck::Requested);
+    let help = CantHearView::for_speaker(port.clone(), Some(sid("kitchen")));
+    let h = H::new(port, Box::new(help), snap("pc-welcome-chime"));
+    assert!(h.texts.iter().any(|t| t.text.to_lowercase().contains("mute")),
+        "Kitchen fetched the chime at a nonzero level, but Help has no unmute action or advice to check mute on Kitchen");
+}
+
+#[test]
+fn unheard_chime_help_can_finish_with_sound_still_on_headphones() {
+    use crate::model::{command::FirstRunAction, situation::Spot, state::PcOutputId};
+    let mut scene = snap("pc-welcome-chime").scene.clone();
+    let headphones = PcOutputId::new("Headphones");
+    assert!(scene.outputs.iter().any(|o| o.id == headphones));
+    scene.situation.spot = Spot::ThisPc(Some(headphones.clone()));
+    scene.situation.pc_output = Some(headphones.clone());
+    let snap = Arc::new(crate::model::view::view(scene, None, false, 1));
+    let port = scripted(|_| ());
+    let help = CantHearView::for_speaker(port.clone(), Some(sid("kitchen")));
+    let mut h = H::new(port, Box::new(help), snap);
+    let exit = offers_action(&mut h, |label| {
+        let words = label.to_lowercase();
+        words.contains("headphones") || words.contains("this pc") || matches!(label, "Close" | "Done")
+    }, |a| matches!(a, Asked::Command(Command::FirstRunAction(FirstRunAction::Close | FirstRunAction::Done)
+        | Command::StayOnThisPc | Command::Switch { place: Place::ThisPc, .. }))
+        || matches!(a, Asked::Command(Command::SwitchOutput(id)) if id == &headphones));
+    assert!(exit, "no action finishes the chime check while keeping sound on Headphones");
+}
+
+#[test]
+fn the_empty_welcome_picker_opens_the_address_field_directly() {
+    let mut h = welcome_page(snap("pc-welcome-none-found"));
+    if h.has("Speaker’s address") || offers_action(&mut h,
+        |name| name.to_lowercase().contains("address"),
+        |a| matches!(a, Asked::Open(Open::AddByAddress) | Asked::Command(Command::Open(Open::AddByAddress)))) { return; }
+    h.click("Speaker missing?");
+    let page = match h.asks().as_slice() {
+        [Asked::Open(Open::AddByAddress)] => return,
+        [Asked::Open(page)] => page.clone(),
+        asks => panic!("expected speaker help, got {asks:?}"),
+    };
+    let view = SettingsViews::new(h.port.clone()).view(&page, &h.snap).unwrap();
+    let help = H::new(h.port, view, h.snap);
+    let address = help.find("Speaker’s address").unwrap();
+    for section in ["Search for speakers on", "Have a different kind of speaker?"] {
+        assert!(help.find(section).is_none_or(|r| address.bottom() < r.top()),
+            "a listener with an address must pass {section:?} to reach the address field");
+    }
+}
+
+#[test]
+fn a_manual_add_offers_to_test_the_new_speaker_without_adding_it_again() {
+    use crate::manual_speakers::{validate, ManualKind};
+    let port = scripted(|_| ());
+    let view = MissingView::new(port.clone()).with_address("garage.local");
+    let mut h = H::new(port, Box::new(view), snap("pc-welcome-none-found"));
+    h.click("Enter the details yourself…");
+    h.acts();
+    h.click("Add");
+    assert!(matches!(&h.acts()[..], [Act::AddByHand { host, .. }] if host == "garage.local"));
+    let entry = validate(ManualKind::AirPlay, "", "garage.local", "", &[]).unwrap();
+    let id = sid(&entry.id());
+    let mut scene = h.snap.scene.clone();
+    let mut garage = crate::model::samples::seen(id.clone(), &entry.display_name());
+    garage.kind = crate::model::facts::SpeakerKind::AirPlay;
+    garage.ways = vec![crate::model::samples::way(crate::model::situation::WayChoice::AirPlaySteady, 2000)];
+    garage.way = garage.ways[0].way;
+    scene.situation.speakers.push(crate::model::situation::SpeakerNow { id: id.clone(), way: garage.way,
+        state: crate::model::situation::RowState::Plain, is_place: false, can_chime: true });
+    scene.speakers.push(garage);
+    h.snap = Arc::new(crate::model::view::view(scene, None, false, 2));
+    h.settle();
+    assert!(h.has("Added garage.local."));
+    if h.has("Add") { h.click("Add"); }
+    assert!(!h.acts().iter().any(|act| matches!(act, Act::AddByHand { .. })),
+        "clicking Add after success submitted garage.local a second time");
+    assert!(offers_action(&mut h, |name| {
+        let label = name.to_lowercase();
+        label.contains("try") || label.contains("chime") || label.contains("test")
+    }, |a| matches!(a, Asked::Command(Command::FirstRunAction(crate::model::command::FirstRunAction::Chime(target))
+        | Command::PlayTestSound(target) | Command::PlayChime { speaker: target, .. }) if target == &id)),
+        "no way to test the newly added speaker here");
+}
+
+#[test]
+fn welcome_accounts_for_a_video_that_is_the_only_app_making_sound() {
+    use crate::model::situation::{Doing, FirstRunStep};
+    let mut scene = snap("kitchen-except-an-app").scene.clone();
+    scene.situation.doing = Doing::NothingPlaying;
+    scene.situation.input_active = false;
+    scene.situation.first_run = Some(FirstRunStep::Three { speaker: sid("kitchen") });
+    let h = welcome_page(Arc::new(crate::model::view::view(scene, None, false, 1)));
+    assert_eq!(h.snap.panel.place.state.text, "Chrome plays on this PC");
+    assert!(h.shows("Chrome") || !h.has("Kitchen now plays this PC’s sound"),
+        "welcome says Kitchen plays the PC’s sound while the only audible app, Chrome, is still local");
+}
+
+#[test]
+fn quitting_from_the_tray_explains_where_sound_starts_next_time() {
+    let welcome = welcome_page(snap("kitchen-welcome-done"));
+    let playing = snap("kitchen-playing");
+    let quit = playing.tray.menu.iter().find(|item| item.command == Some(Command::Quit)).unwrap();
+    let explains_next_start = |line: &str| {
+        let words = line.to_lowercase();
+        words.contains("quit") && (words.contains("this pc") || words.contains("speaker"))
+            && ["next", "start", "reopen", "again", "until you"].iter().any(|word| words.contains(word))
+    };
+    let explains = explains_next_start(&quit.label) || quit.status.as_deref().is_some_and(explains_next_start)
+        || playing.window.strip.as_deref().is_some_and(explains_next_start)
+        || explains_next_start(&playing.window.sentence) || welcome.texts.iter().any(|t| explains_next_start(&t.text));
+    assert!(explains, "Quit says {:?}, and the welcome and close instructions omit where the next launch starts", quit.label);
 }
 
 /// Exercise the visible actions by clicking them. Their wording may differ
@@ -3805,6 +4017,31 @@ fn checks_this_pcs_current_output_and_volume() {
 }
 
 #[test]
+fn the_first_address_advice_reaches_the_address_field_without_scrolling() {
+    let port = scripted(|s| s.speakers.hidden.clear());
+    let mut h = H::new(port.clone(), Box::new(MissingView::new(port)), snap("kitchen-playing"));
+    h.vs.cap = Some(532.0);
+    h.settle();
+    let visible_field = |h: &H| h.find("Speaker’s address").is_some_and(|r| r.height() > 8.0);
+    if visible_field(&h) { return; }
+    let mentions: Vec<_> = h.texts.iter().filter(|t| t.rect.height() > 8.0).filter_map(|t| {
+        let byte = t.text.to_ascii_lowercase().rfind("address")?;
+        let i = t.text[..byte].chars().count() + 2;
+        let glyph = t.galley.pos_from_cursor(&t.galley.from_ccursor(egui::text::CCursor::new(i)));
+        let at = t.pos + glyph.center().to_vec2();
+        t.rect.contains(at).then_some(at)
+    }).collect();
+    assert!(!mentions.is_empty(), "the opening viewport should offer the address route");
+    for at in mentions {
+        h.click_at(at);
+        for _ in 0..12 { h.run(vec![]); }
+        if visible_field(&h) || h.asks().iter().any(|a| matches!(a,
+            Asked::Open(Open::AddByAddress) | Asked::Command(Command::Open(Open::AddByAddress)))) { return; }
+    }
+    panic!("the address advice is visible but does not lead to the address field");
+}
+
+#[test]
 fn missing_speaker_address_advice_matches_the_available_protocols() {
     let port = scripted(|s| s.speakers.sendspin = Some(true));
     let mut h = H::new(port.clone(), Box::new(MissingView::new(port)), snap("kitchen-playing"));
@@ -4000,6 +4237,23 @@ fn truth_welcome_opens_sound_help_for_the_speaker() {
         let mut h = welcome_page(snap(sample));
         h.click("Can’t hear it?");
         assert_eq!(h.asks(), [Asked::Open(Open::CantHear(Some(sid("kitchen"))))]);
+    }
+}
+
+#[test]
+fn disconnected_playback_help_names_the_room_at_the_connect_action() {
+    let port = scripted(|s| {
+        s.playback.speaker = Some("Kitchen".into());
+        s.playback.connected = Some(Err(()));
+        s.playback.taking = None;
+        s.playback.volume = None;
+    });
+    let h = H::new(port.clone(), Box::new(CantHearView::new(port)), snap("kitchen-playing"));
+    if let Some(button) = h.find("Connect") {
+        assert!(h.texts.iter().any(|t| t.text.contains("Kitchen") && t.rect.bottom() <= button.bottom()
+            && button.top() - t.rect.bottom() <= 40.0), "the Connect action and its status omit Kitchen");
+    } else {
+        assert!(h.texts.iter().any(|t| t.text.to_lowercase().contains("connect") && t.text.contains("Kitchen")));
     }
 }
 

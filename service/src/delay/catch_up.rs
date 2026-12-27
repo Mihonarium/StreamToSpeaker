@@ -298,6 +298,47 @@ mod tests {
     }
 
     #[test]
+    fn gradually_removing_one_millisecond_preserves_short_clicks() {
+        let c = catch_up(4);
+        c.begin_session(-1);
+        let mut listener = c.listener();
+        let mut clicks = 0;
+        let mut frames = 0;
+        let mut sounding = false;
+        let impulse = [24_000i16.to_le_bytes(), (-12_000i16).to_le_bytes()].concat();
+        // One quiet packet afterwards also gives a boundary-spanning edit time to finish.
+        for i in 0..12 {
+            let mut p = packet(441, 0);
+            if i < 11 { p[440 * FRAME_BYTES..].copy_from_slice(&impulse); }
+            listener.edit(&mut p);
+            frames += p.len() / FRAME_BYTES;
+            for frame in p.chunks_exact(FRAME_BYTES) {
+                let above_floor = i16::from_le_bytes([frame[0], frame[1]]).unsigned_abs() > 100;
+                if above_floor && !sounding { clicks += 1; }
+                sounding = above_floor;
+            }
+        }
+        assert_eq!(frames, 12 * 441 - 44);
+        assert_eq!(c.ms_to_go(), 0);
+        assert!(clicks >= 11, "heard {clicks} of 11 packet-end clicks after removing 44 frames");
+    }
+
+    #[test]
+    fn adding_delay_at_once_does_not_hold_a_click_for_the_added_time() {
+        let c = catch_up(4);
+        c.set_at_once(true);
+        c.begin_session(100);
+        let mut p = packet(441, 0);
+        let impulse = [24_000i16.to_le_bytes(), (-12_000i16).to_le_bytes()].concat();
+        p[440 * FRAME_BYTES..].copy_from_slice(&impulse);
+        c.listener().edit(&mut p);
+        assert_eq!(p.len() / FRAME_BYTES, 441 + 4410);
+        assert_eq!(c.ms_to_go(), 0);
+        let held = p.chunks_exact(FRAME_BYTES).filter(|s| *s == impulse.as_slice()).count();
+        assert!(held < 4410, "one click was held at its peak for {held} stereo frames");
+    }
+
+    #[test]
     fn removing_drops_a_few_frames_per_packet_until_done() {
         let c = catch_up(4);
         c.begin_session(-25);

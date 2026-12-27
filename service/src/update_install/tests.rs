@@ -1118,6 +1118,22 @@ fn failure_to_start_a_worker_preserves_the_retry_and_ignores_a_superseded_try() 
 }
 
 #[test]
+fn about_offers_cancel_during_setup_creation_only_if_it_can_still_cancel() {
+    use crate::settings::port::{Act, UpdateState, Updates};
+
+    let pipeline = Pipeline::new(Parts::this_pc());
+    pipeline.state.lock().unwrap().stage = Stage::Launching("0.2.1".into());
+    let (progress, stop) = pipeline.view();
+    let (state, stopped) = crate::settings::real::update_view(UpdateState::NeverChecked, progress, stop);
+    let updates = Updates { state, stopped, installs_here: true, speaker: None, daily: None };
+    let words = crate::settings::views::update_words(crate::model::text::Lang::English, &updates);
+    if words.buttons.iter().any(|(_, action)| *action == Act::CancelInstall) {
+        pipeline.cancel();
+        assert_eq!(pipeline.view().0, Progress::Idle, "About offered Cancel but Setup is still starting");
+    }
+}
+
+#[test]
 fn cancel_during_process_creation_keeps_the_executable_and_starting_title() {
     let w = World::new();
     assert!(w.update_now());

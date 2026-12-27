@@ -823,6 +823,54 @@ fn using_this_pc_from_welcome_keeps_a_late_tray_pick_on_this_pc() {
 }
 
 #[test]
+fn the_first_chime_leaves_an_unmeasured_sonos_groups_volume_alone() {
+    let mut w = world();
+    w.speakers[1].ways.clear();
+    w.speakers[1].grouped_with = Some("Kitchen".into());
+    let mut r = Rig::with(Kept::default(), w);
+    r.cmd(Command::FirstRunAction(FirstRunAction::Chime(id(K)))).unwrap();
+    let job = r.job(Purpose::Chime);
+    assert_eq!(job.speaker, id(K));
+    assert_eq!(job.welcome_level, None, "the first chime ordered a group volume before the listener chose one");
+}
+
+#[test]
+fn retrying_a_failed_welcome_chime_from_help_keeps_the_video_on_headphones() {
+    let mut w = world();
+    let headphones = OutputRef::Pc(out("Headphones"));
+    w.outputs.push(OutputWorld { id: out("Headphones"), kind: OutputKind::Headphones, name: "Headphones".into() });
+    w.set_playback(headphones.clone());
+    let mut r = Rig::with(Kept::default(), w);
+    r.play(CHROME);
+    r.cmd(Command::FirstRunAction(FirstRunAction::Chime(id(K)))).unwrap();
+    r.end(Purpose::Chime, Ended::NotResponding);
+    let retry = crate::settings::views::tests::retry_from_welcome_help(r.sit());
+    r.cmd_from(Surface::Settings, retry).unwrap();
+    let job = r.jobs.last().expect("retry should contact Kitchen").clone();
+    assert_eq!(job.speaker, id(K));
+    r.end(job.purpose, Ended::Ready);
+    assert!(r.w.playback_on(&headphones), "answering the Help retry moved Windows playback off Headphones");
+    assert!(matches!(r.sit().first_run, Some(FirstRunStep::Two { speaker, .. }) if speaker == id(K)));
+}
+
+#[test]
+fn reopening_after_cancelling_a_pairing_code_preserves_the_guided_test() {
+    let mut w = world();
+    let mut den = w.speakers[2].clone();
+    den.id = id("den");
+    w.speakers.push(den);
+    let mut r = Rig::with(Kept::default(), w);
+    r.cmd(Command::FirstRunAction(FirstRunAction::Chime(id("den")))).unwrap();
+    r.end(Purpose::Chime, Ended::NeedsSecret(Secret::Code));
+    for command in crate::shell::main_window::close_commands(true, true) { r.cmd(command).unwrap(); }
+    r.cmd(Command::WindowOpened).unwrap();
+    let pick = crate::settings::views::tests::den_tv_after_reopening(r.sit());
+    r.cmd(pick).unwrap();
+    assert!(!r.has_job(Purpose::Switch), "selecting Den TV after reopening requested playback instead of the unfinished chime test");
+    assert_eq!(r.job(Purpose::Chime).speaker, id("den"));
+}
+
+#[test]
 fn welcome_checks_only_the_chime_then_switches_or_closes() {
     use FirstRunAction as A;
     let start = || Rig::with(Kept::default(), world());

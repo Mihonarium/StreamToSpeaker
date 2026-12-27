@@ -9106,6 +9106,20 @@ mod tests {
     }
 
     #[test]
+    fn the_problem_report_recognizes_the_current_speakers_completed_delay_check() {
+        use crate::{airplay::record::Heard, model::situation::WayChoice};
+        let app = test_app();
+        bind(&app, upnp_session(""));
+        let mut check = app.start_delay_check(app.session_number(), WayChoice::Native, 200).unwrap();
+        check.set_delay(260, Instant::now());
+        assert!(app.finish_delay_check(&check, Heard::Plays));
+        assert_eq!(app.checked_delay_ms(&app.delay_status().unwrap(), WayChoice::Native, true), Some(260));
+        let report = app.diagnostics_report(true, true);
+        assert!(!report.contains("End-to-end latency: not measured"),
+            "report says End-to-end latency: not measured after Kitchen's 260 ms check");
+    }
+
+    #[test]
     fn delay_check_belongs_to_one_live_connection_and_adjustment() {
         use crate::model::situation::WayChoice;
         let app = test_app();
@@ -12594,6 +12608,19 @@ mod tests {
 
     const KITCHEN: &str = "airplay:B8E93735AC11";
     const KITCHEN_2: &str = "airplay:B8E93735AC11/b8e93735ac11@kitchen 2._raop._tcp.local.";
+
+    #[test]
+    fn an_offered_volume_limit_applies_to_the_second_airplay_receiver() {
+        use crate::settings::{Act, SettingsPort, real::AppSettings};
+        let (app, _) = airplay_test_app_with(conflict_discovery());
+        let port = AppSettings::new(app);
+        let second = port.speaker(KITCHEN_2).expect("the second receiver is listed");
+        if second.volume_limit.is_some() {
+            port.act(Act::VolumeLimit(KITCHEN_2.into(), 27));
+            assert_eq!(port.speaker(KITCHEN_2).unwrap().volume_limit, Some(27),
+                "the second receiver offers a volume limit but discards the edit");
+        }
+    }
 
     /// Discovery on 192.168.1.0/24 that has a speaker (Kitchen, with an
     /// AirPlay 2 record) and a newcomer claiming its MAC at the same

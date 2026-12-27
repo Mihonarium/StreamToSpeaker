@@ -897,6 +897,66 @@ fn the_pc_volume_control_adjusts_the_only_output_playing_music() {
         (Some((40, false)), Some((8, false))), "slider below {:?}", place.state.text);
 }
 
+// Core Audio serves reads from its last poll but writes to the live endpoint.
+struct PolledOutputs {
+    seen: Arc<FakePlatform>,
+    write_volume: Box<dyn Fn(&PcOutputId, u8, bool) -> Result<(), String> + Send + Sync>,
+}
+
+impl crate::platform::Outputs for PolledOutputs {
+    fn default_for(&self, role: Role) -> Option<PcOutputId> { self.seen.default_for(role) }
+    fn our_output(&self) -> Option<PcOutputId> { self.seen.our_output() }
+    fn describe(&self, id: &PcOutputId) -> Option<crate::platform::OutputInfo> { self.seen.describe(id) }
+    fn list(&self) -> Vec<crate::platform::OutputInfo> { self.seen.list() }
+    fn set_default(&self, id: &PcOutputId, roles: &[Role]) -> Result<(), String> { self.seen.set_default(id, roles) }
+    fn volume(&self, id: &PcOutputId) -> Option<(u8, bool)> { self.seen.volume(id) }
+    fn set_volume(&self, id: &PcOutputId, level: u8, muted: bool) -> Result<(), String> {
+        (self.write_volume)(id, level, muted)
+    }
+}
+
+#[test]
+fn moving_the_pc_slider_preserves_a_windows_mute_since_the_last_poll() {
+    use crate::platform::Outputs;
+    let seen = FakePlatform::new();
+    let live = FakePlatform::new();
+    let endpoint = live.clone();
+    let mut platform = seen.platform();
+    platform.outputs = Arc::new(PolledOutputs {
+        seen: seen.clone(),
+        write_volume: Box::new(move |id, level, muted| endpoint.set_volume(id, level, muted)),
+    });
+    let mut r = Rig::with_platform(App::for_tests(), seen, platform);
+    let owner = crate::model::panel::panel(&r.driver.scene()).place.volume.unwrap().owner.unwrap();
+    let speakers = output(SPEAKERS);
+    live.set_volume(&speakers, 40, true).unwrap();
+    r.send(Command::SetVolume { owner, level: 8 });
+    assert_eq!(live.volume(&speakers), Some((8, true)), "moving the PC slider cleared the live mute");
+}
+
+#[test]
+fn a_speaker_level_reaches_the_driver_when_windows_refuses_the_endpoint_write() {
+    let seen = FakePlatform::new();
+    let (attempted, attempts) = unbounded();
+    let mut platform = seen.platform();
+    platform.outputs = Arc::new(PolledOutputs {
+        seen,
+        write_volume: Box::new(move |id, level, muted| {
+            let _ = attempted.send((id.clone(), level, muted));
+            Err("endpoint unavailable".into())
+        }),
+    });
+    let app = App::for_tests();
+    let (pushed, pushes) = unbounded();
+    app.set_windows_volume_push(move |mb, muted| { pushed.send((mb, muted))?; Ok(()) });
+    let engine = crate::engine::Engine::start(app.clone(), platform).unwrap();
+    app.speaker_reported_level(Some(43), Some(true));
+    assert_eq!(attempts.recv_timeout(WAIT).unwrap(), (output(OURS), 43, true));
+    let push = pushes.recv_timeout(Duration::from_secs(2));
+    engine.quit();
+    assert_eq!(push, Ok((crate::volume_sync::sonos_to_millibels(43), true)), "the fallback missed the speaker change");
+}
+
 #[test]
 fn relaunch_uses_the_pc_output_chosen_in_windows_while_the_app_was_closed() {
     use crate::platform::{fake::MONITOR, Outputs};
@@ -1375,6 +1435,30 @@ fn quitting_returns_calls_the_person_put_on_the_app_output() {
     assert_eq!(r.windows.calls_output(), Some(output(OURS)));
     r.send(Command::Quit);
     assert_eq!(r.windows.calls_output(), Some(output(SPEAKERS)));
+}
+
+#[test]
+fn quitting_returns_each_windows_role_to_its_original_output() {
+    use crate::platform::{fake::MONITOR, Outputs, ALL_ROLES};
+    let windows = FakePlatform::new();
+    windows.set_output_on(MONITOR, true);
+    windows.set_default(&output(MONITOR), &[Role::Multimedia]).unwrap();
+    windows.set_default(&output(HEADPHONES), &[Role::Communications]).unwrap();
+    let defaults = || ALL_ROLES.iter().map(|&role| windows.default_for(role).unwrap()).collect::<Vec<_>>();
+    let original = defaults();
+    assert_eq!(original, [output(SPEAKERS), output(MONITOR), output(HEADPHONES)]);
+
+    let mut cfg = remembered();
+    cfg.play_calls = true;
+    let app = App::with_settings(App::test_config(), cfg, None, None);
+    app.capture_tap.get_or_init(|| tap::Tap::with_frames(WIRE_SAMPLE_RATE as usize / 2));
+    let mut driver = PlaceDriver::new(app, windows.platform(), Arc::default(), Instant::now());
+    driver.start(StartKind::Normal);
+    driver.skip(3_010);
+    driver.look();
+    assert!(defaults().iter().all(|id| id == &output(OURS)), "the app must first take every role");
+    driver.command(Surface::Panel, &Command::Quit).unwrap();
+    assert_eq!(defaults(), original, "quit lost the separate multimedia output");
 }
 
 #[test]

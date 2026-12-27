@@ -33,6 +33,17 @@ fn windows_name_follows_the_named_speaker_and_device_presence() {
 }
 
 #[test]
+fn real_time_airplay_without_a_hearing_confirmation_does_not_claim_playback() {
+    let s = samples::named("airplay-recovery");
+    let speaker = s.speaker(&samples::kitchen()).unwrap();
+    assert_eq!(speaker.way, super::situation::WayChoice::AirPlayShort);
+    assert_eq!(speaker.realtime.heard, None);
+    let state = panel::panel(&s).place.state;
+    assert!(!state.text.eq_ignore_ascii_case("Playing"),
+        "unconfirmed Real time AirPlay is labelled {:?}", state.text);
+}
+
+#[test]
 fn short_and_cli_status_use_the_visible_panel_words() {
     for (sample, status, cli) in [
         ("kitchen-playing", "Kitchen: Playing", "Kitchen: Playing · Sonos · about 0.15 s delay · volume 32"),

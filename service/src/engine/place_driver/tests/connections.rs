@@ -1346,6 +1346,50 @@ fn muting_a_volume_only_sendspin_receiver_silences_the_sound() {
 }
 
 #[test]
+fn a_player_that_withdraws_mute_is_quiet_while_the_panel_says_muted() {
+    use crate::model::command::VolumeOwner;
+    use crate::sendspin::{proto, server::test_player, ws::WsMessage};
+    let (mut r, speaker, (peer, heard)) = playing_sendspin_receiver(&["volume"]);
+    for (commands, reported) in [(vec!["volume", "mute"], 61), (vec!["volume"], 62)] {
+        peer.send_text(&serde_json::json!({"type":"client/state", "payload":{"player":{
+            "supported_commands":commands, "volume":reported
+        }}}).to_string()).unwrap();
+        assert!(test_player::eventually(|| r.app.session.lock().unwrap().as_ref()
+            .and_then(|s| s.level_on_connect()) == Some(reported)));
+    }
+    let tone = crate::http_server::PcmFrame(Arc::new(12_000i16.to_le_bytes().repeat(882 * 2 * 4)));
+    let hub = r.app.hub.clone();
+    let mut remote_zero = false;
+    let mut next_peak = || {
+        let deadline = Instant::now() + WAIT;
+        hub.publish(tone.clone());
+        loop {
+            match heard.recv_deadline(deadline).unwrap() {
+                WsMessage::Binary(b) => {
+                    if remote_zero { return 0; }
+                    return b[9..].chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs()).max().unwrap();
+                }
+                WsMessage::Text(text) => {
+                    let msg: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    if msg == proto::player_command_volume(0) { remote_zero = true; }
+                }
+                _ => {}
+            }
+        }
+    };
+    let deadline = Instant::now() + WAIT;
+    while next_peak() == 0 { assert!(Instant::now() < deadline, "the receiver never heard the input tone"); }
+    let _ = r.driver.command(Surface::Panel, &Command::SetMuted { owner: VolumeOwner::Speaker(speaker), muted: true });
+    let deadline = Instant::now() + std::time::Duration::from_secs(1);
+    let mut peak = next_peak();
+    while Instant::now() < deadline { peak = next_peak(); }
+    let muted = r.app.vsync.is_muted();
+    r.send(Command::StayOnThisPc);
+    r.settle();
+    assert!(!muted || peak == 0, "panel says Muted after the player withdrew mute, received peak {peak}");
+}
+
+#[test]
 fn a_player_leaving_for_another_server_ends_playing_in_the_panel() {
     let (mut r, speaker, (peer, _heard)) = playing_sendspin_receiver(&["volume", "mute"]);
     peer.send_text(&serde_json::json!({"type":"client/goodbye", "payload":{"reason":"another_server"}}).to_string()).unwrap();
@@ -1356,6 +1400,53 @@ fn a_player_leaving_for_another_server_ends_playing_in_the_panel() {
     let state = r.driver.situation();
     assert!(!(state.place_speaker() == Some(&speaker) && state.doing == Doing::Playing),
         "panel still shows Playing on the player that sent goodbye");
+}
+
+#[test]
+fn a_sendspin_players_saved_limit_survives_returning_to_software_volume() {
+    use crate::sendspin::{server::test_player, ws::WsMessage};
+    let (mut r, speaker, (peer, heard)) = playing_sendspin_receiver(&[]);
+    let id = speaker.as_str();
+    let session_level = || r.app.session.lock().unwrap().as_ref().and_then(|s| s.level_on_connect());
+    r.app.set_speaker_volume(100);
+    assert!(test_player::eventually(|| session_level() == Some(100)));
+    let mut settings = r.app.speaker_settings(id);
+    settings.volume_limit = Some(50);
+    r.app.set_speaker_settings(id, settings);
+    r.app.apply_bound_volume_limit(&[id.to_owned()]);
+    assert!(test_player::eventually(|| session_level() == Some(50)));
+    let tone = crate::http_server::PcmFrame(Arc::new(12_000i16.to_le_bytes().repeat(882 * 2 * 4)));
+    let next_peak = || {
+        r.app.hub.publish(tone.clone());
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let WsMessage::Binary(b) = heard.recv_deadline(deadline).unwrap() {
+                return b[9..].chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs()).max().unwrap();
+            }
+        }
+    };
+    let deadline = Instant::now() + WAIT;
+    let limited = loop {
+        let peak = next_peak();
+        if peak > 0 && peak < 12_000 { break peak; }
+        assert!(Instant::now() < deadline, "the saved limit never reached the samples");
+    };
+    for remote in [true, false] {
+        let commands = if remote { vec!["volume"] } else { vec![] };
+        peer.send_text(&serde_json::json!({"type":"client/state","payload":{"player":{
+            "supported_commands":commands
+        }}}).to_string()).unwrap();
+        assert!(test_player::eventually(|| matches!(r.app.session.lock().unwrap().as_ref(),
+            Some(crate::app::ActiveSession::Sendspin(s)) if s.accepts_volume() == remote)));
+    }
+    // Read past any chunk already on the wire during the handover.
+    while heard.try_recv().is_ok() {}
+    let mut peak = 0;
+    for _ in 0..8 { peak = next_peak(); }
+    assert_eq!(r.app.volume_limit(id), Some(50));
+    r.send(Command::StayOnThisPc);
+    r.settle();
+    assert!(peak > 0 && peak <= limited, "saved limit 50 gave peak {limited} before handover and {peak} afterwards");
 }
 
 #[test]

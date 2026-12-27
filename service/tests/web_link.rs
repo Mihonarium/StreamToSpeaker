@@ -30,6 +30,40 @@ fn web_link(profile: &Path, flags: &[&str]) -> Output {
         .expect("running stream-to-speaker --web-link")
 }
 
+#[cfg(not(windows))]
+#[test]
+fn a_fresh_headless_start_names_a_way_to_choose_a_speaker_that_is_available() {
+    use std::time::{Duration, Instant};
+    let profile = profile("no-speaker");
+    let config = profile.join("Roaming/StreamToSpeaker");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("config.json"), r#"{"check_for_updates":false}"#).unwrap();
+    let log = profile.join("console.txt");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_stream-to-speaker"))
+        .args(["--headless", "--no-interactive", "--source", "sine", "--no-discovery", "--no-airplay", "--no-sendspin",
+            "--bind", "127.0.0.1", "--advertise-ip", "127.0.0.1", "--port", "0"])
+        .env("APPDATA", profile.join("Roaming")).env("LOCALAPPDATA", profile.join("Local"))
+        .env_remove("RUST_LOG").stdin(Stdio::null()).stdout(Stdio::null())
+        .stderr(std::fs::File::create(&log).unwrap()).spawn().unwrap();
+    let until = Instant::now() + Duration::from_secs(8);
+    let text = loop {
+        let text = std::fs::read_to_string(&log).unwrap();
+        if text.contains("no speaker selected") || Instant::now() >= until || child.try_wait().unwrap().is_some() { break text; }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let exited = child.try_wait().unwrap();
+    if exited.is_none() { child.kill().unwrap(); }
+    child.wait().unwrap();
+    let _ = std::fs::remove_dir_all(&profile);
+    assert!(exited.is_none() && text.contains("stream server listening"), "headless startup failed: {text}");
+    for line in text.lines().filter(|l| l.contains("no speaker selected")) {
+        let offers_disabled_control = ["GUI", "web UI", "/api/select"].iter().any(|way| line.contains(way));
+        let gives_startup_step = ["--player", "--web", "--headless", "restart", "enable"].iter().any(|step| line.contains(step));
+        assert!(!offers_disabled_control || gives_startup_step,
+            "headless guidance offers only unavailable controls: {line}");
+    }
+}
+
 /// Standard output, which must be the link alone on one line (scripts take
 /// it as it is), and the link's key.
 fn link_and_key(out: &Output, prefix: &str) -> (String, String) {
@@ -58,6 +92,21 @@ fn files_under(dir: &Path) -> Vec<(PathBuf, String)> {
         }
     }
     out
+}
+
+#[test]
+fn a_link_printed_with_phone_control_off_explains_when_it_can_control_the_app() {
+    let profile = profile("phone-off");
+    let config = profile.join("Roaming/StreamToSpeaker");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("config.json"), r#"{"phone_enabled":false}"#).unwrap();
+    let out = web_link(&profile, FLAGS);
+    link_and_key(&out, "http://192.0.2.10:5999/r/");
+    let note = String::from_utf8(out.stderr).unwrap();
+    let _ = std::fs::remove_dir_all(&profile);
+    assert!(!note.contains("Anyone with this link can control")
+        || ["turn on", "enabled", " is on", " is off", "--web "].iter().any(|step| note.to_lowercase().contains(step)),
+        "printed for disabled phone control: {}", note.trim());
 }
 
 #[test]
