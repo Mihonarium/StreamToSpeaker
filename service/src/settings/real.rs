@@ -692,6 +692,10 @@ impl SettingsPort for AppSettings {
         let address = app.find_manual_speaker(id).map(|m| m.host).or_else(||
             app.speaker_view_opts(true).speakers.into_iter().find(|s| s.id == id).map(|s| s.ip));
         let ids = self.transport_ids(id);
+        // Nothing is kept under the id of a receiver that announces another
+        // speaker's identity (see `change_speaker`): its page offers no
+        // setting that would have to be kept.
+        let kept = !crate::airplay::discovery::is_instance_id(id);
         let (saved_password, saved_pairing) = {
             let cfg = app.user_config.lock().unwrap();
             let has = |table: &str, id: &str| {
@@ -712,10 +716,11 @@ impl SettingsPort for AppSettings {
                 connection: Some(connection.to_string()),
             },
             row,
-            volume_limit: Some(stored.volume_limit.unwrap_or(100).min(100)),
-            tone: Some((tone.bands_db[0], tone.bands_db[crate::equalizer::EQ_BANDS - 1])),
-            song_titles,
-            show_as: Some(stored.show_as.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| shown_name.clone())),
+            volume_limit: kept.then(|| stored.volume_limit.unwrap_or(100).min(100)),
+            tone: kept.then(|| (tone.bands_db[0], tone.bands_db[crate::equalizer::EQ_BANDS - 1])),
+            song_titles: song_titles.filter(|_| kept),
+            show_as: kept.then(|| stored.show_as.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| shown_name.clone())),
+            can_hide: kept,
             allowed: self.allowed_on_page(id).into_iter().map(|(_, d)| Allowed { name: d.name, address: d.address.to_string() }).collect(),
             group: self.group_rooms(id),
         })

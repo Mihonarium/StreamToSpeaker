@@ -319,9 +319,12 @@ impl StreamHub {
     /// Publish a PCM frame to all subscribers, dropping any whose channel
     /// is closed. A fetch whose queue is full loses its oldest audio; an
     /// in-process consumer whose queue is full doesn't get this frame.
-    pub fn publish(&self, frame: PcmFrame) {
+    /// Returns how many subscribers took the frame: with none, it went to
+    /// nobody.
+    pub fn publish(&self, frame: PcmFrame) -> usize {
         use std::sync::atomic::Ordering;
         let frames = frame.0.len() / 4;
+        let mut taken = 0;
         let mut subs = self.subscribers.lock().unwrap();
         subs.retain(|sub| {
             // The oldest packet of a fetch's queue goes, and is counted.
@@ -358,7 +361,10 @@ impl StreamHub {
                 sent => sent,
             };
             match sent {
-                Ok(()) => true,
+                Ok(()) => {
+                    taken += 1;
+                    true
+                }
                 Err(crossbeam_channel::TrySendError::Full(_)) => {
                     // Drop the frame for this slow subscriber; they'll
                     // catch up.  We keep them subscribed.
@@ -375,6 +381,7 @@ impl StreamHub {
                 }
             }
         });
+        taken
     }
 
     /// Disconnect the HTTP stream clients whose peer IP matches `pred`.

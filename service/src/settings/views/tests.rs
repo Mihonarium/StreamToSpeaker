@@ -753,6 +753,43 @@ fn the_restricted_listening_choice_accounts_for_readers_on_this_pc() {
         "restricted listener description omits this PC: {words:?}");
 }
 
+/// Settings tells someone to choose the app's output device in Windows only
+/// while Windows has that device. While it is missing or turned off, the
+/// same place says how to put it back, with the button that does. (The
+/// pages that say it beside a speaker that plays, the welcome's last step
+/// and *Can't hear it?*, don't show it then: with the device missing the
+/// sound is on this PC.)
+#[test]
+fn the_step_that_names_the_windows_device_shows_only_while_it_is_there() {
+    let pick = "Set its output device in Windows to the one with “Stream To Speaker” in its name.";
+    let settings = |sample: &str| {
+        let port = scripted(|s| s.general.what_plays = Some(WhatPlays::OnlySentApps));
+        H::new(port.clone(), Box::new(SettingsView::new(port)), snap(sample))
+    };
+    let select = "Select apps in Windows…";
+    let ordinary = settings("kitchen-playing");
+    assert!(ordinary.shows(pick) && ordinary.has(select));
+    for (sample, title, way_back, button, asked) in [
+        ("repair-needed", "The Stream To Speaker output device is missing", "Repair puts it back; it needs administrator approval.",
+            "Repair", Asked::Command(Command::RepairOutput)),
+        ("repair-unavailable", "The Stream To Speaker output device is missing", "Reinstall the app to put it back.",
+            "Open the download page", Asked::Open(Open::DownloadPage)),
+        ("output-turned-off", "The Stream To Speaker output device is turned off in Windows", "Repair turns it back on.",
+            "Repair", Asked::Command(Command::TurnOnOutput)),
+    ] {
+        let mut h = settings(sample);
+        assert!(!h.shows(pick) && !h.has(select) && !h.shows("Turn it back on in Windows"), "{sample}");
+        assert!(h.shows(title) && h.shows(way_back), "{sample}");
+        // The line about an update, at the top of Settings, can have a button
+        // of the same name: the one to press is under the note's title.
+        let note = h.texts.iter().find(|t| t.text.contains(title)).unwrap().rect;
+        let at = h.texts.iter().filter(|t| t.text == button).map(|t| t.rect).find(|r| r.top() >= note.bottom())
+            .unwrap_or_else(|| panic!("{sample}: no {button:?} under the note")).center();
+        h.click_at(at);
+        assert_eq!(h.asks(), [asked], "{sample}");
+    }
+}
+
 #[test]
 fn listening_choices_are_visible_in_order_on_both_pages() {
     use crate::user_config::ListeningMode::*;
@@ -3078,6 +3115,8 @@ fn welcome_and_playback_status_follow_the_same_speaker_and_sound() {
         let mut scene = snap(sample).scene.clone();
         scene.playback_issue = issue;
         scene.situation.first_run = Some(FirstRunStep::Three { speaker: scene.situation.place_speaker().unwrap().clone() });
+        // The person said *I heard it*: the title may say that the speaker plays.
+        scene.situation.heard_at_welcome = true;
         let h = welcome_page(Arc::new(crate::model::view::view(scene, None, false, 1)));
         assert_eq!(h.snap.panel.place.state.text, expected, "{sample}");
         assert_eq!(crate::model::phone::status(&h.snap).place.state, expected);
@@ -3089,6 +3128,32 @@ fn welcome_and_playback_status_follow_the_same_speaker_and_sound() {
             assert_eq!(bar.title, h.snap.panel.place.name);
             assert_eq!(bar.line.as_deref(), Some(expected));
         }
+    }
+}
+
+/// The README tells a newcomer which sentence to expect after *I heard it*.
+/// The welcome says it only while something plays on this PC (on a first
+/// start often nothing does, the chime being the app's own sound): the
+/// README promises it on the same condition.
+#[test]
+fn the_readme_promises_the_welcomes_now_plays_sentence_as_the_welcome_gives_it() {
+    use crate::model::situation::FirstRunStep;
+    let title = "Kitchen now plays this PC’s sound";
+    let after_i_heard_it = |sample: &str| {
+        let mut scene = snap(sample).scene.clone();
+        scene.situation.first_run = Some(FirstRunStep::Three { speaker: sid("kitchen") });
+        scene.situation.heard_at_welcome = true;
+        let h = welcome_page(Arc::new(crate::model::view::view(scene, None, false, 1)));
+        h.view.bar(&h.snap).title
+    };
+    assert_eq!(after_i_heard_it("kitchen-playing"), title);
+    assert_ne!(after_i_heard_it("kitchen-nothing-playing"), title, "with nothing playing the welcome doesn’t say it");
+    let readme = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../README.md")).unwrap();
+    let words = readme.split_whitespace().collect::<Vec<_>>().join(" ");
+    let promises: Vec<&str> = words.split(". ").filter(|sentence| sentence.contains("now plays this PC’s sound")).collect();
+    assert!(!promises.is_empty(), "set-up: the README quotes the sentence");
+    for sentence in promises {
+        assert!(sentence.contains("I heard it") && sentence.contains("once something is playing"), "{sentence}");
     }
 }
 

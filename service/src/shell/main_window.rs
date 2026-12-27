@@ -569,6 +569,10 @@ mod tests {
         let mut checked = Vec::new();
         for attribute in ["srcset=\"", "src=\""] {
             let name = picture.split_once(attribute).unwrap().1.split_once('"').unwrap().0;
+            // The README names its pictures by web address, so that a copy
+            // outside the repository opens them too: the file is the path
+            // after the branch.
+            let name = name.rsplit_once("/main/").map_or(name, |(_, path)| path);
             let mut decoder = png::Decoder::new(std::fs::File::open(root.join(name)).unwrap());
             decoder.set_transformations(png::Transformations::normalize_to_color8());
             let mut reader = decoder.read_info().unwrap();

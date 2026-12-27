@@ -91,6 +91,7 @@ impl ScriptedEngine {
                 sit.spot = Spot::Speaker(speaker.clone());
                 scene.volume.place = level.map(super::facts::Level::at);
                 sit.first_run = Some(Step::Three { speaker });
+                sit.heard_at_welcome = level.is_some() && matches!(command, Command::FirstRunAction(Act::Heard));
             }
             (Command::FirstRunAction(Act::ChooseAnother), Some(Step::Two { .. })) => sit.first_run = Some(Step::One),
             (Command::FirstRunAction(Act::StartAtSignIn(on)), _) => scene.start_at_sign_in = *on,

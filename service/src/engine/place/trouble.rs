@@ -14,6 +14,11 @@ impl Core {
             l.system && l.output == OutputRef::Ours && l.peak > LEVEL_THRESHOLD) {
             self.system_alert.get_or_insert((now.mono_ms, now.mono_ms)).1 = now.mono_ms;
         }
+        // Quiet sound is heard at the speaker too: it is no silence for the
+        // stream's rest.
+        if levels.iter().any(|l| !l.system && l.output == OutputRef::Ours && l.peak >= FAINTEST_SOUND) {
+            self.last_faint_wall = Some(now.wall);
+        }
         let changes = self.detector.sample(now.mono_ms, &levels);
         self.sound_changes(changes, w, now, out);
     }
@@ -123,8 +128,10 @@ impl Core {
     }
 
     /// Why speaker `k` can't play what starts now, where the app knows it
-    /// without trying, and when the app saw that happen (`None` where it
-    /// only found it so).
+    /// without trying, and the time for the note when the sound moves for
+    /// it: this moment (`None` where the note gives no time). When the app
+    /// learned of the cause is not that time: a room can be taken into a
+    /// group hours before sound starts.
     pub(super) fn known_cant_play(&self, k: &SpeakerId, w: &World, now: Clock) -> Option<(Cause, Option<LocalTime>)> {
         if let Some(why) = self.known_away(k, w, now) {
             return Some((Cause::NotRespondingAtStart { speaker: k.clone(), why }, Some(now.local)));
@@ -133,8 +140,8 @@ impl Core {
         if let Some(who) = rec.busy.clone() {
             return Some((Cause::PlayingElse { speaker: k.clone(), who }, None));
         }
-        if let Some((with, at)) = rec.grouped.clone() {
-            return Some((Cause::GroupedInto { speaker: k.clone(), with }, Some(at)));
+        if let Some(with) = rec.grouped.clone() {
+            return Some((Cause::GroupedInto { speaker: k.clone(), with }, Some(now.local)));
         }
         if rec.may_be_in_use.is_some() {
             return Some((Cause::Disconnected { speaker: k.clone() }, None));
@@ -338,8 +345,9 @@ impl Core {
         if self.input_active(now) {
             // It ends the stream as it moves the sound: the try on its way
             // is no longer wanted, and the connection the tries were for is
-            // let go.
-            self.switched_to_pc(k.clone(), t.cause, Some(t.at), true, w, now, out);
+            // let go. The note's time is this moment, when the sound moves,
+            // not the start of the tries.
+            self.switched_to_pc(k.clone(), t.cause, Some(now.local), true, w, now, out);
             if t.blocked_here {
                 self.away_is_blocked_here(&k);
             }
@@ -429,7 +437,7 @@ impl Core {
         match &cause {
             Cause::PlayingElse { who, .. } => self.rec(&k).busy = Some(who.clone()),
             Cause::Disconnected { .. } => self.rec(&k).may_be_in_use = Some(now.wall),
-            Cause::GroupedInto { with, .. } => self.rec(&k).grouped = Some((with.clone(), now.local)),
+            Cause::GroupedInto { with, .. } => self.rec(&k).grouped = Some(with.clone()),
             _ => {}
         }
         if self.input_active(now) {
@@ -645,7 +653,7 @@ impl Core {
             SpeakerSignal::GroupedInto { with } => {
                 // A group report can explain why an idle room is absent.
                 // Only playback evidence can end an established stream.
-                self.rec(&id).grouped = Some((with, now.local));
+                self.rec(&id).grouped = Some(with);
             }
             SpeakerSignal::LeftGroup => {
                 let rec = self.rec(&id);

@@ -484,6 +484,7 @@ impl Core {
                 if self.first_run == FirstRun::One {
                     self.no_speaker_chosen = false;
                     self.pick_failed = None;
+                    self.welcome_heard = None;
                     if self.speaker_world(&k, w).is_some_and(|s| !s.can_chime) {
                         self.leave_first_run_step(out);
                         self.first_run = FirstRun::Two { level: None, speaker: k };
@@ -504,7 +505,10 @@ impl Core {
                 }
             }
             FirstRunAction::Heard | FirstRunAction::UseWithoutChecking => {
-                if let FirstRun::Two { speaker: k, .. } = self.first_run.clone() {
+                if let FirstRun::Two { speaker: k, level } = self.first_run.clone() {
+                    // Only *I heard it*, after a chime, is the person's word
+                    // that the speaker plays what this PC sends.
+                    self.welcome_heard = (act == FirstRunAction::Heard && level.is_some()).then(|| k.clone());
                     // *Volume on Kitchen* set the chime's level: the sound
                     // starts on Kitchen at it. Without a chime there is no
                     // slider, and the speaker keeps its own level.
@@ -532,6 +536,7 @@ impl Core {
             FirstRunAction::ShowAgain => {
                 self.leave_first_run_step(out);
                 self.first_run = FirstRun::One;
+                self.welcome_heard = None;
                 self.first_run_done = false;
                 out.push(Do::Save);
             }

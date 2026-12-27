@@ -971,7 +971,7 @@ fn a_missing_device_without_repair_points_to_an_action_that_can_install_it() {
 #[test]
 fn lasting_notes_and_repairs() {
     for (state, mark, title, body, button) in [
-        (RepairNow::Unavailable, Mark::Warn, "The Stream To Speaker output device is missing", "Turn it back on in Windows’ sound settings, or reinstall the app.", Some(("Open Windows’ sound settings", Command::Open(Open::SoundSettings)))),
+        (RepairNow::Unavailable, Mark::Warn, "The Stream To Speaker output device is missing", "Reinstall the app to put it back.", Some(("Open the download page", Command::Open(Open::DownloadPage)))),
         (RepairNow::NotAsked, Mark::Warn, "The Stream To Speaker output device is missing", "The sound stays on this PC. Repair puts it back; it needs administrator approval.", Some(("Repair", Command::RepairOutput))),
         (RepairNow::TurnedOff, Mark::Warn, "The Stream To Speaker output device is turned off in Windows", "Repair turns it back on.", Some(("Repair", Command::TurnOnOutput))),
         (RepairNow::TurnOnFailed, Mark::Warn, "The Stream To Speaker output device is turned off in Windows", "Windows didn’t turn it back on. Turn it on in Windows’ sound settings.", Some(("Open Windows’ sound settings", Command::Open(Open::SoundSettings)))),
@@ -2066,7 +2066,7 @@ fn other_devices_notes_and_actions() {
         ("listening-refused", "Kitchen lists Kitchen Sub (192.168.1.51) as part of its group. It tried to play the stream and wasn’t allowed. Once allowed, it can play the stream whenever Kitchen plays. Allowing all devices applies to every speaker until you change this in Settings.", vec!["Allow Kitchen Sub", "Always allow other devices", "Show 2 more"]),
         ("listening-blocked", "Kitchen Sub is blocked from playing the stream.", vec!["Undo"]),
         ("listening-any", "Other devices can play the stream, and the app won’t tell you.", vec!["Undo"]),
-        ("listening-others-blocked", "Only Kitchen, the rooms grouped with it and devices you allow can play the stream.", vec!["Undo"]),
+        ("listening-others-blocked", "Besides this PC, only Kitchen, the rooms grouped with it and devices you allow can play the stream.", vec!["Undo"]),
     ] {
         let line = panel(&named(sample)).notice.unwrap();
         assert_eq!(line.text, sentence);

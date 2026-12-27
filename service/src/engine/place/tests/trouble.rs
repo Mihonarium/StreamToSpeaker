@@ -824,6 +824,122 @@ fn a_short_alert_from_a_selected_app_stays_off_the_pc_speakers() {
         "Mail's selected-speaker alert was replayed on this PC");
 }
 
+/// The stream rests half an hour after the last sound at the speaker, loud
+/// or quiet. Silence, sound too quiet for the speaker to play, Windows' own
+/// sounds and sound on this PC's outputs don't hold it.
+#[test]
+fn only_silence_at_the_speaker_lets_the_stream_rest() {
+    // `minutes` of one level, sampled twice a second; whether the stream was taken off Kitchen in them.
+    let feed = |r: &mut Rig, minutes: u64, level: &Option<Level>| {
+        for _ in 0..(minutes * 60 * 2) {
+            r.now = r.now.later(500);
+            r.event(Event::Sound(level.iter().cloned().collect()));
+        }
+        r.take().iter().any(|d| matches!(d, Do::StopSending { speaker, take_off: true } if speaker == &id(K)))
+    };
+    let level = |output: OutputRef, peak: f32, system: bool| Some(Level { app: AppKey::new(SPOTIFY), output, peak, system });
+    let on_kitchen = || {
+        let mut r = Rig::playing_on_kitchen();
+        r.w.settings.switch_back_after_quiet = false;
+        r
+    };
+    for (name, level, rests) in [
+        ("a quiet track", level(OutputRef::Ours, 0.001, false), false),
+        ("the quietest sound a speaker gets", level(OutputRef::Ours, numbers::FAINTEST_SOUND, false), false),
+        ("silence", None, true),
+        ("an app that is open and plays nothing", level(OutputRef::Ours, 0.0, false), true),
+        ("less than a speaker can play", level(OutputRef::Ours, numbers::FAINTEST_SOUND / 2.0, false), true),
+        ("Windows’ own quiet sounds", level(OutputRef::Ours, 0.001, true), true),
+        ("a quiet track on this PC’s speakers", level(OutputRef::Pc(out("speakers")), 0.001, false), true),
+    ] {
+        assert_eq!(feed(&mut on_kitchen(), 31, &level), rests, "{name}");
+    }
+    // The half hour counts from the end of the quiet sound.
+    let mut r = on_kitchen();
+    assert!(!feed(&mut r, 20, &level(OutputRef::Ours, 0.001, false)), "while the quiet track plays");
+    assert!(!feed(&mut r, 20, &None), "twenty minutes after it ended");
+    assert!(feed(&mut r, 11, &None), "half an hour after it ended");
+}
+
+/// The time a fallback note gives is the minute the sound moved to this PC,
+/// whatever came before the move: tries or a try at the sound's start that
+/// began a minute earlier, a cause the app has known for over an hour, half
+/// an hour with nothing playing.
+#[test]
+fn a_fallback_notes_time_is_the_minute_the_sound_moved() {
+    /// Five seconds are left in this minute.
+    fn late_in_the_minute(r: &mut Rig) {
+        r.wait((55_000 - r.now.wall.0).rem_euclid(60_000) as u64);
+    }
+    /// Time passes, at most 40 minutes, until the sound is on this PC.
+    fn until_moved(r: &mut Rig) {
+        for _ in 0..(40 * 60 * 4) {
+            if r.sit().spot == this_pc() { return; }
+            r.wait(250);
+        }
+    }
+    // What came before, ending at the moment the app learned of the cause
+    // or began to try; then what moves the sound.
+    let cases: [(&str, fn() -> Rig, fn(&mut Rig)); 6] = [
+        ("the speaker stopped responding and the tries ended in the next minute", || {
+            let mut r = Rig::playing_on_kitchen();
+            late_in_the_minute(&mut r);
+            r.speaker(K, SpeakerSignal::NotResponding);
+            r
+        }, until_moved),
+        ("the try at a sound’s start failed in the next minute", || {
+            let mut r = rested();
+            late_in_the_minute(&mut r);
+            r.play(SPOTIFY);
+            r
+        }, |r| {
+            r.wait(8_000);
+            r.end(Purpose::SoundStarted, Ended::NotResponding);
+        }),
+        ("the speaker was taken into a group long before sound started", || {
+            let mut r = rested();
+            r.speaker(K, SpeakerSignal::GroupedInto { with: "Living Room".into() });
+            r
+        }, |r| {
+            r.wait_long(85 * 60_000);
+            r.play(SPOTIFY);
+        }),
+        ("the speaker was known to be away minutes before sound started", || {
+            let mut r = dropped();
+            r.wait(2_000);
+            r.pause_by_hand(SPOTIFY);
+            r.wait(9_000);
+            assert_eq!(r.sit().away, Some(Away::NotResponding), "set-up: the tries ended with nothing playing");
+            r
+        }, |r| {
+            r.wait_long(5 * 60_000);
+            r.play(SPOTIFY);
+        }),
+        ("the speaker asked for its code while it played", || {
+            let mut r = Rig::playing_on_kitchen();
+            late_in_the_minute(&mut r);
+            r
+        }, |r| {
+            r.wait(8_000);
+            r.speaker(K, SpeakerSignal::AsksSecret(Secret::Code));
+        }),
+        ("nothing played for half an hour, with the Settings option on", || {
+            let mut r = Rig::on_kitchen();
+            r.w.settings.switch_back_after_quiet = true;
+            r
+        }, until_moved),
+    ];
+    for (name, before, moves) in cases {
+        let mut r = before();
+        let earlier = r.now.local;
+        assert_eq!(r.sit().spot, Spot::Speaker(id(K)), "set-up, {name}: the sound hasn’t moved yet");
+        moves(&mut r);
+        assert_eq!(r.sit().spot, this_pc(), "set-up, {name}: the sound moved");
+        assert_ne!(r.now.local, earlier, "set-up, {name}: it moved in another minute");
+        assert_eq!(r.sit().note.and_then(|n| n.at), Some(r.now.local), "{name}");
+    }
+}
+
 #[test]
 fn the_time_of_a_fallback_is_when_the_sound_moves() {
     use crate::model::{panel::{panel, About}, samples};

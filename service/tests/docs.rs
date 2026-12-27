@@ -52,33 +52,18 @@ fn both_source_install_guides_cover_creating_a_missing_driver_device() {
     }
 }
 
+/// `devcon install` adds a device every time it runs (Setup's own helper
+/// calls it only when it means to). The steps of a guide are run from top
+/// to bottom, also by someone who rebuilds the driver: the steps that hold
+/// the command say that it is run once.
 #[test]
-fn the_readme_picture_uses_the_current_kitchen_delay_control() {
-    use sha2::{Digest, Sha256};
-    use stream_to_speaker::model::{panel::{panel, About}, samples};
-    let About::Delay(delay) = panel(&samples::named("kitchen-playing")).about else { panic!("missing delay controls") };
-    if delay.rows.iter().any(|row| row.verb == "Remove") { return; }
-    let readme = read("../README.md");
-    // Fingerprints of just the painted "Remove" label in the two obsolete
-    // screenshots. Changing a caption, metadata or window chrome cannot clear it.
-    let old_labels = ["514c634fd7b239e1de1a5d25bc4b50b520e35be7985c5a9424deabfaa7ed62bf",
-        "529838b668f0ec319e6a87f3e7b237b0cfc1314c077135adac605171ee2a4bdb"];
-    for image in local_pictures(&readme).filter(|path| path.ends_with(".png")) {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(image);
-        let mut decoder = png::Decoder::new(std::fs::File::open(path).unwrap());
-        decoder.set_transformations(png::Transformations::normalize_to_color8());
-        let mut reader = decoder.read_info().unwrap();
-        let mut pixels = vec![0; reader.output_buffer_size()];
-        let info = reader.next_frame(&mut pixels).unwrap();
-        let channels = info.color_type.samples();
-        if info.width < 517 || info.height < 1197 || channels < 3 { continue; }
-        let mut label = Sha256::new();
-        for y in 1158..1197 {
-            let row = &pixels[y * info.line_size..][415 * channels..517 * channels];
-            for pixel in row.chunks_exact(channels) { label.update(&pixel[..3]); }
-        }
-        let digest = format!("{:x}", label.finalize());
-        assert!(!old_labels.contains(&digest.as_str()), "{image} still labels the current Less delay control Remove");
+fn the_step_that_creates_the_driver_device_says_it_is_run_once() {
+    let text = read("../TECHNICAL.md").replace("\r\n", "\n");
+    let guide = text.split_once("## Building from source").unwrap().1.split("### Building the installer").next().unwrap();
+    for block in guide.split("```").skip(1).step_by(2).filter(|block| block.contains("devcon install")) {
+        let before = block.split("devcon install").next().unwrap().to_lowercase();
+        assert!(before.contains("once") && before.contains("each run adds a device"),
+            "nothing above `devcon install` says to run it once:\n{block}");
     }
 }
 

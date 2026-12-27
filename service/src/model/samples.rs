@@ -84,6 +84,7 @@ pub fn scene() -> Scene {
             popups: Popups::default(),
             window_close_explained: false,
             first_run: None,
+            heard_at_welcome: false,
         },
         outputs: vec![output],
         speakers: vec![seen(kitchen(), "Kitchen")],
@@ -356,7 +357,10 @@ pub fn named(name: &str) -> Scene {
             }
         }
         "pc-welcome-chime" => s.situation.first_run = Some(FirstRunStep::Two { speaker: k, level: Some(25), limit: 100 }),
-        "kitchen-welcome-done" => s.situation.first_run = Some(FirstRunStep::Three { speaker: k }),
+        "kitchen-welcome-done" => {
+            s.situation.first_run = Some(FirstRunStep::Three { speaker: k });
+            s.situation.heard_at_welcome = true;
+        }
         "kitchen-playing" => {
             s.situation.popups.popup = Some(shown(Popup::PlayingOn { speaker: k }));
         }

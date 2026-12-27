@@ -100,6 +100,7 @@ impl Core {
             }
             FirstRun::Three(k) => Some(FirstRunStep::Three { speaker: k.clone() }),
         };
+        let heard_at_welcome = matches!(&self.first_run, FirstRun::Three(k) if self.welcome_heard.as_ref() == Some(k));
         let disconnect_to_speakers = self.headphones.as_ref().is_some_and(|h| {
             if self.after_headphones != AfterHeadphones::StayOnThisPc { return false; }
             let remaining = w.outputs.iter().filter(|o| o.id != h.output);
@@ -125,6 +126,7 @@ impl Core {
             popups,
             window_close_explained: self.window_close_explained,
             first_run,
+            heard_at_welcome,
         }
     }
 
@@ -208,7 +210,9 @@ impl Core {
         if self.device_missing {
             standing.push(Standing::OutputMissing);
         }
-        if let Some(k) = &self.windows_refused {
+        // The note about it says to choose the app's output device in
+        // Windows: only while Windows has that device.
+        if let Some(k) = self.windows_refused.as_ref().filter(|_| !self.device_missing) {
             standing.push(Standing::WindowsDidntSwitch { speaker: k.clone() });
         }
         if let (Some(k), false) = (&self.place, self.device_missing) {

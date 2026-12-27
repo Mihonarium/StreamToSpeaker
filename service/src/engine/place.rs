@@ -217,8 +217,8 @@ struct Rec {
     away: Option<Away>,
     /// It plays something else; with the other PC's name where it says.
     busy: Option<Option<String>>,
-    /// It was taken into another room's group, and when.
-    grouped: Option<(String, LocalTime)>,
+    /// It was taken into another room's group: that room's name.
+    grouped: Option<String>,
     /// It disconnected this PC and can't show what it is doing.
     may_be_in_use: Option<WallTime>,
     /// What its last try found.
@@ -324,6 +324,9 @@ pub struct Core {
     /// First and last loud samples of a system alert waiting for local replay.
     system_alert: Option<(u64, u64)>,
     last_real_wall: Option<WallTime>,
+    /// The last sound at the app's device that was too quiet to count as
+    /// playing (see [`FAINTEST_SOUND`]).
+    last_faint_wall: Option<WallTime>,
     last_switch_wall: Option<WallTime>,
     connections: Vec<Connection>,
     /// The minute after a wake or a start ends here.
@@ -338,6 +341,9 @@ pub struct Core {
     start_look: Option<u64>,
     first_run: FirstRun,
     first_run_done: bool,
+    /// The speaker whose chime the person said they heard at the welcome
+    /// steps (*I heard it*), since the steps began.
+    welcome_heard: Option<SpeakerId>,
     window_close_explained: bool,
     /// A chime on its way: its job, its speaker, and whether the app's own
     /// windows asked for it.
@@ -420,6 +426,7 @@ impl Core {
             detector: Detector::new(),
             system_alert: None,
             last_real_wall: kept.last_sound,
+            last_faint_wall: None,
             last_switch_wall: kept.last_switch,
             connections: Vec::new(),
             grace_until_ms: now.mono_ms + AFTER_WAKE_MS,
@@ -430,6 +437,7 @@ impl Core {
             start_look: None,
             first_run: if first_run_done { FirstRun::Off } else { FirstRun::One },
             first_run_done,
+            welcome_heard: None,
             window_close_explained: kept.window_close_explained,
             chime: None,
             gen: 0,
@@ -642,8 +650,7 @@ impl Core {
                 due.extend(t.next_due());
             }
             Stream::On { since_wall } => {
-                let quiet_from = self.last_real_wall.map_or(*since_wall, |r| r.max(*since_wall));
-                due.push(self.mono_at(quiet_from.plus_ms(STREAM_REST_AFTER_WALL_MS)));
+                due.push(self.mono_at(self.silent_from(*since_wall).plus_ms(STREAM_REST_AFTER_WALL_MS)));
             }
             Stream::Off | Stream::OnPc | Stream::Released => {}
         }
@@ -1026,8 +1033,7 @@ impl Core {
             }
             Stream::Trying(_) => self.tries_due(w, now, out),
             Stream::On { since_wall } => {
-                let quiet_from = self.last_real_wall.map_or(since_wall, |r| r.max(since_wall));
-                if !self.real_at_place(now) && now.wall.ms_since(quiet_from) >= STREAM_REST_AFTER_WALL_MS {
+                if !self.real_at_place(now) && now.wall.ms_since(self.silent_from(since_wall)) >= STREAM_REST_AFTER_WALL_MS {
                     if let Some(k) = self.place.clone() {
                         out.push(Do::StopSending { speaker: k, take_off: true });
                     }
@@ -1076,6 +1082,13 @@ impl Core {
         } else {
             self.now.mono_ms.saturating_add(ahead as u64)
         }
+    }
+
+    /// The stream that began at `since_wall` has carried no sound since this
+    /// moment, not even sound too quiet to count as playing: its half hour
+    /// of rest counts from here.
+    fn silent_from(&self, since_wall: WallTime) -> WallTime {
+        [self.last_real_wall, self.last_faint_wall].into_iter().flatten().fold(since_wall, WallTime::max)
     }
 
     /// Nothing has played and nobody switched since this moment (at the

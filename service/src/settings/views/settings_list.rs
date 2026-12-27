@@ -170,11 +170,28 @@ impl ViewContent for SettingsView {
                     });
                 }
             }
-            if some { sentence(ui, &w!(lang, SetSomeAppsHelp)); }
+            let nothing_to_choose = some && snap.scene.situation.standing.contains(&crate::model::situation::Standing::OutputMissing);
+            if nothing_to_choose {
+                // The device to choose in Windows is missing: in place of
+                // that step and its button, the way to put the device back.
+                let note = crate::model::notes::repair(&snap.scene);
+                sentence(ui, &note.title);
+                sentence(ui, &note.sentence);
+                if let Some(a) = &note.button {
+                    if page_button(&a.label).target(&a.command).show(ui).clicked() {
+                        ask(match &a.command {
+                            crate::model::Command::Open(page) => Ask::Open(page.clone()),
+                            command => Ask::Command(command.clone()),
+                        });
+                    }
+                }
+            } else if some {
+                sentence(ui, &w!(lang, SetSomeAppsHelp));
+            }
             if !some && self.just_turned_off_apps {
                 sentence(ui, &w!(lang, SetSomeAppsStillSet));
             }
-            if page_button(&w!(lang, ChooseApps)).show(ui).clicked() { ask(Ask::Open(Open::VolumeMixer)); }
+            if !nothing_to_choose && page_button(&w!(lang, ChooseApps)).show(ui).clicked() { ask(Ask::Open(Open::VolumeMixer)); }
             gap(ui);
         }
         if let Some(on) = g.play_calls.filter(|_| g.what_plays != Some(WhatPlays::OnlySentApps)) {

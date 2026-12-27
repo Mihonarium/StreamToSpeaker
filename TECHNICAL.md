@@ -60,6 +60,10 @@ shutdown /r /t 0
 
 cd driver
 msbuild StreamToSpeaker.sln /p:Configuration=Release /p:Platform=x64
+# Only on a PC that has no Stream To Speaker output device yet: create it
+# (devcon.exe comes with the WDK). Run this once: each run adds a device.
+devcon install StreamToSpeaker.inf Root\StreamToSpeaker
+# On a PC that has the device, put the new driver on it:
 pnputil /add-driver StreamToSpeaker.inf /install
 
 cd ..\service
@@ -67,6 +71,10 @@ cargo build --release
 .\target\release\stream-to-speaker.exe
 ```
 
+`devcon install` creates the device, and with it the Stream To Speaker output
+device in Windows; `pnputil` alone creates none. Each run of `devcon install`
+adds a device: after a second run Windows shows two Stream To Speaker output
+devices, and only one of them plays.
 `pnputil /add-driver` only stages an upgrade, and the driver's control device
 keeps the loaded image in memory until Windows restarts, so a new driver binary
 only runs after a reboot (disabling and re-enabling the device is not enough).

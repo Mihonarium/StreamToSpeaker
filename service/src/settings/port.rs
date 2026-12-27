@@ -200,6 +200,9 @@ pub struct SpeakerView {
     pub song_titles: Option<bool>,
     /// *Show as*: the name in this app; `None` where it can't be renamed.
     pub show_as: Option<String>,
+    /// *Hide from the list*; false where the app keeps nothing for this
+    /// speaker and so couldn't keep it hidden.
+    pub can_hide: bool,
     /// Devices allowed for this speaker: each gets this PC's sound
     /// whenever the speaker plays. In the order they were allowed.
     pub allowed: Vec<Allowed>,

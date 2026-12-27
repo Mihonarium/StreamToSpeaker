@@ -585,6 +585,55 @@ mod tests {
         assert!(!g.is_granted(ip("192.168.1.50")));
     }
 
+    /// What Settings, the panel and the service guide say about who can play
+    /// the stream is what the gate does: a program on this PC can at any
+    /// time; a device elsewhere only while a speaker plays, by the choice in
+    /// Settings; the speaker that plays and the devices allowed for it can
+    /// while it plays, whatever the choice.
+    #[test]
+    fn the_words_about_who_can_play_the_stream_are_the_gates_rule() {
+        use ListeningMode::*;
+        let reads = |peer: &str, mode, streaming, speaker_plays, granted, blocked|
+            decide(ip(peer).into(), mode, streaming, speaker_plays, at_ten, granted, blocked).is_ok();
+        for mode in [TellMe, AlwaysAllow, AlwaysBlock] {
+            for here in ["127.0.0.1", "::1", "192.168.1.10"] {
+                for speaker_plays in [false, true] {
+                    assert!(reads(here, mode, false, speaker_plays, false, true), "a program on this PC, {mode:?}");
+                }
+            }
+            assert!(!reads("192.168.1.50", mode, true, false, true, false), "no speaker plays, {mode:?}");
+            assert!(reads("192.168.1.50", mode, true, true, true, false), "the speaker that plays or a device allowed for it, {mode:?}");
+            assert_eq!(reads("192.168.1.60", mode, true, true, false, false), mode != AlwaysBlock, "another device while a speaker plays, {mode:?}");
+        }
+        // Settings: each sentence names a reader. What it says of the time
+        // and of the choice is what the gate does for that reader.
+        let said = crate::model::text::t!(crate::model::text::Lang::English, ListeningExplanation);
+        let modes = [TellMe, AlwaysAllow, AlwaysBlock];
+        for (who, peer, granted) in [("a device on this network", "192.168.1.60", false),
+            ("devices you allow", "192.168.1.50", true), ("Programs on this PC", "127.0.0.1", false)] {
+            let sentence = said.split(". ").find(|s| s.contains(who)).unwrap_or_else(|| panic!("nothing about {who}: {said}"));
+            let with_no_speaker = modes.iter().all(|mode| reads(peer, *mode, true, false, granted, false));
+            let whatever_is_chosen = modes.iter().all(|mode| reads(peer, *mode, true, true, granted, false));
+            assert_eq!(sentence.contains("at any time"), with_no_speaker, "{sentence}");
+            assert_eq!(sentence.contains("While a speaker plays") || sentence.contains("while it plays"), !with_no_speaker, "{sentence}");
+            assert!(with_no_speaker || !sentence.contains("always"), "“always” of a reader who needs a speaker that plays: {sentence}");
+            assert_eq!(sentence.contains("whatever you choose here"), whatever_is_chosen, "{sentence}");
+        }
+        // The panel, after “Always block other devices”: the sentence that
+        // says who is left names every reader the gate still admits.
+        let left = crate::model::text::t!(crate::model::text::Lang::English, ListeningOthersBlocked, speaker = "Kitchen");
+        for (who, peer, granted) in [("this PC", "127.0.0.1", false), ("Kitchen", "192.168.1.50", true),
+            ("the rooms grouped with it", "192.168.1.50", true), ("devices you allow", "192.168.1.50", true)] {
+            assert!(reads(peer, AlwaysBlock, true, true, granted, false), "set-up: the gate admits {who}");
+            assert!(left.contains(who), "{who} can still play the stream and isn’t named: {left}");
+        }
+        assert!(!reads("192.168.1.60", AlwaysBlock, true, true, false, false), "set-up: nobody else is admitted");
+        let guide = include_str!("../README.md").replace("\r\n", "\n");
+        let example = guide.split("\n\n").find(|p| p.contains("--no-discovery") && p.contains("/stream.raw")).expect("the example");
+        assert!(example.contains("a player on this PC at any time") && example.contains("only while a\n# speaker is playing")
+            && example.contains("403"), "{example}");
+    }
+
     #[test]
     fn always_allow_needs_a_live_speaker_grant() {
         let g = gate(false, nowhere);

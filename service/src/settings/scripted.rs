@@ -488,6 +488,7 @@ fn page(row: SpeakerRow, model: Option<&str>) -> SpeakerView {
         tone: Some((0.0, 0.0)),
         song_titles: None,
         show_as: Some(name),
+        can_hide: true,
         allowed: Vec::new(),
         details: Details { model: model.map(Into::into), ..Default::default() },
         group: None,

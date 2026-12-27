@@ -697,6 +697,13 @@ function Get-DefaultRoles([string[]]$EndpointIds) {
     $roles
 }
 
+# Whether these roles include ordinary playback (0 console, 1 multimedia):
+# what Setup means by "Windows plays to" an output. The role for calls (2)
+# alone doesn't make an output the one Windows plays to.
+function Test-OrdinaryPlayback($Roles) {
+    @($Roles | Where-Object { $null -ne $_ -and [int]$_ -ne 2 }).Count -gt 0
+}
+
 function Set-EndpointState {
     param($Endpoint, [string[]]$Changes, [string]$Name)
     $endpointFmtid = [guid]'1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E'
@@ -1338,7 +1345,8 @@ function Select-FallbackOutput([object[]]$Outputs = @(), [int]$Role) {
 # When no copy of the app will run (after a Setup that starts none, and
 # when the app is uninstalled), Windows must not stay on the app's output,
 # which then plays nowhere: each role it holds goes to the output Windows
-# played to before. Returns whether anything moved.
+# played to before. Returns whether ordinary playback moved (the role for
+# calls is moved too, but is not what Setup reports).
 function Move-DefaultOutputAway {
     $outputs = @(Get-RenderOutputs)
     $ours = @($outputs | Where-Object { $_.Ours } | ForEach-Object { $_.Id })
@@ -1352,7 +1360,7 @@ function Move-DefaultOutputAway {
         }
         $hr = [StreamToSpeaker.SetupNative]::SetDefault($to, $role)
         Write-Step ("Windows now plays to {0} for role {1} (HRESULT 0x{2:X8}): no copy of Stream To Speaker will be running." -f $to, $role, $hr)
-        if ($hr -eq 0) { $moved = $true }
+        if ($hr -eq 0 -and (Test-OrdinaryPlayback @($role))) { $moved = $true }
     }
     $moved
 }
@@ -1898,7 +1906,8 @@ function New-DriverResult([string]$Result, [int]$ExitCode) {
 # (a different driver is loaded until then), NewOutput (the sound output was
 # created now), ExtrasRemoved and ExtrasLeft (other Stream To Speaker
 # devices removed, and still there), WasDefault and IsDefault (Windows
-# played to Stream To Speaker before, and does now, as checked), SoundMoved
+# played ordinary sound, not only calls, to Stream To Speaker before, and
+# does now, as checked), SoundMoved
 # (Windows was moved to another output because no copy of the app will run)
 # and Reinstalled (-Reinstall: the driver was installed on the device again,
 # also where it had this one already).
@@ -2084,7 +2093,7 @@ function Invoke-DriverInstallSteps {
             $r.ToolCode = $code
             $r.KeptBefore = $devices.Count -gt 0
             $r.Action = $plan.Action
-            $r.WasDefault = $rolesBefore.Count -gt 0
+            $r.WasDefault = Test-OrdinaryPlayback $rolesBefore
             $r.IsDefault = $r.WasDefault
             return $r
         }
@@ -2235,7 +2244,7 @@ function Invoke-DriverInstallSteps {
     $extras = if ($plan.Action -eq 'Rebuild') { @($removing | Where-Object { $_.InstanceId -ne $plan.Device.InstanceId }) } else { $removing }
     $result.ExtrasRemoved = @($extras | Where-Object { @($now | ForEach-Object { $_.InstanceId }) -notcontains $_.InstanceId }).Count
     $result.ExtrasLeft = $extrasLeft
-    $result.WasDefault = $rolesBefore.Count -gt 0
+    $result.WasDefault = Test-OrdinaryPlayback $rolesBefore
     if ($windowsRestart) { Write-Step 'Windows asked for a restart to finish installing the driver.' }
     Write-Step "Restart needed: $(if ($result.Restart) { 'yes' } else { 'no' }) ($($restart.Reason)$(if ($windowsRestart) { '; Windows asked for one' }))."
 
@@ -2331,7 +2340,7 @@ function Invoke-DriverInstallSteps {
         $after = $ours
         $rolesAfter = $rolesBefore
     }
-    $result.IsDefault = $rolesAfter.Count -gt 0
+    $result.IsDefault = Test-OrdinaryPlayback $rolesAfter
     $lost = @($rolesBefore | Where-Object { $rolesAfter -notcontains $_ })
     if ($lost.Count) { Write-Step "Windows no longer plays to Stream To Speaker for role(s) $($lost -join ', ')." }
     if (@($after | Where-Object { $_.State -eq $StsEndpointActive }).Count -eq 0) {

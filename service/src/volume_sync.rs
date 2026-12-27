@@ -42,6 +42,9 @@ struct SampleSettings {
     refused: Option<u32>,
     muted: bool,
     awaiting_mute: bool,
+    /// The receiver took a mute itself, and the unmute asked of it since has
+    /// no answer yet: until it takes that too, it is still muted.
+    awaiting_unmute: bool,
 }
 
 impl ReceiverAudio {
@@ -58,13 +61,30 @@ impl ReceiverAudio {
     pub(crate) fn mute(&self, muted: bool) {
         let mut s = self.settings.lock().unwrap();
         if s.muted != muted {
+            // A mute the receiver never took was only kept here, and ends
+            // here. One it took ends when it takes the unmute.
+            s.awaiting_unmute = !muted && !s.awaiting_mute;
             s.muted = muted;
             s.awaiting_mute = muted;
         }
     }
 
     pub(crate) fn mute_accepted(&self) {
-        self.settings.lock().unwrap().awaiting_mute = false;
+        let mut s = self.settings.lock().unwrap();
+        s.awaiting_mute = false;
+        // It took the mute after the unmute was asked for here.
+        if !s.muted { s.awaiting_unmute = true; }
+    }
+
+    /// The receiver answered an unmute. One that took the mute itself and
+    /// refuses the unmute is still muted: the mute stands again, as on the
+    /// receiver's own report. Nothing is silenced here for it: the receiver
+    /// is silent itself. Whether the mute stands again.
+    pub(crate) fn unmute_answered(&self, accepted: bool) -> bool {
+        let mut s = self.settings.lock().unwrap();
+        let still_muted = std::mem::take(&mut s.awaiting_unmute) && !accepted && !s.muted;
+        if still_muted { s.muted = true; }
+        still_muted
     }
 
     pub(crate) fn require_local_mute(&self) {
@@ -77,6 +97,8 @@ impl ReceiverAudio {
 
     pub(crate) fn reported_mute(&self, muted: bool) -> bool {
         let mut s = self.settings.lock().unwrap();
+        // Its own word is newer than any answer still on its way.
+        s.awaiting_unmute = false;
         if muted { s.awaiting_mute = false; }
         if !s.awaiting_mute { s.muted = muted; }
         s.muted
@@ -577,6 +599,49 @@ mod tests {
                 audio.apply(&mut confirmed);
                 assert_eq!(confirmed, [30_000, -30_000]);
                 assert!(!audio.reported_mute(false));
+            }
+        }
+    }
+
+    /// That a receiver is not muted any more is its own to say, as that it
+    /// is muted: an unmute it refuses leaves the mute standing where the
+    /// receiver took that mute itself, and only there.
+    #[test]
+    fn a_refused_unmute_leaves_the_mute_standing_where_the_receiver_took_it() {
+        #[derive(Clone, Copy, Debug)]
+        enum Step { Mute, Unmute, Took, Reported(bool) }
+        use Step::*;
+        for (name, before, unmute_accepted, stands) in [
+            ("it took the mute and refuses the unmute", &[Mute, Took, Unmute][..], false, true),
+            ("it took the mute and takes the unmute", &[Mute, Took, Unmute][..], true, false),
+            ("it never took the mute, which was kept here", &[Mute, Unmute][..], false, false),
+            ("it took the mute after the unmute was asked for", &[Mute, Unmute, Took][..], false, true),
+            ("it muted itself and refuses the unmute", &[Reported(true), Unmute][..], false, true),
+            ("it said it is not muted before its refusal arrived", &[Mute, Took, Unmute, Reported(false)][..], false, false),
+            ("a second unmute it refuses", &[Mute, Took, Unmute, Mute, Took, Unmute][..], false, true),
+        ] {
+            let audio = ReceiverAudio::new(None, false);
+            for step in before {
+                match *step {
+                    Mute => audio.mute(true),
+                    Unmute => audio.mute(false),
+                    Took => audio.mute_accepted(),
+                    Reported(muted) => { audio.reported_mute(muted); }
+                }
+            }
+            assert_eq!(audio.unmute_answered(unmute_accepted), stands, "{name}");
+            assert_eq!(audio.muted(), stands, "{name}");
+            // The receiver is silent itself: what goes to it is left alone,
+            // so the unmute it takes later is heard at once.
+            let mut samples = [30_000i16, -30_000];
+            audio.apply(&mut samples);
+            assert_eq!(samples, [30_000, -30_000], "{name}");
+            // The answer is used once: a later refusal with no unmute asked changes nothing.
+            assert!(!audio.unmute_answered(false), "{name}");
+            if stands {
+                // The mute that stands again is the receiver's: the next unmute it refuses leaves it standing too.
+                audio.mute(false);
+                assert!(audio.unmute_answered(false), "{name}, again");
             }
         }
     }

@@ -318,7 +318,7 @@ impl Output {
             PacketOrigin::Source(playback, _) => {
                 if let Some(tap) = app.capture_tap.get() { tap.block_from(&pkt.samples, playback); }
             }
-            PacketOrigin::Idle(_) => { app.idle_silence_packets.fetch_add(1, Ordering::Relaxed); }
+            PacketOrigin::Idle(_) => {}
         }
 
         // EQ before the silence detector, so the keep-alive noise floor
@@ -358,8 +358,14 @@ impl Output {
 
         if checking.is_none() { app.mix_test_sound(&mut pkt.samples, pkt.channels); }
         let bytes = samples_to_wav_le_bytes(&pkt.samples);
-        app.hub.publish(PcmFrame(Arc::new(bytes)));
-        app.packets_published_total.fetch_add(1, Ordering::Relaxed);
+        // A packet counts as sent when a consumer of the stream took it: with
+        // nobody reading the stream, nothing left this loop.
+        if app.hub.publish(PcmFrame(Arc::new(bytes))) > 0 {
+            app.packets_published_total.fetch_add(1, Ordering::Relaxed);
+            if matches!(origin, PacketOrigin::Idle(_)) {
+                app.idle_silence_packets.fetch_add(1, Ordering::Relaxed);
+            }
+        }
 
         self.packet_count_since_log += 1;
         if self.last_packet_log.elapsed() >= Duration::from_secs(10) {
@@ -837,6 +843,29 @@ mod tests {
         let report = app.diagnostics_report(true, false);
         assert!(!report.lines().any(|line| line == "Packets sent: 1"),
             "the report says Packets sent: 1 with zero audio consumers");
+    }
+
+    /// *Packets sent* counts a packet only when a consumer of the stream took
+    /// it, and the silence made while Windows plays nothing likewise.
+    #[test]
+    fn a_packet_counts_as_sent_only_when_a_consumer_takes_it() {
+        let app = App::for_tests();
+        let mut out = Output::new(&app);
+        let counts = |app: &App| (app.packets_published(), app.idle_silence_packets.load(Ordering::Relaxed));
+        let mut both = |app: &App| {
+            out.publish(app, sound(), PacketOrigin::Source(LocalPlayback::Any, Instant::now()));
+            out.publish(app, sound(), PacketOrigin::Idle(Instant::now()));
+        };
+        both(&app);
+        assert_eq!(counts(&app), (0, 0), "nobody reads the stream");
+        let reader = app.hub.subscribe();
+        both(&app);
+        assert_eq!(counts(&app), (2, 1), "one reader took the sound and the silence");
+        assert_eq!(reader.try_iter().count(), 2);
+        drop(reader);
+        both(&app);
+        assert_eq!(counts(&app), (2, 1), "the reader left");
+        assert!(app.diagnostics_report(true, false).lines().any(|line| line == "Packets sent: 2"));
     }
 
     #[test]

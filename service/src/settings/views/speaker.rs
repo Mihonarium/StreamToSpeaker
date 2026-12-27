@@ -285,7 +285,7 @@ impl ViewContent for SpeakerOptions {
                 ask(Ask::Dialog(Box::new(ConfirmSettings { port: self.port.clone(), id: id.clone(), name: name.into(), remove: false, focus_cancel: true })));
             }
             let hide = if hidden { w!(lang, SetShowInList) } else { w!(lang, SetHideFromList) };
-            if page_button(&hide).show(ui).clicked() {
+            if (hidden || v.can_hide) && page_button(&hide).show(ui).clicked() {
                 self.port.act(if hidden { Act::ShowSpeaker(self.id.clone()) } else { Act::HideSpeaker(self.id.clone()) });
             }
             if remove {

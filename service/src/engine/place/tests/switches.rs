@@ -19,6 +19,46 @@ fn welcome_only_claims_playback_after_the_listener_confirms_it() {
     assert!(!title.contains("now plays"), "unchecked AirPlay connection: {title}");
 }
 
+/// The last welcome step says that a speaker plays this PC's sound only on
+/// the person's word, *I heard it* after a chime. A connection that got
+/// ready, with sound going to it, is the status's *Playing*.
+#[test]
+fn the_welcome_says_a_speaker_plays_only_after_i_heard_it() {
+    use crate::{model::{samples, view::view}, settings::views::FirstRunPage, shell::ViewContent};
+    use FirstRunAction as A;
+    for (name, chimes, finish, heard) in [
+        ("I heard it, after the chime", true, Some(A::Heard), true),
+        ("Use without checking", true, Some(A::UseWithoutChecking), false),
+        ("Switch to Kitchen, which has no chime", false, Some(A::UseWithoutChecking), false),
+        ("a switch from the tray while the page asks", true, None, false),
+    ] {
+        let mut w = world();
+        w.speakers[0].can_chime = chimes;
+        let mut r = Rig::with(Kept::default(), w);
+        r.cmd(Command::FirstRunAction(A::Chime(id(K)))).unwrap();
+        if chimes { r.end(Purpose::Chime, Ended::Ready); }
+        match finish {
+            Some(act) => r.cmd(Command::FirstRunAction(act)).unwrap(),
+            None => r.cmd_from(Surface::Tray, Command::Switch { place: Place::Speaker(id(K)), way: None }).unwrap(),
+        };
+        r.end(Purpose::Switch, Ended::Ready);
+        r.play(SPOTIFY);
+        r.wait(4_000);
+        let sit = r.sit();
+        assert_eq!((sit.spot.clone(), sit.doing, sit.first_run.clone()),
+            (Spot::Speaker(id(K)), Doing::Playing, Some(FirstRunStep::Three { speaker: id(K) })), "{name}");
+        assert_eq!(sit.heard_at_welcome, heard, "{name}");
+        let mut scene = samples::named("kitchen-welcome-done");
+        scene.situation = sit;
+        let bar = FirstRunPage::new(scene.situation.first_run.clone().unwrap()).bar(&view(scene, None, false, 1));
+        if heard {
+            assert_eq!(bar.title, "Kitchen now plays this PC’s sound", "{name}");
+        } else {
+            assert_eq!((bar.title.as_str(), bar.line.as_deref()), ("Kitchen", Some("Playing")), "{name}");
+        }
+    }
+}
+
 #[test]
 fn confirming_one_busy_room_cannot_take_over_its_replacement() {
     use crate::{model::{panel::panel, samples}, surface::panel::tests::click_across_update};

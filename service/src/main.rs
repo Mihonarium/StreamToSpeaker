@@ -815,6 +815,8 @@ fn run(cli: Cli) -> Result<Ran> {
             info!("web UI on; its link went to standard output, not this log (--web-link prints it)");
         }
         Some(_) => info!("web UI on; its link is under Control from your phone in Settings"),
+        // A run without a window has no window to turn it on in.
+        None if cli.headless => info!("web UI off — start with --web to turn it on"),
         None => info!("web UI off — turn it on in the window, or start with --web"),
     }
 
@@ -909,7 +911,7 @@ fn run(cli: Cli) -> Result<Ran> {
             None => {}
         }
     } else if cli.headless && !matches!(choice, LaunchChoice::Saved(_)) {
-        warn!("no speaker selected; pick one with the GUI / web UI / POST /api/select");
+        warn!("no speaker selected; {}", app.headless_pick_hint());
     }
 
     if cli.headless {

@@ -676,6 +676,10 @@ pub struct Situation {
     pub popups: Popups,
     pub window_close_explained: bool,
     pub first_run: Option<FirstRunStep>,
+    /// At the last welcome step: the person said they heard the chime on
+    /// its speaker (*I heard it*). The step says the speaker plays this
+    /// PC's sound only on their word, not on the connection's.
+    pub heard_at_welcome: bool,
 }
 
 impl Situation {
