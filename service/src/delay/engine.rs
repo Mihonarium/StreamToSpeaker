@@ -636,11 +636,15 @@ impl App {
 
     /// Remove `ms` of the playing speaker's delay (a negative `ms` adds
     /// that much). Returns what is still to apply, in frames: positive
-    /// while delay is being removed.
-    pub fn adjust_latency(self: &Arc<Self>, ms: i32) -> i64 {
+    /// while delay is being removed. Where there is no delay to change (no
+    /// speaker plays, or the speaker keeps its own), the refusal `POST
+    /// /api/delay` gives, in the same words.
+    pub fn adjust_latency(self: &Arc<Self>, ms: i32) -> Result<i64, crate::http_server::Declined> {
         let request = if ms >= 0 { Request::Remove(ms as u32) } else { Request::Add(ms.unsigned_abs()) };
-        let _ = self.change_delay(None, request);
-        super::ms_to_frames(self.pending_latency_ms() as i64)
+        if let Err(why) = self.change_delay(None, request) {
+            return Err(crate::engine::delay_refusal(self, why));
+        }
+        Ok(super::ms_to_frames(self.pending_latency_ms() as i64))
     }
 
     /// What of the playing speaker's last change is still to apply, ms:

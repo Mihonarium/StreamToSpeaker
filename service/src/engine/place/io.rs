@@ -279,6 +279,29 @@ pub enum Ended {
     Refused,
 }
 
+impl Ended {
+    /// Why a pick that ended this way didn't get ready, as its note and
+    /// its row say it; `None` for one that got ready.
+    pub(crate) fn why(&self) -> Option<crate::model::situation::PickWhy> {
+        use crate::model::situation::PickWhy;
+        Some(match self {
+            Ended::Ready => return None,
+            Ended::NotResponding => PickWhy::NotResponding,
+            Ended::BlockedHere => PickWhy::BlockedHere,
+            Ended::NotFound => PickWhy::NotFound,
+            Ended::NoNetwork => PickWhy::NoNetwork,
+            Ended::NeedsSecret(secret) => PickWhy::NeedsSecret(*secret),
+            Ended::WrongSecret(secret) => PickWhy::WrongSecret(*secret),
+            Ended::RealtimeFailed => PickWhy::RealtimeFailed,
+            Ended::CouldntStart => PickWhy::CouldntStart,
+            Ended::ReceiverRefusal(reason) => PickWhy::ReceiverRefusal(reason.clone()),
+            // Busy with nobody asked first is the speaker's own answer: it
+            // didn't take this PC's sound.
+            Ended::Busy { .. } | Ended::Refused => PickWhy::Refused,
+        })
+    }
+}
+
 pub use crate::engine::signals::SpeakerSignal;
 
 /// What Windows did with its outputs. `at_ms` is when Windows said it, on

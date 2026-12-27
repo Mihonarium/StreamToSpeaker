@@ -48,7 +48,9 @@ pub(crate) enum PlaceInput {
     /// A connect's work let this speaker's session go.
     Released(SpeakerId),
     /// How a connect ended and which sessions it let go.
-    Connected { gen: u64, ended: Ended, released: Vec<(String, u64)> },
+    /// A connection's worker ended. `superseded`: it was cancelled while
+    /// it ran.
+    Connected { gen: u64, ended: Ended, released: Vec<(String, u64)>, superseded: bool },
     /// A change of way or delay let its speaker's session go and then failed.
     WayFinished { speaker: SpeakerId, ended: Ended },
     System(SystemEvent),
@@ -114,6 +116,11 @@ pub(crate) struct PlaceDriver {
     held: VecDeque<(Surface, Command, Option<run::Answer>)>,
     /// The answer to a held request, once it was carried out.
     held_answers: Vec<(run::Answer, Result<Effect, Refusal>)>,
+    /// Connections that ended in this turn, for whoever waits for one (a
+    /// select call): the speaker, the connection, and how it ended (`None`
+    /// when a newer choice took its place). They are told once the turn is
+    /// published: see [`Self::tell_waiting`].
+    waited: Vec<(SpeakerId, u64, Option<Ended>)>,
 }
 
 fn clock_since(started: Instant) -> Clock {
@@ -229,6 +236,7 @@ impl PlaceDriver {
             pass,
             held: VecDeque::new(),
             held_answers: Vec::new(),
+            waited: Vec::new(),
             start_at_sign_in: crate::autostart::set_enabled,
         }
     }
@@ -329,8 +337,8 @@ impl PlaceDriver {
                 if self.session_of(&id).is_some() { return None; }
                 Event::PlaceReleased(id)
             }
-            PlaceInput::Connected { gen, ended, released } => {
-                self.finished(gen, ended, released);
+            PlaceInput::Connected { gen, ended, released, superseded } => {
+                self.finished(gen, ended, released, superseded);
                 return None;
             }
             PlaceInput::WayFinished { speaker, ended } => {
@@ -360,8 +368,13 @@ impl PlaceDriver {
         let obs = self.observe(now, false);
         let finished = if let Event::Connected { gen, .. } = &event { Some(*gen) } else { None };
         if finished.is_some() { self.observe_pending_outputs(&obs.world, now); }
+        let ended = if let Event::Connected { gen, ended } = &event { Some((*gen, ended.clone())) } else { None };
         self.event(event, &obs.world, now);
-        if let Some(gen) = finished { self.jobs.remove(&gen); }
+        if let Some((gen, ended)) = ended {
+            if let Some(job) = self.jobs.remove(&gen) {
+                self.wait_ended(job.speaker.clone(), gen, Some(ended));
+            }
+        }
         if let Some(speaker) = lost_binding {
             let _ = self.tx.send(PlaceInput::Released(speaker));
         }

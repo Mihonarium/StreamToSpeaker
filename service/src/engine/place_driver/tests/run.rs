@@ -301,7 +301,8 @@ fn a_silent_renderer_does_not_hold_open_cancel_or_quit() {
 #[test]
 fn a_successful_script_selection_has_already_published_the_new_volume_target() {
     use crate::model::Port;
-    let (fake, playing, finish_play) = held_renderer("Play");
+    // A speaker that says what its level is: one that doesn't has no volume control to show.
+    let (fake, playing, finish_play) = held_renderer_with_level("Play");
     let host = TestApp::with_speaker(&fake, UserConfig::in_memory());
     let engine = crate::engine::Engine::start(host.app.clone(), FakePlatform::new().platform()).unwrap();
     let remote = crate::remote::for_app(host.app.clone());
@@ -330,6 +331,45 @@ fn a_successful_script_selection_has_already_published_the_new_volume_target() {
     selected.unwrap();
     assert_eq!(place.id, DEN, "status immediately after successful selection: {}", place.name);
     assert!(place.volume.is_some_and(|v| v.enabled && v.owner == DEN));
+}
+
+/// The rule behind the test above, where the status is slowest to follow:
+/// the speaker is the place, and its answer about its level isn't in yet.
+/// The selecting client is answered once the status has the volume control.
+#[test]
+fn a_selection_succeeds_once_the_status_has_the_speakers_volume_control() {
+    let (fake, asked_for_level, give_level) = held_renderer_with_level("GetVolume");
+    let host = TestApp::with_speaker(&fake, UserConfig::in_memory());
+    let engine = crate::engine::Engine::start(host.app.clone(), FakePlatform::new().platform()).unwrap();
+    let remote = crate::remote::for_app(host.app.clone());
+    let (sent, received) = bounded(1);
+    let selecting = remote.clone();
+    let client = std::thread::spawn(move || {
+        let selected = selecting.select(DEN, false);
+        sent.send((selected, selecting.status().unwrap().place)).unwrap();
+    });
+    asked_for_level.recv_timeout(WAIT).unwrap();
+    // The connection gets ready, and the status follows: Den, with no volume control yet.
+    let until = Instant::now() + WAIT;
+    loop {
+        let place = remote.status().unwrap().place;
+        if place.id == DEN && host.app.engine_view().is_some_and(|v| v.scene.connection != 0) {
+            assert!(place.volume.is_none(), "the level isn't known yet");
+            break;
+        }
+        assert!(Instant::now() < until, "Den never became the place");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // More than one of the engine's own turns later, the client still waits.
+    assert!(received.recv_timeout(Duration::from_millis(600)).is_err(), "answered before a volume command could be taken");
+    give_level.send(()).unwrap();
+    let (selected, place) = received.recv_timeout(WAIT).unwrap();
+    client.join().unwrap();
+    engine.quit();
+    selected.unwrap();
+    assert_eq!(place.id, DEN);
+    let volume = place.volume.unwrap();
+    assert!(volume.enabled && volume.owner == DEN && volume.level == 32, "{volume:?}");
 }
 
 #[test]

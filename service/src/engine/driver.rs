@@ -270,6 +270,18 @@ pub(super) fn upnp_info(s: &crate::app::ActiveSession) -> Option<String> {
     }
 }
 
+/// Why the delay of the speaker that plays can't be changed, as a request
+/// that asked for it is answered: the engine's refusal in its words, the
+/// ones `POST /api/delay` gives.
+pub(crate) fn delay_refusal(app: &App, why: crate::delay::Unchangeable) -> crate::http_server::Declined {
+    use crate::http_server::Declined;
+    let Some(view) = app.engine_view() else {
+        return Declined::Failed(format!("{} isn't running.", crate::PRODUCT_NAME));
+    };
+    let speaker = view.scene.situation.place_speaker().cloned().unwrap_or_else(|| crate::model::SpeakerId::new(""));
+    Declined::Refused(crate::model::view::refusal_text(view.lang, &refusal(why, &speaker), &view))
+}
+
 pub(super) fn refusal(why: crate::delay::Unchangeable, speaker: &crate::model::SpeakerId) -> Refusal {
     match why {
         crate::delay::Unchangeable::NoSpeaker => Refusal::NoDelayHere,

@@ -987,6 +987,10 @@ pub struct AppConfig {
     pub no_silence_injection: bool,
     pub no_discovery: bool,
     pub web_enabled: bool,
+    /// This run has the app's window (and tray): `--headless` has neither.
+    /// What the app says to do in its window, it says only where there is
+    /// one.
+    pub has_window: bool,
     /// Local IPv4 interface the SSDP scanner binds to (same iface the
     /// periodic discovery loop uses). Stored so the GUI's Rescan button
     /// can fire a one-shot scan on the same network.
@@ -1283,6 +1287,10 @@ pub struct App {
     pub(crate) engine_port: OnceLock<std::sync::Weak<crate::model::PortCore>>,
     engine_connects: Mutex<EngineConnects>,
     engine_connect_ended: Condvar,
+    /// The session whose speaker is being asked for its level as the
+    /// session starts (0: none): until the answer is in, the speaker has
+    /// no volume control to show.
+    level_read: AtomicU64,
     /// The session the chime plays on and its next frame.
     test_sound: Mutex<Option<(u64, usize)>>,
     delay_check: Mutex<crate::delay::check::SessionCheck>,
@@ -1753,6 +1761,7 @@ impl App {
             no_silence_injection: false,
             no_discovery: true,
             web_enabled: false,
+            has_window: false,
             ssdp_iface: None,
         }
     }
@@ -1880,6 +1889,7 @@ impl App {
             engine_port: OnceLock::new(),
             engine_connects: Mutex::new(EngineConnects::default()),
             engine_connect_ended: Condvar::new(),
+            level_read: AtomicU64::new(0),
             test_sound: Mutex::new(None),
             delay_check: Mutex::default(),
             capture_tap: Default::default(),
@@ -3624,7 +3634,7 @@ impl App {
         let latest = || self.engine_view().unwrap_or_else(|| outcome.snapshot.clone());
         if let Err(why) = &outcome.result {
             let view = latest();
-            return Err(Declined::Refused(crate::model::view::refusal_text(view.lang, why, &view)));
+            return Err(Declined::Refused(crate::model::view::refusal_text_for_run(view.lang, why, &view, self.has_window())));
         }
         // The connect it started, or the one already under way to it.
         let end = Instant::now() + CONNECT_BUDGET + Duration::from_secs(15);
@@ -3657,6 +3667,13 @@ impl App {
             if crate::http_server::worker_cancelled() { return Err(Declined::Failed("The connection closed.".into())); }
             connects = self.engine_connect_ended.wait_timeout(connects, left.min(Duration::from_millis(100))).unwrap().0;
         }
+    }
+
+    /// Whether the bound speaker is still being asked for its level as its
+    /// session starts (see `level_read`).
+    pub(crate) fn reading_level_on_connect(&self) -> bool {
+        let session = self.level_read.load(Ordering::Acquire);
+        session != 0 && session == self.session_number()
     }
 
     /// The engine started connect `gen` to `id`.
@@ -3988,6 +4005,7 @@ impl App {
         }
         if let Some(r) = new_upnp_renderer {
             let app = Arc::clone(self);
+            self.level_read.store(session_number, Ordering::Release);
             std::thread::spawn(move || {
                 // Group sessions read the group volume — that's what the
                 // slider will be driving.
@@ -4004,6 +4022,7 @@ impl App {
                     }
                     app.speaker_level_on_connect(session_number, level);
                 }
+                let _ = app.level_read.compare_exchange(session_number, 0, Ordering::AcqRel, Ordering::Acquire);
             });
         }
         // Carry a Windows mute into the session; its samples cover the wait.
@@ -5714,6 +5733,12 @@ impl App {
         self.web_access.is_enabled()
     }
 
+    /// Whether this run has the app's window: a `--headless` run has none,
+    /// so nothing it says may send a person to a button there.
+    pub fn has_window(&self) -> bool {
+        self.config.has_window
+    }
+
     /// How a run without a window, started with no speaker, can be given
     /// one: with the controls that are on in this run, or else by starting
     /// it again.
@@ -6517,7 +6542,7 @@ impl App {
             Ok(_) => Ok(()),
             Err(why) => {
                 let view = self.engine_view().unwrap_or_else(|| outcome.snapshot.clone());
-                Err(Declined::Refused(crate::model::view::refusal_text(view.lang, why, &view)))
+                Err(Declined::Refused(crate::model::view::refusal_text_for_run(view.lang, why, &view, self.has_window())))
             }
         }
     }
@@ -10154,6 +10179,7 @@ mod tests {
                 no_silence_injection: false,
                 no_discovery: true,
                 web_enabled: false,
+                has_window: false,
                 ssdp_iface: None,
             },
             None,

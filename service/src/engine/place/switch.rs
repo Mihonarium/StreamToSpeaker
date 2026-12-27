@@ -665,16 +665,7 @@ impl Core {
                 self.rec(&s.speaker).busy = Some(who);
                 PickWhy::Refused
             }
-            Ended::NotResponding => PickWhy::NotResponding,
-            Ended::BlockedHere => PickWhy::BlockedHere,
-            Ended::NotFound => PickWhy::NotFound,
-            Ended::NoNetwork => PickWhy::NoNetwork,
-            Ended::NeedsSecret(secret) => PickWhy::NeedsSecret(secret),
-            Ended::WrongSecret(secret) => PickWhy::WrongSecret(secret),
-            Ended::RealtimeFailed => PickWhy::RealtimeFailed,
-            Ended::CouldntStart => PickWhy::CouldntStart,
-            Ended::ReceiverRefusal(reason) => PickWhy::ReceiverRefusal(reason.clone()),
-            Ended::Refused => PickWhy::Refused,
+            ended => ended.why().expect("a switch that got ready returned above"),
         };
         // Nothing changed: the sound is where it was, the note says that
         // the switch didn't get ready (a note that stood before it is back

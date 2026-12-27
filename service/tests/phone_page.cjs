@@ -346,7 +346,9 @@ test('the phone shows where the speaker volume stops', async () => {
 
 function exactDelay(speaker) {
   return { connection: speaker + '-connection', speaker_id: speaker, columns: [],
-    exact: { ms: 200, min_ms: 0, max_ms: 2000, open: 'Type an exact delay…', set: 'Set' } };
+    exact: { ms: 200, min_ms: 0, max_ms: 2000, open: 'Type an exact delay…', set: 'Set',
+      // What the app sends for a draft the page has to drop (`Exact::dropped`).
+      dropped: 'The delay typed for ' + speaker + ' wasn’t set.' } };
 }
 
 test('a late delay reply leaves the next speaker’s draft open', async () => {
@@ -400,4 +402,201 @@ test('removing another output preserves keyboard focus on the available speaker'
   await p.healthy('Kitchen', [office]);
   assert.equal(list.firstChild.firstChild.dataset.id, 'office');
   assert.equal(p.element('document').activeElement.dataset.id, 'office', 'focus left the still-available Office row');
+});
+
+// The rule behind the two late-answer cases above, for every kind of tap.
+test('an answer that comes after the page has moved on changes nothing on it', async () => {
+  const failed = error => ({ status: 500, ok: false, text: async () => JSON.stringify({ error }) });
+  const done = { status: 200, ok: true, text: async () => '{"ok":true}' };
+  const rows = [
+    { id: 'kitchen', name: 'Kitchen', spoken: 'Kitchen', can_switch: true },
+    { id: 'den', name: 'Den', spoken: 'Den', can_switch: true },
+  ];
+  // A row, then another row: the first one's answer is about nothing on the page.
+  for (const first of [failed('Kitchen didn’t respond'), done]) {
+    const replies = [];
+    const p = phone(() => new Promise(resolve => replies.push(resolve)));
+    await p.healthy('This PC', rows);
+    const list = p.element('places');
+    const [kitchen, den] = list.children.map(li => li.firstChild);
+    list.fire('click', { target: { closest: () => kitchen } });
+    list.fire('click', { target: { closest: () => den } });
+    assert.equal(kitchen.children[1].textContent, '', 'Kitchen stopped waiting');
+    assert.equal(den.children[1].textContent, 'Waiting for Desktop…');
+    if (first.ok) {
+      // Den's own answer shows, and Kitchen's late success leaves it there.
+      replies[1](failed('Den didn’t respond'));
+      await new Promise(setImmediate);
+      replies[0](first);
+      await new Promise(setImmediate);
+      assert.equal(p.element('error').hidden, false);
+      assert.equal(p.element('error-text').textContent, 'Den didn’t respond');
+    } else {
+      replies[0](first);
+      await new Promise(setImmediate);
+      assert.equal(p.element('error').hidden, true, p.element('error-text').textContent);
+      assert.equal(den.children[1].textContent, 'Waiting for Desktop…', 'Kitchen’s answer ended Den’s wait');
+      replies[1](failed('Den didn’t respond'));
+      await new Promise(setImmediate);
+      assert.equal(p.element('error-text').textContent, 'Den didn’t respond');
+      assert.equal(den.children[1].textContent, '');
+    }
+  }
+  // The volume of a place that is no longer the one on the page.
+  {
+    let finish;
+    const p = phone(() => new Promise(resolve => { finish = resolve; }));
+    await p.healthy('Kitchen');
+    p.element('mute').fire('click', { detail: 0 });
+    p.timer(1000);
+    await p.healthy('Den');
+    finish(failed('Kitchen didn’t take the volume'));
+    await new Promise(setImmediate);
+    assert.equal(p.element('error').hidden, true, p.element('error-text').textContent);
+  }
+  // A delay button of a speaker whose delay is no longer the one on the page.
+  {
+    let finish;
+    const p = phone(() => new Promise(resolve => { finish = resolve; }));
+    const delay = speaker => ({ connection: speaker + '-connection', speaker_id: speaker, columns: [{ question: 'Too early?',
+      enabled: true, buttons: [{ label: '50 ms', change: 'add', ms: 50 }] }] });
+    await p.healthy('Kitchen', [], delay('Kitchen'));
+    const columns = p.element('columns');
+    columns.fire('click', { detail: 0, target: { closest: () => columns.children[1] } });
+    assert.deepEqual(p.posts, [{ speaker: 'Kitchen', connection: 'Kitchen-connection', add_ms: 50 }]);
+    p.timer(1000);
+    await p.healthy('Office', [], delay('Office'));
+    finish(failed('Kitchen’s delay can’t change now'));
+    await new Promise(setImmediate);
+    assert.equal(p.element('error').hidden, true, p.element('error-text').textContent);
+  }
+  // While the tap is still what the page shows, its answer is shown as before.
+  {
+    const p = phone(async () => failed('Kitchen didn’t respond'));
+    await p.healthy('This PC', rows);
+    const list = p.element('places');
+    list.fire('click', { target: { closest: () => list.firstChild.firstChild } });
+    await new Promise(setImmediate);
+    assert.equal(p.element('error-text').textContent, 'Kitchen didn’t respond');
+    assert.equal(p.element('error').hidden, false);
+  }
+});
+
+test('a delay being typed stays with its speaker, and the page says when it is dropped', async () => {
+  const dropped = 'The delay typed for Kitchen wasn’t set.';
+  const typing = async (value) => {
+    const p = phone();
+    await p.healthy('Kitchen', [], exactDelay('Kitchen'));
+    p.element('exact-open').fire('click');
+    if (value !== undefined) {
+      p.element('exact-ms').value = value;
+      p.element('exact-ms').fire('input');
+    }
+    p.timer(1000);
+    return p;
+  };
+  // The same speaker, sent another way: the draft stays and is set for the delay it has now.
+  {
+    const p = await typing('240');
+    await p.healthy('Kitchen', [], { ...exactDelay('Kitchen'), connection: 'another-way' });
+    assert.equal(p.element('exact-form').hidden, false);
+    assert.equal(p.element('exact-ms').value, '240');
+    assert.equal(p.element('error').hidden, true);
+    await p.element('exact-set').fire('click', { detail: 0 });
+    assert.deepEqual(p.posts, [{ speaker: 'Kitchen', connection: 'another-way', delay_ms: 240 }]);
+  }
+  // Another speaker, with a delay of its own, and a place with none: the field closes and the page says so.
+  for (const next of [exactDelay('Office'), null, { ...exactDelay('Kitchen'), exact: undefined }]) {
+    const p = await typing('240');
+    await p.healthy(next ? next.speaker_id : 'Speakers', [], next);
+    assert.equal(p.element('exact-form').hidden, true);
+    assert.equal(p.element('error').hidden, false);
+    assert.equal(p.element('error-text').textContent, dropped);
+    assert.deepEqual(p.posts, []);
+  }
+  // Nothing was typed: nothing was dropped.
+  {
+    const p = await typing();
+    await p.healthy('Speakers');
+    assert.equal(p.element('error').hidden, true, p.element('error-text').textContent);
+  }
+  // The person closed the field: nothing is said later.
+  {
+    const p = await typing('240');
+    p.element('exact-close').fire('click');
+    await p.healthy('Speakers');
+    assert.equal(p.element('error').hidden, true, p.element('error-text').textContent);
+  }
+  // It was sent, and the answer is on its way: it isn't a draft any more.
+  {
+    const p = phone(() => new Promise(() => {}));
+    await p.healthy('Kitchen', [], exactDelay('Kitchen'));
+    p.element('exact-open').fire('click');
+    p.element('exact-ms').value = '240';
+    p.element('exact-set').fire('click', { detail: 0 });
+    assert.equal(p.posts.length, 1);
+    p.timer(1000);
+    await p.healthy('Speakers');
+    assert.equal(p.element('error').hidden, true, p.element('error-text').textContent);
+  }
+});
+
+test('keyboard focus follows the speaker by its id while its row remains', async () => {
+  const p = phone();
+  const row = id => ({ id, name: id, can_switch: true });
+  await p.healthy('Kitchen', [row('a'), row('b'), row('c')]);
+  const list = p.element('places');
+  const document = p.element('document');
+  list.children[2].firstChild.focus();
+  // The same list again: the row is the same element, focused as it was.
+  const before = document.activeElement;
+  p.timer(1000);
+  await p.healthy('Kitchen', [row('a'), row('b'), row('c')]);
+  assert.equal(document.activeElement, before);
+  // Rows added, removed and in another order: the focus is on the same speaker.
+  p.timer(1000);
+  await p.healthy('Kitchen', [row('d'), row('c'), row('a')]);
+  assert.equal(document.activeElement.dataset.id, 'c');
+  assert.equal(document.activeElement, list.children[1].firstChild);
+  // Its row is gone: the focus isn't given to another speaker.
+  p.timer(1000);
+  await p.healthy('Kitchen', [row('d'), row('a')]);
+  assert.equal(document.activeElement, p.element('body'));
+  // A focus outside the list stays where it is.
+  p.element('mute').focus();
+  p.timer(1000);
+  await p.healthy('Kitchen', [row('a')]);
+  assert.equal(document.activeElement, p.element('mute'));
+});
+
+test('the volume slider’s track ends at the speaker’s limit', async () => {
+  const p = phone();
+  const slider = p.element('level');
+  await p.healthy('Kitchen', [], null, { volume: { level: 30, max: 60, number: '30' } });
+  assert.equal(slider.max, '60');
+  assert.equal(slider.value, '30');
+  // Nothing above the limit is asked for.
+  slider.value = '90';
+  slider.fire('input');
+  assert.deepEqual(p.posts, [{ place: 'Kitchen', level: 60 }]);
+  assert.equal(p.element('number').textContent, '60');
+  // Without a limit the track is the whole range, as before.
+  slider.fire('change');
+  p.timer(1000);
+  await p.healthy('Den');
+  assert.equal(slider.max, '100');
+});
+
+test('a row whose help is on the PC says where, under the row', async () => {
+  const p = phone();
+  await p.healthy('This PC', [
+    { id: 'garage', name: 'Garage', state: 'Not found', can_switch: false, on_pc: 'On the PC, choose “Why?”.' },
+    { id: 'den', name: 'Den', can_switch: true },
+  ]);
+  const [garage, den] = p.element('places').children;
+  assert.equal(garage.children[1].hidden, false);
+  assert.equal(garage.children[1].textContent, 'On the PC, choose “Why?”.');
+  assert.match(p.shownText(), /Garage Not found On the PC, choose “Why\?”\./);
+  assert.equal(den.children[1].hidden, true);
+  assert.equal(den.children[1].textContent, '');
 });

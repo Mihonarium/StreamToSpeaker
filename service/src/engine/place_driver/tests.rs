@@ -193,6 +193,25 @@ fn answer(req: &crate::fake_renderer::Request) -> Reply {
     }
 }
 
+/// A speaker with a volume control, at level 32, that holds its answer to
+/// the first `action` until it is told to go on.
+fn held_renderer_with_level(action: &'static str) -> (FakeRenderer, Receiver<()>, Sender<()>) {
+    let (reached, rx) = bounded(1);
+    let (go, resume) = bounded(1);
+    let first = AtomicBool::new(true);
+    let fake = FakeRenderer::start(move |req| {
+        if req.soap_action() == Some(action) && first.swap(false, Ordering::SeqCst) {
+            reached.send(()).unwrap();
+            let _ = resume.recv_timeout(WAIT);
+        }
+        match req.soap_action() {
+            Some("GetVolume") => Reply::soap_ok("urn:schemas-upnp-org:service:RenderingControl:1", "GetVolume", &[("CurrentVolume", "32")]),
+            _ => answer(req),
+        }
+    });
+    (fake, rx, go)
+}
+
 fn held_renderer(action: &'static str) -> (FakeRenderer, Receiver<()>, Sender<()>) {
     let (reached, rx) = bounded(1);
     let (go, resume) = bounded(1);

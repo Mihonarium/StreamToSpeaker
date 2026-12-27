@@ -1224,7 +1224,7 @@ fn the_released_coordinators_session_still_names_its_room() {
     r.app.session.lock().unwrap().take();
     r.driver.situation();
     assert_eq!(r.driver.speaker_of(coordinator), SpeakerId::new(coordinator));
-    r.driver.finished(u64::MAX, Ended::Refused, vec![bound]);
+    r.driver.finished(u64::MAX, Ended::Refused, vec![bound], false);
     r.settle();
     assert_eq!(r.driver.bound().unwrap().0, DEN);
     assert_eq!(r.driver.situation().note, None);

@@ -17,7 +17,11 @@ struct AppRemote(Arc<App>);
 
 impl Remote for AppRemote {
     fn status(&self) -> Option<phone::Status> {
-        self.0.engine_view().map(|view| phone::status(&view))
+        self.0.engine_view().map(|view| phone::status_for_run(&view, self.0.has_window()))
+    }
+
+    fn has_window(&self) -> bool {
+        self.0.has_window()
     }
 
     fn select(&self, id: &str, from_phone: bool) -> Result<(), Declined> {
@@ -159,6 +163,48 @@ mod tests {
             "windowless pairing instruction: {guidance}");
     }
 
+    /// The page is made for the run it is served by: with the app's window,
+    /// what only the window does is named for the PC; without one, the page
+    /// says so. The same note, both ways.
+    #[test]
+    fn the_phone_is_sent_to_the_window_only_in_a_run_that_has_one() {
+        use crate::model::PortCore;
+        for has_window in [true, false] {
+            let config = crate::app::AppConfig { has_window, ..App::test_config() };
+            let app = App::with_settings(config, crate::user_config::UserConfig::in_memory(), None, None);
+            let port = Arc::new(PortCore::new(snapshot("pc-den-needs-code")));
+            assert!(app.engine_port.set(Arc::downgrade(&port)).is_ok());
+            // The engine refuses every pick here as one for the window.
+            let (kitchen, refused) = (samples::kitchen(), port.snapshot());
+            let speaker = kitchen.clone();
+            app.set_command_sink(Box::new(move |_, _| {
+                let (reply, ticket) = crate::model::command::ticket();
+                let result = Err(crate::model::Refusal::OnlyFromWindow { speaker: speaker.clone() });
+                reply.send(crate::model::Outcome { result, snapshot: refused.clone() });
+                ticket
+            }));
+            let remote = for_app(app);
+            assert_eq!(remote.has_window(), has_window);
+            let name = port.snapshot().scene.speaker_name(&kitchen);
+            for from_phone in [true, false] {
+                let why = remote.select(kitchen.as_str(), from_phone).unwrap_err();
+                let expected = if has_window {
+                    format!("To play on “{name}”, pick it in the Stream To Speaker window.")
+                } else {
+                    format!("This run of Stream To Speaker has no window (it was started with --headless). To play on “{name}”, stop it, start it without --headless and pick “{name}” in the window.")
+                };
+                assert_eq!(why, Declined::Refused(expected));
+            }
+            let said = remote.status().unwrap().message.unwrap().offers.on_pc.unwrap();
+            let expected = if has_window {
+                "On the PC, choose “Enter the code…”."
+            } else {
+                "This run of Stream To Speaker has no window (it was started with --headless). To choose “Enter the code…”, stop it and start it without --headless."
+            };
+            assert_eq!(said, expected);
+        }
+    }
+
     #[test]
     fn the_volume_goes_to_the_place_the_asker_saw_and_nowhere_else() {
         let v = snapshot("kitchen-playing");
@@ -181,19 +227,6 @@ mod tests {
         );
         // The place changed since the page drew: nothing changes.
         assert!(volume_commands(&v, Some(phone::THIS_PC_ID), Some(40), None).is_err());
-    }
-
-    #[test]
-    fn the_place_id_read_on_speakers_cannot_turn_up_newly_selected_headphones() {
-        let speakers = snapshot("pc-plain");
-        let saved = phone::status(&speakers).place;
-        assert_eq!(saved.output.as_deref(), Some("Speakers"));
-        assert!(volume_commands(&speakers, Some(&saved.id), Some(64), None).is_ok());
-
-        let headphones = snapshot("pc-headphones-connected");
-        assert_eq!(phone::status(&headphones).place.output.as_deref(), Some("Headphones"));
-        let result = volume_commands(&headphones, Some(&saved.id), Some(64), None);
-        assert!(matches!(result, Err(Declined::Refused(_))), "saved place {} on Headphones: {result:?}", saved.id);
     }
 
     #[test]

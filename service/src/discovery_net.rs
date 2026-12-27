@@ -96,7 +96,7 @@ impl std::fmt::Display for Refusal {
 
 /// Where the user adds a speaker by address, for the log lines that send
 /// them there.
-pub const ADD_BY_ADDRESS: &str = "add it by address (+ Add, under Speakers in the window)";
+pub const ADD_BY_ADDRESS: &str = "add it by address (\"Speaker missing?\" in the window, then \"Add a speaker by its address\")";
 
 /// The most characters [`shown`] keeps of a string that came from the
 /// network.
@@ -130,7 +130,7 @@ impl Refusal {
             Refusal::Elsewhere(_) | Refusal::HostName(_) => Some(format!("To use a speaker there, {}.", ADD_BY_ADDRESS)),
             // Adding by address takes only IPv4 addresses and host names.
             Refusal::Ipv6(_) => {
-                Some("To use a speaker there, add it by its IPv4 address (+ Add, under Speakers in the window).".to_string())
+                Some("To use a speaker there, add it by its IPv4 address (\"Speaker missing?\" in the window, then \"Add a speaker by its address\").".to_string())
             }
             Refusal::Unreadable | Refusal::NotADevice(_) => None,
         }
@@ -680,6 +680,25 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    /// Every line that sends someone to add a speaker by its address names
+    /// the page of the window that has it, and the part of that page, by
+    /// their labels.
+    #[test]
+    fn adding_by_address_is_named_by_the_labels_the_window_has() {
+        use crate::model::text::Key;
+        let label = |key| crate::model::Lang::English.get(key, &[]);
+        let path = format!("(\"{}\" in the window, then \"{}\")", label(Key::SpeakerMissing), label(Key::SetAddByItsAddress));
+        assert!(ADD_BY_ADDRESS.ends_with(&path), "{ADD_BY_ADDRESS}");
+        let lan = LanTargets::from_networks([(std::net::Ipv4Addr::new(192, 168, 1, 5), 24)]);
+        let mut hints = 0;
+        for url in ["http://10.0.5.20:1400/", "http://192.168.1.5:1400/", "http://127.0.0.1:1400/", "http://kitchen.local:1400/", "http://[fe80::1]:1400/"] {
+            let hint = lan.check_url(url).unwrap_err().hint().unwrap_or_else(|| panic!("{url}: no hint"));
+            assert!(hint.ends_with(&format!("{path}.")), "{url}: {hint}");
+            hints += 1;
+        }
+        assert_eq!(hints, 5);
+    }
 
     fn adapter(key: &str, name: &str, ips: &[&str]) -> NetAdapter {
         NetAdapter {

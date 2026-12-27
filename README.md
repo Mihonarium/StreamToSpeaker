@@ -318,7 +318,8 @@ PowerShell, for example:
 Running it:
 
 - `--list-speakers`: search the network, print every speaker found and each
-  way to reach it, hidden ones too, and exit. Works while the app runs.
+  way to reach it, hidden ones too, and exit. Each line ends with the `id`
+  that `/api/select` takes. Works while the app runs.
 - `--player <name-or-address>`: play on this speaker: its address, its full
   name, or part of its name. The app starts anyway. After its first search
   (a few seconds) it takes the best match; if nothing matches yet, the first

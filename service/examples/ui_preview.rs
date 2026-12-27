@@ -195,7 +195,7 @@ fn main() -> ExitCode {
         for mode in args.modes {
             let result = std::process::Command::new("node").arg(&script).arg(&out).arg(sample.name)
                 .arg(mode.name()).arg(&scales).arg(serde_json::to_string(&status).unwrap()).arg(prefix)
-                .arg(stream_to_speaker::http_server::phone_page(view.lang, "Desktop")).status();
+                .arg(stream_to_speaker::http_server::phone_page(view.lang, "Desktop", true)).status();
             match result {
                 Ok(exit) if exit.success() => written += args.scales.len(),
                 Ok(exit) => failures.push(format!("{prefix}-{}.{}: {exit}", sample.name, mode.name())),

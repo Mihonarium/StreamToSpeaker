@@ -80,7 +80,9 @@ pub type ResyncCallback = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 /// latency by dropping that much audio gradually; negative = increase
 /// latency by duplicating frames). Returns the new pending-frames
 /// counter so the caller can see how much remains to be applied.
-pub type LatencyAdjustCallback = Arc<dyn Fn(i32) -> i64 + Send + Sync>;
+/// `POST /api/latency/adjust`: what is still to apply, in frames, or why
+/// the app didn't change the delay.
+pub type LatencyAdjustCallback = Arc<dyn Fn(i32) -> Result<i64, Declined> + Send + Sync>;
 
 /// What the phone page, and the API routes it uses, ask of the app.
 pub trait Remote: Send + Sync {
@@ -100,6 +102,11 @@ pub trait Remote: Send + Sync {
     /// `act` does, while the status offers it, as asked from a script or
     /// from the phone page.
     fn act(&self, act: &str, phone: bool) -> Result<(), Declined>;
+    /// Whether this run of the app has its window: the phone page sends a
+    /// person to the window only where there is one.
+    fn has_window(&self) -> bool {
+        true
+    }
 }
 
 /// Why the app didn't do what a request asked, in its words.
@@ -1107,11 +1114,12 @@ impl Ctx {
             }
             (route, true)
         } else {
+            let window = self.remote.as_ref().is_none_or(|remote| remote.has_window());
             let Some(access) = self.web_access.as_deref().filter(|a| a.api_enabled()) else {
-                return Reply::error(404, &scripts_access_error(Lang::English, false));
+                return Reply::error(404, &scripts_access_error(Lang::English, false, window));
             };
             if !access.bearer_ok(auth) {
-                return Reply::unauthorized(&scripts_access_error(Lang::English, true));
+                return Reply::unauthorized(&scripts_access_error(Lang::English, true, window));
             }
             (path.trim_start_matches("/api/"), false)
         };
@@ -1327,7 +1335,7 @@ impl Ctx {
                 ("Referrer-Policy", "no-referrer".into()),
                 ("Cache-Control", "no-store".into()),
             ],
-            body: phone_page(lang, &pc).into_bytes(),
+            body: phone_page(lang, &pc, self.remote.as_ref().is_none_or(|remote| remote.has_window())).into_bytes(),
         }
     }
 
@@ -1389,8 +1397,11 @@ impl Ctx {
         if !(-5000..=5000).contains(&ms) {
             return Reply::error(400, "ms must be in [-5000, 5000]");
         }
-        let pending = cb(ms as i32);
-        Reply::json(200, &LatencyOk { ok: true, pending_frames: pending })
+        match cb(ms as i32) {
+            Ok(pending) => Reply::json(200, &LatencyOk { ok: true, pending_frames: pending }),
+            // No speaker's delay to change, say: as `/api/delay` answers it.
+            Err(declined) => declined.reply(),
+        }
     }
 
     /// Serve a single stream connection, in `profile`'s framing, until
@@ -2226,9 +2237,10 @@ const STATUS_PAGE_HTML: &str = include_str!("phone_page/page.html");
 const STATUS_PAGE_JS: &str = include_str!("phone_page/app.js");
 
 /// The phone page in `lang`, for this PC, `pc`: the words its script needs
-/// when the app can't be asked go into the page as attributes.
-pub fn phone_page(lang: crate::model::Lang, pc: &str) -> String {
-    let w = crate::model::phone::page_words(lang, pc);
+/// when the app can't be asked go into the page as attributes. `window`:
+/// this run of the app has its window.
+pub fn phone_page(lang: crate::model::Lang, pc: &str, window: bool) -> String {
+    let w = crate::model::phone::page_words(lang, pc, window);
     let attribute = |name: &str, value: &str| format!(" data-{name}=\"{}\"", html_escape(value));
     let words = [
         attribute("cant-reach", &w.cant_reach),
@@ -2252,12 +2264,16 @@ pub fn phone_page(lang: crate::model::Lang, pc: &str) -> String {
 }
 
 /// The answer for `/`, `/app.js` and a link whose key is wrong or was
-/// replaced.
+/// replaced. Like the page for a link that is off, it is laid out for a
+/// phone and loads its address again every half minute, as the phone page
+/// asks again: once the link works, the phone page is back by itself.
 const LINK_NEEDED_HTML: &str = r#"<!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="30">
 <title>Stream To Speaker</title>
-<style>body { font-family: -apple-system, system-ui, Segoe UI, sans-serif; max-width: 640px; margin: 2em auto; padding: 0 1em; }</style>
+<style>body { font: 16px/1.4 -apple-system, system-ui, Segoe UI, sans-serif; max-width: 640px; margin: 2em auto; padding: 0 1em; overflow-wrap: anywhere; }</style>
 </head><body>
 <h1>Stream To Speaker</h1>
 <p>This address doesn't hold the app's current key: part of the link is
@@ -2270,8 +2286,10 @@ account it runs under: that prints the link.</p>
 const WEB_UI_OFF_HTML: &str = r#"<!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="30">
 <title>Stream To Speaker</title>
-<style>body { font-family: -apple-system, system-ui, Segoe UI, sans-serif; max-width: 640px; margin: 2em auto; padding: 0 1em; }</style>
+<style>body { font: 16px/1.4 -apple-system, system-ui, Segoe UI, sans-serif; max-width: 640px; margin: 2em auto; padding: 0 1em; overflow-wrap: anywhere; }</style>
 </head><body>
 <h1>Stream To Speaker</h1>
 <p><b>Control from your phone</b> is off. Turn it on in Settings on the PC,
@@ -3937,7 +3955,7 @@ mod tests {
             *resyncs2.lock().unwrap() += 1;
             Ok(())
         }));
-        cfg.latency_adjust = Some(Arc::new(|ms| ms as i64 * 10));
+        cfg.latency_adjust = Some(Arc::new(|ms| Ok(ms as i64 * 10)));
         // Switches go to the app behind the phone page, which keeps them
         // where the callback would.
         let remote = Arc::new(FakeRemote { picked: picked.clone(), ..Default::default() });
@@ -4013,7 +4031,7 @@ mod tests {
 
     #[test]
     fn the_phone_page_carries_the_words_it_needs_when_the_app_cant_be_asked() {
-        let page = phone_page(crate::model::Lang::English, "DESK<TOP>-7Q");
+        let page = phone_page(crate::model::Lang::English, "DESK<TOP>-7Q", true);
         assert!(page.starts_with("<!doctype html>\n<html lang=\"en\">"), "{page}");
         assert!(page.contains("data-cant-reach=\"Can’t reach DESK&lt;TOP&gt;-7Q. Last update {time}.\""), "{page}");
         assert!(page.contains("data-try-again=\"Try DESK&lt;TOP&gt;-7Q again\""), "{page}");
@@ -4507,6 +4525,114 @@ mod tests {
         let legacy = post_json(http, "/api/latency/adjust?ms=25", "");
         assert!(legacy.starts_with("HTTP/1.1 409"), "legacy delay replied {}", legacy.lines().next().unwrap());
         assert_eq!(json_of(&legacy)["error"], json_of(&current)["error"]);
+    }
+
+    /// Every way to change a delay over HTTP says that there is no speaker
+    /// whose delay could change, in the engine's words: a script's routes,
+    /// the phone page's, and the older one.
+    #[test]
+    fn every_delay_route_passes_on_that_there_is_no_speaker_to_adjust() {
+        use crate::model::{samples, view::view, PortCore};
+        let app = crate::app::App::for_tests();
+        let port = Arc::new(PortCore::new(view(samples::named("pc-plain"), None, false, 1)));
+        assert!(app.engine_port.set(Arc::downgrade(&port)).is_ok());
+        let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), app.hub.clone());
+        let access = WebAccess::with_secret(crate::web_access::WebSecret::parse(KEY).unwrap());
+        access.set_scripts_key(crate::web_access::WebSecret::parse(SCRIPT_KEY));
+        cfg.web_access = Some(access);
+        cfg.remote = Some(crate::remote::for_app(app.clone()));
+        cfg.latency_adjust = Some(Arc::new(move |ms| app.adjust_latency(ms)));
+        let (http, _server) = start(cfg);
+        let post = |route: &str, key: &str, body: &str| exchange(http,
+            format!("POST {route} HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\nConnection: close\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes(), 65536);
+        let engine_says = json_of(&post("/api/delay", SCRIPT_KEY, r#"{"remove_ms":25}"#))["error"].as_str().unwrap().to_string();
+        assert!(engine_says.ends_with("no speaker delay to change."), "{engine_says}");
+        let mut asked = 0;
+        for (route, key, body) in [
+            ("/api/delay", SCRIPT_KEY, r#"{"remove_ms":25}"#),
+            ("/api/delay", SCRIPT_KEY, r#"{"add_ms":25}"#),
+            ("/api/delay", SCRIPT_KEY, r#"{"delay_ms":100}"#),
+            ("/api/delay", SCRIPT_KEY, r#"{"use_default":true}"#),
+            ("/api/latency/adjust?ms=25", SCRIPT_KEY, ""),
+            ("/api/latency/adjust?ms=-25", SCRIPT_KEY, ""),
+            // The phone page has no delay control to press here: its routes
+            // say that, before the engine is asked.
+            ("/phone/delay", KEY, r#"{"remove_ms":25}"#),
+            ("/phone/delay", KEY, r#"{"delay_ms":100}"#),
+        ] {
+            let reply = post(route, key, body);
+            assert!(reply.starts_with("HTTP/1.1 409"), "{route} {body}: {}", reply.lines().next().unwrap());
+            let said = json_of(&reply)["error"].as_str().unwrap().to_string();
+            let expected = if route.starts_with("/phone/") { "That is no longer offered." } else { engine_says.as_str() };
+            assert_eq!(said, expected, "{route} {body}");
+            asked += 1;
+        }
+        assert_eq!(asked, 8);
+    }
+
+    /// A script without access is sent to Settings by a run that has its
+    /// window, and told that there is none by a run without one.
+    #[test]
+    fn a_script_without_access_is_sent_to_settings_only_by_a_run_with_a_window() {
+        for has_window in [true, false] {
+            let config = crate::app::AppConfig { has_window, ..crate::app::App::test_config() };
+            let app = crate::app::App::with_settings(config, crate::user_config::UserConfig::in_memory(), None, None);
+            let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), app.hub.clone());
+            let access = WebAccess::with_secret(crate::web_access::WebSecret::parse(KEY).unwrap());
+            cfg.web_access = Some(access.clone());
+            cfg.remote = Some(crate::remote::for_app(app));
+            let (port, _server) = start(cfg);
+            let said = |reply: String| json_of(&reply)["error"].as_str().unwrap().to_string();
+            let off = get(port, "/api/status", "");
+            assert!(off.starts_with("HTTP/1.1 404"), "{off}");
+            access.set_scripts_key(crate::web_access::WebSecret::parse(SCRIPT_KEY));
+            let no_key = get(port, "/api/status", "");
+            assert!(no_key.starts_with("HTTP/1.1 401"), "{no_key}");
+            let (off, no_key) = (said(off), said(no_key));
+            if has_window {
+                assert_eq!(off, "API access is off. In Settings, turn on Let scripts and home automation control this app.");
+                assert_eq!(no_key, "Send Authorization: Bearer followed by a space and the scripts key. In Settings, use Copy key under Let scripts and home automation control this app.");
+            } else {
+                assert_eq!(off, "API access is off. This run of Stream To Speaker has no window (it was started with --headless). To turn on Let scripts and home automation control this app, stop it, start it without --headless and open Settings.");
+                assert_eq!(no_key, "Send Authorization: Bearer followed by a space and the scripts key. This run of Stream To Speaker has no window (it was started with --headless). To copy the key, stop it, start it without --headless and use Copy key in Settings, under Let scripts and home automation control this app.");
+            }
+        }
+    }
+
+    /// The pages for a link that is off or was replaced are laid out for a
+    /// phone and load their address again every half minute, as the phone
+    /// page asks again: whichever of them a phone has open, also after
+    /// Reload, the phone page is back by itself once the link works.
+    #[test]
+    fn the_pages_for_a_link_that_is_off_or_replaced_fit_a_phone_and_come_back_by_themselves() {
+        let srv = api_server();
+        let link = format!("/r/{KEY}/");
+        let fits_and_returns = |page: &str, what: &str| {
+            let page = page.to_ascii_lowercase();
+            assert!(page.contains(r#"<meta name="viewport" content="width=device-width, initial-scale=1">"#), "{what}: {page}");
+            assert!(page.contains(r#"<meta http-equiv="refresh" content="30">"#), "{what}: {page}");
+            // Nothing in them is a script: the pages' policy allows none of their own.
+            assert!(!page.contains("<script"), "{what}: {page}");
+        };
+        // Replaced, or no key at all.
+        for path in ["/r/retired/", "/r/retired/app.js", "/", "/app.js"] {
+            let page = get(srv.port, path, "");
+            assert!(page.starts_with("HTTP/1.1 401"), "{path}: {page}");
+            fits_and_returns(&page, path);
+        }
+        // Off: every address, the link's own included (where Reload goes).
+        srv.access.set_enabled(false);
+        for path in [link.as_str(), "/", "/r/retired/"] {
+            let page = get(srv.port, path, "");
+            assert!(page.starts_with("HTTP/1.1 404"), "{path}: {page}");
+            fits_and_returns(&page, path);
+        }
+        // On again: the address the off page loads again is the phone page.
+        srv.access.set_enabled(true);
+        let back = get(srv.port, &link, "");
+        assert!(back.starts_with("HTTP/1.1 200") && back.contains(r#"<script src="app.js" defer></script>"#), "{back}");
+        // The phone page asks by itself, and doesn't load itself again.
+        assert!(!back.contains("http-equiv"), "{back}");
     }
 
     #[test]

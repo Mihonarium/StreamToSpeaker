@@ -91,6 +91,8 @@ pub struct Entry {
     pub busy: bool,
     /// What a screen reader says for the row.
     pub spoken: String,
+    /// Where on the PC the row's help is: *On the PC, choose “Why?”.*
+    pub on_pc: Option<String>,
 }
 
 /// What the panel offers at one spot: the buttons a phone can press, and,
@@ -197,6 +199,9 @@ pub struct Exact {
     pub ms: u32,
     /// *Use the default: 150 ms*, while the delay isn't the speaker's own.
     pub default: Option<Button>,
+    /// What the page says when the sound goes elsewhere while a delay is
+    /// being typed: *The delay typed for Kitchen wasn't set.*
+    pub dropped: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -237,8 +242,10 @@ pub struct PageWords {
     pub close: String,
 }
 
-/// `pc` is this PC's name, as people know it on their network.
-pub fn page_words(lang: Lang, pc: &str) -> PageWords {
+/// `pc` is this PC's name, as people know it on their network; `window`,
+/// whether this run of the app has its window (see [`status_for_run`]).
+pub fn page_words(lang: Lang, pc: &str, window: bool) -> PageWords {
+    let get_link = if window { t!(lang, PhoneGetLink) } else { t!(lang, PhoneGetLinkNoWindow) };
     PageWords {
         code: match lang {
             Lang::English => "en",
@@ -253,15 +260,21 @@ pub fn page_words(lang: Lang, pc: &str) -> PageWords {
         action_failed: t!(lang, PhoneActionFailed),
         waiting: t!(lang, PhoneWaiting, pc = pc),
         try_again: t!(lang, TrySpeakerAgain, speaker = pc),
-        link_gone: format!("{} {}", t!(lang, PhoneLinkGone), t!(lang, PhoneGetLink)),
+        link_gone: format!("{} {}", t!(lang, PhoneLinkGone), get_link),
         reload: t!(lang, PhoneReload),
         close: t!(lang, Close),
     }
 }
 
-/// Guidance for scripts refused by the API.
-pub(crate) fn scripts_access_error(lang: Lang, enabled: bool) -> String {
-    if enabled { t!(lang, ApiKeyNeeded) } else { t!(lang, ApiOff) }
+/// Guidance for scripts refused by the API. `window`: this run of the app
+/// has its window, and so its Settings (see [`status_for_run`]).
+pub(crate) fn scripts_access_error(lang: Lang, enabled: bool, window: bool) -> String {
+    match (enabled, window) {
+        (true, true) => t!(lang, ApiKeyNeeded),
+        (false, true) => t!(lang, ApiOff),
+        (true, false) => t!(lang, ApiKeyNeededNoWindow),
+        (false, false) => t!(lang, ApiOffNoWindow),
+    }
 }
 
 /// The id of the place line 1 names.
@@ -272,9 +285,17 @@ pub fn place_id(view: &View) -> String {
     }
 }
 
-/// The page's view of `view`.
+/// The page's view of `view`, in a run of the app that has its window.
 pub fn status(view: &View) -> Status {
-    Page::new(view).status()
+    status_for_run(view, true)
+}
+
+/// The page's view of `view`. `window`: this run of the app has its window
+/// (a `--headless` run has none). What only the window does is named for
+/// the PC while there is a window to do it in; without one the page says
+/// that, and how to get one.
+pub fn status_for_run(view: &View, window: bool) -> Status {
+    Page { window, ..Page::new(view) }.status()
 }
 
 /// What `POST /api/act` answers when the act isn't offered any more: the
@@ -382,12 +403,14 @@ pub(crate) fn guarded(scene: &super::scene::Scene, cmd: Command) -> Command {
 struct Page<'a> {
     view: &'a View,
     lang: Lang,
+    /// This run of the app has its window.
+    window: bool,
     acts: Vec<(String, Command)>,
 }
 
 impl<'a> Page<'a> {
     fn new(view: &'a View) -> Self {
-        Page { view, lang: view.lang, acts: Vec::new() }
+        Page { view, lang: view.lang, window: true, acts: Vec::new() }
     }
 
     fn name(&mut self, cmd: &Command) -> String {
@@ -416,10 +439,13 @@ impl<'a> Page<'a> {
                 on_pc.push(act.label.as_str());
             }
         }
-        offers.on_pc = match on_pc.as_slice() {
-            [] => None,
-            [one] => Some(t!(self.lang, PhoneOnPc, act = *one)),
-            [one, other, ..] => Some(t!(self.lang, PhoneOnPcEither, one = *one, other = *other)),
+        offers.on_pc = match (on_pc.as_slice(), self.window) {
+            ([], _) => None,
+            ([one], true) => Some(t!(self.lang, PhoneOnPc, act = *one)),
+            ([one, other, ..], true) => Some(t!(self.lang, PhoneOnPcEither, one = *one, other = *other)),
+            // A run without a window has nothing on the PC to choose them in.
+            ([one], false) => Some(t!(self.lang, PhoneOnPcNoWindow, act = *one)),
+            ([one, other, ..], false) => Some(t!(self.lang, PhoneOnPcEitherNoWindow, one = *one, other = *other)),
         };
         offers
     }
@@ -479,6 +505,7 @@ impl<'a> Page<'a> {
                     can_switch: !current,
                     warn: false,
                     busy: false,
+                    on_pc: None,
                 }
             }).collect()
         } else {
@@ -491,9 +518,11 @@ impl<'a> Page<'a> {
                 warn: false,
                 busy: false,
                 spoken: pc.tooltip.clone().unwrap_or_else(|| pc.name.clone()),
+                on_pc: None,
             }]
         };
-        places.extend(panel.list.rows.iter().map(|row| entry(view, row)));
+        let window = self.window;
+        places.extend(panel.list.rows.iter().map(|row| entry(view, row, window)));
         let search = match &panel.about {
             About::Search(s) => Some(s),
             _ => panel.list.search.as_ref(),
@@ -592,6 +621,7 @@ impl<'a> Page<'a> {
                     set: t!(lang, SetDelayValue),
                     ms: delay.shown_ms(),
                     default,
+                    dropped: t!(lang, PhoneDraftDropped, speaker = &name),
                 })
             }
             None => None,
@@ -613,8 +643,9 @@ fn tapped(lang: Lang, line: &str) -> String {
 }
 
 /// A row as a phone gets it. Its *Why?* and its settings are help on the
-/// PC: on a phone the row says its state.
-fn entry(view: &View, row: &Row) -> Entry {
+/// PC: on a phone the row says its state, and names the help by the label
+/// it has on the PC while this run has the `window` that shows it.
+fn entry(view: &View, row: &Row, window: bool) -> Entry {
     let id = row.place.speaker().map(|s| s.as_str().to_string()).unwrap_or_default();
     Entry {
         id,
@@ -625,6 +656,7 @@ fn entry(view: &View, row: &Row) -> Entry {
         warn: row.mark == Some(Mark::Warn),
         busy: row.state == RowState::Connecting,
         spoken: row.spoken.clone(),
+        on_pc: row.link.as_ref().filter(|help| window && !done_here(view, &help.command)).map(|help| t!(view.lang, PhoneOnPc, act = &help.label)),
     }
 }
 
@@ -797,6 +829,110 @@ mod tests {
         let guidance = format!("{visible} {}", serde_json::to_string(&s.message).unwrap());
         assert!(guidance.contains(&help.label) || guidance.contains("Speaker missing?"),
             "no visible route to Garage’s help: {guidance}");
+    }
+
+    /// Wherever a row's help is in the app's window, the phone names it
+    /// by the label it has there: every row of every sample.
+    #[test]
+    fn every_row_whose_help_is_on_the_pc_names_it_by_its_label() {
+        let mut named = 0;
+        for (name, v) in every_view() {
+            let s = status(&v);
+            for row in &v.panel.list.rows {
+                let id = row.place.speaker().unwrap().as_str().to_string();
+                let entry = s.places.iter().find(|e| e.id == id).unwrap_or_else(|| panic!("{name}: no row for {id}"));
+                let expected = row.link.as_ref().map(|help| format!("On the PC, choose “{}”.", help.label));
+                assert_eq!(entry.on_pc, expected, "{name}: {}", row.name);
+                named += usize::from(expected.is_some());
+            }
+            // This PC and its outputs have no help of their own.
+            let own = s.places.len() - v.panel.list.rows.len();
+            assert!(s.places[..own].iter().all(|e| e.on_pc.is_none()), "{name}");
+        }
+        assert!(named > 0, "no sample has a row with help");
+    }
+
+    /// A run without a window sends nobody to a button on the PC: it says
+    /// that there is no window, and how to get one, naming the same
+    /// button. Every spot of every sample.
+    #[test]
+    fn a_run_without_a_window_names_no_button_on_the_pc_as_if_it_could_be_pressed() {
+        fn spots(s: &Status) -> Vec<&Offers> {
+            let mut all = vec![&s.place.offers];
+            all.extend(s.message.as_ref().map(|m| &m.offers));
+            all.extend(s.search.as_ref().map(|search| &search.offers));
+            all
+        }
+        let (mut one, mut either) = (0, 0);
+        for (name, v) in every_view() {
+            let with_window = status(&v);
+            let without = status_for_run(&v, false);
+            for (here, there) in spots(&with_window).into_iter().zip(spots(&without)) {
+                // What a phone does itself is the same in both.
+                assert_eq!(here.buttons, there.buttons, "{name}");
+                let Some(on_pc) = &here.on_pc else {
+                    assert_eq!(there.on_pc, None, "{name}");
+                    continue;
+                };
+                let said = there.on_pc.as_ref().unwrap_or_else(|| panic!("{name}: nothing said for {on_pc}"));
+                assert!(!said.contains("On the PC, choose"), "{name}: {said}");
+                assert!(said.starts_with("This run of Stream To Speaker has no window (it was started with --headless). To choose “"), "{name}: {said}");
+                assert!(said.ends_with(", stop it and start it without --headless."), "{name}: {said}");
+                // The same labels, in the same order.
+                let labels = |text: &str| text.split('“').skip(1).map(|rest| rest.split('”').next().unwrap().to_string()).collect::<Vec<_>>();
+                assert_eq!(labels(said), labels(on_pc), "{name}");
+                if labels(on_pc).len() == 1 { one += 1 } else { either += 1 }
+            }
+            // A row's help is a page of the window: nothing is said about it.
+            assert!(without.places.iter().all(|e| e.on_pc.is_none()), "{name}");
+            // Nothing else on the page differs.
+            let mut same = without.clone();
+            same.place.offers.on_pc.clone_from(&with_window.place.offers.on_pc);
+            if let (Some(m), Some(w)) = (&mut same.message, &with_window.message) { m.offers.on_pc.clone_from(&w.offers.on_pc); }
+            if let (Some(s), Some(w)) = (&mut same.search, &with_window.search) { s.offers.on_pc.clone_from(&w.offers.on_pc); }
+            for (e, w) in same.places.iter_mut().zip(&with_window.places) { e.on_pc.clone_from(&w.on_pc); }
+            assert_eq!(same, with_window, "{name}");
+        }
+        assert!(one > 0 && either > 0, "covered: {one} with one button, {either} with two");
+        // A pick that only the window can make, as a phone or a script is told.
+        let views = every_view();
+        let (_, v) = &views[0];
+        let kitchen = samples::kitchen();
+        let name = v.scene.speaker_name(&kitchen);
+        let refusal = super::super::command::Refusal::OnlyFromWindow { speaker: kitchen };
+        let text = |window| super::super::view::refusal_text_for_run(Lang::English, &refusal, v, window);
+        assert_eq!(text(true), format!("To play on “{name}”, pick it in the Stream To Speaker window."));
+        assert_eq!(text(false), format!("This run of Stream To Speaker has no window (it was started with --headless). To play on “{name}”, stop it, start it without --headless and pick “{name}” in the window."));
+        // Every other refusal is the same in both.
+        let other = super::super::command::Refusal::UnknownPlace { name: "Office".into() };
+        assert_eq!(super::super::view::refusal_text_for_run(Lang::English, &other, v, false), super::super::view::refusal_text(Lang::English, &other, v));
+        // A script without access: Settings is a window.
+        for enabled in [false, true] {
+            let (with, without) = (scripts_access_error(Lang::English, enabled, true), scripts_access_error(Lang::English, enabled, false));
+            assert!(with.contains("In Settings, "), "{with}");
+            assert!(!without.contains("In Settings, "), "{without}");
+            assert!(without.contains("This run of Stream To Speaker has no window (it was started with --headless). To "), "{without}");
+            assert!(without.contains(", stop it, start it without --headless and "), "{without}");
+            // What a script reads first is the same.
+            let first = |text: &str| text.split(". ").next().unwrap().to_string();
+            assert_eq!(first(&with), first(&without));
+        }
+        // The link that stopped working: Settings is a window, too.
+        let gone = page_words(Lang::English, "DESKTOP-7Q", false).link_gone;
+        assert_eq!(gone, "This link no longer works. This run of Stream To Speaker has no window (it was started with --headless). On the PC, stream-to-speaker.exe --web-link prints the link: run it as the Windows account the app runs under. If “Control from your phone” is off, start the app with --web.");
+    }
+
+    #[test]
+    fn the_page_gets_the_words_for_a_typed_delay_it_has_to_drop() {
+        let mut found = 0;
+        for (name, v) in every_view() {
+            let Some(d) = status(&v).delay else { continue };
+            let Some(exact) = d.exact else { continue };
+            let speaker = v.scene.speaker_name(&super::super::state::SpeakerId::new(&d.speaker_id));
+            assert_eq!(exact.dropped, format!("The delay typed for {speaker} wasn’t set."), "{name}");
+            found += 1;
+        }
+        assert!(found > 0, "no sample has a delay to type in");
     }
 
     #[test]
@@ -995,7 +1131,7 @@ mod tests {
 
     #[test]
     fn the_words_for_when_the_app_cant_be_asked() {
-        let w = page_words(Lang::English, "DESKTOP-7Q");
+        let w = page_words(Lang::English, "DESKTOP-7Q", true);
         assert_eq!(w.cant_reach, "Can’t reach DESKTOP-7Q. Last update {time}.");
         assert_eq!(w.try_again, "Try DESKTOP-7Q again");
         assert_eq!(w.link_gone, "This link no longer works. In Settings on the PC, make sure “Control from your phone” is on. Choose “Copy link”, or scan the code. If the code is hidden, choose “Show the code and link”.");
