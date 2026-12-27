@@ -225,9 +225,10 @@ struct HubSubscriber {
     /// Peer IP for HTTP stream clients; `None` for internal
     /// consumers (the AirPlay senders), which privacy mode never prunes.
     peer: Option<Peer>,
-    /// A speaker's fetch: its queue holds up to [`SPEAKER_QUEUE_FRAMES`]
-    /// of audio, however the packets are cut.
-    speaker: Option<Arc<SpeakerQueue>>,
+    /// A fetch of the stream: what it has queued, and its queue's other
+    /// end, from which the stream takes the oldest audio when the queue
+    /// is full. `None` for the in-process consumers.
+    fetch: Option<(Arc<FetchQueue>, Receiver<PcmFrame>)>,
 }
 
 /// How much audio a speaker's fetch can have queued before the stream
@@ -239,15 +240,29 @@ pub const SPEAKER_QUEUE_FRAMES: usize = 3 * WIRE_SAMPLE_RATE as usize;
 /// Packets a speaker's fetch can have queued, whatever their size.
 const SPEAKER_QUEUE_PACKETS: usize = 8192;
 
-/// What a speaker's fetch has queued, and what the stream couldn't queue
-/// for it.
-#[derive(Default)]
-pub struct SpeakerQueue {
+/// Packets anyone else can have queued.
+const QUEUE_PACKETS: usize = 128;
+
+/// What a fetch of the stream has queued, and what the stream dropped for
+/// it. A full queue gives up its oldest audio: a reader that stalled gets
+/// the newest run it can play, and nothing is skipped after it.
+pub struct FetchQueue {
     queued_frames: std::sync::atomic::AtomicUsize,
     dropped_frames: std::sync::atomic::AtomicU64,
+    /// The most audio it holds, in frames, when it is the fetch of the
+    /// speaker that plays; any other fetch holds [`QUEUE_PACKETS`].
+    speaker_frames: Option<usize>,
 }
 
-impl SpeakerQueue {
+impl FetchQueue {
+    fn new(speaker: bool) -> Arc<Self> {
+        Arc::new(Self {
+            queued_frames: Default::default(),
+            dropped_frames: Default::default(),
+            speaker_frames: speaker.then_some(SPEAKER_QUEUE_FRAMES),
+        })
+    }
+
     /// The fetch took a packet of `frames` off its queue.
     fn taken(&self, frames: usize) {
         self.queued_frames.fetch_sub(frames, std::sync::atomic::Ordering::AcqRel);
@@ -283,11 +298,12 @@ impl StreamHub {
         self.register(Some(peer.into()), None).0
     }
 
-    fn register(&self, peer: Option<Peer>, speaker: Option<Arc<SpeakerQueue>>) -> (Receiver<PcmFrame>, u64) {
-        let capacity = if speaker.is_some() { SPEAKER_QUEUE_PACKETS } else { 128 };
-        let (tx, rx) = bounded(capacity);
+    fn register(&self, peer: Option<Peer>, fetch: Option<Arc<FetchQueue>>) -> (Receiver<PcmFrame>, u64) {
+        let of_speaker = fetch.as_ref().is_some_and(|q| q.speaker_frames.is_some());
+        let (tx, rx) = bounded(if of_speaker { SPEAKER_QUEUE_PACKETS } else { QUEUE_PACKETS });
         let id = self.next_subscriber.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.subscribers.lock().unwrap().push(HubSubscriber { id, tx, peer, speaker });
+        let fetch = fetch.map(|q| (q, rx.clone()));
+        self.subscribers.lock().unwrap().push(HubSubscriber { id, tx, peer, fetch });
         (rx, id)
     }
 
@@ -295,38 +311,59 @@ impl StreamHub {
         self.subscribers.lock().unwrap().retain(|s| s.id != id);
     }
 
-    pub fn subscribe_speaker(&self, peer: impl Into<Peer>) -> (Receiver<PcmFrame>, Arc<SpeakerQueue>) {
-        let queue = Arc::new(SpeakerQueue::default());
+    pub fn subscribe_speaker(&self, peer: impl Into<Peer>) -> (Receiver<PcmFrame>, Arc<FetchQueue>) {
+        let queue = FetchQueue::new(true);
         (self.register(Some(peer.into()), Some(queue.clone())).0, queue)
     }
 
     /// Publish a PCM frame to all subscribers, dropping any whose channel
-    /// is closed or full.
+    /// is closed. A fetch whose queue is full loses its oldest audio; an
+    /// in-process consumer whose queue is full doesn't get this frame.
     pub fn publish(&self, frame: PcmFrame) {
         use std::sync::atomic::Ordering;
         let frames = frame.0.len() / 4;
         let mut subs = self.subscribers.lock().unwrap();
         subs.retain(|sub| {
-            if let Some(q) = &sub.speaker {
-                if q.queued_frames.fetch_add(frames, Ordering::AcqRel) + frames > SPEAKER_QUEUE_FRAMES {
-                    q.queued_frames.fetch_sub(frames, Ordering::AcqRel);
-                    q.dropped_frames.fetch_add(frames as u64, Ordering::AcqRel);
-                    self.dropped.fetch_add(1, Ordering::Relaxed);
-                    return true;
+            // The oldest packet of a fetch's queue goes, and is counted.
+            let drop_oldest = |q: &FetchQueue, queue: &Receiver<PcmFrame>| {
+                let old = queue.try_recv().ok()?;
+                let gone = old.0.len() / 4;
+                q.dropped_frames.fetch_add(gone as u64, Ordering::AcqRel);
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                Some(q.queued_frames.fetch_sub(gone, Ordering::AcqRel) - gone)
+            };
+            if let Some((q, queue)) = &sub.fetch {
+                // Nobody reads this queue any more: the stream holds its
+                // other end, so the channel does not say so by itself.
+                if Arc::strong_count(q) == 1 {
+                    return false;
+                }
+                let mut queued = q.queued_frames.fetch_add(frames, Ordering::AcqRel) + frames;
+                while q.speaker_frames.is_some_and(|most| queued > most) {
+                    let Some(left) = drop_oldest(q, queue) else { break };
+                    queued = left;
                 }
             }
             let undo = || {
-                if let Some(q) = &sub.speaker {
+                if let Some((q, _)) = &sub.fetch {
                     q.queued_frames.fetch_sub(frames, Ordering::AcqRel);
                 }
             };
-            match sub.tx.try_send(frame.clone()) {
+            let sent = match sub.tx.try_send(frame.clone()) {
+                // As many packets as the queue takes, whatever their size.
+                Err(crossbeam_channel::TrySendError::Full(frame)) => match &sub.fetch {
+                    Some((q, queue)) if drop_oldest(q, queue).is_some() => sub.tx.try_send(frame),
+                    _ => Err(crossbeam_channel::TrySendError::Full(frame)),
+                },
+                sent => sent,
+            };
+            match sent {
                 Ok(()) => true,
                 Err(crossbeam_channel::TrySendError::Full(_)) => {
                     // Drop the frame for this slow subscriber; they'll
                     // catch up.  We keep them subscribed.
                     undo();
-                    if let Some(q) = &sub.speaker {
+                    if let Some((q, _)) = &sub.fetch {
                         q.dropped_frames.fetch_add(frames as u64, Ordering::AcqRel);
                     }
                     self.dropped.fetch_add(1, Ordering::Relaxed);
@@ -1355,8 +1392,9 @@ impl Ctx {
         // removed from or added to its delay (each fetch from its own
         // start); anyone else gets the stream as it is.
         let speaker = self.catch_up.as_ref().filter(|_| conn.speaker)
-            .map(|catch_up| (catch_up.listener(), Arc::new(SpeakerQueue::default())));
-        let (rx, id) = self.hub.register(Some(peer), speaker.as_ref().map(|(_, q)| q.clone()));
+            .map(|catch_up| (catch_up.listener(), FetchQueue::new(true)));
+        let queue = speaker.as_ref().map_or_else(|| FetchQueue::new(false), |(_, q)| q.clone());
+        let (rx, id) = self.hub.register(Some(peer), Some(queue.clone()));
         let live_gate = self.stream_goes_on.as_ref().or(self.stream_client_allowed.as_ref());
         if let Some(Err(denied)) = live_gate.map(|check| check(peer, None, false)) {
             self.hub.end_fetch(id);
@@ -1371,6 +1409,7 @@ impl Ctx {
         let recheck = self.stream_goes_on.clone().or_else(|| self.stream_client_allowed.clone()).map(|cb| (cb, peer));
         let mut reader = StreamReader::new(rx, recheck, profile);
         reader.samples = self.hub.levels.lock().unwrap().get(&peer.ip).and_then(|s| s.upgrade());
+        reader.queue = speaker.is_none().then_some(queue);
         reader.speaker = speaker;
 
         // The active speaker may stop reading for as long as it is
@@ -2435,7 +2474,9 @@ struct StreamReader {
     /// data.
     big_endian: bool,
     /// For the speaker that plays: its delay change, and its queue.
-    speaker: Option<(crate::delay::catch_up::Listener, Arc<SpeakerQueue>)>,
+    speaker: Option<(crate::delay::catch_up::Listener, Arc<FetchQueue>)>,
+    /// Anyone else's queue.
+    queue: Option<Arc<FetchQueue>>,
     /// Frames the stream dropped for it, as last counted.
     dropped_seen: u64,
 }
@@ -2479,6 +2520,7 @@ impl StreamReader {
             leftover_pos: 0,
             big_endian: !profile.is_wav(),
             speaker: None,
+            queue: None,
             dropped_seen: 0,
         }
     }
@@ -2541,6 +2583,7 @@ impl Read for StreamReader {
                 Some(frame) => {
                     self.leftover = (*frame.0).clone();
                     if let Some(samples) = &self.samples { samples.apply_le(&mut self.leftover); }
+                    if let Some(queue) = &self.queue { queue.taken(frame.0.len() / 4); }
                     if let Some((listener, queue)) = self.speaker.as_mut() {
                         queue.taken(frame.0.len() / 4);
                         let dropped = queue.dropped_frames();
@@ -3339,6 +3382,56 @@ mod tests {
         assert_eq!(before_live, Some(320), "reader resumed at {resumed_at} and jumped from {before_live:?} to 321");
     }
 
+    /// Every reader of the stream that stalls until its queue is full, the
+    /// speaker that plays (three seconds) and anyone else (128 packets),
+    /// reads on with the newest audio its queue holds, and nothing is
+    /// skipped after that.
+    #[test]
+    fn every_stalled_reader_reads_on_with_the_newest_audio_and_skips_nothing_after_it() {
+        for of_speaker in [true, false] {
+            let hub = StreamHub::new();
+            let queue = FetchQueue::new(of_speaker);
+            let peer: IpAddr = "192.0.2.40".parse().unwrap();
+            let (rx, _) = hub.register(Some(peer.into()), Some(queue.clone()));
+            let mut reader = StreamReader::new(rx, None, StreamProfile::L16);
+            let held = if of_speaker {
+                let catch_up = crate::delay::catch_up::CatchUp::new(Arc::new(std::sync::atomic::AtomicU32::new(4)));
+                reader.speaker = Some((catch_up.listener(), queue));
+                (SPEAKER_QUEUE_FRAMES / 441) as i16
+            } else {
+                reader.queue = Some(queue);
+                QUEUE_PACKETS as i16
+            };
+            // Twenty 10 ms packets more than the queue holds, while nothing is read.
+            for tag in 1..=held + 20 {
+                hub.publish(PcmFrame(Arc::new(tag.to_le_bytes().repeat(441 * 2))));
+            }
+            assert_eq!(hub.subscriber_count(), 1);
+            drop(hub);
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).unwrap();
+            let tags: Vec<i16> = bytes.chunks_exact(441 * 4).map(|p| i16::from_be_bytes([p[0], p[1]])).collect();
+            assert_eq!(tags, (21..=held + 20).collect::<Vec<_>>(), "the speaker that plays: {of_speaker}");
+        }
+    }
+
+    /// A fetch that ended is no longer fed, though the stream holds its
+    /// queue's other end.
+    #[test]
+    fn a_fetch_that_ended_leaves_the_stream() {
+        for of_speaker in [true, false] {
+            let hub = StreamHub::new();
+            let queue = FetchQueue::new(of_speaker);
+            let peer: IpAddr = "192.0.2.40".parse().unwrap();
+            let (rx, _) = hub.register(Some(peer.into()), Some(queue.clone()));
+            hub.publish(PcmFrame(Arc::new(vec![0; 441 * 4])));
+            assert_eq!(hub.subscriber_count(), 1);
+            drop((rx, queue));
+            hub.publish(PcmFrame(Arc::new(vec![0; 441 * 4])));
+            assert_eq!(hub.subscriber_count(), 0, "the speaker that plays: {of_speaker}");
+        }
+    }
+
     #[test]
     fn a_speakers_fetch_queues_three_seconds_however_the_packets_are_cut() {
         let hub = StreamHub::new();
@@ -3373,8 +3466,8 @@ mod tests {
         use crate::delay::catch_up::CatchUp;
         let hub = StreamHub::new();
         let catch_up = CatchUp::new(Arc::new(std::sync::atomic::AtomicU32::new(4)));
-        // 1 ms removed: 44 frames, 4 from the end of each of the first 11
-        // packets.
+        // 1 ms removed: 44 frames, the 4 quietest of each of the first 11
+        // packets (the packets below rise, so those are their first 4).
         catch_up.begin_session(-1);
         let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), hub.clone());
         cfg.speaker_peer = Some(Arc::new(|ip: Peer| ip.ip == IpAddr::from([127, 0, 0, 2])));
@@ -3418,7 +3511,7 @@ mod tests {
         };
         let whole: Vec<u8> = packets.concat();
         let edited: Vec<u8> =
-            packets.iter().enumerate().flat_map(|(i, p)| if i < 11 { p[..437 * 4].to_vec() } else { p.clone() }).collect();
+            packets.iter().enumerate().flat_map(|(i, p)| if i < 11 { p[4 * 4..].to_vec() } else { p.clone() }).collect();
         assert_eq!(audio(&mut other, whole.len()), whole);
         assert_eq!(audio(&mut speaker, edited.len()), edited);
         assert_eq!(catch_up.ms_to_go(), 0);

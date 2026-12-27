@@ -343,27 +343,17 @@ impl Output {
             app.note_source_packet(checking.unwrap_or_else(|| self.silence.heard_sound()));
         }
 
-        // Rate-fudge: insert / drop a frame when the accumulator crosses ±1.0.
+        // Rate-fudge: every whole frame the correction owes this packet is
+        // inserted or dropped now; only the fraction is carried on.
         let fudge_ppm = app.rate_fudge_ppm.load(Ordering::Relaxed);
-        if fudge_ppm != 0 && !pkt.samples.is_empty() {
-            let frames_in_pkt = pkt.samples.len() / pkt.channels as usize;
+        let ch = pkt.channels as usize;
+        if fudge_ppm != 0 && ch != 0 && pkt.samples.len() >= ch {
+            let frames_in_pkt = pkt.samples.len() / ch;
             self.fudge_accum += (frames_in_pkt as f64) * (fudge_ppm as f64) * 1e-6;
-            let ch = pkt.channels as usize;
-            if self.fudge_accum >= 1.0 {
-                self.fudge_accum -= 1.0;
-                let n = pkt.samples.len();
-                if n >= ch {
-                    let mut last = Vec::with_capacity(ch);
-                    last.extend_from_slice(&pkt.samples[n - ch..]);
-                    pkt.samples.extend_from_slice(&last);
-                }
-            } else if self.fudge_accum <= -1.0 {
-                self.fudge_accum += 1.0;
-                let n = pkt.samples.len();
-                if n >= ch {
-                    pkt.samples.truncate(n - ch);
-                }
-            }
+            // A packet keeps at least one of its frames.
+            let whole = (self.fudge_accum.trunc() as isize).max(1 - frames_in_pkt as isize);
+            self.fudge_accum -= whole as f64;
+            trim_rate(&mut pkt.samples, ch, whole);
         }
 
         if checking.is_none() { app.mix_test_sound(&mut pkt.samples, pkt.channels); }
@@ -382,6 +372,28 @@ impl Output {
             self.last_packet_log = Instant::now();
         }
     }
+}
+
+/// Adds (`frames` above zero) or drops (below zero) whole frames of a
+/// packet, spread evenly over it with the last of them at its end: a single
+/// frame is the packet's last one, repeated or dropped.
+fn trim_rate(samples: &mut Vec<i16>, ch: usize, frames: isize) {
+    let have = samples.len() / ch;
+    let n = frames.unsigned_abs();
+    if n == 0 || have == 0 {
+        return;
+    }
+    // How many of the `n` are due by the end of frame `k`.
+    let due = |k: usize| k * n / have;
+    let mut out = Vec::with_capacity(samples.len() + if frames > 0 { n * ch } else { 0 });
+    for f in 0..have {
+        let here = due(f + 1) - due(f);
+        let copies = if frames > 0 { 1 + here } else { 1usize.saturating_sub(here) };
+        for _ in 0..copies {
+            out.extend_from_slice(&samples[f * ch..(f + 1) * ch]);
+        }
+    }
+    *samples = out;
 }
 
 /// How long the source may be quiet before silence is published in its
@@ -846,6 +858,34 @@ mod tests {
         // Allow one fractional frame at either boundary.
         assert!(high.abs_diff(44_541) <= 1 && (44_100..=44_101).contains(&low),
             "one second at +10000 ppm delivered {high} frames, the next at +20 ppm delivered {low}");
+    }
+
+    /// Every whole frame the correction owes a packet goes into that
+    /// packet, whichever way the correction runs and however the packets
+    /// are cut: less than one frame is ever left to carry on.
+    #[test]
+    fn a_clock_drift_correction_is_never_a_whole_frame_behind() {
+        for ppm in [10_000, 2_500, 20, -20, -2_500, -10_000] {
+            for frames in [88usize, 441, 2048] {
+                let app = App::for_tests();
+                let hub = app.hub.subscribe();
+                let mut out = Output::new(&app);
+                app.set_rate_fudge_ppm(ppm);
+                let (mut taken, mut sent) = (0usize, 0usize);
+                for _ in 0..200 {
+                    let pkt = AudioPacket { samples: vec![1000; frames * 2], ..sound() };
+                    out.publish(&app, pkt, PacketOrigin::Source(LocalPlayback::Any, Instant::now()));
+                    taken += frames;
+                    sent += hub.try_recv().unwrap().0.len() / 4;
+                    let owed = taken as f64 * f64::from(ppm) * 1e-6;
+                    let applied = sent as f64 - taken as f64;
+                    assert!(
+                        (owed - applied).abs() < 1.0 + 1e-6,
+                        "{ppm} ppm in {frames}-frame packets: {applied} frames applied of {owed:.2} owed after {taken} frames"
+                    );
+                }
+            }
+        }
     }
 
     const PATIENCE: Duration = Duration::from_secs(5);

@@ -318,6 +318,11 @@ pub struct Live {
     pub sendspin_own_ms: Option<u32>,
     /// Sendspin: the most its buffer lets this PC add, ms.
     pub sendspin_add_max_ms: Option<u32>,
+    /// Sendspin: the delay the stream runs at, ms, what was added
+    /// included. More than the speaker's own delay with what was added
+    /// after the speaker asked for less during playback: the stream stays
+    /// where it is until the speaker connects again.
+    pub sendspin_running_ms: Option<u32>,
 }
 
 /// How far a speaker's delay can be changed from its own: up to
@@ -414,6 +419,18 @@ impl Figure {
 
     pub(crate) fn adjusted(own_ms: u32, floor_ms: u32, change_ms: i32) -> u32 {
         own_ms.saturating_add_signed(change_ms).max(floor_ms)
+    }
+
+    /// The figure of a speaker whose stream runs at `runs_ms`, what was
+    /// removed or added (`change_ms`) included: where that is more than
+    /// its own delay with the change, what it plays at is what runs. Its
+    /// own delay stays what a change is counted from and where its range
+    /// starts: only the number shown follows the stream.
+    pub fn while_running_at(mut self, runs_ms: u32, change_ms: i32) -> Self {
+        if runs_ms > self.with_change(change_ms) {
+            self.floor_ms = runs_ms;
+        }
+        self
     }
 }
 

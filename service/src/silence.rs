@@ -78,7 +78,10 @@ impl SilenceDetector {
             }
         }
 
-        if self.state == SilenceState::Quiescent && self.inject_noise {
+        // Only digital silence is replaced. Quiet audio is audio, and a
+        // packet with any sample in it is not the run of zeros a speaker
+        // takes for a source that died.
+        if self.state == SilenceState::Quiescent && self.inject_noise && pkt.samples.iter().all(|s| *s == 0) {
             self.fill_with_noise(&mut pkt.samples);
         }
 

@@ -670,8 +670,8 @@ bytes). How the stream is labelled depends on the speaker
   the type its metadata names.
 
 AirPlay: ALAC for RAOP. AirPlay 2: AAC-LC for the buffered stream, encoded by
-Windows' own Media Foundation encoder; the realtime stream is PCM to a
-receiver that lists PCM (and to a HomePod that lists no codecs), ALAC
-otherwise. Without that encoder the realtime stream is used.
+Windows' own Media Foundation encoder; the realtime stream is ALAC, or PCM
+to a receiver whose codec list has PCM and no ALAC. Without that encoder the
+realtime stream is used.
 Windows N editions have no Media Foundation unless the Media Feature Pack is
 installed, so there AirPlay 2 speakers get the realtime stream.

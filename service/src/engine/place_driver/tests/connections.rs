@@ -1449,6 +1449,52 @@ fn a_sendspin_players_saved_limit_survives_returning_to_software_volume() {
     assert!(peak > 0 && peak <= limited, "saved limit 50 gave peak {limited} before handover and {peak} afterwards");
 }
 
+/// A Sendspin player asks for less delay while it plays. The stream stays
+/// where it is, so the figure is the delay it runs at. The least delay,
+/// the range and a typed delay are counted from what the player asks for,
+/// which it plays at once it connects again.
+#[test]
+fn a_sendspin_player_that_asks_for_less_keeps_its_figure_and_its_own_limits() {
+    use crate::model::{command::DelayStep, Lang};
+    use crate::sendspin::{server::test_player, ws::WsMessage};
+    let (mut r, speaker, (peer, heard)) = playing_sendspin_receiver(&[]);
+    let app = r.app.clone();
+    let asks_for = |ms: u32| peer.send_text(&serde_json::json!({"type":"client/state","payload":{"player":{
+        "min_buffer_ms":ms
+    }}}).to_string()).unwrap();
+    // What the stream runs at: how far ahead of now its chunks are to
+    // play (the middle one of seven, for a late wake of this thread).
+    let runs_at = || {
+        while heard.try_recv().is_ok() {}
+        let mut ahead: Vec<i64> = (0..7).map(|_| loop {
+            if let WsMessage::Binary(chunk) = heard.recv_timeout(WAIT).unwrap() {
+                break (i64::from_be_bytes(chunk[1..9].try_into().unwrap()) - crate::sendspin::now_us()) / 1000;
+            }
+        }).collect();
+        ahead.sort_unstable();
+        ahead[3]
+    };
+    asks_for(800);
+    assert!(test_player::eventually(|| (runs_at() - 800).abs() < 80), "the stream never ran at the 800 ms the player asked for");
+    asks_for(200);
+    assert!(test_player::eventually(|| app.delay_status().is_some_and(|s| s.own_delay_ms == 200)));
+    let runs_at = runs_at();
+    let scene = r.driver.scene();
+    let name = scene.speaker_name(&speaker);
+    let seen = scene.speaker(&speaker).unwrap();
+    let way = seen.ways.iter().find(|w| w.way == seen.way).unwrap();
+    let figure = way.delay.shown_ms();
+    assert!((runs_at - i64::from(figure)).abs() < 80, "delay figure {figure} ms, median packet lead {runs_at} ms");
+    assert_eq!(figure, 800);
+    assert_eq!(way.shown_bounds(), (200, 2200));
+    assert_eq!(crate::model::panel::lower_limit(Lang::English, &name, way), format!("{name} can’t play with less delay than 200 ms."));
+    assert_eq!(way.setting_range(Lang::English, &name), format!("{name}’s delay can be from 200 to 2200 ms."));
+    // 900 typed is 700 added to the 200 the player asks for.
+    assert_eq!(way.delay.exact_step(900), DelayStep::SetTotal(700));
+    r.send(Command::StayOnThisPc);
+    r.settle();
+}
+
 #[test]
 fn a_fixed_volume_sendspin_player_starts_with_the_apps_mute() {
     use crate::sendspin::{server::{test_player, SendspinDiscoveryState}, ws::WsMessage};

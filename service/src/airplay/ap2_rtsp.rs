@@ -130,8 +130,14 @@ impl RealtimeCodec {
     /// Sonos 97.1 lists it but is reported to play only ALAC on this stream.
     const PREFER_ADVERTISED_PCM: bool = false;
 
-    pub fn for_receivers<'a>(mut codecs: impl Iterator<Item = &'a [u8]>) -> Self {
-        if Self::PREFER_ADVERTISED_PCM && codecs.all(|cn| cn.is_empty() || cn.contains(&0)) {
+    /// The codec for receivers that list these codecs (`cn`: 0 is PCM, 1
+    /// ALAC; an empty list says nothing). ALAC wherever every receiver
+    /// takes it. A receiver whose list leaves ALAC out refuses it, so
+    /// where one does and all of them take PCM, PCM.
+    pub fn for_receivers<'a>(codecs: impl Iterator<Item = &'a [u8]>) -> Self {
+        let lists: Vec<&[u8]> = codecs.collect();
+        let all_take = |codec: u8| lists.iter().all(|cn| cn.is_empty() || cn.contains(&codec));
+        if all_take(0) && (Self::PREFER_ADVERTISED_PCM || !all_take(1)) {
             Self::Pcm
         } else if super::alac::UNCOMPRESSED_ALAC {
             Self::AlacEscape
@@ -1878,6 +1884,32 @@ mod tests {
         assert_eq!(int("controlPort"), Some(6001));
         let a = pinned_stream_dict(&[1u8; 32], 6001, RealtimeCodec::Alac, 8820, 1);
         assert_eq!(a.get("audioFormat").and_then(|v| v.as_unsigned_integer()), Some(0x40000));
+    }
+
+    /// What the receivers list decides the codec. ALAC wherever all of them
+    /// take it, as ever (also where they list PCM beside it); PCM where one
+    /// of them leaves ALAC out of its list and all of them take PCM.
+    #[test]
+    fn receivers_that_list_no_alac_get_pcm_and_all_others_alac() {
+        let alac = if super::super::alac::UNCOMPRESSED_ALAC { RealtimeCodec::AlacEscape } else { RealtimeCodec::Alac };
+        let choice = |lists: &[&[u8]]| RealtimeCodec::for_receivers(lists.iter().copied());
+        let with_alac: [&[u8]; 5] = [&[], &[1], &[0, 1], &[0, 1, 2, 3], &[1, 2]];
+        for cn in with_alac {
+            assert_eq!(choice(&[cn]), alac, "cn={cn:?}");
+            assert_eq!(choice(&[cn, cn]), alac, "a pair, each cn={cn:?}");
+        }
+        let without_alac: [&[u8]; 3] = [&[0], &[0, 2], &[0, 2, 3]];
+        for cn in without_alac {
+            assert_eq!(choice(&[cn]), RealtimeCodec::Pcm, "cn={cn:?}");
+            assert_eq!(choice(&[cn, cn]), RealtimeCodec::Pcm, "a pair, each cn={cn:?}");
+            // The other of a pair takes PCM too, or says nothing.
+            assert_eq!(choice(&[cn, &[0, 1]]), RealtimeCodec::Pcm, "a pair, cn={cn:?} and cn=[0, 1]");
+            assert_eq!(choice(&[&[], cn]), RealtimeCodec::Pcm, "a pair, no cn and cn={cn:?}");
+            // No codec that both take: nothing changes.
+            assert_eq!(choice(&[cn, &[1]]), alac, "a pair, cn={cn:?} and cn=[1]");
+        }
+        // PCM is not listed either: nothing changes.
+        assert_eq!(choice(&[&[2, 3]]), alac);
     }
 
     #[test]

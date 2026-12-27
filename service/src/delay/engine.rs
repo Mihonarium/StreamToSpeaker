@@ -357,7 +357,7 @@ impl App {
             ),
             ActiveSession::Sendspin(p) => {
                 let (own, most) = p.delay_bounds();
-                (Kind::Sendspin, Live { sendspin_own_ms: Some(own), sendspin_add_max_ms: most, ..Default::default() })
+                (Kind::Sendspin, Live { sendspin_own_ms: Some(own), sendspin_add_max_ms: most, sendspin_running_ms: Some(p.running_delay_ms()), ..Default::default() })
             }
             ActiveSession::MusicAssistant(_) => (Kind::MusicAssistant, Live::default()),
         };
@@ -482,6 +482,15 @@ impl App {
                 figure.floor_ms = lead;
                 figure.from = super::FigureFrom::Asked;
             }
+        }
+        if let Some(runs) = live.sendspin_running_ms.filter(|_| progress == Progress::Done) {
+            // A Sendspin stream stays at the delay it runs at when its
+            // speaker asks for less during playback: the figure is what
+            // runs. The least delay, the range and what a change is
+            // counted from stay with what the speaker asks for, which it
+            // plays at once it connects again. While a change is on its
+            // way the figure is where it ends, as for every speaker.
+            figure = figure.while_running_at(runs, s.change_ms);
         }
         DelayStatus {
             id: id.to_string(),
@@ -1203,6 +1212,50 @@ mod tests {
         let s = app.delay_status_of("uuid:kitchen");
         assert_eq!((s.delay_ms, s.change_ms), (200, 0));
         app.request_shutdown();
+    }
+
+    /// A Sendspin speaker's figure is the delay its stream runs at. What a
+    /// change is counted from, the least delay and the room to add are
+    /// what the speaker asks for (what it plays at once it connects
+    /// again), whatever the stream runs at.
+    #[test]
+    fn a_sendspin_figure_follows_the_running_stream_and_its_limits_what_the_speaker_asks_for() {
+        const DESK: &str = "sendspin:desk";
+        let status = |app: &App, own: u32, added: i32, runs: Option<u32>| {
+            app.user_config.lock().unwrap().speaker_settings
+                .insert(DESK.into(), SpeakerSettings { delay_change_ms: added, ..Default::default() });
+            let live = Live { sendspin_own_ms: Some(own), sendspin_add_max_ms: Some(1500), sendspin_running_ms: runs, ..Default::default() };
+            app.status_with(DESK, "Desk".into(), Kind::Sendspin, &live, runs.is_some())
+        };
+        for (own, added, runs, shown) in [
+            // The stream runs at what the speaker asks for.
+            (200, 0, Some(200), 200),
+            (200, 300, Some(500), 500),
+            // The speaker asked for 800 ms and, during playback, for 200.
+            (200, 0, Some(800), 800),
+            (200, 300, Some(1100), 1100),
+            // It asked for more and the sender has yet to take that up.
+            (800, 0, Some(200), 800),
+            // Nothing is known of a stream.
+            (200, 300, None, 500),
+        ] {
+            let app = App::for_tests();
+            let s = status(&app, own, added, runs);
+            let case = format!("asks for {own} ms, {added} ms added, runs at {runs:?}");
+            assert_eq!(s.figure.with_change(s.change_ms), shown, "{case}");
+            assert_eq!((s.own_delay_ms, s.figure.own_ms, s.change_ms), (own, own, added), "{case}");
+            assert_eq!((s.adjustment_floor_ms, s.limits), (0, Some(Limits { remove_ms: 0, add_ms: 1500 })), "{case}");
+        }
+        // While a change is on its way the figure is where it ends, as for
+        // every speaker that connects again to apply one.
+        let app = App::for_tests();
+        {
+            let mut state = app.delay.state();
+            state.reconnect_for = Some(DESK.into());
+            state.schedule.press(Instant::now());
+        }
+        let s = status(&app, 200, 100, Some(800));
+        assert_eq!((s.progress, s.figure.with_change(s.change_ms)), (Progress::WillReconnect, 300));
     }
 
     #[test]
