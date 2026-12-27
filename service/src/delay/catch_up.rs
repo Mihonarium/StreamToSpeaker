@@ -216,8 +216,9 @@ pub struct Listener {
 
 impl Listener {
     /// Bring one packet of the stream (16-bit stereo, little-endian) a
-    /// step closer to the change: drop frames from its end, or repeat its
-    /// last frame. A packet may end up empty.
+    /// step closer to the change: drop its quietest run of frames, or
+    /// repeat its quietest frame, so that a short click is neither dropped
+    /// nor held. A packet may end up empty.
     pub fn edit(&mut self, bytes: &mut Vec<u8>) {
         let mut inner = self.up.inner.lock().unwrap();
         if inner.rebuffers != self.rebuffers_seen {
@@ -232,17 +233,21 @@ impl Listener {
             if pending < 0 {
                 let most = if whole { frames } else { step.min(frames) };
                 let n = (pending.unsigned_abs() as usize).min(most);
-                bytes.truncate((frames - n) * FRAME_BYTES);
+                let at = quietest_run(bytes, n);
+                bytes.drain(at * FRAME_BYTES..(at + n) * FRAME_BYTES);
                 self.applied_frames -= n as i64;
                 inner.last_removed = Some(Instant::now());
             } else {
                 let most = if whole { MAX_ADDED_AT_ONCE } else { step };
                 let n = (pending as usize).min(most);
-                let last: [u8; FRAME_BYTES] = bytes[(frames - 1) * FRAME_BYTES..frames * FRAME_BYTES].try_into().unwrap();
-                bytes.reserve(n * FRAME_BYTES);
+                let after = (quietest_run(bytes, 1) + 1) * FRAME_BYTES;
+                let held: [u8; FRAME_BYTES] = bytes[after - FRAME_BYTES..after].try_into().unwrap();
+                let rest = bytes.split_off(after);
+                bytes.reserve(n * FRAME_BYTES + rest.len());
                 for _ in 0..n {
-                    bytes.extend_from_slice(&last);
+                    bytes.extend_from_slice(&held);
                 }
+                bytes.extend_from_slice(&rest);
                 self.applied_frames += n as i64;
             }
         }
@@ -260,6 +265,17 @@ impl Listener {
             c.dropped_frames += frames;
         }
     }
+}
+
+/// Where the quietest run of `n` frames of a packet starts (`n` at least
+/// one and no more than the packet holds). A run is as loud as its loudest
+/// sample; of equally quiet runs, the last.
+fn quietest_run(bytes: &[u8], n: usize) -> usize {
+    let levels: Vec<u16> = bytes
+        .chunks_exact(FRAME_BYTES)
+        .map(|f| i16::from_le_bytes([f[0], f[1]]).unsigned_abs().max(i16::from_le_bytes([f[2], f[3]]).unsigned_abs()))
+        .collect();
+    (0..=levels.len() - n).rev().min_by_key(|&at| levels[at..at + n].iter().max().copied().unwrap_or(0)).unwrap_or(0)
 }
 
 /// Whether every sample of `bytes` is silence.
@@ -298,6 +314,75 @@ mod tests {
     }
 
     #[test]
+    fn gradually_removing_one_millisecond_preserves_short_clicks() {
+        let c = catch_up(4);
+        c.begin_session(-1);
+        let mut listener = c.listener();
+        let mut clicks = 0;
+        let mut frames = 0;
+        let mut sounding = false;
+        let impulse = [24_000i16.to_le_bytes(), (-12_000i16).to_le_bytes()].concat();
+        // One quiet packet afterwards also gives a boundary-spanning edit time to finish.
+        for i in 0..12 {
+            let mut p = packet(441, 0);
+            if i < 11 { p[440 * FRAME_BYTES..].copy_from_slice(&impulse); }
+            listener.edit(&mut p);
+            frames += p.len() / FRAME_BYTES;
+            for frame in p.chunks_exact(FRAME_BYTES) {
+                let above_floor = i16::from_le_bytes([frame[0], frame[1]]).unsigned_abs() > 100;
+                if above_floor && !sounding { clicks += 1; }
+                sounding = above_floor;
+            }
+        }
+        assert_eq!(frames, 12 * 441 - 44);
+        assert_eq!(c.ms_to_go(), 0);
+        assert!(clicks >= 11, "heard {clicks} of 11 packet-end clicks after removing 44 frames");
+    }
+
+    #[test]
+    fn adding_delay_at_once_does_not_hold_a_click_for_the_added_time() {
+        let c = catch_up(4);
+        c.set_at_once(true);
+        c.begin_session(100);
+        let mut p = packet(441, 0);
+        let impulse = [24_000i16.to_le_bytes(), (-12_000i16).to_le_bytes()].concat();
+        p[440 * FRAME_BYTES..].copy_from_slice(&impulse);
+        c.listener().edit(&mut p);
+        assert_eq!(p.len() / FRAME_BYTES, 441 + 4410);
+        assert_eq!(c.ms_to_go(), 0);
+        let held = p.chunks_exact(FRAME_BYTES).filter(|s| *s == impulse.as_slice()).count();
+        assert!(held < 4410, "one click was held at its peak for {held} stereo frames");
+    }
+
+    /// Wherever in a packet a click sits, and whichever way the delay
+    /// changes while it plays (removed or added gradually, added at once),
+    /// the click comes through once: not dropped, not repeated.
+    #[test]
+    fn a_click_anywhere_in_a_packet_is_neither_dropped_nor_held() {
+        let impulse = [24_000i16.to_le_bytes(), (-12_000i16).to_le_bytes()].concat();
+        for (at_once, change_ms) in [(false, -1), (false, 1), (true, 100)] {
+            for at in [0, 1, 220, 439, 440] {
+                let c = catch_up(4);
+                c.set_at_once(at_once);
+                c.begin_session(change_ms);
+                let mut listener = c.listener();
+                let (mut clicks, mut frames) = (0, 0);
+                for _ in 0..12 {
+                    let mut p = packet(441, 0);
+                    p[at * FRAME_BYTES..(at + 1) * FRAME_BYTES].copy_from_slice(&impulse);
+                    listener.edit(&mut p);
+                    frames += p.len() / FRAME_BYTES;
+                    clicks += p.chunks_exact(FRAME_BYTES).filter(|f| *f == impulse.as_slice()).count();
+                }
+                let case = format!("{change_ms} ms, at once: {at_once}, click at frame {at}");
+                assert_eq!(c.ms_to_go(), 0, "{case}");
+                assert_eq!(frames as i64, 12 * 441 + ms_to_frames(change_ms as i64), "{case}");
+                assert_eq!(clicks, 12, "{case}");
+            }
+        }
+    }
+
+    #[test]
     fn removing_drops_a_few_frames_per_packet_until_done() {
         let c = catch_up(4);
         c.begin_session(-25);
@@ -315,17 +400,21 @@ mod tests {
     }
 
     #[test]
-    fn adding_repeats_the_last_frame() {
+    fn adding_repeats_the_quietest_frame() {
         let c = catch_up(4);
         c.begin_session(100);
         let mut l = c.listener();
+        // The packet's level goes 1000..=1006 and round again: its last
+        // frame at the lowest level is frame 434.
         let mut p = packet(441, 1000);
-        let last = p[440 * 4..].to_vec();
+        let before = p.clone();
         l.edit(&mut p);
         assert_eq!(p.len(), 445 * 4);
-        for f in 441..445 {
-            assert_eq!(&p[f * 4..(f + 1) * 4], &last[..]);
+        assert_eq!(&p[..435 * 4], &before[..435 * 4]);
+        for f in 435..439 {
+            assert_eq!(&p[f * 4..(f + 1) * 4], &before[434 * 4..435 * 4]);
         }
+        assert_eq!(&p[439 * 4..], &before[435 * 4..]);
         let out = run(&mut l, 2000);
         assert_eq!(out + 445, 2001 * 441 + 4410);
         assert_eq!(c.ms_to_go(), 0);

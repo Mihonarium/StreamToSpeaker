@@ -97,11 +97,13 @@ pub fn speaker_lines(speakers: &[SpeakerInfo], last_used: Option<&str>) -> Vec<S
         .collect()
 }
 
-/// Print the list to `out`. Errors (a closed pipe) are ignored: there is
-/// nobody left to tell.
+/// Print the list to `out`, as `--list-speakers` does: each line of
+/// [`speaker_lines`] as it is, then the id that `POST /api/select` takes
+/// for that way to the speaker. Errors (a closed pipe) are ignored: there
+/// is nobody left to tell.
 pub fn write_speaker_list(out: &mut dyn Write, speakers: &[SpeakerInfo], last_used: Option<&str>) {
-    for line in speaker_lines(speakers, last_used) {
-        let _ = writeln!(out, "{}", line);
+    for (line, speaker) in speaker_lines(speakers, last_used).iter().zip(speakers) {
+        let _ = writeln!(out, "{}  id: {}", line, printable(&speaker.id));
     }
 }
 
@@ -248,7 +250,10 @@ fn pick_from(
             let _ = write!(out, "No speakers found yet. [r] search again, [q] skip: ");
         } else {
             let _ = writeln!(out);
-            write_speaker_list(out, &speakers, last_used);
+            // The prompt takes a number: its list is the lines alone.
+            for line in speaker_lines(&speakers, last_used) {
+                let _ = writeln!(out, "{}", line);
+            }
             let _ = writeln!(out);
             let _ = write!(out, "Pick a speaker [1-{}] (Enter = the first, r = search again, q = skip)", n);
             if let Some(wait) = limit {
@@ -357,6 +362,47 @@ mod tests {
         let picked =
             pick_from(&mut scripted, &mut out, || rows.clone(), || {}, saved, Duration::from_secs(15)).unwrap();
         (picked, scripted.limits, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn the_printed_speaker_list_identifies_each_way_for_api_selection() {
+        let speakers = [
+            speaker("airplay:AABBCCDDEEFF", "Kitchen", "192.0.2.30"),
+            speaker("uuid:RINCON_A", "Kitchen", "192.0.2.30"),
+        ];
+        let mut text = Vec::new();
+        write_speaker_list(&mut text, &speakers, None);
+        let printed = String::from_utf8(text).unwrap();
+        for s in speakers {
+            assert!(printed.contains(&s.id), "no {} in speaker list: {printed}", s.id);
+        }
+    }
+
+    /// `--list-speakers` prints each line as the prompt has it, numbers and
+    /// names where they were, and ends it with the id `/api/select` takes;
+    /// the prompt, which takes a number, lists the lines alone.
+    #[test]
+    fn the_list_keeps_each_line_and_ends_it_with_the_id() {
+        let mut rows = two();
+        rows.push(speaker("sendspin:den", "Den", ""));
+        rows[1].hidden = true;
+        rows.push(speaker("uuid:odd\u{1b}[2J", "Odd", "192.168.1.40"));
+        let saved = Some("airplay:AABBCCDDEEFF");
+        let mut text = Vec::new();
+        write_speaker_list(&mut text, &rows, saved);
+        let printed = String::from_utf8(text).unwrap();
+        let lines = speaker_lines(&rows, saved);
+        let ids = ["airplay:AABBCCDDEEFF", "uuid:RINCON_A", "sendspin:den", "uuid:odd?[2J"];
+        assert_eq!(printed.lines().count(), rows.len());
+        for ((printed, line), id) in printed.lines().zip(&lines).zip(ids) {
+            assert_eq!(printed, format!("{line}  id: {id}"));
+        }
+        assert_eq!(printed.lines().next(), Some("  [1]  Kitchen  (192.168.1.30, AirPlay, used last time)  id: airplay:AABBCCDDEEFF"));
+        assert!(!printed.chars().any(|c| c.is_control() && c != '\n'), "{printed:?}");
+        // The prompt's list is as it was.
+        let (_, _, prompt) = pick_with_saved(vec![Answer::Line("q\n".into())], None);
+        assert!(prompt.contains("  [1]  Living Room  (192.168.1.31, UPnP)\n"), "{prompt}");
+        assert!(!prompt.contains("id:"), "{prompt}");
     }
 
     #[test]

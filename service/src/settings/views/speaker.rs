@@ -174,7 +174,8 @@ impl ViewContent for SpeakerOptions {
         }
         // The Delay part is there while the speaker's delay can be seen or
         // set: a speaker with no known way of playing has none to show.
-        let mut about = panel::delay_about(&snap.scene, &id);
+        // Its heading goes with the line under it: both follow `playing`.
+        let mut about = panel::page_delay_about(&snap.scene, &id, self.playing(snap));
         let carried = snap.scene.speaker(&id).is_some_and(|s| s.carried_delay && s.way != WayChoice::Native);
         if let About::Delay(d) = &mut about {
             if carried { d.reset = None; }
@@ -285,7 +286,7 @@ impl ViewContent for SpeakerOptions {
                 ask(Ask::Dialog(Box::new(ConfirmSettings { port: self.port.clone(), id: id.clone(), name: name.into(), remove: false, focus_cancel: true })));
             }
             let hide = if hidden { w!(lang, SetShowInList) } else { w!(lang, SetHideFromList) };
-            if page_button(&hide).show(ui).clicked() {
+            if (hidden || v.can_hide) && page_button(&hide).show(ui).clicked() {
                 self.port.act(if hidden { Act::ShowSpeaker(self.id.clone()) } else { Act::HideSpeaker(self.id.clone()) });
             }
             if remove {

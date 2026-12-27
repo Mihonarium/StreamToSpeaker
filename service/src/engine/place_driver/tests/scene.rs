@@ -145,6 +145,16 @@ fn a_cut_out_offer_reaches_the_way_it_was_made_for() {
 }
 
 #[test]
+fn the_readmes_back_to_buffered_instruction_works_after_a_listener_checks_the_room() {
+    let readme = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../README.md"));
+    for paragraph in readme.split("\n\n").filter(|p| p.contains("click **Back to Buffered**")) {
+        if !paragraph.contains("30 seconds") && !paragraph.contains("while the button") {
+            back_to_buffered_stays_available_while_the_listener_checks_the_room();
+        }
+    }
+}
+
+#[test]
 fn back_to_buffered_stays_available_while_the_listener_checks_the_room() {
     use crate::airplay::{discovery::RAOP_SERVICE, AirPlayDiscoveryState};
     use crate::discovery_net::LanTargets;

@@ -607,6 +607,11 @@ fn push_windows_level(windows: &WindowsSlider, level: u32, muted: bool) {
     if windows.endpoint.get().is_some_and(|set| set(level.min(100), muted)) {
         return;
     }
+    push_windows_level_by_driver(windows, level, muted);
+}
+
+/// Set the Windows slider to `level` through the driver, if it is there.
+fn push_windows_level_by_driver(windows: &WindowsSlider, level: u32, muted: bool) {
     if let Some(push) = windows.driver.get() {
         if let Err(e) = push(sonos_to_millibels(level), muted) {
             warn!("failed to push volume to Windows: {:#}", e);
@@ -678,7 +683,24 @@ fn run_speaker_control(
                 settle_due = true;
                 result
             }
-            SpeakerCommand::Mute(muted) => control.set_mute(muted),
+            SpeakerCommand::Mute(muted) => {
+                let result = control.set_mute(muted);
+                // A speaker that took the mute itself and refuses the unmute
+                // is still muted. The app says so again, in the window and
+                // on Windows' slider, as on the speaker's own report.
+                let still_muted = !muted && control.samples().unmute_answered(result.is_ok()) && {
+                    let _bound = session.lock().unwrap();
+                    let bound = shared.session.load(Ordering::Acquire) == number;
+                    if bound { vsync.note_muted(true); }
+                    bound
+                };
+                if still_muted {
+                    if let Some(level) = vsync.current_level() {
+                        push_windows_level(windows, level, true);
+                    }
+                }
+                result
+            }
         };
         if let Err(e) = result {
             match cmd {
@@ -970,6 +992,10 @@ pub struct AppConfig {
     pub no_silence_injection: bool,
     pub no_discovery: bool,
     pub web_enabled: bool,
+    /// This run has the app's window (and tray): `--headless` has neither.
+    /// What the app says to do in its window, it says only where there is
+    /// one.
+    pub has_window: bool,
     /// Local IPv4 interface the SSDP scanner binds to (same iface the
     /// periodic discovery loop uses). Stored so the GUI's Rescan button
     /// can fire a one-shot scan on the same network.
@@ -1266,6 +1292,10 @@ pub struct App {
     pub(crate) engine_port: OnceLock<std::sync::Weak<crate::model::PortCore>>,
     engine_connects: Mutex<EngineConnects>,
     engine_connect_ended: Condvar,
+    /// The session whose speaker is being asked for its level as the
+    /// session starts (0: none): until the answer is in, the speaker has
+    /// no volume control to show.
+    level_read: AtomicU64,
     /// The session the chime plays on and its next frame.
     test_sound: Mutex<Option<(u64, usize)>>,
     delay_check: Mutex<crate::delay::check::SessionCheck>,
@@ -1736,6 +1766,7 @@ impl App {
             no_silence_injection: false,
             no_discovery: true,
             web_enabled: false,
+            has_window: false,
             ssdp_iface: None,
         }
     }
@@ -1863,6 +1894,7 @@ impl App {
             engine_port: OnceLock::new(),
             engine_connects: Mutex::new(EngineConnects::default()),
             engine_connect_ended: Condvar::new(),
+            level_read: AtomicU64::new(0),
             test_sound: Mutex::new(None),
             delay_check: Mutex::default(),
             capture_tap: Default::default(),
@@ -3561,12 +3593,7 @@ impl App {
         // web API (which scripts can drive), the launch connect, a resync
         // (which leaves the session playing) or Enable.
         if self.is_airplay_newcomer(id) {
-            // Its name says what it is ("<speaker> — another receiver with
-            // the same ID: …").
-            return Err(Declined::Refused(format!(
-                "To play to “{}”, pick it in the Stream To Speaker window.",
-                self.speaker_name(id).unwrap_or_else(|| id.to_string())
-            )));
+            return Err(Declined::Refused(self.newcomer_refusal(id)));
         }
         if self.command_sink.get().is_some() {
             return self.play_and_wait_declined(from, id, None);
@@ -3607,7 +3634,7 @@ impl App {
         let latest = || self.engine_view().unwrap_or_else(|| outcome.snapshot.clone());
         if let Err(why) = &outcome.result {
             let view = latest();
-            return Err(Declined::Refused(crate::model::view::refusal_text(view.lang, why, &view)));
+            return Err(Declined::Refused(crate::model::view::refusal_text_for_run(view.lang, why, &view, self.has_window())));
         }
         // The connect it started, or the one already under way to it.
         let end = Instant::now() + CONNECT_BUDGET + Duration::from_secs(15);
@@ -3642,6 +3669,13 @@ impl App {
         }
     }
 
+    /// Whether the bound speaker is still being asked for its level as its
+    /// session starts (see `level_read`).
+    pub(crate) fn reading_level_on_connect(&self) -> bool {
+        let session = self.level_read.load(Ordering::Acquire);
+        session != 0 && session == self.session_number()
+    }
+
     /// The engine started connect `gen` to `id`.
     pub(crate) fn engine_connect_started(&self, id: &str, gen: u64) {
         self.engine_connects.lock().unwrap().by_id.insert(id.to_string(), (gen, None));
@@ -3660,10 +3694,7 @@ impl App {
     /// answer a code prompt (today's path, without the engine).
     pub(crate) fn select_speaker_now(self: &Arc<Self>, id: &str) -> Result<(), String> {
         if self.is_airplay_newcomer(id) {
-            return Err(format!(
-                "To play to “{}”, pick it in the Stream To Speaker window.",
-                self.speaker_name(id).unwrap_or_else(|| id.to_string())
-            ));
+            return Err(self.newcomer_refusal(id));
         }
         self.note_user_pick();
         // Claim the same `connecting` slot the background connects use, so
@@ -3971,6 +4002,7 @@ impl App {
         }
         if let Some(r) = new_upnp_renderer {
             let app = Arc::clone(self);
+            self.level_read.store(session_number, Ordering::Release);
             std::thread::spawn(move || {
                 // Group sessions read the group volume — that's what the
                 // slider will be driving.
@@ -3987,6 +4019,7 @@ impl App {
                     }
                     app.speaker_level_on_connect(session_number, level);
                 }
+                let _ = app.level_read.compare_exchange(session_number, 0, Ordering::AcqRel, Ordering::Acquire);
             });
         }
         // Carry a Windows mute into the session; its samples cover the wait.
@@ -5197,8 +5230,26 @@ impl App {
     }
 
     /// Fall back to the driver when Windows has no active endpoint for this change.
+    /// `set` says whether it took the level over; one it took over and
+    /// Windows then didn't take comes back through
+    /// [`Self::windows_level_written`].
     pub(crate) fn try_windows_level_through(&self, set: impl Fn(u32, bool) -> bool + Send + Sync + 'static) {
         let _ = self.windows_volume.endpoint.set(Box::new(set));
+    }
+
+    /// What Windows answered to a level written through its endpoint
+    /// volume: the write is done only now. A level Windows didn't take goes
+    /// through the driver, as one for which Windows has no endpoint does.
+    /// Whether Windows took it.
+    pub(crate) fn windows_level_written(&self, level: u32, muted: bool, answer: Result<(), String>) -> bool {
+        match answer {
+            Ok(()) => true,
+            Err(e) => {
+                debug!("Windows didn't take the level of the app's output ({e}): through the driver");
+                push_windows_level_by_driver(&self.windows_volume, level, muted);
+                false
+            }
+        }
     }
 
     /// Mute or unmute the bound speaker from the app, as
@@ -5645,10 +5696,7 @@ impl App {
                     // As before: Enable never plays to a receiver announcing
                     // another speaker's identity.
                     if self.is_airplay_newcomer(&id) {
-                        return Err(format!(
-                            "To play to “{}”, pick it in the Stream To Speaker window.",
-                            self.speaker_name(&id).unwrap_or_else(|| id.to_string())
-                        ));
+                        return Err(self.newcomer_refusal(&id));
                     }
                     crate::model::Command::Switch { place: place_of(&id), way: None }
                 }
@@ -5695,6 +5743,46 @@ impl App {
 
     pub fn is_web_ui_enabled(&self) -> bool {
         self.web_access.is_enabled()
+    }
+
+    /// Whether this run has the app's window: a `--headless` run has none,
+    /// so nothing it says may send a person to a button there.
+    pub fn has_window(&self) -> bool {
+        self.config.has_window
+    }
+
+    /// What a script, the phone or the command line is told when it asks
+    /// for a receiver that announces another speaker's identity: only a
+    /// person's pick in the window plays to it. The receiver's name says
+    /// what it is ("<speaker> — another receiver with the same ID: …"). A
+    /// run without a window says that there is none, and how to get one.
+    fn newcomer_refusal(&self, id: &str) -> String {
+        let name = self.speaker_name(id).unwrap_or_else(|| id.to_string());
+        if self.has_window() {
+            format!("To play to “{name}”, pick it in the {} window.", crate::PRODUCT_NAME)
+        } else {
+            format!(
+                "This run of {} has no window (it was started with --headless). To play to “{name}”, stop it, start it \
+                 without --headless and pick it in the window.",
+                crate::PRODUCT_NAME
+            )
+        }
+    }
+
+    /// How a run without a window, started with no speaker, can be given
+    /// one: with the controls that are on in this run, or else by starting
+    /// it again.
+    pub fn headless_pick_hint(&self) -> &'static str {
+        Self::pick_hint(self.is_web_ui_enabled(), self.web_access.api_enabled())
+    }
+
+    fn pick_hint(web_ui: bool, api: bool) -> &'static str {
+        match (web_ui, api) {
+            (true, true) => "pick one with the web UI or POST /api/select",
+            (true, false) => "pick one with the web UI",
+            (false, true) => "pick one with POST /api/select",
+            (false, false) => "start again with --player <name-or-address>, or with --web to pick one in the web UI",
+        }
     }
 
     /// Turn the phone page and its controls on or off. Enabling them needs
@@ -6042,6 +6130,10 @@ impl App {
             .as_deref()
             .filter(|id| id.starts_with("airplay:"))
             .map(|id| self.airplay_latency_ms_for(id));
+        // The delay check kept for the speaker that plays and the way it plays.
+        let checked_delay_ms = self.delay_status()
+            .filter(|status| speaker_id.as_deref() == Some(status.id.as_str()))
+            .and_then(|status| self.checked_delay_ms(&status, Self::way_of_delay(&status), true));
         let searching = self.speaker_search_enabled();
         let discovery = match &*self.discovery_scope.lock().unwrap() {
             _ if !searching => {
@@ -6076,6 +6168,7 @@ impl App {
             stream_format: "L16 PCM, 44.1 kHz, 16-bit, stereo",
             discovery,
             speakers_listed: self.speaker_view().speakers.len(),
+            checked_delay_ms,
         }
     }
 
@@ -6479,7 +6572,7 @@ impl App {
             Ok(_) => Ok(()),
             Err(why) => {
                 let view = self.engine_view().unwrap_or_else(|| outcome.snapshot.clone());
-                Err(Declined::Refused(crate::model::view::refusal_text(view.lang, why, &view)))
+                Err(Declined::Refused(crate::model::view::refusal_text_for_run(view.lang, why, &view, self.has_window())))
             }
         }
     }
@@ -7274,13 +7367,7 @@ impl App {
     pub(crate) fn start_delay_check(&self, connection: u64, way: crate::model::situation::WayChoice, shown_ms: u32) -> Option<crate::delay::check::Check> {
         use crate::delay::check::{Check, Setting};
         let status = self.delay_status()?;
-        use crate::model::situation::WayChoice;
-        let selected = match status.kind {
-            crate::delay::Kind::Upnp | crate::delay::Kind::Sendspin | crate::delay::Kind::MusicAssistant => WayChoice::Native,
-            _ if status.choice == Some(crate::delay::DelayChoice::Steady) => WayChoice::AirPlaySteady,
-            _ => WayChoice::AirPlayShort,
-        };
-        if status.progress != crate::delay::Progress::Done || way != selected { return None; }
+        if status.progress != crate::delay::Progress::Done || way != Self::way_of_delay(&status) { return None; }
         let guard = self.session.lock().unwrap();
         let session = guard.as_ref().filter(|s| self.session_number() == connection && s.stable_id() == status.id)?;
         let setting = Setting { route: session.delay_route(), own_ms: status.figure.own_ms,
@@ -7288,6 +7375,17 @@ impl App {
         let check = Check::new(status.id, connection, way, setting, shown_ms);
         self.delay_check.lock().unwrap().active = Arc::downgrade(&check.audio);
         Some(check)
+    }
+
+    /// The way of playing a delay belongs to: the one a delay check of it is
+    /// kept under.
+    fn way_of_delay(status: &crate::delay::DelayStatus) -> crate::model::situation::WayChoice {
+        use crate::model::situation::WayChoice;
+        match status.kind {
+            crate::delay::Kind::Upnp | crate::delay::Kind::Sendspin | crate::delay::Kind::MusicAssistant => WayChoice::Native,
+            _ if status.choice == Some(crate::delay::DelayChoice::Steady) => WayChoice::AirPlaySteady,
+            _ => WayChoice::AirPlayShort,
+        }
     }
 
     pub(crate) fn finish_delay_check(&self, check: &crate::delay::check::Check, heard: crate::airplay::record::Heard) -> bool {
@@ -7429,6 +7527,40 @@ impl App {
         Ok(())
     }
 
+    /// The UPnP speaker a test chime on `id` goes to, and the id its
+    /// settings are kept under: for a Sonos room, the room that leads its
+    /// group.
+    fn upnp_for_chime(&self, id: &str) -> Option<(String, Renderer)> {
+        let (speaker, r) = self.discovery.as_ref().and_then(|d| d.find_by_id(id)).map(|r| (r.stable_id(), r)).or_else(|| {
+            self.find_manual_speaker(id).filter(|m| m.kind == ManualKind::Upnp)
+                .and_then(|m| self.manual_renderer(&m).map(|r| (m.id(), r)))
+        })?;
+        let own_udn = r.udn.clone();
+        let r = self.upnp_coordinator(r, self.find_manual_speaker(id).is_some());
+        let speaker = if own_udn == r.udn { speaker } else { r.stable_id() };
+        Some((speaker, r))
+    }
+
+    /// *Unmute* in Help for the welcome's test speaker, which isn't where
+    /// the sound plays: the speaker its chime went to is asked to unmute,
+    /// and what it said about its mute follows its answer.
+    pub(crate) fn unmute_chimed(&self, speaker: &crate::model::SpeakerId) {
+        let Some((_, r)) = self.upnp_for_chime(speaker.as_str()) else { return };
+        let result = match (r.group_volume_control_url(), r.rendering_control_control_url.as_deref()) {
+            (Some(url), _) => upnp::set_group_mute(url, false),
+            (None, Some(url)) => upnp::set_mute(url, false),
+            (None, None) => return,
+        };
+        match result {
+            Ok(()) => {
+                if let Some(a) = self.hub.chime.lock().unwrap().as_mut().filter(|a| &a.speaker == speaker) {
+                    a.muted = Some(false);
+                }
+            }
+            Err(e) => warn!("test speaker refused the unmute: {e:#}"),
+        }
+    }
+
     /// Play the test chime on speaker `id`, which isn't the place, while
     /// the place's sound goes on: a second, short session of its own,
     /// ended after the chime. A UPnP speaker is given the chime's file at
@@ -7437,7 +7569,7 @@ impl App {
     /// and then lets go. A speaker that plays something else is left
     /// alone (it gets the chime only once a person confirmed that it may
     /// stop what plays there). Runs on the caller's thread: network I/O.
-    pub(crate) fn chime_beside(self: &Arc<Self>, id: &str, confirmed: bool, level: Option<u8>, in_window: bool, gen: u64) -> Result<(), String> {
+    pub(crate) fn chime_beside(self: &Arc<Self>, id: &str, confirmed: bool, level: Option<u8>, in_window: bool, gen: u64, ask_own: bool) -> Result<(), String> {
         check_job()?;
         let _asking = crate::engine::cancel::asking_speaker();
         let name = self.speaker_name(id).unwrap_or_else(|| id.to_string());
@@ -7445,14 +7577,7 @@ impl App {
             return Err(format!("{name} is playing something else"));
         }
         check_job()?;
-        let upnp = self.discovery.as_ref().and_then(|d| d.find_by_id(id)).map(|r| (r.stable_id(), r)).or_else(|| {
-            self.find_manual_speaker(id).filter(|m| m.kind == ManualKind::Upnp)
-                .and_then(|m| self.manual_renderer(&m).map(|r| (m.id(), r)))
-        });
-        if let Some((speaker, r)) = upnp {
-            let own_udn = r.udn.clone();
-            let r = self.upnp_coordinator(r, self.find_manual_speaker(id).is_some());
-            let speaker = if own_udn == r.udn { speaker } else { r.stable_id() };
+        if let Some((speaker, r)) = self.upnp_for_chime(id) {
             let _device = self.wait_for_release(&speaker, Some(&r))?;
             let local = self.local_ip_toward(r.ip)?;
             let uri = format!("http://{}{}?play={gen}", SocketAddr::new(local, self.stream_port()), CHIME_PATH);
@@ -7473,6 +7598,28 @@ impl App {
             upnp::play(avt).map_err(refused)?;
             self.hub.chime_evidence(gen, crate::http_server::ChimeEvidence::Play { accepted: Instant::now(), ip: r.ip });
             info!("test chime on {name} beside the place");
+            if !ask_own { return Ok(()); }
+            // The welcome's chime plays. What the speaker says about its own
+            // level and mute is asked now, so that the chime never waits for
+            // it: the welcome's slider starts at that level, and Help knows
+            // a mute. One that doesn't give its level isn't asked a second
+            // time.
+            let group = r.group_volume_control_url();
+            let own = r.rendering_control_control_url.as_deref();
+            let level = match (group, own) {
+                (Some(url), _) => upnp::get_group_volume(url).ok(),
+                (None, Some(url)) => upnp::get_volume(url).ok(),
+                (None, None) => None,
+            };
+            let muted = level.and_then(|_| match (group, own) {
+                (Some(url), _) => upnp::get_group_mute(url).ok(),
+                (None, Some(url)) => upnp::get_mute(url).ok(),
+                (None, None) => None,
+            });
+            if let Some(a) = self.hub.chime.lock().unwrap().as_mut().filter(|a| a.gen == gen) {
+                a.level = level.map(|v| v.min(100) as u8);
+                a.muted = muted;
+            }
             return Ok(());
         }
         let manual = self.find_manual_speaker(id).filter(|m| m.kind == ManualKind::AirPlay);
@@ -7494,6 +7641,16 @@ impl App {
             if let Err(e) = result {
                 if crate::engine::cancel::cancelled() { session.silence(); } else { session.stop(); }
                 return Err(e);
+            }
+        }
+        // The welcome's chime: the level this session started the speaker
+        // at (its own where it gave one, else the one the app wrote) is
+        // where the welcome's slider starts. Nothing is asked for it.
+        if ask_own {
+            if let Some(level) = session.level_on_connect() {
+                if let Some(a) = self.hub.chime.lock().unwrap().as_mut().filter(|a| a.gen == gen) {
+                    a.level = Some(level.min(100) as u8);
+                }
             }
         }
         // The chime in the frames the audio loop sends, at their pace,
@@ -9106,6 +9263,46 @@ mod tests {
     }
 
     #[test]
+    fn the_problem_report_recognizes_the_current_speakers_completed_delay_check() {
+        use crate::{airplay::record::Heard, model::situation::WayChoice};
+        let app = test_app();
+        bind(&app, upnp_session(""));
+        let mut check = app.start_delay_check(app.session_number(), WayChoice::Native, 200).unwrap();
+        check.set_delay(260, Instant::now());
+        assert!(app.finish_delay_check(&check, Heard::Plays));
+        assert_eq!(app.checked_delay_ms(&app.delay_status().unwrap(), WayChoice::Native, true), Some(260));
+        let report = app.diagnostics_report(true, true);
+        assert!(!report.contains("End-to-end latency: not measured"),
+            "report says End-to-end latency: not measured after Kitchen's 260 ms check");
+    }
+
+    /// The report's delay field is the delay check kept for the speaker that
+    /// plays and its way of playing: nothing else fills it.
+    #[test]
+    fn the_reports_delay_field_holds_the_check_kept_for_the_speaker_and_way_that_play() {
+        use crate::{airplay::record::Heard, model::situation::WayChoice};
+        let app = test_app();
+        bind(&app, upnp_session(""));
+        let field = |app: &App| app.diagnostics_report(true, true).lines()
+            .find_map(|line| line.strip_prefix("End-to-end latency: ").map(str::to_owned));
+        assert_eq!(field(&app).as_deref(), Some("not measured"), "before any check");
+        let mut check = app.start_delay_check(app.session_number(), WayChoice::Native, 200).unwrap();
+        check.set_delay(260, Instant::now());
+        assert!(app.finish_delay_check(&check, Heard::Plays));
+        assert_eq!(field(&app).as_deref(), Some("260 ms (delay check)"), "the check just made");
+        assert_eq!(app.diagnostics_snapshot().checked_delay_ms, Some(260));
+        // The same check kept under another way of playing is not this way's.
+        let id = app.delay_status().unwrap().id;
+        {
+            let mut cfg = app.user_config.lock().unwrap();
+            let kept = &mut cfg.speaker_settings.get_mut(&id).unwrap().checked_delay;
+            let check = kept.remove(&WayChoice::Native).unwrap();
+            kept.insert(WayChoice::AirPlaySteady, check);
+        }
+        assert_eq!(field(&app).as_deref(), Some("not measured"), "a check of another way of playing");
+    }
+
+    #[test]
     fn delay_check_belongs_to_one_live_connection_and_adjustment() {
         use crate::model::situation::WayChoice;
         let app = test_app();
@@ -10012,6 +10209,7 @@ mod tests {
                 no_silence_injection: false,
                 no_discovery: true,
                 web_enabled: false,
+                has_window: false,
                 ssdp_iface: None,
             },
             None,
@@ -10507,6 +10705,45 @@ mod tests {
         let mut pcm = [12_000, -12_000];
         app.session.lock().unwrap().as_ref().unwrap().volume_control().unwrap().samples().apply(&mut pcm);
         assert_eq!(pcm, [0, 0]);
+    }
+
+    /// That a speaker is not muted any more is the speaker's to say, as that
+    /// it is muted. One that took the mute itself and then refuses the unmute
+    /// is still muted: the app says so again, in the window and on Windows'
+    /// slider. One that never took the mute was silenced here only: the
+    /// unmute is heard, and stands.
+    #[test]
+    fn a_refused_unmute_leaves_the_app_muted_where_the_speaker_took_the_mute() {
+        use crate::fake_renderer::{FakeRenderer, Reply};
+        let wait = Duration::from_secs(5);
+        for takes_the_mute in [true, false] {
+            let (sent, received) = crossbeam_channel::unbounded();
+            let fake = FakeRenderer::start(move |req| {
+                let action = req.soap_action().unwrap().to_owned();
+                let refused = action == "SetMute" && (!takes_the_mute || req.soap_arg("DesiredMute").as_deref() == Some("0"));
+                sent.send(action.clone()).unwrap();
+                if refused { Reply::soap_fault(501, "Refused") }
+                else { Reply::soap_ok("urn:schemas-upnp-org:service:RenderingControl:1", &action, &[]) }
+            });
+            let app = test_app();
+            let pushed = record_windows_pushes(&app);
+            bind(&app, upnp_session(&fake.url("/RenderingControl/Control")));
+            app.set_speaker_volume(30);
+            assert_eq!(received.recv_timeout(wait).unwrap(), "SetVolume");
+            app.set_speaker_muted(true);
+            assert_eq!(received.recv_timeout(wait).unwrap(), "SetMute");
+            app.set_speaker_muted(false);
+            assert_eq!(received.recv_timeout(wait).unwrap(), "SetMute");
+            // The same worker sends another level only after it has handled the refusal.
+            app.send_to_speaker(SpeakerCommand::Volume(32));
+            assert_eq!(received.recv_timeout(wait).unwrap(), "SetVolume");
+            assert_eq!(app.vsync.is_muted(), takes_the_mute, "the speaker took the mute: {takes_the_mute}");
+            assert_eq!(pushed.lock().unwrap().last().map(|(_, muted)| *muted), Some(takes_the_mute), "Windows’ slider");
+            // Nothing is silenced here either way: a speaker that is muted is silent itself.
+            let mut pcm = [12_000, -12_000];
+            app.session.lock().unwrap().as_ref().unwrap().volume_control().unwrap().samples().apply(&mut pcm);
+            assert_eq!(pcm, [12_000, -12_000]);
+        }
     }
 
     #[test]
@@ -12595,6 +12832,57 @@ mod tests {
     const KITCHEN: &str = "airplay:B8E93735AC11";
     const KITCHEN_2: &str = "airplay:B8E93735AC11/b8e93735ac11@kitchen 2._raop._tcp.local.";
 
+    #[test]
+    fn an_offered_volume_limit_applies_to_the_second_airplay_receiver() {
+        use crate::settings::{Act, SettingsPort, real::AppSettings};
+        let (app, _) = airplay_test_app_with(conflict_discovery());
+        let port = AppSettings::new(app);
+        let second = port.speaker(KITCHEN_2).expect("the second receiver is listed");
+        if second.volume_limit.is_some() {
+            port.act(Act::VolumeLimit(KITCHEN_2.into(), 27));
+            assert_eq!(port.speaker(KITCHEN_2).unwrap().volume_limit, Some(27),
+                "the second receiver offers a volume limit but discards the edit");
+        }
+    }
+
+    /// A page, a guide and a start-up line offer an action only where it
+    /// can be carried out. A second receiver that announces Kitchen's
+    /// identity keeps no settings, so its page offers none; Kitchen's page
+    /// offers them, and they hold. A run without a window names the
+    /// controls that are on in it, or else how to start it with a speaker.
+    #[test]
+    fn an_action_is_offered_only_where_it_can_be_carried_out() {
+        use crate::settings::{Act, SettingsPort, real::AppSettings};
+        let (app, _) = airplay_test_app_with(conflict_discovery());
+        let port = AppSettings::new(app);
+        let offered = |id: &str| {
+            let page = port.speaker(id).unwrap_or_else(|| panic!("{id} is listed"));
+            (page.volume_limit, page.tone, page.song_titles, page.show_as, page.can_hide)
+        };
+        assert_eq!(offered(KITCHEN_2), (None, None, None, None, false), "nothing that would have to be kept");
+        for act in [Act::VolumeLimit(KITCHEN_2.into(), 27), Act::ShowAs(KITCHEN_2.into(), "Den".into()), Act::HideSpeaker(KITCHEN_2.into())] {
+            port.act(act);
+        }
+        assert_eq!(offered(KITCHEN_2), (None, None, None, None, false), "and nothing was kept");
+        assert!(!port.speakers().hidden.iter().any(|row| row.id == KITCHEN_2), "it stays in the list");
+        let first = port.speaker(KITCHEN).expect("Kitchen is listed");
+        assert!(first.volume_limit.is_some() && first.tone.is_some() && first.show_as.is_some() && first.can_hide);
+        port.act(Act::VolumeLimit(KITCHEN.into(), 27));
+        assert_eq!(port.speaker(KITCHEN).unwrap().volume_limit, Some(27), "Kitchen's own limit holds");
+
+        for (web_ui, api) in [(false, false), (true, false), (false, true), (true, true)] {
+            let hint = App::pick_hint(web_ui, api);
+            assert!(!hint.contains("GUI"), "a run without a window has none: {hint}");
+            assert_eq!(hint.contains("pick one with the web UI"), web_ui, "{hint}");
+            assert_eq!(hint.contains("POST /api/select"), api, "{hint}");
+            assert_eq!(hint.contains("--player") && hint.contains("--web"), !web_ui && !api, "{hint}");
+        }
+        let app = test_app();
+        assert!(!app.is_web_ui_enabled() && app.headless_pick_hint().contains("--player"), "both controls start off");
+        app.set_web_ui_enabled(true).unwrap();
+        assert_eq!(app.headless_pick_hint(), "pick one with the web UI");
+    }
+
     /// Discovery on 192.168.1.0/24 that has a speaker (Kitchen, with an
     /// AirPlay 2 record) and a newcomer claiming its MAC at the same
     /// address and one more.
@@ -13277,14 +13565,32 @@ mod tests {
     /// the only way to play to it.
     #[test]
     fn the_web_api_refuses_a_newcomer() {
-        let (app, _discovery) = airplay_test_app_with(conflict_discovery());
-        let err = app.select_speaker(KITCHEN_2).expect_err("refused");
-        assert_eq!(
-            err,
-            "To play to “Kitchen — another receiver with the same ID: Kitchen 2 (192.168.1.66)”, pick it in the Stream To \
-             Speaker window."
-        );
-        assert!(app.connecting_to().is_none());
+        // A run with the app's window sends the person to it; one without
+        // says that it has none.
+        for (has_window, expected) in [
+            (
+                true,
+                "To play to “Kitchen — another receiver with the same ID: Kitchen 2 (192.168.1.66)”, pick it in the Stream \
+                 To Speaker window.",
+            ),
+            (
+                false,
+                "This run of Stream To Speaker has no window (it was started with --headless). To play to “Kitchen — \
+                 another receiver with the same ID: Kitchen 2 (192.168.1.66)”, stop it, start it without --headless and \
+                 pick it in the window.",
+            ),
+        ] {
+            let discovery = conflict_discovery();
+            let app = App::with_settings(
+                AppConfig { advertise_ip: None, has_window, ..App::test_config() },
+                UserConfig::in_memory(),
+                None,
+                Some(discovery),
+            );
+            let err = app.select_speaker(KITCHEN_2).expect_err("refused");
+            assert_eq!(err, expected);
+            assert!(app.connecting_to().is_none());
+        }
     }
 
     /// `--player` never takes a newcomer, whatever it is asked for: not by

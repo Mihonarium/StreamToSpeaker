@@ -3963,6 +3963,7 @@ pub(crate) mod tests {
             let timing_answered = Arc::new(AtomicBool::new(false));
             let answered = timing_answered.clone();
             let asks_time = rx.asks_time_during_setup;
+            let pcm_only = rx.codecs.as_slice() == [0];
             let receiver = std::thread::spawn(move || {
                 let (sock, _) = control.accept().unwrap();
                 let mut r = BufReader::new(sock.try_clone().unwrap());
@@ -3989,6 +3990,12 @@ pub(crate) mod tests {
                             if !seen.iter().any(|(l,b)| l.starts_with("RECORD ") && b.is_empty())
                                 || (rx.rejects_early_setup && !answered.load(Ordering::Acquire)) {
                                 status = "400 Bad Request";
+                            } else if pcm_only {
+                                let stream = stream_setup(&body);
+                                let field = |key: &str| stream.get(key).and_then(|v| v.as_unsigned_integer());
+                                if (field("type"), field("ct"), field("audioFormat")) != (Some(96), Some(1), Some(0x800)) {
+                                    status = "415 Unsupported Media Type";
+                                }
                             }
                             let mut s0 = plist::Dictionary::new();
                             if let Some(ms) = rx.render_ms {
@@ -4351,6 +4358,27 @@ pub(crate) mod tests {
         probe.send_to(&request, ("127.0.0.1", port)).unwrap();
         let mut answer = [0u8; 64];
         matches!(probe.recv(&mut answer), Ok(32) if answer[1] == 0xD3)
+    }
+
+    #[test]
+    fn a_pcm_only_receiver_can_start_a_realtime_stream() {
+        use crate::airplay::discovery::{FEAT_AUDIO, FEAT_TRANSIENT_PAIRING};
+        let rig = GeneralRig::start(GeneralRx {
+            codecs: vec![0],
+            features: Some(FEAT_AUDIO | FEAT_TRANSIENT_PAIRING),
+            ..GeneralRx::named("PCM-only speaker")
+        });
+        let tone = [12_000i16, -6_000];
+        let source = PcmFrame(Arc::new([tone[0].to_le_bytes(), tone[1].to_le_bytes()].concat().repeat(FRAMES_PER_PACKET)));
+        let expected = [tone[0].to_be_bytes(), tone[1].to_be_bytes()].concat().repeat(FRAMES_PER_PACKET);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            rig.samples.send(source.clone()).unwrap();
+            let packet = rig.next_datagram().expect("media from the accepted PCM stream");
+            if packet[1] & 0x7f == 0x60 && crate::airplay::test_audio::open_audio(&[0; 32], &packet) == expected { break; }
+            assert!(Instant::now() < deadline, "the PCM-only receiver never decoded the source tone");
+        }
+        rig.stop();
     }
 
     /// A Sonos advertising PCM and an ALAC-only receiver both decode the

@@ -420,8 +420,10 @@ impl Outputs for FakePlatform {
         self.state.lock().unwrap().levels.get(output).copied()
     }
 
-    fn set_volume(&self, output: &PcOutputId, level: u8, muted: bool) -> Result<(), String> {
-        self.state.lock().unwrap().levels.insert(output.clone(), (level, muted));
+    fn set_volume(&self, output: &PcOutputId, level: Option<u8>, muted: Option<bool>) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        let now = state.levels.entry(output.clone()).or_insert((0, false));
+        *now = (level.unwrap_or(now.0), muted.unwrap_or(now.1));
         Ok(())
     }
 }
@@ -652,6 +654,96 @@ mod tests {
         assert_eq!(windows.default_output(), Some(id(SPEAKERS)));
     }
 
+    /// The rule of the hand-back: each role the app holds (ordinary
+    /// playback, media, calls) goes back to the output it had before the
+    /// app took it, and each is read back afterwards, so that a role
+    /// Windows kept on the app's output is known.
+    #[test]
+    fn handing_back_returns_each_role_to_its_own_output_and_names_the_ones_windows_kept() {
+        use super::super::{HandbackPlan, PlaybackBack};
+        let before = [(Role::Console, SPEAKERS), (Role::Multimedia, MONITOR), (Role::Communications, HEADPHONES)];
+        for refused in [None, Some(Role::Console), Some(Role::Multimedia), Some(Role::Communications)] {
+            let windows = FakePlatform::new();
+            windows.set_output_on(MONITOR, true);
+            windows.choose_in_windows(OURS);
+            let plan = HandbackPlan {
+                our_output: Some(id(OURS)),
+                playback: Some(id(SPEAKERS)),
+                original: PlaybackBack { console: Some(id(SPEAKERS)), multimedia: Some(id(MONITOR)) },
+                calls: Some(id(HEADPHONES)),
+                name: String::new(),
+            };
+            windows.refuse_role(refused);
+            let kept = plan.return_roles(|| None, |role| windows.default_for(role), |target, role| windows.set_default(target, &[role]));
+            assert_eq!(kept, refused.into_iter().collect::<Vec<_>>(), "the roles Windows kept, refusing {refused:?}");
+            for (role, output) in before {
+                let now = if refused == Some(role) { OURS } else { output };
+                assert_eq!(windows.default_for(role), Some(id(now)), "{role:?}, refusing {refused:?}");
+            }
+        }
+        // A role with nowhere to go back to is still read back.
+        let windows = FakePlatform::new();
+        windows.choose_in_windows(OURS);
+        let nowhere = HandbackPlan { our_output: Some(id(OURS)), playback: None, original: PlaybackBack::default(), calls: None, name: String::new() };
+        let kept = nowhere.return_roles(|| None, |role| windows.default_for(role), |target, role| windows.set_default(target, &[role]));
+        assert_eq!(kept, crate::platform::ALL_ROLES);
+    }
+
+    /// The rule of the window after a crash: it says the sound is on one
+    /// of the PC's outputs only when ordinary playback, media and calls are
+    /// all off the app's output again.
+    #[test]
+    fn the_watcher_says_the_sound_is_back_only_when_every_role_is() {
+        use crate::platform::{hand_back_for_watcher, PlaybackBack};
+        use crate::watcher::SoundAfter;
+        let give_back = |windows: &Arc<FakePlatform>, alone: &dyn Fn() -> bool| {
+            let mut settled = 0;
+            let sound = hand_back_for_watcher(
+                &**windows,
+                &[id(SPEAKERS)],
+                PlaybackBack::default(),
+                None,
+                "Stream To Speaker",
+                alone,
+                &mut |plan| plan.return_roles(|| None, |role| windows.default_for(role), |target, role| windows.set_default(target, &[role])),
+                &mut || settled += 1,
+            );
+            (sound, settled)
+        };
+        for refused in [None, Some(Role::Console), Some(Role::Multimedia), Some(Role::Communications)] {
+            let windows = FakePlatform::new();
+            windows.choose_in_windows(OURS);
+            windows.refuse_role(refused);
+            let (sound, settled) = give_back(&windows, &|| true);
+            let said = match refused {
+                None => SoundAfter::On { output: "Speakers".into(), moved: true },
+                Some(_) => SoundAfter::MayBeOnApp,
+            };
+            assert_eq!((sound, settled), (Some(said), 1), "Windows refused {refused:?}");
+        }
+        // Calls alone were on the app's output: they count as the rest does.
+        let windows = FakePlatform::new();
+        windows.set_default(&id(OURS), &[Role::Communications]).unwrap();
+        windows.refuse_role(Some(Role::Communications));
+        assert_eq!(give_back(&windows, &|| true).0, Some(SoundAfter::MayBeOnApp));
+        windows.refuse_role(None);
+        assert_eq!(give_back(&windows, &|| true).0, Some(SoundAfter::On { output: "Speakers".into(), moved: true }));
+        // Nothing was on the app's output: nothing is moved, and it says so.
+        assert_eq!(give_back(&windows, &|| true).0, Some(SoundAfter::On { output: "Speakers".into(), moved: false }));
+        assert!(windows.switches().iter().all(|(_, roles)| roles == &[Role::Communications]), "only what was held is moved");
+        // A copy of the app runs again: the sound is that copy's.
+        let windows = FakePlatform::new();
+        windows.choose_in_windows(OURS);
+        assert_eq!(give_back(&windows, &|| false), (None, 0));
+        assert!(windows.switches().is_empty());
+        // No output at all.
+        windows.set_our_output_present(false);
+        for output in [SPEAKERS, HEADPHONES] {
+            windows.set_output_on(output, false);
+        }
+        assert_eq!(give_back(&windows, &|| true).0, Some(SoundAfter::NoOutput));
+    }
+
     #[test]
     fn handback_retries_the_playback_target_after_a_silent_refusal() {
         let windows = FakePlatform::new();
@@ -691,7 +783,7 @@ mod tests {
         assert_eq!(p.outputs.default_output(), Some(id(SPEAKERS)));
         assert!(fake.switches().is_empty(), "Windows was never asked");
         assert_eq!(p.outputs.list().len(), 3, "speakers, headphones and ours; not the monitor that is off");
-        p.outputs.set_volume(&id(HEADPHONES), 30, false).unwrap();
+        p.outputs.set_volume(&id(HEADPHONES), Some(30), Some(false)).unwrap();
         assert_eq!(fake.level_of(HEADPHONES), Some((30, false)));
     }
 

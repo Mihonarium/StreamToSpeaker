@@ -232,6 +232,11 @@ pub struct DelayRow {
     pub small: Act,
     pub large: Act,
     pub enabled: bool,
+    /// The large step is offered too. Not where no more than the small
+    /// step is left before the limit: it could only do what the small
+    /// button does, and would be that button a second time. It stays in
+    /// its place, greyed, under its usual amount.
+    pub large_enabled: bool,
 }
 
 pub fn panel(scene: &Scene) -> Panel {
@@ -1058,7 +1063,22 @@ pub(crate) fn lower_limit(lang: Lang, speaker: &str, way: &WaySeen) -> String {
     t!(lang, LowerDelayLimit, speaker = speaker, delay = &format_delay(lang, min.into(), true, way.way != WayChoice::Native))
 }
 
+/// The Delay part as the panel, the phone page and the menu by the clock
+/// show it. Theirs is the speaker the sound is on, and the heading over its
+/// ways says how the sound gets there.
 pub(crate) fn delay_about(scene: &Scene, id: &SpeakerId) -> About {
+    delay_part(scene, id, scene.situation.place_speaker() == Some(id))
+}
+
+/// The Delay part on a speaker's own page, which every speaker has.
+/// `playing` is the page's own word for it: while it is false the page says
+/// under these controls that the speaker isn't playing now, and the heading
+/// over its ways says what will be used, not what is happening.
+pub(crate) fn page_delay_about(scene: &Scene, id: &SpeakerId, playing: bool) -> About {
+    delay_part(scene, id, playing)
+}
+
+fn delay_part(scene: &Scene, id: &SpeakerId, in_use: bool) -> About {
     let Some(speaker) = scene.speaker(id) else {
         return About::Empty;
     };
@@ -1077,7 +1097,7 @@ pub(crate) fn delay_about(scene: &Scene, id: &SpeakerId) -> About {
         || matches!(scene.situation.doing, Doing::Connecting | Doing::Trying)));
 
     let alternative = speaker.adjustable_way().filter(|_| current.applies == Applies::Fixed);
-    let head = delay_head(lang, speaker, &name, current, changing, dimmed);
+    let head = delay_head(lang, speaker, &name, current, changing, dimmed, in_use);
     let before = current.delay.change_ms;
     let at_limit = |step| press(current.range, before, step).after_ms == before;
     let (min_ms, max_ms) = current.bounds();
@@ -1085,7 +1105,16 @@ pub(crate) fn delay_about(scene: &Scene, id: &SpeakerId) -> About {
     let lower = target <= i64::from(min_ms) || at_limit(DelayStep::Remove(1));
     let upper = target >= i64::from(max_ms) || at_limit(DelayStep::Add(1));
     let row = |remove| {
-        let button = |ms| {
+        // A step that would pass the speaker's limit stops at it. The
+        // button names and asks for what is left before the limit, so that
+        // the same amount in the other row takes it back.
+        let room = if remove { target - i64::from(min_ms) } else { i64::from(max_ms) - target };
+        let enabled = !dimmed && current.applies != Applies::Fixed && !(if remove { lower } else { upper });
+        // What is left is no more than the small step: the small button
+        // applies all of it, and the large one has nothing of its own.
+        let large_enabled = enabled && !(room > 0 && room <= i64::from(scene.steps.small_ms));
+        let button = |step_ms: u32, offered: bool| {
+            let ms = if room > 0 && offered { i64::from(step_ms).min(room) as u32 } else { step_ms };
             let (step, spoken) = if remove {
                 (DelayStep::Remove(ms), t!(lang, RemoveMs, ms = ms))
             } else {
@@ -1111,11 +1140,10 @@ pub(crate) fn delay_about(scene: &Scene, id: &SpeakerId) -> About {
             } else {
                 t!(lang, AddBare)
             },
-            small: button(scene.steps.small_ms),
-            large: button(scene.steps.large_ms),
-            enabled: !dimmed
-                && current.applies != Applies::Fixed
-                && !(if remove { lower } else { upper }),
+            small: button(scene.steps.small_ms, true),
+            large: button(scene.steps.large_ms, large_enabled || !enabled),
+            enabled,
+            large_enabled,
         }
     };
     let progress = if here { scene.progress } else { Progress::Settled };
@@ -1173,6 +1201,7 @@ fn delay_head(
     current: &WaySeen,
     changing: Option<&Picking>,
     dimmed: bool,
+    in_use: bool,
 ) -> DelayHead {
     let visible = speaker.ways.iter();
     if speaker.ways.len() == 1 && current.way == WayChoice::Native {
@@ -1236,7 +1265,10 @@ fn delay_head(
             })
             .collect();
         DelayHead::Ways {
-            label: t!(lang, WaysToSpeaker, speaker = name),
+            // In use, the way is how the sound gets to the speaker now.
+            // Otherwise it is kept for the next time the speaker plays, and
+            // the heading says so.
+            label: if in_use { t!(lang, WaysToSpeaker, speaker = name) } else { t!(lang, SetWaysToSpeakerNext, speaker = name) },
             lines,
         }
     }

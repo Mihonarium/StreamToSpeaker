@@ -1,4 +1,4 @@
-![Stream To Speaker — play your PC's sound on AirPlay, Sonos, and UPnP speakers](assets/banner.gif)
+![Stream To Speaker — play your PC's sound on AirPlay, Sonos, and UPnP speakers](https://raw.githubusercontent.com/Mihonarium/StreamToSpeaker/main/assets/banner.gif)
 
 [![Build installer](https://github.com/Mihonarium/StreamToSpeaker/actions/workflows/build.yml/badge.svg)](https://github.com/Mihonarium/StreamToSpeaker/actions/workflows/build.yml)
 [![Source: MPL-2.0](https://img.shields.io/badge/source-MPL--2.0-blue)](LICENSE)
@@ -17,8 +17,8 @@ get it from the Microsoft Store:
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/window-playing-on-kitchen-dark.png">
-    <img src="docs/window-playing-on-kitchen.png" width="424" alt="The app's window: Kitchen plays this PC's sound at volume 32. Below it, the list of This PC and five speakers, then Kitchen's delay controls and the links Can't hear it?, Speaker missing? and Settings.">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Mihonarium/StreamToSpeaker/main/docs/window-playing-on-kitchen-dark.png">
+    <img src="https://raw.githubusercontent.com/Mihonarium/StreamToSpeaker/main/docs/window-playing-on-kitchen.png" width="424" alt="The app's window: Kitchen plays this PC's sound at volume 32. Below it, the list of This PC and five speakers, then Kitchen's delay controls and the links Can't hear it?, Speaker missing? and Settings.">
   </picture>
 </p>
 
@@ -47,7 +47,7 @@ speakers and their pairings.
   AirPort Express, shairport-sync and other AirPlay receivers. The first
   time you pick an Apple TV it asks for the 4-digit code it shows, and a
   speaker with an AirPlay password asks for the password; the app remembers
-  both. Two HomePods set up as a stereo pair show as one speaker; the app
+  the pairing and the password. Two HomePods set up as a stereo pair show as one speaker; the app
   plays to the pair, but that hasn't been tested on real HomePods yet.
 - A speaker that has both, such as a Sonos with AirPlay, is listed once, and
   you choose which way the sound goes (see [Everyday use](#everyday-use)).
@@ -67,9 +67,9 @@ The first time the app opens, it shows its welcome steps: it asks where this
 PC's sound should play and lists the speakers it finds on your network. Choose a speaker here. Stream To
 Speaker changes the output device in Windows for you. If the speaker supports
 a test chime, the app asks whether you heard it. Choose **I heard it** to
-play this PC’s sound there. For a speaker without a chime, choose **Switch to**
-followed by its name. For Kitchen, the app then says **Kitchen now plays
-this PC’s sound**. If the speaker can't play the sound, it moves to this PC
+play this PC’s sound there: for Kitchen, the app then says **Kitchen now plays
+this PC’s sound** once something is playing. For a speaker without a chime, choose **Switch to**
+followed by its name. If the speaker can't play the sound, it moves to this PC
 and the app tells you why. The last step offers **Start
 when I sign in to Windows**. If no speaker shows up, **Speaker missing?**
 under the list helps. **Use this PC for now** opens the ordinary panel. If you
@@ -77,7 +77,7 @@ leave the welcome steps before choosing a speaker, they return next time you sta
 the app with no speaker remembered.
 
 <p align="center">
-  <img src="docs/first-run-did-you-hear-the-chime.png" width="424" alt="The first start: Did you hear the chime on Kitchen? If you did, this PC's sound will play on Kitchen. Buttons: I heard it, I didn't hear it. A slider for the volume on Kitchen, and the button Play it again.">
+  <img src="https://raw.githubusercontent.com/Mihonarium/StreamToSpeaker/main/docs/first-run-did-you-hear-the-chime.png" width="424" alt="The first start: Did you hear the chime on Kitchen? If you did, this PC's sound will play on Kitchen. Buttons: I heard it, I didn't hear it. A slider for the volume on Kitchen, and the button Play it again.">
 </p>
 
 **I didn't hear it** opens **Can't hear it?** for that speaker (see
@@ -135,7 +135,8 @@ It never moves the sound to a speaker by itself. When you send all sound to a sp
 connecting headphones moves the sound to them even if Windows hasn't already
 switched. When they disconnect, the sound stays on this PC.
 
-Windows' volume keys and slider set the speaker's volume. On Sonos and other
+When you send all sound to a speaker, Windows' volume keys and slider set
+its volume. On Sonos and other
 UPnP speakers it works the other way too: the speaker's own buttons move
 Windows' slider. In Windows' sound settings, the Stream To Speaker output device carries the
 speaker's name, such as "Kitchen (Stream To Speaker)".
@@ -159,7 +160,7 @@ Two pages, linked at the bottom of the panel, look for the problem:
   its `.local` name, found in its own app or your router’s list of devices.
 
 <p align="center">
-  <img src="docs/cant-hear-it-public-network.png" width="422" alt="Can't hear it?, checking step by step: something is playing on this PC, Windows sends it to the Stream To Speaker output device, connected to Kitchen. Then a failed step: Kitchen is connected but isn't getting the sound, with Try Kitchen again. Under it: Windows treats HomeNet as a public network, which may stop Kitchen, with Open network settings.">
+  <img src="https://raw.githubusercontent.com/Mihonarium/StreamToSpeaker/main/docs/cant-hear-it-public-network.png" width="422" alt="Can't hear it?, checking step by step: something is playing on this PC, Windows sends it to the Stream To Speaker output device, connected to Kitchen. Then a failed step: Kitchen is connected but isn't getting the sound, with Try Kitchen again. Under it: Windows treats HomeNet as a public network, which may stop Kitchen, with Open network settings.">
 </p>
 
 The usual causes:
@@ -199,7 +200,7 @@ These switches start off except for the pop-ups.
 
 **Sound**
 
-- **Send only selected apps to the speaker** keeps everything else on this PC. The speaker stays quiet until a selected app plays. Start the app and play something so Windows lists it. Choose **Select apps in Windows…** and set its output device in Windows to the one with “Stream To Speaker” in its name. Settings lists the apps Windows sees using that device now. Windows remembers the choice even if you turn off this switch. To undo it, choose Default for the app’s output device in Windows. Some apps need to restart. Selected apps are silent while Stream To Speaker isn’t running. Turn on **Start when I sign in to Windows** to have it open for them at sign-in.
+- **Send only selected apps to the speaker** keeps everything else on this PC. The speaker stays quiet until a selected app plays. Start the app and play something so Windows lists it. Choose **Select apps in Windows…** and set its output device in Windows to the one with “Stream To Speaker” in its name. Settings lists the apps Windows sees using that device now. Windows remembers the choice even if you turn off this switch. To undo it, choose Default for the app’s output device in Windows. Some apps need to restart. Windows’ volume keys then set this PC’s volume; the volume slider in the app sets the speaker’s. Selected apps are silent while Stream To Speaker isn’t running. Turn on **Start when I sign in to Windows** to have it open for them at sign-in.
 - **Use the speaker as the default communication device** moves the output device Windows uses for calls. Even with this off, a browser or call app using the usual output device plays on the speaker when you select it.
 - **Switch back to this PC after 30 minutes with nothing playing**.
 - **Keyboard shortcuts for the delay** work in any app. Ctrl+Win+Comma gives 25 ms less delay and Ctrl+Win+Period gives 25 ms more delay. Hold Shift too for a 100 ms step. **Change…** sets other keys.
@@ -297,7 +298,7 @@ A speaker ID selects that speaker, and `this-pc` brings the sound back to This P
 button the status offers. Home Assistant, for one, can send these with its
 RESTful Command integration. The scripts API requires the key from **Copy key**.
 If a script used your phone link’s key, replace it with the scripts key. Every call, with examples:
-[TECHNICAL.md](TECHNICAL.md#http-api).
+[TECHNICAL.md](https://github.com/Mihonarium/StreamToSpeaker/blob/main/TECHNICAL.md#http-api).
 
 ### Command line
 
@@ -317,7 +318,8 @@ PowerShell, for example:
 Running it:
 
 - `--list-speakers`: search the network, print every speaker found and each
-  way to reach it, hidden ones too, and exit. Works while the app runs.
+  way to reach it, hidden ones too, and exit. Each line ends with the `id`
+  that `/api/select` takes. Works while the app runs.
 - `--player <name-or-address>`: play on this speaker: its address, its full
   name, or part of its name. The app starts anyway. After its first search
   (a few seconds) it takes the best match; if nothing matches yet, the first
@@ -370,7 +372,7 @@ The sound:
   count as silence. Default 50, about half a second.
 - `--silence-pace-ms <ms>`, `--rate-fudge-ppm <ppm>`,
   `--latency-adjust-step-frames <frames>`: fine tuning of the delay; see
-  [TECHNICAL.md](TECHNICAL.md#tuning-notes). The controls in **Advanced
+  [TECHNICAL.md](https://github.com/Mihonarium/StreamToSpeaker/blob/main/TECHNICAL.md#tuning-notes). The controls in **Advanced
   settings** change these values for the current run.
 - `--log-level <error|warn|info|debug|trace>`: how much goes in the log.
   Default `info` (`warn` for `--list-speakers` and `--web-link`).
@@ -411,7 +413,7 @@ Offline, add `--bundle` with the `.sigstore.json` file attached to the
 release (`StreamToSpeakerSetup-<version>.exe.sigstore.json`).
 
 The driver is [certified by Microsoft](https://partner.microsoft.com/en-us/dashboard/hardware/Driver/DownloadCertificationReport/95342530/13928634707663450/1152921505702104817).
-The [Driver reproducibility](.github/workflows/driver-reproducibility.yml)
+The [Driver reproducibility](https://github.com/Mihonarium/StreamToSpeaker/blob/main/.github/workflows/driver-reproducibility.yml)
 workflow rebuilds it from this source and checks that the Microsoft-signed
 driver inside a release installer is that build. A release installer is
 signed, and the release published, only after the check passes. Of earlier
@@ -423,8 +425,8 @@ test-signed driver, which needs Windows' test-signing mode, skip the check.
 ## Building from source
 
 How the app is built and how it works, including the HTTP API:
-[TECHNICAL.md](TECHNICAL.md). The driver's signing pipeline:
-[docs/driver-signing.md](docs/driver-signing.md).
+[TECHNICAL.md](https://github.com/Mihonarium/StreamToSpeaker/blob/main/TECHNICAL.md). The driver's signing pipeline:
+[docs/driver-signing.md](https://github.com/Mihonarium/StreamToSpeaker/blob/main/docs/driver-signing.md).
 
 ## License
 

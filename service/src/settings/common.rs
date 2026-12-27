@@ -18,15 +18,15 @@ pub fn speaker_db(lang: Lang, v: f32) -> String {
     }
 }
 
-/// *482 917*: a six-digit code in two groups of three.
-pub fn spaced_code(code: &str) -> String {
+/// *482* and *917*: a six-digit code in two groups of three. Any other code
+/// stays whole. What separates the groups is room, which the drawing
+/// leaves: a character for it would be one more that every font must have.
+pub fn code_groups(code: &str) -> Vec<String> {
     let digits: Vec<char> = code.chars().filter(|c| !c.is_whitespace()).collect();
     if digits.len() == 6 {
-        let a: String = digits[..3].iter().collect();
-        let b: String = digits[3..].iter().collect();
-        format!("{a}\u{2002}{b}")
+        vec![digits[..3].iter().collect(), digits[3..].iter().collect()]
     } else {
-        code.to_string()
+        vec![code.to_string()]
     }
 }
 

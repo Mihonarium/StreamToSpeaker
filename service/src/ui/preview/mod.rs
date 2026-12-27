@@ -287,7 +287,9 @@ fn render_inner(scene: &Scene, fonts: &FontDefinitions, s: Settings) -> Result<P
         missing_glyphs(&ctx, &cs.shape, &mut missing);
     }
     if !missing.is_empty() {
-        return Err(format!("no font has these characters, so they show as boxes: {missing}"));
+        // A space is named by its number: it can't be read here otherwise.
+        let named: Vec<String> = missing.chars().map(|c| if c.is_whitespace() { format!("U+{:04X}", c as u32) } else { c.to_string() }).collect();
+        return Err(format!("no font has these characters, so they show as boxes: {}", named.join(" ")));
     }
     let ppp = out.pixels_per_point;
     let primitives = ctx.tessellate(out.shapes, ppp);
@@ -301,19 +303,32 @@ fn missing_glyphs(ctx: &Context, shape: &Shape, out: &mut String) {
     match shape {
         Shape::Vec(shapes) => shapes.iter().for_each(|s| missing_glyphs(ctx, s, out)),
         Shape::Text(t) => {
-            let job = &t.galley.job;
-            for section in &job.sections {
-                let text = &job.text[section.byte_range.clone()];
-                for c in text.chars().filter(|c| !c.is_whitespace() && !c.is_control()) {
-                    let font = &section.format.font_id;
-                    if !ctx.fonts(|f| f.has_glyph(font, c)) && !out.contains(c) {
-                        out.push(c);
-                    }
+            for c in boxed(ctx, &t.galley) {
+                if !out.contains(c) {
+                    out.push(c);
                 }
             }
         }
         _ => {}
     }
+}
+
+/// The characters of `galley` that none of its fonts has: each is drawn as
+/// a box. A kind of space that no font has is drawn as a box like any other
+/// character, so only line ends and tabs are left out.
+pub fn boxed(ctx: &Context, galley: &egui::Galley) -> Vec<char> {
+    let job = &galley.job;
+    let mut out = Vec::new();
+    for section in &job.sections {
+        let text = &job.text[section.byte_range.clone()];
+        let font = &section.format.font_id;
+        for c in text.chars().filter(|c| !c.is_control()) {
+            if !ctx.fonts(|f| f.has_glyph(font, c)) && !out.contains(&c) {
+                out.push(c);
+            }
+        }
+    }
+    out
 }
 
 /// The scenes whose names match `patterns`: a name, or a prefix ending in
@@ -411,6 +426,18 @@ mod tests {
         let s = Scene { name: "boxes", size: [80.0, 30.0], draw: |ui, _| { ui.label("客厅"); } };
         let e = render(&s, &fonts(), settings(Mode::Light)).err().unwrap();
         assert!(e.contains("客") && e.contains("boxes"), "{e}");
+    }
+
+    #[test]
+    fn a_space_no_font_has_fails_and_the_spaces_the_app_writes_pass() {
+        // egui's own fonts have no en space: it would show as a box between
+        // the digits. The plain space and the one that keeps two words on a
+        // line are drawn by every font.
+        let s = Scene { name: "boxed-space", size: [120.0, 30.0], draw: |ui, _| { ui.label("482\u{2002}917"); } };
+        let e = render(&s, &fonts(), settings(Mode::Light)).err().unwrap();
+        assert!(e.contains("U+2002") && e.contains("boxes"), "{e}");
+        let s = Scene { name: "spaces", size: [240.0, 30.0], draw: |ui, _| { ui.label("482 917 Kitchen\u{a0}Sub"); } };
+        render(&s, &fonts(), settings(Mode::Light)).unwrap();
     }
 
     #[test]

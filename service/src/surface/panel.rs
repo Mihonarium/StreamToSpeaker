@@ -648,6 +648,94 @@ pub(crate) mod tests {
         commands
     }
 
+    /// The panel at `height` in `mode`, once it has settled: what was drawn,
+    /// and the list's scroll bar where it has one (the one filled shape in
+    /// the list's outer gutter) with its colour.
+    fn list_scroll_bar(panel: &Panel, height: f32, mode: Mode, scale: f32) -> (Drawn, Option<(Rect, Color32)>) {
+        fn rects(shape: &egui::Shape, out: &mut Vec<(Rect, Color32)>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| rects(s, out)),
+                egui::Shape::Rect(r) => out.push((r.rect, r.fill)),
+                _ => {}
+            }
+        }
+        let ctx = preview::context(crate::fonts::definitions(&[], &mut |_| None).0, mode);
+        let mut state = PanelUi::default();
+        let mut last = None;
+        for pass in 0..3 {
+            let mut drawn = None;
+            let out = ctx.run(preview::input(vec2(WIDTH, height), scale, f64::from(pass) * 0.05), |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| drawn = Some(show(ui, panel, &mut state, height)));
+            });
+            let drawn = drawn.unwrap();
+            let list = drawn.parts[1];
+            let gutter = Rect::from_min_max(egui::pos2(list.right() - GAP, list.top()), list.max).expand(0.5);
+            let mut filled = Vec::new();
+            for s in &out.shapes { rects(&s.shape, &mut filled); }
+            let bar = filled.into_iter().find(|(r, fill)| fill.a() > 0 && gutter.contains_rect(*r));
+            last = Some((drawn, bar));
+        }
+        last.unwrap()
+    }
+
+    // The check asked for words that tell twelve speakers from thirty. The
+    // rule is that the list shows that it scrolls, by its scroll bar: this
+    // is that.
+    #[test]
+    fn a_short_list_view_distinguishes_twelve_speakers_from_thirty_by_its_scroll_bar() {
+        let view = |sample| {
+            let panel = crate::model::panel::panel(&samples::named(sample));
+            let (drawn, bar) = list_scroll_bar(&panel, 532.0, Mode::Light, 1.25);
+            let visible_rooms = panel.list.rows.iter().filter(|r| drawn.controls.iter().any(|c|
+                c.name == r.spoken && drawn.parts[1].contains_rect(c.rect) && c.rect.height() > 30.0)).count();
+            (visible_rooms, bar.unwrap_or_else(|| panic!("{sample}: the list shows no scroll bar")).0.height())
+        };
+        let (first, twelve) = view("twelve-speakers");
+        let (second, thirty) = view("thirty-speakers");
+        assert!(first < 12 && second < 30);
+        assert!(twelve > thirty * 1.5, "{first} of 12 and {second} of 30 speakers show the same scroll bar: {twelve} and {thirty} points long");
+    }
+
+    /// The rule: a list that holds more rows than fit shows that it
+    /// scrolls, by the scroll bar in its outer gutter: in each theme, at
+    /// each height and scale, in a colour that isn't the list's own, and as
+    /// long as the share of the rows in view. A list that fits has none.
+    /// Every speaker has its row, in the order the app lists them: none is
+    /// folded away.
+    #[test]
+    fn a_list_with_more_rows_than_fit_shows_its_scroll_bar_and_keeps_every_row() {
+        for mode in [Mode::Light, Mode::Dark, Mode::Contrast(preview::CONTRAST)] {
+            let surface = Theme::new(mode).c.surface;
+            for (sample, height, scrolls) in [
+                ("six-speakers", 900.0, false), ("kitchen-playing", 900.0, false), ("twelve-speakers", 1000.0, false),
+                ("twelve-speakers", 532.0, true), ("twelve-speakers-on-office", 532.0, true), ("many-speakers", 640.0, true),
+                ("many-speakers-far", 640.0, true), ("thirty-speakers", 900.0, true), ("thirty-speakers", 532.0, true),
+                ("thirty-speakers-on-room-15", 532.0, true), ("thirty-speakers-notice", 532.0, true), ("thirty-speakers", 300.0, true),
+            ] {
+                let scene = samples::named(sample);
+                let panel = crate::model::panel::panel(&scene);
+                let listed: Vec<_> = panel.list.rows.iter().map(|r| r.place.clone()).collect();
+                let every: Vec<_> = scene.ordered_speakers().into_iter().map(|s| Place::of_speaker(&s.id)).collect();
+                assert_eq!(listed, every, "{sample}: a speaker has no row, or the rows are out of their order");
+                for scale in [1.0, 1.25, 2.0] {
+                    let what = format!("{sample} at {height} points, scale {scale}, {mode:?}");
+                    let (drawn, bar) = list_scroll_bar(&panel, height, mode, scale);
+                    let list = drawn.parts[1];
+                    let rows_in_view = panel.list.rows.iter().filter(|r| drawn.controls.iter().any(|c| c.name == r.spoken && list.contains_rect(c.rect))).count();
+                    assert_eq!(rows_in_view < panel.list.rows.len(), scrolls, "{what}: {rows_in_view} rows in view");
+                    assert_eq!(bar.is_some(), scrolls, "{what}: {bar:?}");
+                    let Some((bar, colour)) = bar else { continue };
+                    assert!(colour != surface && bar.width() >= BAR - 0.5, "{what}: {bar:?} in {colour:?}");
+                    // As long as the share of the rows in view (the row of
+                    // this PC and its outputs stays above the rows that scroll).
+                    let share = rows_in_view as f32 / panel.list.rows.len() as f32;
+                    let scrolled = list.height() - ROW - 2.0 * TIGHT;
+                    assert!(bar.height() < scrolled && (bar.height() / scrolled - share).abs() < 0.12, "{what}: {bar:?} for {rows_in_view} of {} rows", panel.list.rows.len());
+                }
+            }
+        }
+    }
+
     #[test]
     fn muting_a_speaker_never_mutes_the_pc_after_fallback() {
         let panel = crate::model::panel::panel(&samples::named("kitchen-playing"));

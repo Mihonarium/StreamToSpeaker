@@ -106,11 +106,24 @@ impl ViewContent for SettingsView {
             super::about::repaint_update(ui, &u.state);
             let under = words.lines().collect::<Vec<_>>().join(" ");
             let under = (!under.is_empty()).then_some(under.as_str());
-            if let Some((label, act)) = words.buttons.into_iter().next() {
+            let mut choices = words.buttons.into_iter();
+            if let Some((label, act)) = choices.next() {
+                // Where the line offers to install a downloaded update, the
+                // other choices its note gives (to discard the download)
+                // are offered under it. Any other line keeps its one
+                // button: About has the rest.
+                let others: Vec<(String, Act)> = if act == Act::Install { choices.collect() } else { Vec::new() };
                 if control_line(ui, &words.title, under, |ui| page_button(&label).show(ui).clicked()) {
                     let open = matches!(act, Act::UpdateNow(_) | Act::Install);
                     self.port.act(act);
                     if open { ask(Ask::View(Box::new(AboutView::new(self.port.clone())))); }
+                }
+                if !others.is_empty() {
+                    super::parts::buttons(ui, |ui| {
+                        for (label, act) in others {
+                            if page_button(&label).show(ui).clicked() { self.port.act(act); }
+                        }
+                    });
                 }
             } else {
                 plain(ui, &words.title);
@@ -170,11 +183,28 @@ impl ViewContent for SettingsView {
                     });
                 }
             }
-            if some { sentence(ui, &w!(lang, SetSomeAppsHelp)); }
+            let nothing_to_choose = some && snap.scene.situation.standing.contains(&crate::model::situation::Standing::OutputMissing);
+            if nothing_to_choose {
+                // The device to choose in Windows is missing: in place of
+                // that step and its button, the way to put the device back.
+                let note = crate::model::notes::repair(&snap.scene);
+                sentence(ui, &note.title);
+                sentence(ui, &note.sentence);
+                if let Some(a) = &note.button {
+                    if page_button(&a.label).target(&a.command).show(ui).clicked() {
+                        ask(match &a.command {
+                            crate::model::Command::Open(page) => Ask::Open(page.clone()),
+                            command => Ask::Command(command.clone()),
+                        });
+                    }
+                }
+            } else if some {
+                sentence(ui, &w!(lang, SetSomeAppsHelp));
+            }
             if !some && self.just_turned_off_apps {
                 sentence(ui, &w!(lang, SetSomeAppsStillSet));
             }
-            if page_button(&w!(lang, ChooseApps)).show(ui).clicked() { ask(Ask::Open(Open::VolumeMixer)); }
+            if !nothing_to_choose && page_button(&w!(lang, ChooseApps)).show(ui).clicked() { ask(Ask::Open(Open::VolumeMixer)); }
             gap(ui);
         }
         if let Some(on) = g.play_calls.filter(|_| g.what_plays != Some(WhatPlays::OnlySentApps)) {

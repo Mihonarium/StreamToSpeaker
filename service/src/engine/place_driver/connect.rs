@@ -26,7 +26,7 @@ impl PlaceDriver {
     pub(super) fn cancel_job(&mut self, gen: u64) -> Option<SpeakerId> {
         let job = self.jobs.remove(&gen)?;
         let (released, thread) = self.app.release_job(&job.binding);
-        self.app.engine_connect_ended(job.speaker.as_str(), gen, Err(SUPERSEDED.into()));
+        self.wait_ended(job.speaker.clone(), gen, None);
         self.threads.extend(thread);
         if let Some(number) = job.mixed_chime.lock().unwrap().take() {
             self.app.stop_test_sound_on(number);
@@ -39,7 +39,37 @@ impl PlaceDriver {
             .map_or_else(|| self.speaker_of(id), |(_, speaker)| speaker.clone())
     }
 
-    pub(super) fn finished(&mut self, gen: u64, ended: Ended, released: Vec<(String, u64)>) {
+    /// Connection `gen` to `speaker` ended (`None`: a newer choice took its
+    /// place). Whoever waits for it is told once this turn is published.
+    pub(super) fn wait_ended(&mut self, speaker: SpeakerId, gen: u64, ended: Option<Ended>) {
+        if !self.waited.iter().any(|(_, known, _)| *known == gen) {
+            self.waited.push((speaker, gen, ended));
+        }
+    }
+
+    /// Tell whoever waits for a connection (a select call) how it ended,
+    /// from what the engine made of it and has published as `view`: `Ok`
+    /// once the speaker is the place every surface shows, with its volume
+    /// control, so that their next command reaches it; else the reason the
+    /// status names, in its words. What the connection itself said is in
+    /// the log. `last`: the engine stops, and nobody is left waiting.
+    pub(super) fn tell_waiting(&mut self, view: &crate::model::view::View, last: bool) {
+        let reading_level = !last && self.app.reading_level_on_connect();
+        for (speaker, gen, ended) in std::mem::take(&mut self.waited) {
+            let result = match &ended {
+                None => Err(SUPERSEDED.into()),
+                Some(Ended::Ready) if !takes_the_next_command(view, &speaker, reading_level) => {
+                    // Told on a later turn: the engine looks again by itself.
+                    self.waited.push((speaker, gen, ended));
+                    continue;
+                }
+                Some(ended) => waiting_result(view, &speaker, ended),
+            };
+            self.app.engine_connect_ended(speaker.as_str(), gen, result);
+        }
+    }
+
+    pub(super) fn finished(&mut self, gen: u64, ended: Ended, released: Vec<(String, u64)>, superseded: bool) {
         let job = self.jobs.get(&gen);
         let ended = if job.is_some_and(|j| j.realtime_start) && ended == Ended::Refused {
             Ended::RealtimeFailed
@@ -47,6 +77,9 @@ impl PlaceDriver {
         let failed_switch = ended != Ended::Ready && job.is_some_and(|job| job.switching);
         let target = job.map(|job| job.speaker.clone());
         let released: Vec<_> = released.into_iter().map(|(id, n)| self.released_speaker(&id, n)).collect();
+        if let Some(speaker) = target.clone().filter(|_| superseded) {
+            self.wait_ended(speaker, gen, None);
+        }
         if target.is_some() {
             self.input(PlaceInput::Event(Event::Connected { gen, ended: ended.clone() }));
         }
@@ -65,6 +98,7 @@ impl PlaceDriver {
             *self.app.hub.chime.lock().unwrap() = Some(crate::http_server::ChimeAttempt {
                 samples: Default::default(),
                 gen, speaker: job.speaker.clone(), evidence: crate::http_server::ChimeEvidence::Unknown, fetched: false,
+                level: None, muted: None,
             });
         }
         let id = self.app_id(&job.speaker, job.way);
@@ -88,7 +122,8 @@ impl PlaceDriver {
         self.app.engine_connect_started(speaker.as_str(), gen);
         let server_wait_ms =
             if speaker.is_music_assistant() { self.core.server_wait_ms(job.purpose, self.clock()) } else { None };
-        let worker = Worker { app, target: id.clone(), job, own, chime_here, parked, attempt, server_wait_ms };
+        let welcome_chime = self.core.welcome_chime(gen);
+        let worker = Worker { app, target: id.clone(), job, own, chime_here, parked, attempt, server_wait_ms, welcome_chime };
         let spawned = std::thread::Builder::new().name("stream-to-speaker-connect".into()).spawn(move || {
             worker.run(&platform, tx);
         });
@@ -96,9 +131,31 @@ impl PlaceDriver {
             Ok(t) => self.threads.push(t),
             Err(e) => {
                 warn!("couldn't start the connection to {id}: {e}");
-                self.app.engine_connect_ended(speaker.as_str(), gen, Err(format!("No thread to connect to {id}.")));
                 let _ = self.tx.send(PlaceInput::Event(Event::Connected { gen, ended: Ended::CouldntStart }));
             }
+        }
+    }
+}
+
+/// Whether `speaker`, whose connection got ready, takes a caller's next
+/// command as `view` shows it. Not yet while it is the place and its level
+/// is still being read as the session starts (`reading_level`): until the
+/// answer is in there is no volume control, and a volume command would be
+/// refused. A speaker that gives no level has none to wait for.
+pub(super) fn takes_the_next_command(view: &crate::model::view::View, speaker: &SpeakerId, reading_level: bool) -> bool {
+    !(reading_level && view.scene.situation.place_speaker() == Some(speaker) && view.scene.volume.place.is_none())
+}
+
+/// What a caller waiting for a connection to `speaker` is told when it
+/// ended as `ended`: the reason as the note about it names it (*Kitchen
+/// didn't respond*), never the connection's own error.
+pub(super) fn waiting_result(view: &crate::model::view::View, speaker: &SpeakerId, ended: &Ended) -> Result<(), String> {
+    match ended {
+        Ended::Ready => Ok(()),
+        Ended::Busy { who } => Err(crate::model::view::busy_reply(view.lang, &view.scene.speaker_name(speaker), who.as_deref())),
+        ended => {
+            let why = ended.why().expect("a connection that got ready is told above");
+            Err(crate::model::notes::didnt_get_ready(&view.scene, speaker, &why).0)
         }
     }
 }
@@ -114,6 +171,9 @@ struct Worker {
     /// For Music Assistant: how long to wait for its server before the
     /// connection ends as not found; `None` connects without one.
     server_wait_ms: Option<u64>,
+    /// The welcome's test chime: once it plays, the speaker is asked for
+    /// its own level and mute.
+    welcome_chime: bool,
 }
 
 impl Worker {
@@ -152,17 +212,18 @@ impl Worker {
                 let _ = t.join();
             }
         }
-        if cancelled {
-            app.engine_connect_ended(self.job.speaker.as_str(), gen, Err(SUPERSEDED.into()));
-        } else {
-            app.engine_connect_ended(self.job.speaker.as_str(), gen, result);
+        // Whoever waits for this connection is told by the engine, once it
+        // has taken this ending in and published it (`tell_waiting`): the
+        // connection's own words stay here, in the log.
+        if let (false, Err(words)) = (cancelled, &result) {
+            warn!("the connection to {target} ended: {words}");
         }
         let released = {
             // A delay reconnect checks cancellation and takes its session under this lock.
             let _session = app.session.lock().unwrap();
             std::mem::take(&mut *self.attempt.binding.released.lock().unwrap())
         };
-        let _ = tx.send(PlaceInput::Connected { gen, ended, released });
+        let _ = tx.send(PlaceInput::Connected { gen, ended, released, superseded: cancelled });
     }
 
     fn connect(&self) -> Result<Ended, String> {
@@ -229,7 +290,7 @@ impl Worker {
             }
         }
         if job.purpose == Purpose::Chime {
-            app.chime_beside(target, !job.look_first, job.welcome_level, job.in_window, job.gen)?;
+            app.chime_beside(target, !job.look_first, job.welcome_level, job.in_window, job.gen, self.welcome_chime)?;
             return Ok(Ended::Ready);
         }
         // Before anything is taken off the speaker that plays now: without
@@ -411,6 +472,67 @@ fn without_names(msg: &str, names: &[Option<String>]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whoever waits for a connection gets what the engine made of its
+    /// ending, in the words the status has for it: for every way a
+    /// connection ends.
+    #[test]
+    fn a_waiting_caller_is_answered_in_the_words_the_status_has_for_each_ending() {
+        use crate::model::samples;
+        let view = crate::model::view::view(samples::named("pc-plain"), None, false, 1);
+        let kitchen = samples::kitchen();
+        let said = |ended: Ended| waiting_result(&view, &kitchen, &ended);
+        assert_eq!(said(Ended::Ready), Ok(()));
+        for (ended, words) in [
+            (Ended::NotResponding, "Kitchen didn’t respond"),
+            (Ended::BlockedHere, "This PC blocked the connection to Kitchen"),
+            (Ended::NotFound, "Kitchen can’t be found"),
+            (Ended::NoNetwork, "This PC isn’t connected to a network"),
+            (Ended::NeedsSecret(Secret::Code), "Kitchen needs its code"),
+            (Ended::NeedsSecret(Secret::Password), "Kitchen needs its password"),
+            (Ended::WrongSecret(Secret::Code), "That code didn’t work"),
+            (Ended::WrongSecret(Secret::Password), "That password didn’t work"),
+            (Ended::CouldntStart, "Kitchen couldn’t start playing"),
+            (Ended::RealtimeFailed, "AirPlay · Real time couldn’t start on Kitchen"),
+            (Ended::Refused, "Kitchen refused the connection"),
+            (Ended::ReceiverRefusal("Kitchen is locked by its owner".into()), "Kitchen is locked by its owner"),
+            (Ended::Busy { who: None }, "Kitchen is playing something else right now."),
+        ] {
+            // The words are the title of the note the status shows for it.
+            if let Some(why) = ended.why().filter(|_| !matches!(ended, Ended::Busy { .. })) {
+                assert_eq!(crate::model::notes::didnt_get_ready(&view.scene, &kitchen, &why).0, words, "{ended:?}");
+            }
+            assert_eq!(said(ended.clone()), Err(words.to_string()), "{ended:?}");
+        }
+        // Music Assistant isn't looked for: the app connects to it.
+        let ma = SpeakerId::new(crate::sendspin_app::MA_OUTPUT_ID);
+        assert_eq!(waiting_result(&view, &ma, &Ended::NotFound), Err("Music Assistant isn’t connected".to_string()));
+    }
+
+    /// A connection that got ready is success for its caller once the
+    /// speaker's volume control is there, when its level is being read.
+    #[test]
+    fn ready_is_told_once_the_speaker_takes_the_next_command() {
+        use crate::model::samples;
+        let kitchen = samples::kitchen();
+        let playing = crate::model::view::view(samples::named("kitchen-playing"), None, false, 1);
+        assert!(playing.scene.volume.place.is_some() && playing.scene.situation.place_speaker() == Some(&kitchen));
+        let mut scene = samples::named("kitchen-playing");
+        scene.volume.place = None;
+        let no_level_yet = crate::model::view::view(scene, None, false, 1);
+        assert!(no_level_yet.panel.place.volume.is_none());
+        let elsewhere = crate::model::view::view(samples::named("pc-plain"), None, false, 1);
+        for (view, reading, told, what) in [
+            (&playing, false, true, "the level is known"),
+            (&playing, true, true, "the level is known, another read is under way"),
+            (&no_level_yet, true, false, "the level is being read"),
+            (&no_level_yet, false, true, "the speaker gives no level"),
+            (&elsewhere, true, true, "the sound has moved on"),
+            (&elsewhere, false, true, "the sound has moved on"),
+        ] {
+            assert_eq!(takes_the_next_command(view, &kitchen, reading), told, "{what}");
+        }
+    }
 
     #[test]
     fn a_word_in_the_speakers_name_isnt_read_as_what_went_wrong() {

@@ -567,6 +567,85 @@ fn the_welcome_volume_reaches_the_test_speaker_before_replay() {
     assert!(r.driver.bound().is_none());
 }
 
+/// The welcome's first chime on a speaker that reports its level sets
+/// nothing on it. Once the chime plays, the speaker is asked for its level
+/// and its mute: the slider starts at that level, and Help can unmute it.
+#[test]
+fn the_first_welcome_chime_sets_nothing_and_asks_the_speaker_for_its_level() {
+    use crate::model::{command::FirstRunAction as A, situation::FirstRunStep};
+    const RENDERING: &str = "urn:schemas-upnp-org:service:RenderingControl:1";
+    let fake = FakeRenderer::start(|req| match req.soap_action() {
+        Some("GetVolume") => Reply::soap_ok(RENDERING, "GetVolume", &[("CurrentVolume", "37")]),
+        Some("GetMute") => Reply::soap_ok(RENDERING, "GetMute", &[("CurrentMute", "1")]),
+        _ => answer(req),
+    });
+    let mut r = Rig::new(&fake, UserConfig::in_memory());
+    let muted = |r: &Rig| r.app.hub.chime.lock().unwrap().as_ref().and_then(|a| a.muted);
+    r.send(Command::FirstRunAction(A::Chime(id())));
+    r.settle();
+    assert_eq!(r.driver.situation().first_run, Some(FirstRunStep::Two { speaker: id(), level: Some(37), limit: 100 }));
+    let actions = fake.soap_actions();
+    assert!(!actions.iter().any(|a| a.as_str() == "SetVolume" || a.as_str() == "SetMute"), "the first chime set something: {actions:?}");
+    let at = |name: &str| actions.iter().position(|a| a.as_str() == name).unwrap_or_else(|| panic!("no {name} in {actions:?}"));
+    assert!(at("Play") < at("GetVolume") && at("GetVolume") < at("GetMute"), "the chime waited for the speaker's answers: {actions:?}");
+    assert_eq!(muted(&r), Some(true));
+    // The slider wasn't moved: the chime again sets nothing either.
+    r.send(Command::FirstRunAction(A::ChimeAgain));
+    r.settle();
+    assert!(!fake.soap_actions().iter().any(|a| a.as_str() == "SetVolume"));
+    // *Unmute* in Help.
+    r.app.unmute_chimed(&id());
+    assert!(fake.requests().iter().any(|q| q.soap_action() == Some("SetMute") && q.body_text().contains("<DesiredMute>0</DesiredMute>")));
+    assert_eq!(muted(&r), Some(false));
+}
+
+/// The welcome's first chime on an AirPlay speaker orders no level either.
+/// A receiver that gives its own level as the session opens keeps it, and
+/// the slider starts there. One that gives none starts at the app's level
+/// for it, as it does when the sound starts on it: that level is written
+/// once, and the slider shows it.
+#[test]
+fn the_first_welcome_chime_on_airplay_keeps_the_level_the_receiver_gives() {
+    use crate::model::{command::FirstRunAction as A, situation::FirstRunStep};
+    for (gives_db, level, written) in [(Some(-20.0), 34, 0), (None, 25, 1)] {
+        let receiver = FakeRaop::start(move |req| {
+            if req.method == "OPTIONS" {
+                let mut info = plist::Dictionary::new();
+                if let Some(db) = gives_db { info.insert("initialVolume".into(), plist::Value::Real(db)); }
+                let mut body = Vec::new();
+                plist::to_writer_binary(&mut body, &plist::Value::Dictionary(info)).unwrap();
+                Answer::Reply(crate::airplay::fake_raop::Reply::ok().body(&body))
+            } else {
+                Answer::Normal
+            }
+        });
+        let mut r = airplay_rig(&receiver, UserConfig::in_memory(), None);
+        let speaker = SpeakerId::new("airplay:0A1B2C3D4E5F");
+        let levels_set = || receiver.requests().into_iter()
+            .filter(|q| q.method == "SET_PARAMETER" && q.body.starts_with(b"volume:"))
+            .map(|q| String::from_utf8_lossy(&q.body).trim().to_string()).collect::<Vec<_>>();
+        r.send(Command::FirstRunAction(A::Chime(speaker.clone())));
+        r.settle();
+        assert_eq!(r.driver.situation().first_run, Some(FirstRunStep::Two { speaker: speaker.clone(), level: Some(level), limit: 100 }),
+            "the receiver gives {gives_db:?}: where the slider starts");
+        assert_eq!(levels_set().len(), written, "the receiver gives {gives_db:?}: levels set by the first chime: {:?}", levels_set());
+        assert!(r.driver.situation().place_speaker().is_none());
+        // The slider wasn't moved: the chime again leaves the level too.
+        r.send(Command::FirstRunAction(A::ChimeAgain));
+        r.settle();
+        assert_eq!(levels_set().len(), 2 * written, "the receiver gives {gives_db:?}: {:?}", levels_set());
+        assert_eq!(r.driver.situation().first_run, Some(FirstRunStep::Two { speaker: speaker.clone(), level: Some(level), limit: 100 }));
+        // *I heard it*: the sound starts there as the chime played. A level
+        // the receiver gave is still its own; the app's level is the only
+        // one ever written.
+        r.send(Command::FirstRunAction(A::Heard));
+        r.settle();
+        assert_eq!(r.driver.situation().place_speaker(), Some(&speaker));
+        let app_level = format!("volume: {:.6}", crate::airplay::session::volume_pct_to_raop_db(25));
+        assert!(levels_set().iter().all(|set| written == 1 && *set == app_level), "the receiver gives {gives_db:?}: {:?}", levels_set());
+    }
+}
+
 #[test]
 fn a_failed_way_moves_to_pc_and_a_cancelled_way_restores_the_place() {
     for cancel in [false, true] {
@@ -942,7 +1021,7 @@ fn each_chime_obeys_the_limit_on_its_transport_identity() {
         settings.volume_limit = Some(limit);
         r.app.set_speaker_settings(id, settings);
         let alias = if id == DEN { "127.0.0.1" } else { "airplay:0A1B2C3D4E5F/0a1b2c3d4e5f@office._raop._tcp.local." };
-        r.app.chime_beside(alias, true, Some(40), true, 1).unwrap();
+        r.app.chime_beside(alias, true, Some(40), true, 1, false).unwrap();
     }
     assert!(fake.requests().iter().any(|q| q.soap_action() == Some("SetVolume") && q.body_text().contains(">18<")));
     let levels: Vec<_> = receiver.requests().into_iter().filter_map(|q| {
@@ -1145,7 +1224,7 @@ fn the_released_coordinators_session_still_names_its_room() {
     r.app.session.lock().unwrap().take();
     r.driver.situation();
     assert_eq!(r.driver.speaker_of(coordinator), SpeakerId::new(coordinator));
-    r.driver.finished(u64::MAX, Ended::Refused, vec![bound]);
+    r.driver.finished(u64::MAX, Ended::Refused, vec![bound], false);
     r.settle();
     assert_eq!(r.driver.bound().unwrap().0, DEN);
     assert_eq!(r.driver.situation().note, None);
@@ -1220,7 +1299,7 @@ fn a_chime_without_a_level_only_turns_down_a_speaker_above_its_limit() {
     for level in [60, 10] {
         volume.store(level, Ordering::Relaxed);
         let before = den.requests().len();
-        r.app.chime_beside(DEN, true, None, true, 1).unwrap();
+        r.app.chime_beside(DEN, true, None, true, 1, false).unwrap();
         let requests = den.requests();
         let sent = &requests[before..];
         let play = sent.iter().position(|r| r.soap_action() == Some("Play")).unwrap();
@@ -1346,6 +1425,50 @@ fn muting_a_volume_only_sendspin_receiver_silences_the_sound() {
 }
 
 #[test]
+fn a_player_that_withdraws_mute_is_quiet_while_the_panel_says_muted() {
+    use crate::model::command::VolumeOwner;
+    use crate::sendspin::{proto, server::test_player, ws::WsMessage};
+    let (mut r, speaker, (peer, heard)) = playing_sendspin_receiver(&["volume"]);
+    for (commands, reported) in [(vec!["volume", "mute"], 61), (vec!["volume"], 62)] {
+        peer.send_text(&serde_json::json!({"type":"client/state", "payload":{"player":{
+            "supported_commands":commands, "volume":reported
+        }}}).to_string()).unwrap();
+        assert!(test_player::eventually(|| r.app.session.lock().unwrap().as_ref()
+            .and_then(|s| s.level_on_connect()) == Some(reported)));
+    }
+    let tone = crate::http_server::PcmFrame(Arc::new(12_000i16.to_le_bytes().repeat(882 * 2 * 4)));
+    let hub = r.app.hub.clone();
+    let mut remote_zero = false;
+    let mut next_peak = || {
+        let deadline = Instant::now() + WAIT;
+        hub.publish(tone.clone());
+        loop {
+            match heard.recv_deadline(deadline).unwrap() {
+                WsMessage::Binary(b) => {
+                    if remote_zero { return 0; }
+                    return b[9..].chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs()).max().unwrap();
+                }
+                WsMessage::Text(text) => {
+                    let msg: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    if msg == proto::player_command_volume(0) { remote_zero = true; }
+                }
+                _ => {}
+            }
+        }
+    };
+    let deadline = Instant::now() + WAIT;
+    while next_peak() == 0 { assert!(Instant::now() < deadline, "the receiver never heard the input tone"); }
+    let _ = r.driver.command(Surface::Panel, &Command::SetMuted { owner: VolumeOwner::Speaker(speaker), muted: true });
+    let deadline = Instant::now() + std::time::Duration::from_secs(1);
+    let mut peak = next_peak();
+    while Instant::now() < deadline { peak = next_peak(); }
+    let muted = r.app.vsync.is_muted();
+    r.send(Command::StayOnThisPc);
+    r.settle();
+    assert!(!muted || peak == 0, "panel says Muted after the player withdrew mute, received peak {peak}");
+}
+
+#[test]
 fn a_player_leaving_for_another_server_ends_playing_in_the_panel() {
     let (mut r, speaker, (peer, _heard)) = playing_sendspin_receiver(&["volume", "mute"]);
     peer.send_text(&serde_json::json!({"type":"client/goodbye", "payload":{"reason":"another_server"}}).to_string()).unwrap();
@@ -1356,6 +1479,99 @@ fn a_player_leaving_for_another_server_ends_playing_in_the_panel() {
     let state = r.driver.situation();
     assert!(!(state.place_speaker() == Some(&speaker) && state.doing == Doing::Playing),
         "panel still shows Playing on the player that sent goodbye");
+}
+
+#[test]
+fn a_sendspin_players_saved_limit_survives_returning_to_software_volume() {
+    use crate::sendspin::{server::test_player, ws::WsMessage};
+    let (mut r, speaker, (peer, heard)) = playing_sendspin_receiver(&[]);
+    let id = speaker.as_str();
+    let session_level = || r.app.session.lock().unwrap().as_ref().and_then(|s| s.level_on_connect());
+    r.app.set_speaker_volume(100);
+    assert!(test_player::eventually(|| session_level() == Some(100)));
+    let mut settings = r.app.speaker_settings(id);
+    settings.volume_limit = Some(50);
+    r.app.set_speaker_settings(id, settings);
+    r.app.apply_bound_volume_limit(&[id.to_owned()]);
+    assert!(test_player::eventually(|| session_level() == Some(50)));
+    let tone = crate::http_server::PcmFrame(Arc::new(12_000i16.to_le_bytes().repeat(882 * 2 * 4)));
+    let next_peak = || {
+        r.app.hub.publish(tone.clone());
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let WsMessage::Binary(b) = heard.recv_deadline(deadline).unwrap() {
+                return b[9..].chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs()).max().unwrap();
+            }
+        }
+    };
+    let deadline = Instant::now() + WAIT;
+    let limited = loop {
+        let peak = next_peak();
+        if peak > 0 && peak < 12_000 { break peak; }
+        assert!(Instant::now() < deadline, "the saved limit never reached the samples");
+    };
+    for remote in [true, false] {
+        let commands = if remote { vec!["volume"] } else { vec![] };
+        peer.send_text(&serde_json::json!({"type":"client/state","payload":{"player":{
+            "supported_commands":commands
+        }}}).to_string()).unwrap();
+        assert!(test_player::eventually(|| matches!(r.app.session.lock().unwrap().as_ref(),
+            Some(crate::app::ActiveSession::Sendspin(s)) if s.accepts_volume() == remote)));
+    }
+    // Read past any chunk already on the wire during the handover.
+    while heard.try_recv().is_ok() {}
+    let mut peak = 0;
+    for _ in 0..8 { peak = next_peak(); }
+    assert_eq!(r.app.volume_limit(id), Some(50));
+    r.send(Command::StayOnThisPc);
+    r.settle();
+    assert!(peak > 0 && peak <= limited, "saved limit 50 gave peak {limited} before handover and {peak} afterwards");
+}
+
+/// A Sendspin player asks for less delay while it plays. The stream stays
+/// where it is, so the figure is the delay it runs at. The least delay,
+/// the range and a typed delay are counted from what the player asks for,
+/// which it plays at once it connects again.
+#[test]
+fn a_sendspin_player_that_asks_for_less_keeps_its_figure_and_its_own_limits() {
+    use crate::model::{command::DelayStep, Lang};
+    use crate::sendspin::{server::test_player, ws::WsMessage};
+    let (mut r, speaker, (peer, heard)) = playing_sendspin_receiver(&[]);
+    let app = r.app.clone();
+    let asks_for = |ms: u32| peer.send_text(&serde_json::json!({"type":"client/state","payload":{"player":{
+        "min_buffer_ms":ms
+    }}}).to_string()).unwrap();
+    // What the stream runs at: how far ahead of now its chunks are to
+    // play (the middle one of seven, for a late wake of this thread).
+    let runs_at = || {
+        while heard.try_recv().is_ok() {}
+        let mut ahead: Vec<i64> = (0..7).map(|_| loop {
+            if let WsMessage::Binary(chunk) = heard.recv_timeout(WAIT).unwrap() {
+                break (i64::from_be_bytes(chunk[1..9].try_into().unwrap()) - crate::sendspin::now_us()) / 1000;
+            }
+        }).collect();
+        ahead.sort_unstable();
+        ahead[3]
+    };
+    asks_for(800);
+    assert!(test_player::eventually(|| (runs_at() - 800).abs() < 80), "the stream never ran at the 800 ms the player asked for");
+    asks_for(200);
+    assert!(test_player::eventually(|| app.delay_status().is_some_and(|s| s.own_delay_ms == 200)));
+    let runs_at = runs_at();
+    let scene = r.driver.scene();
+    let name = scene.speaker_name(&speaker);
+    let seen = scene.speaker(&speaker).unwrap();
+    let way = seen.ways.iter().find(|w| w.way == seen.way).unwrap();
+    let figure = way.delay.shown_ms();
+    assert!((runs_at - i64::from(figure)).abs() < 80, "delay figure {figure} ms, median packet lead {runs_at} ms");
+    assert_eq!(figure, 800);
+    assert_eq!(way.shown_bounds(), (200, 2200));
+    assert_eq!(crate::model::panel::lower_limit(Lang::English, &name, way), format!("{name} can’t play with less delay than 200 ms."));
+    assert_eq!(way.setting_range(Lang::English, &name), format!("{name}’s delay can be from 200 to 2200 ms."));
+    // 900 typed is 700 added to the 200 the player asks for.
+    assert_eq!(way.delay.exact_step(900), DelayStep::SetTotal(700));
+    r.send(Command::StayOnThisPc);
+    r.settle();
 }
 
 #[test]

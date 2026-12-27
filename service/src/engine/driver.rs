@@ -81,8 +81,17 @@ impl Engine {
         log::info!("engine: start {start:?}");
         if LEVEL_THROUGH_WINDOWS {
             let outputs = platform.outputs.clone();
-            let levels = crate::latest::Latest::new("stream-to-speaker-windows-level", move |(id, level, muted): &(crate::model::PcOutputId, u32, bool)| {
-                outputs.set_volume(id, *level as u8, *muted).is_ok()
+            // The worker lives as long as the process: it doesn't keep the app.
+            let written = Arc::downgrade(&app);
+            // A person moves this level in Windows too, so one equal to the
+            // last the app wrote is written again.
+            let levels = crate::latest::Latest::for_shared("stream-to-speaker-windows-level", move |(id, level, muted): &(crate::model::PcOutputId, u32, bool)| {
+                // Queued is not written: what Windows answers decides.
+                let answer = outputs.set_volume(id, Some(*level as u8), Some(*muted));
+                match written.upgrade() {
+                    Some(app) => app.windows_level_written(*level, *muted, answer),
+                    None => answer.is_ok(),
+                }
             });
             let outputs = platform.outputs.clone();
             app.try_windows_level_through(move |level, muted| {
@@ -270,6 +279,18 @@ pub(super) fn upnp_info(s: &crate::app::ActiveSession) -> Option<String> {
     }
 }
 
+/// Why the delay of the speaker that plays can't be changed, as a request
+/// that asked for it is answered: the engine's refusal in its words, the
+/// ones `POST /api/delay` gives.
+pub(crate) fn delay_refusal(app: &App, why: crate::delay::Unchangeable) -> crate::http_server::Declined {
+    use crate::http_server::Declined;
+    let Some(view) = app.engine_view() else {
+        return Declined::Failed(format!("{} isn't running.", crate::PRODUCT_NAME));
+    };
+    let speaker = view.scene.situation.place_speaker().cloned().unwrap_or_else(|| crate::model::SpeakerId::new(""));
+    Declined::Refused(crate::model::view::refusal_text(view.lang, &refusal(why, &speaker), &view))
+}
+
 pub(super) fn refusal(why: crate::delay::Unchangeable, speaker: &crate::model::SpeakerId) -> Refusal {
     match why {
         crate::delay::Unchangeable::NoSpeaker => Refusal::NoDelayHere,
@@ -426,6 +447,41 @@ mod tests {
             assert!(std::time::Instant::now() < until, "the restored endpoint did not receive the volume and mute");
             std::thread::sleep(Duration::from_millis(2));
         }
+        engine.quit();
+    }
+
+    /// The rule: after the app has written a level to Windows, Windows has
+    /// it, whatever the app wrote the time before. Someone can have moved
+    /// the slider or muted the output in Windows in between.
+    #[test]
+    fn a_level_the_app_wrote_before_is_written_again_after_windows_changed_it() {
+        use crate::platform::{fake::OURS, Outputs};
+        let windows = FakePlatform::new();
+        let app = App::for_tests();
+        let engine = Engine::start(app.clone(), windows.platform()).unwrap();
+        let shows = |want: (u8, bool), when: &str| {
+            let until = std::time::Instant::now() + Duration::from_secs(2);
+            while windows.level_of(OURS) != Some(want) {
+                assert!(std::time::Instant::now() < until, "{when}: Windows has {:?}, not {want:?}", windows.level_of(OURS));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        app.speaker_reported_level(Some(43), Some(false));
+        shows((43, false), "the speaker's level and mute at first");
+        // Someone mutes the output in Windows, and the app has followed.
+        let ours = windows.our_output().expect("the app's output");
+        windows.set_volume(&ours, None, Some(true)).unwrap();
+        app.vsync.note_muted(true);
+        // The speaker is unmuted with its own remote: the level and mute the
+        // app wrote last time.
+        app.speaker_reported_level(None, Some(false));
+        shows((43, false), "after the speaker was unmuted");
+        // The same with the slider: moved in Windows, then the speaker goes
+        // back to the level the app wrote last.
+        windows.set_volume(&ours, Some(70), None).unwrap();
+        assert_eq!(app.vsync.driver_changed(70), Some(70), "the move in Windows is one the app follows");
+        app.speaker_reported_level(Some(43), None);
+        shows((43, false), "after the speaker went back to its level");
         engine.quit();
     }
 

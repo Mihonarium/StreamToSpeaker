@@ -475,6 +475,35 @@ fn sending_everything_again_asks_the_screen_reader_and_explains_a_refusal() {
     assert!(r.sit().standing.contains(&Standing::WindowsDidntSwitch { speaker: id(K) }));
 }
 
+/// A missing output device takes the sound to this PC, and with it every
+/// word that says to choose that device in Windows: the note about a
+/// switch Windows didn't take, and what stands for selected apps.
+#[test]
+fn nothing_points_at_the_windows_device_while_it_is_missing() {
+    let mut r = Rig::new();
+    r.obliging = false;
+    r.cmd(Command::Switch { place: Place::Speaker(id(K)), way: None }).unwrap();
+    r.end(Purpose::Switch, Ended::Ready);
+    r.event(Event::Output(OutputEvent::NotTaken { at_ms: r.now.mono_ms }));
+    let refused = Standing::WindowsDidntSwitch { speaker: id(K) };
+    assert!(r.sit().standing.contains(&refused), "set-up: Windows kept its own output");
+    r.w.our_device = false;
+    r.tick();
+    assert!(r.sit().standing.contains(&Standing::OutputMissing) && !r.sit().standing.contains(&refused));
+    r.w.our_device = true;
+    r.tick();
+    assert!(r.sit().standing.contains(&refused), "the device is back: the note is too");
+
+    let mut r = Rig::playing_on_kitchen();
+    r.w.settings.only_some_apps = true;
+    r.tick();
+    r.w.our_device = false;
+    r.tick();
+    let sit = r.sit();
+    assert!(matches!(sit.spot, Spot::ThisPc(_)) && sit.standing.contains(&Standing::OutputMissing));
+    assert!(!sit.standing.iter().any(|s| matches!(s, Standing::OnlySomeApps { .. })));
+}
+
 #[test]
 fn sending_everything_again_on_this_pc_uses_the_chosen_output() {
     let mut r = Rig::new();

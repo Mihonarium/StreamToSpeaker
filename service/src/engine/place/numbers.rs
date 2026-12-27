@@ -151,6 +151,12 @@ pub const SHORT_SOUND_MS: u64 = 3_000;
 /// −50 dBFS as a linear peak: sound below it is no sound.
 pub const LEVEL_THRESHOLD: f32 = 0.003_162_277_7;
 
+/// One step of the 16-bit sound a speaker gets, as a linear peak (about
+/// −90 dBFS). Sound below [`LEVEL_THRESHOLD`] but not below this doesn't
+/// count as playing, yet it is heard at the speaker: the stream stays there
+/// while it lasts, and [`STREAM_REST_AFTER_WALL_MS`] counts from its end.
+pub const FAINTEST_SOUND: f32 = 1.0 / 32_768.0;
+
 /// A run of sound ends after this much quiet (a pause between two words of
 /// a notification's sound doesn't end it).
 pub const SOUND_GAP_MS: u64 = 1_000;

@@ -99,7 +99,8 @@ struct Cli {
     #[arg(long)]
     player: Option<String>,
 
-    /// Search for speakers, print the ones found and exit.
+    /// Search for speakers, print the ones found, each with the id that
+    /// POST /api/select takes, and exit.
     #[arg(long, default_value_t = false)]
     list_speakers: bool,
 
@@ -177,7 +178,8 @@ struct Cli {
     /// Bind address for the HTTP server. Default 0.0.0.0. With 127.0.0.1
     /// only a speaker running on this PC can fetch the stream, and
     /// discovery doesn't list a speaker on this PC (loopback included): add
-    /// it by address (+ Add, under Speakers in the window).
+    /// it by address ("Speaker missing?" in the window, then "Add a speaker
+    /// by its address").
     #[arg(long, default_value = "0.0.0.0")]
     bind: String,
 
@@ -815,6 +817,8 @@ fn run(cli: Cli) -> Result<Ran> {
             info!("web UI on; its link went to standard output, not this log (--web-link prints it)");
         }
         Some(_) => info!("web UI on; its link is under Control from your phone in Settings"),
+        // A run without a window has no window to turn it on in.
+        None if cli.headless => info!("web UI off — start with --web to turn it on"),
         None => info!("web UI off — turn it on in the window, or start with --web"),
     }
 
@@ -909,7 +913,7 @@ fn run(cli: Cli) -> Result<Ran> {
             None => {}
         }
     } else if cli.headless && !matches!(choice, LaunchChoice::Saved(_)) {
-        warn!("no speaker selected; pick one with the GUI / web UI / POST /api/select");
+        warn!("no speaker selected; {}", app.headless_pick_hint());
     }
 
     if cli.headless {
@@ -1025,6 +1029,7 @@ fn setup_app(cli: &Cli) -> Result<Arc<App>> {
         no_silence_injection: cli.no_silence_injection,
         no_discovery: cli.no_discovery,
         web_enabled: cli.web,
+        has_window: !cli.headless,
         ssdp_iface,
     };
 
@@ -1091,7 +1096,7 @@ fn start_http(app: &Arc<App>, port_asked: bool) -> Result<u16> {
     let latency_adjust: LatencyAdjustCallback = {
         let app2 = app.clone();
         Arc::new(move |ms| app2.adjust_latency(ms))
-            as Arc<dyn Fn(i32) -> i64 + Send + Sync>
+            as LatencyAdjustCallback
     };
     let stream_client_allowed: StreamClientAllowedCallback = {
         let app2 = app.clone();
@@ -1190,15 +1195,29 @@ fn cmd_web_link(cli: &Cli) -> Result<()> {
     )
     .map_err(|e| anyhow!("--web-link: {e}"))?;
     writeln!(std::io::stdout(), "{link}").context("writing the link to standard output")?;
-    let _ = writeln!(
-        std::io::stderr(),
-        "Anyone with this link can control {} on this network.",
-        PRODUCT_NAME
-    );
+    // As the app starts with these flags and settings: --web, or the
+    // switch in Settings.
+    let phone_control_on = cli.web || UserConfig::load().phone_enabled;
+    let _ = writeln!(std::io::stderr(), "{}", web_link_claim(phone_control_on));
     if let Some(note) = web_link_note(host, cli.advertise_ip, bind) {
         let _ = writeln!(std::io::stderr(), "{note}");
     }
     Ok(())
+}
+
+/// What `--web-link` says the printed link does. With Control from your
+/// phone off, the link opens the page that says so: it controls nothing
+/// until that is turned on.
+fn web_link_claim(phone_control_on: bool) -> String {
+    if phone_control_on {
+        format!("Anyone with this link can control {PRODUCT_NAME} on this network.")
+    } else {
+        format!(
+            "Anyone with this link can control {PRODUCT_NAME} on this network while Control from your phone is on. \
+             It is off in the saved settings: until it is turned on in Settings, or the app is started with --web, \
+             the link opens a page that says so."
+        )
+    }
 }
 
 /// What to add when the link printed for `host` works on this PC only.
@@ -1333,9 +1352,16 @@ fn reopen_wasapi(device: Option<String>) -> audio_loop::Reopen {
 
 #[cfg(windows)]
 fn spawn_driver_event_consumer(app: Arc<App>, cli: &Cli) {
-    if cli.source == SourceKind::WasapiLoopback || cli.source == SourceKind::Sine {
-        return;
-    }
+    use stream_to_speaker::volume_sync::AudioFrom;
+    // The app's output in Windows has its level and its mute whichever
+    // source the audio comes from: the driver's events are read for every
+    // one, and `AudioFrom::follows` says which of them are acted on.
+    let from = match cli.source {
+        SourceKind::Auto => AudioFrom::DriverElseCapture,
+        SourceKind::Driver => AudioFrom::Driver,
+        SourceKind::WasapiLoopback => AudioFrom::Capture,
+        SourceKind::Sine => AudioFrom::Tone,
+    };
     use stream_to_speaker::ioctl_source::IoctlAudioSource;
     thread::Builder::new()
         .name("stream-to-speaker-driver-events".to_string())
@@ -1352,7 +1378,7 @@ fn spawn_driver_event_consumer(app: Arc<App>, cli: &Cli) {
                 }
             };
             loop {
-                if consume_driver_events(&app, &src) > 0 {
+                if consume_driver_events(&app, &src, from) > 0 {
                     attempts = 0;
                 }
                 if app.is_shutting_down() {
@@ -1373,11 +1399,16 @@ fn spawn_driver_event_consumer(app: Arc<App>, cli: &Cli) {
 }
 
 /// Act on the driver's events until its event stream ends or the app
-/// shuts down. Returns how many there were.
+/// shuts down: on those that mean something for audio that comes from
+/// `from`. Returns how many there were.
 #[cfg(windows)]
-fn consume_driver_events(app: &Arc<App>, src: &stream_to_speaker::ioctl_source::IoctlAudioSource) -> u64 {
+fn consume_driver_events(
+    app: &Arc<App>,
+    src: &stream_to_speaker::ioctl_source::IoctlAudioSource,
+    from: stream_to_speaker::volume_sync::AudioFrom,
+) -> u64 {
     use stream_to_speaker::ioctl_source::DriverEvent;
-    use stream_to_speaker::volume_sync::SpeakerCommand;
+    use stream_to_speaker::volume_sync::{DriverNews, SpeakerCommand};
     let rx = src.events();
     let mut count = 0;
     while let Ok(ev) = rx.recv() {
@@ -1385,6 +1416,16 @@ fn consume_driver_events(app: &Arc<App>, src: &stream_to_speaker::ioctl_source::
             return count;
         }
         count += 1;
+        let news = match ev {
+            DriverEvent::VolumeChanged { .. } => DriverNews::Volume,
+            DriverEvent::MuteChanged { .. } => DriverNews::Mute,
+            DriverEvent::StreamStart | DriverEvent::StreamStop => DriverNews::Stream,
+            DriverEvent::FormatChange { .. } => DriverNews::Format,
+        };
+        if !from.follows(news) {
+            debug!("driver: {ev:?} says nothing of audio that comes from {from:?}");
+            continue;
+        }
         match ev {
             DriverEvent::VolumeChanged { level_millibels } => {
                 // Windows maps our hardware volume node's slider linearly
@@ -1598,6 +1639,41 @@ mod tests {
         assert!(text.contains("--plaeyr"), "{text}");
         assert!(text.contains("Check the shortcut"), "{text}");
         assert!(!text.contains('\u{1b}'), "terminal colours in a message box: {text:?}");
+    }
+
+    #[test]
+    fn the_bind_help_names_the_panel_page_for_adding_a_speaker_by_address() {
+        let help = argument_message(&parse_error(&["--help"]));
+        let bind = help.split_once("--bind <BIND>").unwrap().1.split("\n      --").next().unwrap();
+        let page = stream_to_speaker::model::Lang::English.get(stream_to_speaker::model::text::Key::SpeakerMissing, &[]);
+        assert!(bind.contains(&page), "loopback help does not name {page}: {}", bind.split_whitespace().collect::<Vec<_>>().join(" "));
+    }
+
+    /// Where the help sends someone to the window, it names the page and
+    /// the part of it by the labels they have there.
+    #[test]
+    fn the_help_names_what_is_in_the_window_by_its_labels() {
+        use stream_to_speaker::model::{text::Key, Lang};
+        let help = argument_message(&parse_error(&["--help"])).split_whitespace().collect::<Vec<_>>().join(" ");
+        let label = |key| Lang::English.get(key, &[]);
+        let path = format!("(\"{}\" in the window, then \"{}\")", label(Key::SpeakerMissing), label(Key::SetAddByItsAddress));
+        assert!(help.contains(&format!("add it by address {path}")), "{help}");
+        // The same words as the log lines that send someone there.
+        assert!(stream_to_speaker::discovery_net::ADD_BY_ADDRESS.ends_with(&path));
+        assert!(!help.contains("+ Add"), "{help}");
+        // The phone link's switch, by its label.
+        assert!(help.contains(&format!("Enable {} for this run.", label(Key::SetPhone))), "{help}");
+    }
+
+    /// `--web-link` says that the link controls the app only where it
+    /// does: with Control from your phone off, it says what the link
+    /// opens and how to turn it on.
+    #[test]
+    fn the_printed_link_is_said_to_control_the_app_only_while_phone_control_is_on() {
+        assert_eq!(web_link_claim(true), "Anyone with this link can control Stream To Speaker on this network.");
+        let off = web_link_claim(false);
+        assert!(off.starts_with("Anyone with this link can control Stream To Speaker on this network while Control from your phone is on. It is off"), "{off}");
+        assert!(off.contains("turned on in Settings") && off.contains("started with --web") && off.ends_with("the link opens a page that says so."), "{off}");
     }
 
     #[test]

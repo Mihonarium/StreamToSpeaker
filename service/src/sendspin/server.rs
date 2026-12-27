@@ -283,8 +283,11 @@ struct Shared {
     /// The speaker ended the session with a goodbye that rules out an
     /// automatic reconnect (another server, shutdown, …).
     ended: Mutex<Option<String>>,
-    /// Current send-ahead, µs (grows when the player asks for more buffer).
+    /// The send-ahead the player's last report asks for, µs.
     lead_us: AtomicI64,
+    /// The send-ahead the sender runs at, µs: it follows `lead_us` up at
+    /// its next chunk, and stays where it is when the player asks for less.
+    running_lead_us: AtomicI64,
     extra_latency_ms: u32,
     buffer_capacity: u64,
 }
@@ -393,6 +396,7 @@ impl PlayerSession {
             format: Mutex::new(None),
             ended: Mutex::new(None),
             lead_us: AtomicI64::new(0),
+            running_lead_us: AtomicI64::new(0),
             extra_latency_ms,
             buffer_capacity: hello.buffer_capacity,
         });
@@ -417,6 +421,7 @@ impl PlayerSession {
         );
         *shared.format.lock().unwrap() = Some(fmt.clone());
         shared.lead_us.store(lead_us, Ordering::SeqCst);
+        shared.running_lead_us.store(lead_us, Ordering::SeqCst);
 
         if let Some(level) = crate::engine::cancel::welcome_level() {
             if let Err(e) = (VolumeHandle { shared: shared.clone() }).set_volume_pct(level.into()) {
@@ -532,16 +537,26 @@ impl PlayerSession {
 
     /// The player's own delay (what it asks for: its minimum buffer and
     /// output delay), ms, and the most extra delay its buffer has room
-    /// for, ms (`None` when it didn't say how much it holds).
+    /// for, ms (`None` when it didn't say how much it holds). A change is
+    /// counted from the first and stops at the second: what the player
+    /// plays at once it connects again. What the stream plays at
+    /// meanwhile is [`Self::running_delay_ms`].
     pub fn delay_bounds(&self) -> (u32, Option<u32>) {
         let state = self.shared.state.lock().unwrap().clone();
         let fmt = self.shared.format.lock().unwrap().clone();
-        let own = fmt.as_ref().map_or(0, |f| compute_lead_us(&state, 0, self.shared.buffer_capacity, f) / 1000);
-        let most = fmt
-            .as_ref()
-            .filter(|_| self.shared.buffer_capacity > 0)
-            .map(|f| compute_lead_us(&state, MAX_EXTRA_MS, self.shared.buffer_capacity, f) / 1000);
+        let lead_ms = |extra_ms| fmt.as_ref().map(|f| compute_lead_us(&state, extra_ms, self.shared.buffer_capacity, f) / 1000);
+        let own = lead_ms(0).unwrap_or(0);
+        let most = lead_ms(MAX_EXTRA_MS).filter(|_| self.shared.buffer_capacity > 0);
         (own.max(0) as u32, most.map(|m| (m - own).max(0) as u32))
+    }
+
+    /// The delay of the stream that runs, ms, what was added included: how
+    /// far ahead the sender schedules it. When the player asks for more,
+    /// the sender takes that up at its next chunk; when it asks for less,
+    /// the running stream stays where it is, above the player's own delay
+    /// with what was added, until the player connects again.
+    pub fn running_delay_ms(&self) -> u32 {
+        (self.shared.running_lead_us.load(Ordering::SeqCst) / 1000).max(0) as u32
     }
 }
 
@@ -1157,6 +1172,7 @@ fn encode_pcm(samples: &[i16], bit_depth: u16) -> Vec<u8> {
 
 fn audio_loop(sh: &Shared, rx: Receiver<PcmFrame>, fmt: AudioFormat) -> Result<()> {
     let mut lead_us = sh.lead_us.load(Ordering::SeqCst);
+    sh.running_lead_us.store(lead_us, Ordering::SeqCst);
     let rate = fmt.sample_rate as i64;
     let ch = fmt.channels as usize;
     let chunk_frames = (fmt.sample_rate / 50) as usize; // 20 ms
@@ -1190,6 +1206,7 @@ fn audio_loop(sh: &Shared, rx: Receiver<PcmFrame>, fmt: AudioFormat) -> Result<(
         if wanted > lead_us {
             anchor_us += wanted - lead_us;
             lead_us = wanted;
+            sh.running_lead_us.store(lead_us, Ordering::SeqCst);
         }
         let ts = anchor_us + frames_sent * 1_000_000 / rate;
         let send_at = ts - lead_us;
@@ -1229,19 +1246,27 @@ fn audio_loop(sh: &Shared, rx: Receiver<PcmFrame>, fmt: AudioFormat) -> Result<(
         }
         let backlog = ring.len() / ch;
         let input_live = last_input.elapsed() < Duration::from_millis(100);
+        // Frames that go out while the cushion isn't there: none, but for
+        // sound that nothing follows.
+        let mut rest = 0;
         if filling && backlog >= chunk_frames + cushion {
             filling = false;
         } else if !filling && backlog < chunk_frames {
             // Underrun: play silence until the cushion is rebuilt, rather
-            // than chopping a partial chunk with zeros every time.
+            // than chopping a partial chunk with zeros every time. What is
+            // left goes out first, straight after the sound it ends.
             filling = true;
+            rest = backlog;
+        } else if filling && !input_live {
+            // Idle input: nothing comes to make up the cushion, and what
+            // the ring holds (a sound shorter than the cushion) is played
+            // out, not dropped.
+            rest = backlog.min(chunk_frames);
         }
         let mut chunk: Vec<i16> = Vec::with_capacity(chunk_frames * ch);
         if filling {
+            chunk.extend(ring.drain(..rest * ch));
             chunk.resize(chunk_frames * ch, 0);
-            if !input_live {
-                ring.clear(); // idle input: nothing worth keeping
-            }
         } else {
             let mut take = chunk_frames;
             let target = chunk_frames + cushion;
@@ -1287,7 +1312,7 @@ fn audio_loop(sh: &Shared, rx: Receiver<PcmFrame>, fmt: AudioFormat) -> Result<(
         sh.writer
             .send_binary(&proto::audio_chunk(sh.dialect, ts, now_us(), &payload))
             .context("sending audio")?;
-        if !filling { sh.samples.delivered(); }
+        if !filling || rest > 0 { sh.samples.delivered(); }
         frames_sent += chunk_frames as i64;
     }
 }
@@ -1434,12 +1459,117 @@ mod tests {
     }
 
     #[test]
+    fn a_smaller_buffer_report_shows_the_delay_of_the_running_stream() {
+        let (session, player) = test_player::connect(&[], None);
+        player.report(serde_json::json!({"min_buffer_ms": 800}));
+        assert!(test_player::eventually(|| (measured_lead_ms(&player) - 800).abs() < 80));
+        player.report(serde_json::json!({"min_buffer_ms": 200}));
+        assert!(test_player::eventually(|| session.shared.state.lock().unwrap().min_buffer_ms == Some(200)));
+        let actual = measured_lead_ms(&player);
+        // The figure is made from the stream's running delay wherever that
+        // is above what the player asks for (`App::delay_status`).
+        let shown = i64::from(session.running_delay_ms());
+        assert!((actual - shown).abs() < 80, "delay figure {shown} ms, median packet lead {actual} ms");
+    }
+
+    /// The running delay is the schedule the sender runs at, whichever way
+    /// the player's reports go: a longer one once the sender has taken it
+    /// up, a shorter one not while the stream runs. The player's own delay,
+    /// which a change is counted from, is what it asks for.
+    #[test]
+    fn the_running_delay_is_the_lead_the_sender_runs_at() {
+        let (session, player) = test_player::connect(&[], None);
+        let agree = |asked: u32, runs: i64| {
+            player.report(serde_json::json!({"min_buffer_ms": asked}));
+            assert!(test_player::eventually(|| session.shared.state.lock().unwrap().min_buffer_ms == Some(asked)));
+            assert!(test_player::eventually(|| i64::from(session.running_delay_ms()) == runs),
+                "the player asked for {asked} ms: the stream runs at {} ms, not {runs} ms", session.running_delay_ms());
+            let actual = measured_lead_ms(&player);
+            let shown = i64::from(session.running_delay_ms());
+            assert_eq!(shown, runs, "the player asked for {asked} ms");
+            assert!((actual - shown).abs() < 80, "running delay {shown} ms, median packet lead {actual} ms");
+            assert_eq!(session.delay_bounds().0, asked, "the player's own delay is what it asks for");
+        };
+        agree(700, 700);
+        agree(300, 700);
+        agree(900, 900);
+        agree(150, 900);
+    }
+
+    #[test]
     fn audio_chunks_reach_the_player_with_its_required_lead_time() {
         let (session, player) = test_player::connect(&[], None);
         player.report(serde_json::json!({"required_lead_time_ms": 1000}));
         assert!(test_player::eventually(|| session.shared.state.lock().unwrap().required_lead_time_ms == Some(1000)));
         let lead = measured_lead_ms(&player);
         assert!(lead >= 920, "player requested 1000 ms, median packet lead {lead} ms");
+    }
+
+    #[test]
+    fn a_short_first_sound_reaches_the_player_without_more_input() {
+        let (_session, player) = test_player::connect(&[], None);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let first = next_audio(&player, deadline); // The startup drain has finished.
+        let timestamp = |chunk: &[u8]| i64::from_be_bytes(chunk[1..9].try_into().unwrap());
+        let impulse = [24_000i16.to_le_bytes(), (-12_000i16).to_le_bytes()].concat();
+        let mut input = vec![0; 441 * 4];
+        input[..4].copy_from_slice(&impulse);
+        player.samples.send(PcmFrame(Arc::new(input))).unwrap();
+        loop {
+            let chunk = next_audio(&player, deadline);
+            if chunk[9..].chunks_exact(4).any(|s| s == impulse.as_slice()) { return; }
+            assert!(timestamp(&chunk) - timestamp(&first) < 500_000,
+                "the receiver got half a second of audio without the isolated stereo impulse");
+        }
+    }
+
+    /// What came in goes out, also when it is less than the sender holds
+    /// back and nothing follows it: a short sound after silence, from its
+    /// first frame to its last.
+    #[test]
+    fn a_short_sound_after_silence_reaches_the_player_whole_when_nothing_follows() {
+        let (_session, player) = test_player::connect(&[], None);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        next_audio(&player, deadline); // The startup drain has finished.
+        // A stream that runs: 200 ms of silence at the pace of the clock.
+        let silence = PcmFrame(Arc::new(vec![0; 441 * 4]));
+        for _ in 0..20 {
+            player.samples.send(silence.clone()).unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Then 10 ms of sound, marked at both ends, and nothing more.
+        let first = [24_000i16.to_le_bytes(), (-12_000i16).to_le_bytes()].concat();
+        let last = [(-20_000i16).to_le_bytes(), 10_000i16.to_le_bytes()].concat();
+        let mut sound = vec![0; 441 * 4];
+        sound[..4].copy_from_slice(&first);
+        sound[440 * 4..].copy_from_slice(&last);
+        player.samples.send(PcmFrame(Arc::new(sound))).unwrap();
+        let until = Instant::now() + Duration::from_secs(2);
+        let (mut got_first, mut got_last) = (false, false);
+        while !(got_first && got_last) {
+            assert!(Instant::now() < until,
+                "two seconds went by without the sound's first frame (heard: {got_first}) or its last (heard: {got_last})");
+            let chunk = next_audio(&player, deadline);
+            got_first |= chunk[9..].chunks_exact(4).any(|frame| frame == first.as_slice());
+            got_last |= chunk[9..].chunks_exact(4).any(|frame| frame == last.as_slice());
+        }
+    }
+
+    #[test]
+    #[ignore = "open: the two Sendspin software volume controls follow different curves"]
+    fn level_fifty_applies_comparable_gain_on_both_sendspin_software_controls() {
+        let tone = 12_000i16;
+        let peaks = |level| {
+            let mut player = [tone; 2];
+            PlayerVolume::new(&PlayerHello::default(), &PlayerState::default(), level).apply(&mut player, 100, false);
+            let mut input = tone.to_le_bytes();
+            crate::sendspin::source::scale_to_level(&mut input, level);
+            (player[0], i16::from_le_bytes(input))
+        };
+        assert_eq!(peaks(100), (tone, tone));
+        let (player, input) = peaks(50);
+        let difference_db = 20.0 * (f64::from(player) / f64::from(input)).log10();
+        assert!(difference_db.abs() < 1.0, "level 50 peaks: fixed player {player}, Music Assistant input {input} ({difference_db:.1} dB apart)");
     }
 
     #[test]

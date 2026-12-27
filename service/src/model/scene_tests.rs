@@ -958,9 +958,20 @@ fn status_lines_follow_precedence_and_link_to_the_right_page() {
 }
 
 #[test]
+fn a_missing_device_without_repair_points_to_an_action_that_can_install_it() {
+    let mut s = pc();
+    s.situation.standing.push(Standing::OutputMissing);
+    s.repair = RepairNow::Unavailable;
+    let About::Note(note) = view(&s).about else { panic!("missing repair notice") };
+    assert!(!note.sentence.contains("Turn it back on")
+        && note.button.as_ref().is_none_or(|a| a.command != Command::Open(Open::SoundSettings)),
+        "missing device: {} ({:?})", note.sentence, note.button);
+}
+
+#[test]
 fn lasting_notes_and_repairs() {
     for (state, mark, title, body, button) in [
-        (RepairNow::Unavailable, Mark::Warn, "The Stream To Speaker output device is missing", "Turn it back on in Windows’ sound settings, or reinstall the app.", Some(("Open Windows’ sound settings", Command::Open(Open::SoundSettings)))),
+        (RepairNow::Unavailable, Mark::Warn, "The Stream To Speaker output device is missing", "Reinstall the app to put it back.", Some(("Open the download page", Command::Open(Open::DownloadPage)))),
         (RepairNow::NotAsked, Mark::Warn, "The Stream To Speaker output device is missing", "The sound stays on this PC. Repair puts it back; it needs administrator approval.", Some(("Repair", Command::RepairOutput))),
         (RepairNow::TurnedOff, Mark::Warn, "The Stream To Speaker output device is turned off in Windows", "Repair turns it back on.", Some(("Repair", Command::TurnOnOutput))),
         (RepairNow::TurnOnFailed, Mark::Warn, "The Stream To Speaker output device is turned off in Windows", "Windows didn’t turn it back on. Turn it on in Windows’ sound settings.", Some(("Open Windows’ sound settings", Command::Open(Open::SoundSettings)))),
@@ -1233,6 +1244,113 @@ fn figures_ways_and_a_press() {
     assert_eq!(lines[0].name, "AirPlay · Real time");
     assert_eq!(lines[1].name, "AirPlay · Buffered");
     assert!(lines[1].chosen);
+}
+
+#[test]
+fn a_delay_button_near_the_sonos_limit_names_the_change_it_makes() {
+    use crate::delay::{setting, Kind, Request};
+    let mut native = setting(Kind::Upnp, &Default::default(), &Default::default(), &Default::default());
+    native.change_ms = -150;
+    let mut s = scene();
+    let way = &mut s.speakers[0].ways[0];
+    way.delay = SpeakerDelay::asked(native.own_ms);
+    way.delay.change_ms = native.change_ms;
+    let limits = native.limits.unwrap();
+    way.range = DelayRange { max_removed_ms: limits.remove_ms, max_added_ms: limits.add_ms };
+    let controls = delay(view(&s).about);
+    let less = &controls.rows[0];
+    if less.enabled {
+        let Command::ChangeDelay { step: DelayStep::Remove(ms), .. } = less.large.command else { panic!("expected Less delay") };
+        let (after, _) = native.after(Request::Remove(ms)).unwrap();
+        let removed = native.change_ms - after;
+        let before = native.change_ms;
+        native.change_ms = after;
+        s.speakers[0].ways[0].delay.change_ms = after;
+        let more = &delay(view(&s).about).rows[1];
+        if more.enabled && more.large.label == less.large.label {
+            let Command::ChangeDelay { step: DelayStep::Add(ms), .. } = more.large.command else { panic!("expected More delay") };
+            assert_eq!(native.after(Request::Add(ms)).unwrap().0, before,
+                "opposite buttons both labelled {} did not restore the starting delay", less.large.label);
+        }
+        assert_eq!(less.large.label, format!("{removed} ms"), "the enabled Less delay button overstates the remaining step");
+    }
+}
+
+/// The rule the delay buttons keep: an enabled button names the amount it
+/// applies, in the panel and on the phone page, so that the same amount in
+/// the other row takes it back. Checked at every setting a speaker can have.
+/// And a row never offers one thing twice: where no more than the small
+/// step is left before the limit, the small button applies all of it and
+/// the large one stays in its place, greyed, under its usual amount.
+#[test]
+fn every_enabled_delay_button_applies_the_amount_it_names() {
+    use crate::delay::{setting, Kind, Request};
+    let at = |change: i32| {
+        let mut native = setting(Kind::Upnp, &Default::default(), &Default::default(), &Default::default());
+        native.change_ms = change;
+        native
+    };
+    let limits = at(0).limits.unwrap();
+    let mut s = scene();
+    s.speakers[0].ways[0].delay = SpeakerDelay::asked(at(0).own_ms);
+    s.speakers[0].ways[0].range = DelayRange { max_removed_ms: limits.remove_ms, max_added_ms: limits.add_ms };
+    let (mut checked, mut cut, mut greyed) = (0, 0, 0);
+    let mut change = -(limits.remove_ms as i32);
+    while change <= limits.add_ms as i32 {
+        s.speakers[0].ways[0].delay.change_ms = change;
+        let controls = delay(view(&s).about);
+        let phone = crate::model::phone::status(&crate::model::view::view(s.clone(), None, false, 1)).delay.expect("the phone page's delay");
+        assert_eq!(controls.rows.len(), phone.columns.len());
+        for (row, column) in controls.rows.iter().zip(&phone.columns) {
+            assert_eq!(row.enabled, column.enabled, "at {change} ms");
+            assert!(row.enabled || !row.large_enabled, "at {change} ms a disabled row offers its large step");
+            assert_eq!((column.buttons[0].enabled, column.buttons[1].enabled), (row.large_enabled, row.enabled), "at {change} ms the phone page and the panel offer different buttons");
+            if !row.enabled { continue; }
+            let mut applied = Vec::new();
+            for (act, step, nominal, offered) in [(&row.large, &column.buttons[0], s.steps.large_ms, row.large_enabled), (&row.small, &column.buttons[1], s.steps.small_ms, true)] {
+                let Command::ChangeDelay { step: asked, .. } = &act.command else { panic!("a delay button changes the delay") };
+                if !offered {
+                    // Greyed in its place, under its usual amount.
+                    assert_eq!(act.label, format!("{nominal} ms"), "at {change} ms");
+                    assert_eq!(step.ms, nominal, "at {change} ms");
+                    greyed += 1;
+                    continue;
+                }
+                let (request, back) = match asked {
+                    DelayStep::Remove(ms) => (Request::Remove(*ms), Request::Add(*ms)),
+                    DelayStep::Add(ms) => (Request::Add(*ms), Request::Remove(*ms)),
+                    other => panic!("a delay button asked for {other:?}"),
+                };
+                let (after, _) = at(change).after(request).expect("an enabled button changes the delay");
+                let moved = (after - change).unsigned_abs();
+                assert!(moved > 0, "at {change} ms an enabled button changes nothing");
+                assert_eq!(act.label, format!("{moved} ms"), "at {change} ms the panel's button names another amount than it applies");
+                assert_eq!(step.ms, moved, "at {change} ms the phone page asks for another amount than it applies");
+                assert!(step.label.starts_with(&format!("{moved} ms ")), "at {change} ms the phone page says {:?} and applies {moved} ms", step.label);
+                assert_eq!(at(after).after(back).map(|(to, _)| to), Some(change), "at {change} ms the same amount in the other row doesn't take {} back", act.label);
+                checked += 1;
+                if moved < nominal { cut += 1; } else { assert_eq!(moved, nominal, "at {change} ms"); }
+                applied.push((moved, act.label.clone(), act.spoken.clone(), step.label.clone()));
+            }
+            // The buttons a row offers differ in what they do and say. The
+            // large one is missing only where the small one already goes
+            // all the way to the limit.
+            match applied.as_slice() {
+                [large, small] => {
+                    assert!(large.0 > small.0, "at {change} ms the row offers {} ms twice", small.0);
+                    assert!(large.1 != small.1 && large.2 != small.2 && large.3 != small.3, "at {change} ms two buttons of a row read the same: {large:?}");
+                }
+                [(moved, ..)] => {
+                    let limit = if matches!(row.small.command, Command::ChangeDelay { step: DelayStep::Remove(_), .. }) { -(limits.remove_ms as i32) } else { limits.add_ms as i32 };
+                    assert_eq!(change.abs_diff(limit), *moved, "at {change} ms the large step is greyed though the small one stops short of the limit");
+                    assert!(*moved <= s.steps.small_ms, "at {change} ms");
+                }
+                other => panic!("at {change} ms an enabled row offers {other:?}"),
+            }
+        }
+        change += 5;
+    }
+    assert!(checked > 0 && cut > 0 && greyed > 0, "{checked} buttons checked, {cut} of them near a limit, {greyed} greyed in their place");
 }
 
 #[test]
@@ -2025,7 +2143,7 @@ fn other_devices_notes_and_actions() {
         ("listening-refused", "Kitchen lists Kitchen Sub (192.168.1.51) as part of its group. It tried to play the stream and wasn’t allowed. Once allowed, it can play the stream whenever Kitchen plays. Allowing all devices applies to every speaker until you change this in Settings.", vec!["Allow Kitchen Sub", "Always allow other devices", "Show 2 more"]),
         ("listening-blocked", "Kitchen Sub is blocked from playing the stream.", vec!["Undo"]),
         ("listening-any", "Other devices can play the stream, and the app won’t tell you.", vec!["Undo"]),
-        ("listening-others-blocked", "Only Kitchen, the rooms grouped with it and devices you allow can play the stream.", vec!["Undo"]),
+        ("listening-others-blocked", "Besides this PC, only Kitchen, the rooms grouped with it and devices you allow can play the stream.", vec!["Undo"]),
     ] {
         let line = panel(&named(sample)).notice.unwrap();
         assert_eq!(line.text, sentence);

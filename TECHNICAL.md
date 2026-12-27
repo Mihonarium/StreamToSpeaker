@@ -60,6 +60,10 @@ shutdown /r /t 0
 
 cd driver
 msbuild StreamToSpeaker.sln /p:Configuration=Release /p:Platform=x64
+# Only on a PC that has no Stream To Speaker output device yet: create it
+# (devcon.exe comes with the WDK). Run this once: each run adds a device.
+devcon install StreamToSpeaker.inf Root\StreamToSpeaker
+# On a PC that has the device, put the new driver on it:
 pnputil /add-driver StreamToSpeaker.inf /install
 
 cd ..\service
@@ -67,6 +71,10 @@ cargo build --release
 .\target\release\stream-to-speaker.exe
 ```
 
+`devcon install` creates the device, and with it the Stream To Speaker output
+device in Windows; `pnputil` alone creates none. Each run of `devcon install`
+adds a device: after a second run Windows shows two Stream To Speaker output
+devices, and only one of them plays.
 `pnputil /add-driver` only stages an upgrade, and the driver's control device
 keeps the loaded image in memory until Windows restarts, so a new driver binary
 only runs after a reboot (disabling and re-enabling the device is not enough).
@@ -384,7 +392,7 @@ when the maker is unknown. How a delay change applies depends on the connection.
 | **AirPlay · Real time** | 300 ms before applying the receiver’s floor | 20–999 ms, subject to the receiver’s floor | by connecting again |
 | AirPlay speaker or HomePod, **AirPlay · Buffered** | 2000 ms | 1000–3000 ms on the general realtime stream, subject to the receiver’s floor | by connecting again on realtime, fixed at 2 s on the AirPlay 2 buffered stream |
 | HomePod on **AirPlay · Real time**, or a HomePod stereo pair | 200 ms | the HomePod’s floor to 2000 ms | by connecting again |
-| Sendspin speaker | what it reports (500 ms until it does) | up to 2000 ms added | by connecting again |
+| Sendspin speaker | what it reports (500 ms until it does); a stream that runs keeps its delay when the speaker then reports less, until the speaker connects again | up to 2000 ms added | by connecting again |
 | Music Assistant | set in Music Assistant | — | — |
 
 Over AirPlay:
@@ -466,8 +474,9 @@ Speaker quits* apply for the current run.
   the delay after a pause is smaller. Useful range 12-25; above 30 risks
   underrun.
 - Silence injection (default on; `--no-silence-injection` turns it off)
-  replaces silent packets with ~|4|-peak white noise after 500 ms so the
-  speaker doesn't treat the stream as dead.
+  replaces packets of digital silence with ~|4|-peak white noise after
+  500 ms so the speaker doesn't treat the stream as dead. Faint sound is
+  sent as it is.
 
 ## Update check
 
@@ -519,21 +528,22 @@ credential can control the app on this network.
 | Endpoint | Method | Effect | Available with |
 |---|---|---|---|
 | `/stream.raw` | GET | The sound, as the stream a UPnP speaker fetches ([Formats](#formats)). | yes |
-| `/r/<key>/` | GET | The phone page loads `/r/<key>/app.js` and polls `/phone/status` about once a second while connected. What plays now comes first (the place, its volume, then its delay control or what the app says about it, with the app's buttons), then the list. What only the PC does, the page names: *On the PC, choose “Enter the code…”.* When the PC can't be reached it says so and its controls stop; when the link no longer works, it says where to get a new one, asks again every 30 seconds (it comes back by itself when phone control is turned on again) and offers **Reload**. | phone control or `--web` |
-| `/api/status` | GET | Returns `place`, either `delay` or `message` when available, `places`, `search` and a `version` that changes with the panel. The current `place` includes its `id`, `name`, `state`, `volume` and `offers`. The `delay` includes its `text`, `ways`, two `columns` of `buttons`, a `line` and the `exact` delay control. The `places` list starts with This PC or its individual output devices, followed by the speakers. Each entry has an `id`, `name`, `state`, `current` and `can_switch`. `offers` hold the app's `buttons`, each with the `act` that `/api/act` takes, and `on_pc`, the sentence for what only the PC does. | scripts |
+| `/r/<key>/` | GET | The phone page loads `/r/<key>/app.js` and polls `/phone/status` about once a second while connected. What plays now comes first (the place, its volume, then its delay control or what the app says about it, with the app's buttons), then the list. What only the PC does, the page names: *On the PC, choose “Enter the code…”.* When the PC can't be reached it says so and its controls stop; when the link no longer works, it says where to get a new one, asks again every 30 seconds (it comes back by itself when phone control is turned on again) and offers **Reload**. The pages that say a link is off or was replaced are laid out for a phone and load their address again every 30 seconds: the phone page is back by itself once the link works. | phone control or `--web` |
+| `/api/status` | GET | Returns `place`, either `delay` or `message` when available, `places`, `search` and a `version` that changes with the panel. The current `place` includes its `id`, `name`, `state`, `volume` and `offers`. The `delay` includes its `text`, `ways`, two `columns` of `buttons`, a `line` and the `exact` delay control. The `places` list starts with This PC or its individual output devices, followed by the speakers. Each entry has an `id`, `name`, `state`, `current` and `can_switch`, and `on_pc` where its help is on the PC. `offers` hold the app's `buttons`, each with the `act` that `/api/act` takes, and `on_pc`, the sentence for what only the PC does. | scripts |
 | `/api/speakers` | GET | The speakers: `{"speakers": [{"id", "name", "ip", "active", "manual"}]}`. | scripts |
-| `/api/select` | POST | `{"id": "<id>"}` with `Content-Type: application/json` — switch to a speaker with its ID from `/api/speakers` or `/api/status`, to a PC output device with its full `pc-output:<id>` from `places`, or to This PC with `"this-pc"`. For a speaker, the call waits for the connection. For This PC or one of its output devices, it waits for the app to accept the switch. The response is `{"ok": true}` or an `error`. | scripts |
+| `/api/select` | POST | `{"id": "<id>"}` with `Content-Type: application/json` — switch to a speaker with its ID from `/api/speakers` or `/api/status`, to a PC output device with its full `pc-output:<id>` from `places`, or to This PC with `"this-pc"`. For a speaker, the call waits for the connection, and answers once `/api/status` shows how it ended: the next call finds the speaker as the place, with its volume as soon as the speaker has said what it is, or the `error` is the reason the status names (*Kitchen didn’t respond*). For This PC or one of its output devices, it waits for the app to accept the switch. The response is `{"ok": true}` or an `error`. | scripts |
 | `/api/volume` | POST | `{"level": N}` (0–100) and/or `{"muted": true}` (or `false`) — the place's volume, within its limit. With `"place"` (an `id` from `/api/status`), nothing changes once that isn't the place any more. | scripts |
 | `/api/delay` | POST | One of `{"remove_ms": N}` and `{"add_ms": N}` (1 ≤ `N` ≤ 5000), `{"delay_ms": N}` (the delay itself, 0 ≤ `N` ≤ 60000) and `{"use_default": true}` (the speaker's default delay again) — on the place's speaker, or on `"speaker"` (an `id`), within its range. | scripts |
 | `/api/act` | POST | `{"act": "<act>"}` — do what a button in `/api/status` does (*Cancel*, *Try Kitchen again*, a way to the speaker, *Use the default: 150 ms*), while it is offered. | scripts |
 | `/api/resync` | POST | Reconnect the speaker that plays. | scripts |
-| `/api/latency/adjust?ms=N` | POST | Remove `N` ms of the playing speaker's delay (`N<0` adds), −5000 ≤ `N` ≤ 5000. Answers `{"ok": true, "pending_frames": F}`: what is still to apply, in 44.1 kHz frames. | scripts |
+| `/api/latency/adjust?ms=N` | POST | Remove `N` ms of the playing speaker's delay (`N<0` adds), −5000 ≤ `N` ≤ 5000. Answers `{"ok": true, "pending_frames": F}`: what is still to apply, in 44.1 kHz frames. With no speaker's delay to change, it answers as `/api/delay` does. | scripts |
 | `/healthz` | GET | Returns `ok`. | yes |
 
 With script access off, `/api/` routes return `404`. With it on, send the scripts key in the
 `Authorization: Bearer <key>` header. An incorrect or missing key returns
-`401` with a JSON `error`. `/api/select`, `/api/volume`, `/api/delay` and
-`/api/act` answer a request the app refuses in its current state with `409`
+`401` with a JSON `error`. `/api/select`, `/api/volume`, `/api/delay`,
+`/api/latency/adjust` and `/api/act` answer a request the app refuses in its
+current state with `409`
 and the app's words in `error`: no speaker delay to change, a switch the app
 asks about first (which only its own window makes), a button that is no
 longer offered. A switch that was tried and didn't happen, or a request the
@@ -670,8 +680,8 @@ bytes). How the stream is labelled depends on the speaker
   the type its metadata names.
 
 AirPlay: ALAC for RAOP. AirPlay 2: AAC-LC for the buffered stream, encoded by
-Windows' own Media Foundation encoder; the realtime stream is PCM to a
-receiver that lists PCM (and to a HomePod that lists no codecs), ALAC
-otherwise. Without that encoder the realtime stream is used.
+Windows' own Media Foundation encoder; the realtime stream is ALAC, or PCM
+to a receiver whose codec list has PCM and no ALAC. Without that encoder the
+realtime stream is used.
 Windows N editions have no Media Foundation unless the Media Feature Pack is
 installed, so there AirPlay 2 speakers get the realtime stream.

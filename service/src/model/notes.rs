@@ -278,11 +278,13 @@ pub(crate) fn repair(scene: &Scene) -> NoteView {
     };
     let on_pc = matches!(scene.situation.spot, super::situation::Spot::ThisPc(Some(_)));
     let (mark, title, sentence, button) = match state {
+        // No output device of the app's is there to turn on, and this copy
+        // can't put one back: Setup can.
         RepairNow::Unavailable => (
             Mark::Warn,
             t!(lang, AppOutputMissing),
-            t!(lang, RestoreInSettings),
-            Some(Act::open(t!(lang, OpenWindowsSound), Open::SoundSettings)),
+            t!(lang, ReinstallToRestore),
+            Some(Act::open(t!(lang, SetOpenDownloadPage), Open::DownloadPage)),
         ),
         RepairNow::NotAsked => (
             Mark::Warn,

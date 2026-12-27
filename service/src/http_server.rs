@@ -80,7 +80,9 @@ pub type ResyncCallback = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 /// latency by dropping that much audio gradually; negative = increase
 /// latency by duplicating frames). Returns the new pending-frames
 /// counter so the caller can see how much remains to be applied.
-pub type LatencyAdjustCallback = Arc<dyn Fn(i32) -> i64 + Send + Sync>;
+/// `POST /api/latency/adjust`: what is still to apply, in frames, or why
+/// the app didn't change the delay.
+pub type LatencyAdjustCallback = Arc<dyn Fn(i32) -> Result<i64, Declined> + Send + Sync>;
 
 /// What the phone page, and the API routes it uses, ask of the app.
 pub trait Remote: Send + Sync {
@@ -100,6 +102,11 @@ pub trait Remote: Send + Sync {
     /// `act` does, while the status offers it, as asked from a script or
     /// from the phone page.
     fn act(&self, act: &str, phone: bool) -> Result<(), Declined>;
+    /// Whether this run of the app has its window: the phone page sends a
+    /// person to the window only where there is one.
+    fn has_window(&self) -> bool {
+        true
+    }
 }
 
 /// Why the app didn't do what a request asked, in its words.
@@ -177,6 +184,11 @@ pub(crate) struct ChimeAttempt {
     pub speaker: crate::model::SpeakerId,
     pub evidence: ChimeEvidence,
     pub fetched: bool,
+    /// What the speaker gave when it was asked once the chime played, where
+    /// it can be asked: its own level, and whether it is muted. For an
+    /// AirPlay speaker, the level its session started it at.
+    pub level: Option<u8>,
+    pub muted: Option<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -225,9 +237,10 @@ struct HubSubscriber {
     /// Peer IP for HTTP stream clients; `None` for internal
     /// consumers (the AirPlay senders), which privacy mode never prunes.
     peer: Option<Peer>,
-    /// A speaker's fetch: its queue holds up to [`SPEAKER_QUEUE_FRAMES`]
-    /// of audio, however the packets are cut.
-    speaker: Option<Arc<SpeakerQueue>>,
+    /// A fetch of the stream: what it has queued, and its queue's other
+    /// end, from which the stream takes the oldest audio when the queue
+    /// is full. `None` for the in-process consumers.
+    fetch: Option<(Arc<FetchQueue>, Receiver<PcmFrame>)>,
 }
 
 /// How much audio a speaker's fetch can have queued before the stream
@@ -239,15 +252,29 @@ pub const SPEAKER_QUEUE_FRAMES: usize = 3 * WIRE_SAMPLE_RATE as usize;
 /// Packets a speaker's fetch can have queued, whatever their size.
 const SPEAKER_QUEUE_PACKETS: usize = 8192;
 
-/// What a speaker's fetch has queued, and what the stream couldn't queue
-/// for it.
-#[derive(Default)]
-pub struct SpeakerQueue {
+/// Packets anyone else can have queued.
+const QUEUE_PACKETS: usize = 128;
+
+/// What a fetch of the stream has queued, and what the stream dropped for
+/// it. A full queue gives up its oldest audio: a reader that stalled gets
+/// the newest run it can play, and nothing is skipped after it.
+pub struct FetchQueue {
     queued_frames: std::sync::atomic::AtomicUsize,
     dropped_frames: std::sync::atomic::AtomicU64,
+    /// The most audio it holds, in frames, when it is the fetch of the
+    /// speaker that plays; any other fetch holds [`QUEUE_PACKETS`].
+    speaker_frames: Option<usize>,
 }
 
-impl SpeakerQueue {
+impl FetchQueue {
+    fn new(speaker: bool) -> Arc<Self> {
+        Arc::new(Self {
+            queued_frames: Default::default(),
+            dropped_frames: Default::default(),
+            speaker_frames: speaker.then_some(SPEAKER_QUEUE_FRAMES),
+        })
+    }
+
     /// The fetch took a packet of `frames` off its queue.
     fn taken(&self, frames: usize) {
         self.queued_frames.fetch_sub(frames, std::sync::atomic::Ordering::AcqRel);
@@ -283,11 +310,12 @@ impl StreamHub {
         self.register(Some(peer.into()), None).0
     }
 
-    fn register(&self, peer: Option<Peer>, speaker: Option<Arc<SpeakerQueue>>) -> (Receiver<PcmFrame>, u64) {
-        let capacity = if speaker.is_some() { SPEAKER_QUEUE_PACKETS } else { 128 };
-        let (tx, rx) = bounded(capacity);
+    fn register(&self, peer: Option<Peer>, fetch: Option<Arc<FetchQueue>>) -> (Receiver<PcmFrame>, u64) {
+        let of_speaker = fetch.as_ref().is_some_and(|q| q.speaker_frames.is_some());
+        let (tx, rx) = bounded(if of_speaker { SPEAKER_QUEUE_PACKETS } else { QUEUE_PACKETS });
         let id = self.next_subscriber.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.subscribers.lock().unwrap().push(HubSubscriber { id, tx, peer, speaker });
+        let fetch = fetch.map(|q| (q, rx.clone()));
+        self.subscribers.lock().unwrap().push(HubSubscriber { id, tx, peer, fetch });
         (rx, id)
     }
 
@@ -295,38 +323,65 @@ impl StreamHub {
         self.subscribers.lock().unwrap().retain(|s| s.id != id);
     }
 
-    pub fn subscribe_speaker(&self, peer: impl Into<Peer>) -> (Receiver<PcmFrame>, Arc<SpeakerQueue>) {
-        let queue = Arc::new(SpeakerQueue::default());
+    pub fn subscribe_speaker(&self, peer: impl Into<Peer>) -> (Receiver<PcmFrame>, Arc<FetchQueue>) {
+        let queue = FetchQueue::new(true);
         (self.register(Some(peer.into()), Some(queue.clone())).0, queue)
     }
 
     /// Publish a PCM frame to all subscribers, dropping any whose channel
-    /// is closed or full.
-    pub fn publish(&self, frame: PcmFrame) {
+    /// is closed. A fetch whose queue is full loses its oldest audio; an
+    /// in-process consumer whose queue is full doesn't get this frame.
+    /// Returns how many subscribers took the frame: with none, it went to
+    /// nobody.
+    pub fn publish(&self, frame: PcmFrame) -> usize {
         use std::sync::atomic::Ordering;
         let frames = frame.0.len() / 4;
+        let mut taken = 0;
         let mut subs = self.subscribers.lock().unwrap();
         subs.retain(|sub| {
-            if let Some(q) = &sub.speaker {
-                if q.queued_frames.fetch_add(frames, Ordering::AcqRel) + frames > SPEAKER_QUEUE_FRAMES {
-                    q.queued_frames.fetch_sub(frames, Ordering::AcqRel);
-                    q.dropped_frames.fetch_add(frames as u64, Ordering::AcqRel);
-                    self.dropped.fetch_add(1, Ordering::Relaxed);
-                    return true;
+            // The oldest packet of a fetch's queue goes, and is counted.
+            let drop_oldest = |q: &FetchQueue, queue: &Receiver<PcmFrame>| {
+                let old = queue.try_recv().ok()?;
+                let gone = old.0.len() / 4;
+                q.dropped_frames.fetch_add(gone as u64, Ordering::AcqRel);
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                Some(q.queued_frames.fetch_sub(gone, Ordering::AcqRel) - gone)
+            };
+            if let Some((q, queue)) = &sub.fetch {
+                // Nobody reads this queue any more: the stream holds its
+                // other end, so the channel does not say so by itself.
+                if Arc::strong_count(q) == 1 {
+                    return false;
+                }
+                let mut queued = q.queued_frames.fetch_add(frames, Ordering::AcqRel) + frames;
+                while q.speaker_frames.is_some_and(|most| queued > most) {
+                    let Some(left) = drop_oldest(q, queue) else { break };
+                    queued = left;
                 }
             }
             let undo = || {
-                if let Some(q) = &sub.speaker {
+                if let Some((q, _)) = &sub.fetch {
                     q.queued_frames.fetch_sub(frames, Ordering::AcqRel);
                 }
             };
-            match sub.tx.try_send(frame.clone()) {
-                Ok(()) => true,
+            let sent = match sub.tx.try_send(frame.clone()) {
+                // As many packets as the queue takes, whatever their size.
+                Err(crossbeam_channel::TrySendError::Full(frame)) => match &sub.fetch {
+                    Some((q, queue)) if drop_oldest(q, queue).is_some() => sub.tx.try_send(frame),
+                    _ => Err(crossbeam_channel::TrySendError::Full(frame)),
+                },
+                sent => sent,
+            };
+            match sent {
+                Ok(()) => {
+                    taken += 1;
+                    true
+                }
                 Err(crossbeam_channel::TrySendError::Full(_)) => {
                     // Drop the frame for this slow subscriber; they'll
                     // catch up.  We keep them subscribed.
                     undo();
-                    if let Some(q) = &sub.speaker {
+                    if let Some((q, _)) = &sub.fetch {
                         q.dropped_frames.fetch_add(frames as u64, Ordering::AcqRel);
                     }
                     self.dropped.fetch_add(1, Ordering::Relaxed);
@@ -338,6 +393,7 @@ impl StreamHub {
                 }
             }
         });
+        taken
     }
 
     /// Disconnect the HTTP stream clients whose peer IP matches `pred`.
@@ -1058,11 +1114,12 @@ impl Ctx {
             }
             (route, true)
         } else {
+            let window = self.remote.as_ref().is_none_or(|remote| remote.has_window());
             let Some(access) = self.web_access.as_deref().filter(|a| a.api_enabled()) else {
-                return Reply::error(404, &scripts_access_error(Lang::English, false));
+                return Reply::error(404, &scripts_access_error(Lang::English, false, window));
             };
             if !access.bearer_ok(auth) {
-                return Reply::unauthorized(&scripts_access_error(Lang::English, true));
+                return Reply::unauthorized(&scripts_access_error(Lang::English, true, window));
             }
             (path.trim_start_matches("/api/"), false)
         };
@@ -1173,7 +1230,7 @@ impl Ctx {
             if let Err(reply) = self.check_phone_control(|s| s.delay.as_ref().is_some_and(|d| {
                 if body.speaker.as_ref() != Some(&d.speaker_id) || body.connection.as_ref() != Some(&d.connection) { return false; }
                 if let Some(ms) = body.delay_ms { return d.exact.as_ref().is_some_and(|e| (e.min_ms..=e.max_ms).contains(&ms)); }
-                d.columns.iter().filter(|c| c.enabled).flat_map(|c| &c.buttons).any(|b| match b.change {
+                d.columns.iter().filter(|c| c.enabled).flat_map(|c| &c.buttons).filter(|b| b.enabled).any(|b| match b.change {
                     "remove" => body.remove_ms == Some(b.ms),
                     "add" => body.add_ms == Some(b.ms),
                     _ => false,
@@ -1278,7 +1335,7 @@ impl Ctx {
                 ("Referrer-Policy", "no-referrer".into()),
                 ("Cache-Control", "no-store".into()),
             ],
-            body: phone_page(lang, &pc).into_bytes(),
+            body: phone_page(lang, &pc, self.remote.as_ref().is_none_or(|remote| remote.has_window())).into_bytes(),
         }
     }
 
@@ -1340,8 +1397,11 @@ impl Ctx {
         if !(-5000..=5000).contains(&ms) {
             return Reply::error(400, "ms must be in [-5000, 5000]");
         }
-        let pending = cb(ms as i32);
-        Reply::json(200, &LatencyOk { ok: true, pending_frames: pending })
+        match cb(ms as i32) {
+            Ok(pending) => Reply::json(200, &LatencyOk { ok: true, pending_frames: pending }),
+            // No speaker's delay to change, say: as `/api/delay` answers it.
+            Err(declined) => declined.reply(),
+        }
     }
 
     /// Serve a single stream connection, in `profile`'s framing, until
@@ -1355,8 +1415,9 @@ impl Ctx {
         // removed from or added to its delay (each fetch from its own
         // start); anyone else gets the stream as it is.
         let speaker = self.catch_up.as_ref().filter(|_| conn.speaker)
-            .map(|catch_up| (catch_up.listener(), Arc::new(SpeakerQueue::default())));
-        let (rx, id) = self.hub.register(Some(peer), speaker.as_ref().map(|(_, q)| q.clone()));
+            .map(|catch_up| (catch_up.listener(), FetchQueue::new(true)));
+        let queue = speaker.as_ref().map_or_else(|| FetchQueue::new(false), |(_, q)| q.clone());
+        let (rx, id) = self.hub.register(Some(peer), Some(queue.clone()));
         let live_gate = self.stream_goes_on.as_ref().or(self.stream_client_allowed.as_ref());
         if let Some(Err(denied)) = live_gate.map(|check| check(peer, None, false)) {
             self.hub.end_fetch(id);
@@ -1371,6 +1432,7 @@ impl Ctx {
         let recheck = self.stream_goes_on.clone().or_else(|| self.stream_client_allowed.clone()).map(|cb| (cb, peer));
         let mut reader = StreamReader::new(rx, recheck, profile);
         reader.samples = self.hub.levels.lock().unwrap().get(&peer.ip).and_then(|s| s.upgrade());
+        reader.queue = speaker.is_none().then_some(queue);
         reader.speaker = speaker;
 
         // The active speaker may stop reading for as long as it is
@@ -2175,9 +2237,10 @@ const STATUS_PAGE_HTML: &str = include_str!("phone_page/page.html");
 const STATUS_PAGE_JS: &str = include_str!("phone_page/app.js");
 
 /// The phone page in `lang`, for this PC, `pc`: the words its script needs
-/// when the app can't be asked go into the page as attributes.
-pub fn phone_page(lang: crate::model::Lang, pc: &str) -> String {
-    let w = crate::model::phone::page_words(lang, pc);
+/// when the app can't be asked go into the page as attributes. `window`:
+/// this run of the app has its window.
+pub fn phone_page(lang: crate::model::Lang, pc: &str, window: bool) -> String {
+    let w = crate::model::phone::page_words(lang, pc, window);
     let attribute = |name: &str, value: &str| format!(" data-{name}=\"{}\"", html_escape(value));
     let words = [
         attribute("cant-reach", &w.cant_reach),
@@ -2201,12 +2264,16 @@ pub fn phone_page(lang: crate::model::Lang, pc: &str) -> String {
 }
 
 /// The answer for `/`, `/app.js` and a link whose key is wrong or was
-/// replaced.
+/// replaced. Like the page for a link that is off, it is laid out for a
+/// phone and loads its address again every half minute, as the phone page
+/// asks again: once the link works, the phone page is back by itself.
 const LINK_NEEDED_HTML: &str = r#"<!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="30">
 <title>Stream To Speaker</title>
-<style>body { font-family: -apple-system, system-ui, Segoe UI, sans-serif; max-width: 640px; margin: 2em auto; padding: 0 1em; }</style>
+<style>body { font: 16px/1.4 -apple-system, system-ui, Segoe UI, sans-serif; max-width: 640px; margin: 2em auto; padding: 0 1em; overflow-wrap: anywhere; }</style>
 </head><body>
 <h1>Stream To Speaker</h1>
 <p>This address doesn't hold the app's current key: part of the link is
@@ -2219,8 +2286,10 @@ account it runs under: that prints the link.</p>
 const WEB_UI_OFF_HTML: &str = r#"<!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="30">
 <title>Stream To Speaker</title>
-<style>body { font-family: -apple-system, system-ui, Segoe UI, sans-serif; max-width: 640px; margin: 2em auto; padding: 0 1em; }</style>
+<style>body { font: 16px/1.4 -apple-system, system-ui, Segoe UI, sans-serif; max-width: 640px; margin: 2em auto; padding: 0 1em; overflow-wrap: anywhere; }</style>
 </head><body>
 <h1>Stream To Speaker</h1>
 <p><b>Control from your phone</b> is off. Turn it on in Settings on the PC,
@@ -2435,7 +2504,9 @@ struct StreamReader {
     /// data.
     big_endian: bool,
     /// For the speaker that plays: its delay change, and its queue.
-    speaker: Option<(crate::delay::catch_up::Listener, Arc<SpeakerQueue>)>,
+    speaker: Option<(crate::delay::catch_up::Listener, Arc<FetchQueue>)>,
+    /// Anyone else's queue.
+    queue: Option<Arc<FetchQueue>>,
     /// Frames the stream dropped for it, as last counted.
     dropped_seen: u64,
 }
@@ -2479,6 +2550,7 @@ impl StreamReader {
             leftover_pos: 0,
             big_endian: !profile.is_wav(),
             speaker: None,
+            queue: None,
             dropped_seen: 0,
         }
     }
@@ -2541,6 +2613,7 @@ impl Read for StreamReader {
                 Some(frame) => {
                     self.leftover = (*frame.0).clone();
                     if let Some(samples) = &self.samples { samples.apply_le(&mut self.leftover); }
+                    if let Some(queue) = &self.queue { queue.taken(frame.0.len() / 4); }
                     if let Some((listener, queue)) = self.speaker.as_mut() {
                         queue.taken(frame.0.len() / 4);
                         let dropped = queue.dropped_frames();
@@ -2661,7 +2734,7 @@ mod tests {
     #[test]
     fn only_a_get_for_this_chime_counts_even_when_it_precedes_the_play_reply() {
         let (port, hub, _server) = minimal();
-        *hub.chime.lock().unwrap() = Some(ChimeAttempt { samples: Default::default(), gen: 17, speaker: crate::model::SpeakerId::new("kitchen"),
+        *hub.chime.lock().unwrap() = Some(ChimeAttempt { level: None, muted: None, samples: Default::default(), gen: 17, speaker: crate::model::SpeakerId::new("kitchen"),
             evidence: ChimeEvidence::Unknown, fetched: false });
         for (method, play, expected) in [("HEAD", 17, false), ("GET", 16, false), ("GET", 17, true)] {
             let req = format!("{method} /chime.wav?play={play} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
@@ -3314,6 +3387,82 @@ mod tests {
     }
 
     #[test]
+    fn a_stalled_speaker_reader_keeps_the_newest_audio_when_its_queue_overflows() {
+        let hub = StreamHub::new();
+        let (rx, queue) = hub.subscribe_speaker("192.0.2.40".parse::<IpAddr>().unwrap());
+        let reference = hub.subscribe();
+        let catch_up = crate::delay::catch_up::CatchUp::new(Arc::new(std::sync::atomic::AtomicU32::new(4)));
+        let mut reader = StreamReader::new(rx, None, StreamProfile::L16);
+        reader.speaker = Some((catch_up.listener(), queue));
+        for tag in 1..=320i16 {
+            let frame = PcmFrame(Arc::new(tag.to_le_bytes().repeat(441 * 2)));
+            hub.publish(frame.clone());
+            assert_eq!(reference.try_recv().unwrap().0, frame.0);
+        }
+        let mut first_packet = [0; 441 * 4];
+        reader.read_exact(&mut first_packet).unwrap();
+        let resumed_at = i16::from_be_bytes([first_packet[0], first_packet[1]]);
+        hub.publish(PcmFrame(Arc::new(321i16.to_le_bytes().repeat(441 * 2))));
+        drop(hub);
+        let mut bytes = first_packet.to_vec();
+        reader.read_to_end(&mut bytes).unwrap();
+        let mut tags = bytes.chunks_exact(4).map(|f| i16::from_be_bytes([f[0], f[1]]));
+        assert_eq!(tags.next_back(), Some(321), "live input reaches the reader again");
+        let before_live = tags.filter(|&tag| tag < 321).last();
+        assert_eq!(before_live, Some(320), "reader resumed at {resumed_at} and jumped from {before_live:?} to 321");
+    }
+
+    /// Every reader of the stream that stalls until its queue is full, the
+    /// speaker that plays (three seconds) and anyone else (128 packets),
+    /// reads on with the newest audio its queue holds, and nothing is
+    /// skipped after that.
+    #[test]
+    fn every_stalled_reader_reads_on_with_the_newest_audio_and_skips_nothing_after_it() {
+        for of_speaker in [true, false] {
+            let hub = StreamHub::new();
+            let queue = FetchQueue::new(of_speaker);
+            let peer: IpAddr = "192.0.2.40".parse().unwrap();
+            let (rx, _) = hub.register(Some(peer.into()), Some(queue.clone()));
+            let mut reader = StreamReader::new(rx, None, StreamProfile::L16);
+            let held = if of_speaker {
+                let catch_up = crate::delay::catch_up::CatchUp::new(Arc::new(std::sync::atomic::AtomicU32::new(4)));
+                reader.speaker = Some((catch_up.listener(), queue));
+                (SPEAKER_QUEUE_FRAMES / 441) as i16
+            } else {
+                reader.queue = Some(queue);
+                QUEUE_PACKETS as i16
+            };
+            // Twenty 10 ms packets more than the queue holds, while nothing is read.
+            for tag in 1..=held + 20 {
+                hub.publish(PcmFrame(Arc::new(tag.to_le_bytes().repeat(441 * 2))));
+            }
+            assert_eq!(hub.subscriber_count(), 1);
+            drop(hub);
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).unwrap();
+            let tags: Vec<i16> = bytes.chunks_exact(441 * 4).map(|p| i16::from_be_bytes([p[0], p[1]])).collect();
+            assert_eq!(tags, (21..=held + 20).collect::<Vec<_>>(), "the speaker that plays: {of_speaker}");
+        }
+    }
+
+    /// A fetch that ended is no longer fed, though the stream holds its
+    /// queue's other end.
+    #[test]
+    fn a_fetch_that_ended_leaves_the_stream() {
+        for of_speaker in [true, false] {
+            let hub = StreamHub::new();
+            let queue = FetchQueue::new(of_speaker);
+            let peer: IpAddr = "192.0.2.40".parse().unwrap();
+            let (rx, _) = hub.register(Some(peer.into()), Some(queue.clone()));
+            hub.publish(PcmFrame(Arc::new(vec![0; 441 * 4])));
+            assert_eq!(hub.subscriber_count(), 1);
+            drop((rx, queue));
+            hub.publish(PcmFrame(Arc::new(vec![0; 441 * 4])));
+            assert_eq!(hub.subscriber_count(), 0, "the speaker that plays: {of_speaker}");
+        }
+    }
+
+    #[test]
     fn a_speakers_fetch_queues_three_seconds_however_the_packets_are_cut() {
         let hub = StreamHub::new();
         let peer: IpAddr = "192.168.1.40".parse().unwrap();
@@ -3347,8 +3496,8 @@ mod tests {
         use crate::delay::catch_up::CatchUp;
         let hub = StreamHub::new();
         let catch_up = CatchUp::new(Arc::new(std::sync::atomic::AtomicU32::new(4)));
-        // 1 ms removed: 44 frames, 4 from the end of each of the first 11
-        // packets.
+        // 1 ms removed: 44 frames, the 4 quietest of each of the first 11
+        // packets (the packets below rise, so those are their first 4).
         catch_up.begin_session(-1);
         let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), hub.clone());
         cfg.speaker_peer = Some(Arc::new(|ip: Peer| ip.ip == IpAddr::from([127, 0, 0, 2])));
@@ -3392,7 +3541,7 @@ mod tests {
         };
         let whole: Vec<u8> = packets.concat();
         let edited: Vec<u8> =
-            packets.iter().enumerate().flat_map(|(i, p)| if i < 11 { p[..437 * 4].to_vec() } else { p.clone() }).collect();
+            packets.iter().enumerate().flat_map(|(i, p)| if i < 11 { p[4 * 4..].to_vec() } else { p.clone() }).collect();
         assert_eq!(audio(&mut other, whole.len()), whole);
         assert_eq!(audio(&mut speaker, edited.len()), edited);
         assert_eq!(catch_up.ms_to_go(), 0);
@@ -3806,7 +3955,7 @@ mod tests {
             *resyncs2.lock().unwrap() += 1;
             Ok(())
         }));
-        cfg.latency_adjust = Some(Arc::new(|ms| ms as i64 * 10));
+        cfg.latency_adjust = Some(Arc::new(|ms| Ok(ms as i64 * 10)));
         // Switches go to the app behind the phone page, which keeps them
         // where the callback would.
         let remote = Arc::new(FakeRemote { picked: picked.clone(), ..Default::default() });
@@ -3882,7 +4031,7 @@ mod tests {
 
     #[test]
     fn the_phone_page_carries_the_words_it_needs_when_the_app_cant_be_asked() {
-        let page = phone_page(crate::model::Lang::English, "DESK<TOP>-7Q");
+        let page = phone_page(crate::model::Lang::English, "DESK<TOP>-7Q", true);
         assert!(page.starts_with("<!doctype html>\n<html lang=\"en\">"), "{page}");
         assert!(page.contains("data-cant-reach=\"Can’t reach DESK&lt;TOP&gt;-7Q. Last update {time}.\""), "{page}");
         assert!(page.contains("data-try-again=\"Try DESK&lt;TOP&gt;-7Q again\""), "{page}");
@@ -4275,6 +4424,41 @@ mod tests {
     }
 
     #[test]
+    fn reloading_the_phone_link_while_control_is_off_keeps_automatic_recovery() {
+        let srv = api_server();
+        let path = format!("/r/{KEY}/");
+        let live = get(srv.port, &path, "");
+        assert!(live.starts_with("HTTP/1.1 200"));
+        srv.access.set_enabled(false);
+        // Reload is a normal link back to this URL. After navigation only the
+        // returned document can arrange another request.
+        let reloaded = get(srv.port, &path, "").to_ascii_lowercase();
+        srv.access.set_enabled(true);
+        assert!(get(srv.port, &path, "").starts_with("HTTP/1.1 200"));
+        let still_navigates = live.contains(r#"id="reload" class="reload" href="./""#);
+        let can_retry = reloaded.contains("refresh") || reloaded.contains("<script");
+        assert!(!still_navigates || can_retry,
+            "Reload navigates away and its disabled-link response has no automatic retry");
+    }
+
+    #[test]
+    fn disabled_and_replaced_phone_links_use_the_width_of_the_phone() {
+        let srv = api_server();
+        let replaced = get(srv.port, "/r/retired/", "");
+        assert!(replaced.starts_with("HTTP/1.1 401"));
+        srv.access.set_enabled(false);
+        let off = get(srv.port, &format!("/r/{KEY}/"), "");
+        assert!(off.starts_with("HTTP/1.1 404"));
+        let missing: Vec<_> = [("disabled", off), ("replaced", replaced)].into_iter()
+            .filter(|(_, response)| !response.to_ascii_lowercase().split('<').any(|part| {
+                let tag = part.split('>').next().unwrap_or_default();
+                tag.starts_with("meta ") && tag.contains("viewport") && tag.contains("width=device-width")
+            }))
+            .map(|(state, _)| state).collect();
+        assert!(missing.is_empty(), "recovery pages missing a device-width viewport: {missing:?}");
+    }
+
+    #[test]
     fn with_the_web_ui_off_nothing_answers_even_with_the_key() {
         let srv = api_server();
         srv.access.set_enabled(false);
@@ -4321,6 +4505,134 @@ mod tests {
         .starts_with("HTTP/1.1 200"));
         assert!(post("Content-Type: application/json\r\n", body).starts_with("HTTP/1.1 200"));
         assert_eq!(*srv.picked.lock().unwrap(), vec!["uuid:abc".to_string(), "uuid:abc".to_string()]);
+    }
+
+    #[test]
+    fn the_legacy_delay_route_reports_the_same_no_speaker_refusal_as_delay() {
+        use crate::model::{samples, view::view, PortCore};
+        let app = crate::app::App::for_tests();
+        let port = Arc::new(PortCore::new(view(samples::named("pc-plain"), None, false, 1)));
+        assert!(app.engine_port.set(Arc::downgrade(&port)).is_ok());
+        let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), app.hub.clone());
+        let access = WebAccess::with_secret(crate::web_access::WebSecret::parse(KEY).unwrap());
+        access.set_scripts_key(crate::web_access::WebSecret::parse(SCRIPT_KEY));
+        cfg.web_access = Some(access);
+        cfg.remote = Some(crate::remote::for_app(app.clone()));
+        cfg.latency_adjust = Some(Arc::new(move |ms| app.adjust_latency(ms)));
+        let (http, _server) = start(cfg);
+        let current = post_json(http, "/api/delay", r#"{"remove_ms":25}"#);
+        assert!(current.starts_with("HTTP/1.1 409"), "{current}");
+        let legacy = post_json(http, "/api/latency/adjust?ms=25", "");
+        assert!(legacy.starts_with("HTTP/1.1 409"), "legacy delay replied {}", legacy.lines().next().unwrap());
+        assert_eq!(json_of(&legacy)["error"], json_of(&current)["error"]);
+    }
+
+    /// Every way to change a delay over HTTP says that there is no speaker
+    /// whose delay could change, in the engine's words: a script's routes,
+    /// the phone page's, and the older one.
+    #[test]
+    fn every_delay_route_passes_on_that_there_is_no_speaker_to_adjust() {
+        use crate::model::{samples, view::view, PortCore};
+        let app = crate::app::App::for_tests();
+        let port = Arc::new(PortCore::new(view(samples::named("pc-plain"), None, false, 1)));
+        assert!(app.engine_port.set(Arc::downgrade(&port)).is_ok());
+        let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), app.hub.clone());
+        let access = WebAccess::with_secret(crate::web_access::WebSecret::parse(KEY).unwrap());
+        access.set_scripts_key(crate::web_access::WebSecret::parse(SCRIPT_KEY));
+        cfg.web_access = Some(access);
+        cfg.remote = Some(crate::remote::for_app(app.clone()));
+        cfg.latency_adjust = Some(Arc::new(move |ms| app.adjust_latency(ms)));
+        let (http, _server) = start(cfg);
+        let post = |route: &str, key: &str, body: &str| exchange(http,
+            format!("POST {route} HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\nConnection: close\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes(), 65536);
+        let engine_says = json_of(&post("/api/delay", SCRIPT_KEY, r#"{"remove_ms":25}"#))["error"].as_str().unwrap().to_string();
+        assert!(engine_says.ends_with("no speaker delay to change."), "{engine_says}");
+        let mut asked = 0;
+        for (route, key, body) in [
+            ("/api/delay", SCRIPT_KEY, r#"{"remove_ms":25}"#),
+            ("/api/delay", SCRIPT_KEY, r#"{"add_ms":25}"#),
+            ("/api/delay", SCRIPT_KEY, r#"{"delay_ms":100}"#),
+            ("/api/delay", SCRIPT_KEY, r#"{"use_default":true}"#),
+            ("/api/latency/adjust?ms=25", SCRIPT_KEY, ""),
+            ("/api/latency/adjust?ms=-25", SCRIPT_KEY, ""),
+            // The phone page has no delay control to press here: its routes
+            // say that, before the engine is asked.
+            ("/phone/delay", KEY, r#"{"remove_ms":25}"#),
+            ("/phone/delay", KEY, r#"{"delay_ms":100}"#),
+        ] {
+            let reply = post(route, key, body);
+            assert!(reply.starts_with("HTTP/1.1 409"), "{route} {body}: {}", reply.lines().next().unwrap());
+            let said = json_of(&reply)["error"].as_str().unwrap().to_string();
+            let expected = if route.starts_with("/phone/") { "That is no longer offered." } else { engine_says.as_str() };
+            assert_eq!(said, expected, "{route} {body}");
+            asked += 1;
+        }
+        assert_eq!(asked, 8);
+    }
+
+    /// A script without access is sent to Settings by a run that has its
+    /// window, and told that there is none by a run without one.
+    #[test]
+    fn a_script_without_access_is_sent_to_settings_only_by_a_run_with_a_window() {
+        for has_window in [true, false] {
+            let config = crate::app::AppConfig { has_window, ..crate::app::App::test_config() };
+            let app = crate::app::App::with_settings(config, crate::user_config::UserConfig::in_memory(), None, None);
+            let mut cfg = HttpServerConfig::minimal("127.0.0.1:0".parse().unwrap(), app.hub.clone());
+            let access = WebAccess::with_secret(crate::web_access::WebSecret::parse(KEY).unwrap());
+            cfg.web_access = Some(access.clone());
+            cfg.remote = Some(crate::remote::for_app(app));
+            let (port, _server) = start(cfg);
+            let said = |reply: String| json_of(&reply)["error"].as_str().unwrap().to_string();
+            let off = get(port, "/api/status", "");
+            assert!(off.starts_with("HTTP/1.1 404"), "{off}");
+            access.set_scripts_key(crate::web_access::WebSecret::parse(SCRIPT_KEY));
+            let no_key = get(port, "/api/status", "");
+            assert!(no_key.starts_with("HTTP/1.1 401"), "{no_key}");
+            let (off, no_key) = (said(off), said(no_key));
+            if has_window {
+                assert_eq!(off, "API access is off. In Settings, turn on Let scripts and home automation control this app.");
+                assert_eq!(no_key, "Send Authorization: Bearer followed by a space and the scripts key. In Settings, use Copy key under Let scripts and home automation control this app.");
+            } else {
+                assert_eq!(off, "API access is off. This run of Stream To Speaker has no window (it was started with --headless). To turn on Let scripts and home automation control this app, stop it, start it without --headless and open Settings.");
+                assert_eq!(no_key, "Send Authorization: Bearer followed by a space and the scripts key. This run of Stream To Speaker has no window (it was started with --headless). To copy the key, stop it, start it without --headless and use Copy key in Settings, under Let scripts and home automation control this app.");
+            }
+        }
+    }
+
+    /// The pages for a link that is off or was replaced are laid out for a
+    /// phone and load their address again every half minute, as the phone
+    /// page asks again: whichever of them a phone has open, also after
+    /// Reload, the phone page is back by itself once the link works.
+    #[test]
+    fn the_pages_for_a_link_that_is_off_or_replaced_fit_a_phone_and_come_back_by_themselves() {
+        let srv = api_server();
+        let link = format!("/r/{KEY}/");
+        let fits_and_returns = |page: &str, what: &str| {
+            let page = page.to_ascii_lowercase();
+            assert!(page.contains(r#"<meta name="viewport" content="width=device-width, initial-scale=1">"#), "{what}: {page}");
+            assert!(page.contains(r#"<meta http-equiv="refresh" content="30">"#), "{what}: {page}");
+            // Nothing in them is a script: the pages' policy allows none of their own.
+            assert!(!page.contains("<script"), "{what}: {page}");
+        };
+        // Replaced, or no key at all.
+        for path in ["/r/retired/", "/r/retired/app.js", "/", "/app.js"] {
+            let page = get(srv.port, path, "");
+            assert!(page.starts_with("HTTP/1.1 401"), "{path}: {page}");
+            fits_and_returns(&page, path);
+        }
+        // Off: every address, the link's own included (where Reload goes).
+        srv.access.set_enabled(false);
+        for path in [link.as_str(), "/", "/r/retired/"] {
+            let page = get(srv.port, path, "");
+            assert!(page.starts_with("HTTP/1.1 404"), "{path}: {page}");
+            fits_and_returns(&page, path);
+        }
+        // On again: the address the off page loads again is the phone page.
+        srv.access.set_enabled(true);
+        let back = get(srv.port, &link, "");
+        assert!(back.starts_with("HTTP/1.1 200") && back.contains(r#"<script src="app.js" defer></script>"#), "{back}");
+        // The phone page asks by itself, and doesn't load itself again.
+        assert!(!back.contains("http-equiv"), "{back}");
     }
 
     #[test]

@@ -88,17 +88,26 @@ impl LocalPlayback {
 
     #[cfg(any(windows, test))]
     pub(crate) fn for_named_output(outputs: &dyn crate::platform::Outputs, name: &str) -> Self {
-        let ours = outputs.our_output();
-        let listed = outputs.list();
-        let mut matches = listed.iter().filter(|o| {
-            if Some(&o.id) == ours.as_ref() {
-                outputs.current_friendly(&o.id).as_deref() == Some(name)
-            } else { o.friendly == name }
-        });
-        match (matches.next(), matches.next()) {
-            (Some(o), None) => Self::Except(o.id.clone()),
-            _ => Self::None,
+        match output_named(outputs, name) {
+            Some(id) => Self::Except(id),
+            None => Self::None,
         }
+    }
+}
+
+/// The output Windows lists under `name`, when exactly one has that name.
+#[cfg(any(windows, test))]
+pub(crate) fn output_named(outputs: &dyn crate::platform::Outputs, name: &str) -> Option<crate::model::PcOutputId> {
+    let ours = outputs.our_output();
+    let listed = outputs.list();
+    let mut matches = listed.iter().filter(|o| {
+        if Some(&o.id) == ours.as_ref() {
+            outputs.current_friendly(&o.id).as_deref() == Some(name)
+        } else { o.friendly == name }
+    });
+    match (matches.next(), matches.next()) {
+        (Some(o), None) => Some(o.id.clone()),
+        _ => None,
     }
 }
 

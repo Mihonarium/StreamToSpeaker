@@ -52,7 +52,10 @@ says how to build and install it. Without the driver, the default
 .\target\release\stream-to-speaker.exe --source sine
 
 # No search for UPnP or Sendspin speakers. The stream is still served, at
-# http://<this PC>:5901/stream.raw, for a player you point at it yourself.
+# http://<this PC>:5901/stream.raw, for a player you point at it yourself:
+# a player on this PC at any time; a player on another device only while a
+# speaker is playing, and not when Settings is set to block other devices
+# (a refused player gets a 403).
 .\target\release\stream-to-speaker.exe --no-discovery --port 5901
 ```
 

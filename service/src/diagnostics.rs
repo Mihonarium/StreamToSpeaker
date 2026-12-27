@@ -84,7 +84,7 @@ pub struct Snapshot {
     pub streaming_enabled: bool,
     pub windows_audio: WindowsAudio,
     pub connecting_to: Option<String>,
-    /// 10 ms packets published to the senders / stream clients.
+    /// 10 ms packets that at least one sender or stream client took.
     pub packets_published: u64,
     /// Of those, silence generated while Windows was idle.
     pub idle_silence_packets: u64,
@@ -102,6 +102,9 @@ pub struct Snapshot {
     /// Discovery scope in words and how many speakers are listed.
     pub discovery: String,
     pub speakers_listed: usize,
+    /// The delay the person found with the delay check for the bound speaker
+    /// and its way of playing, as it stands with the delay set now.
+    pub checked_delay_ms: Option<u32>,
 }
 
 /// A fault and the snapshot taken just before it.
@@ -151,7 +154,10 @@ impl Snapshot {
         rows.push(("Stream format", self.stream_format.to_string()));
         rows.push(("Discovery", self.discovery.clone()));
         rows.push(("Speakers listed", self.speakers_listed.to_string()));
-        rows.push(("End-to-end latency", "not measured".to_string()));
+        rows.push(("End-to-end latency", match self.checked_delay_ms {
+            Some(ms) => format!("{ms} ms (delay check)"),
+            None => "not measured".to_string(),
+        }));
         rows.push(("App uptime", format_secs(self.app_uptime_secs)));
         rows
     }
@@ -283,6 +289,15 @@ mod tests {
         assert!(text.contains("Last message: oops"));
         assert!(text.contains("[last fault, 10 s ago] Lost connection to Kitchen"));
         assert!(text.contains("Packets sent: 777"));
+        assert!(text.contains("End-to-end latency: not measured"));
+    }
+
+    #[test]
+    fn the_delay_field_holds_the_delay_check_when_there_is_one() {
+        let kitchen = Snapshot { speaker_id: Some("kitchen".into()), checked_delay_ms: Some(260), ..Default::default() };
+        let text = report("App", None, &kitchen, None, None, &["kitchen".into()], true);
+        assert!(text.contains("End-to-end latency: 260 ms (delay check)"));
+        let text = report("App", None, &Snapshot { checked_delay_ms: None, ..kitchen }, None, None, &["kitchen".into()], true);
         assert!(text.contains("End-to-end latency: not measured"));
     }
 

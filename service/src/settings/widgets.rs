@@ -192,6 +192,26 @@ pub fn copy_button(ui: &mut Ui, st: &mut PageState, key: &str, label: &str, copi
     }
 }
 
+/// A code to type elsewhere, large (*482 917*): six digits in two groups of
+/// three. Between the groups is room and no character, so that no font has
+/// to draw one: as wide as the font's en space where it has one (what stood
+/// there before), else as two of its spaces.
+pub fn code(ui: &mut Ui, code: &str, em: f32) {
+    let t = Theme::of(ui.ctx());
+    let font = t.strong(em);
+    let gap = ui.fonts(|f| if f.has_glyph(&font, '\u{2002}') { f.glyph_width(&font, '\u{2002}') } else { 2.0 * f.glyph_width(&font, ' ') });
+    let groups: Vec<_> = super::common::code_groups(code).into_iter().map(|g| ui.painter().layout_no_wrap(g, font.clone(), t.c.text)).collect();
+    let width = groups.iter().map(|g| g.size().x).sum::<f32>() + gap * groups.len().saturating_sub(1) as f32;
+    let height = groups.iter().map(|g| g.size().y).fold(0.0, f32::max);
+    let (r, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let mut x = r.left();
+    for g in groups {
+        let w = g.size().x;
+        ui.painter().galley(egui::pos2(x, r.top()), g, t.c.text);
+        x += w + gap;
+    }
+}
+
 /// Text in the monospace face, selectable (addresses, ids, a token).
 pub fn mono(ui: &mut Ui, text: &str) {
     let t = Theme::of(ui.ctx());

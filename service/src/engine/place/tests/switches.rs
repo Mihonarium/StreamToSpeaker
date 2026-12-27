@@ -19,6 +19,46 @@ fn welcome_only_claims_playback_after_the_listener_confirms_it() {
     assert!(!title.contains("now plays"), "unchecked AirPlay connection: {title}");
 }
 
+/// The last welcome step says that a speaker plays this PC's sound only on
+/// the person's word, *I heard it* after a chime. A connection that got
+/// ready, with sound going to it, is the status's *Playing*.
+#[test]
+fn the_welcome_says_a_speaker_plays_only_after_i_heard_it() {
+    use crate::{model::{samples, view::view}, settings::views::FirstRunPage, shell::ViewContent};
+    use FirstRunAction as A;
+    for (name, chimes, finish, heard) in [
+        ("I heard it, after the chime", true, Some(A::Heard), true),
+        ("Use without checking", true, Some(A::UseWithoutChecking), false),
+        ("Switch to Kitchen, which has no chime", false, Some(A::UseWithoutChecking), false),
+        ("a switch from the tray while the page asks", true, None, false),
+    ] {
+        let mut w = world();
+        w.speakers[0].can_chime = chimes;
+        let mut r = Rig::with(Kept::default(), w);
+        r.cmd(Command::FirstRunAction(A::Chime(id(K)))).unwrap();
+        if chimes { r.end(Purpose::Chime, Ended::Ready); }
+        match finish {
+            Some(act) => r.cmd(Command::FirstRunAction(act)).unwrap(),
+            None => r.cmd_from(Surface::Tray, Command::Switch { place: Place::Speaker(id(K)), way: None }).unwrap(),
+        };
+        r.end(Purpose::Switch, Ended::Ready);
+        r.play(SPOTIFY);
+        r.wait(4_000);
+        let sit = r.sit();
+        assert_eq!((sit.spot.clone(), sit.doing, sit.first_run.clone()),
+            (Spot::Speaker(id(K)), Doing::Playing, Some(FirstRunStep::Three { speaker: id(K) })), "{name}");
+        assert_eq!(sit.heard_at_welcome, heard, "{name}");
+        let mut scene = samples::named("kitchen-welcome-done");
+        scene.situation = sit;
+        let bar = FirstRunPage::new(scene.situation.first_run.clone().unwrap()).bar(&view(scene, None, false, 1));
+        if heard {
+            assert_eq!(bar.title, "Kitchen now plays this PC’s sound", "{name}");
+        } else {
+            assert_eq!((bar.title.as_str(), bar.line.as_deref()), ("Kitchen", Some("Playing")), "{name}");
+        }
+    }
+}
+
 #[test]
 fn confirming_one_busy_room_cannot_take_over_its_replacement() {
     use crate::{model::{panel::panel, samples}, surface::panel::tests::click_across_update};
@@ -820,6 +860,271 @@ fn using_this_pc_from_welcome_keeps_a_late_tray_pick_on_this_pc() {
     r.event(Event::Connected { gen: pending.gen, ended: Ended::Ready });
     assert_eq!(r.core.kept().place, None, "the late tray pick replaced This PC");
     assert!(r.w.playback_on(&OutputRef::Pc(out("speakers"))));
+}
+
+#[test]
+fn the_first_chime_leaves_an_unmeasured_sonos_groups_volume_alone() {
+    let mut w = world();
+    w.speakers[1].ways.clear();
+    w.speakers[1].grouped_with = Some("Kitchen".into());
+    let mut r = Rig::with(Kept::default(), w);
+    r.cmd(Command::FirstRunAction(FirstRunAction::Chime(id(K)))).unwrap();
+    let job = r.job(Purpose::Chime);
+    assert_eq!(job.speaker, id(K));
+    assert_eq!(job.welcome_level, None, "the first chime ordered a group volume before the listener chose one");
+}
+
+#[test]
+fn retrying_a_failed_welcome_chime_from_help_keeps_the_video_on_headphones() {
+    let mut w = world();
+    let headphones = OutputRef::Pc(out("Headphones"));
+    w.outputs.push(OutputWorld { id: out("Headphones"), kind: OutputKind::Headphones, name: "Headphones".into() });
+    w.set_playback(headphones.clone());
+    let mut r = Rig::with(Kept::default(), w);
+    r.play(CHROME);
+    r.cmd(Command::FirstRunAction(FirstRunAction::Chime(id(K)))).unwrap();
+    r.end(Purpose::Chime, Ended::NotResponding);
+    let retry = crate::settings::views::tests::retry_from_welcome_help(r.sit());
+    r.cmd_from(Surface::Settings, retry).unwrap();
+    let job = r.jobs.last().expect("retry should contact Kitchen").clone();
+    assert_eq!(job.speaker, id(K));
+    r.end(job.purpose, Ended::Ready);
+    assert!(r.w.playback_on(&headphones), "answering the Help retry moved Windows playback off Headphones");
+    assert!(matches!(r.sit().first_run, Some(FirstRunStep::Two { speaker, .. }) if speaker == id(K)));
+}
+
+#[test]
+fn reopening_after_cancelling_a_pairing_code_preserves_the_guided_test() {
+    let mut w = world();
+    let mut den = w.speakers[2].clone();
+    den.id = id("den");
+    w.speakers.push(den);
+    let mut r = Rig::with(Kept::default(), w);
+    r.cmd(Command::FirstRunAction(FirstRunAction::Chime(id("den")))).unwrap();
+    r.end(Purpose::Chime, Ended::NeedsSecret(Secret::Code));
+    for command in crate::shell::main_window::close_commands(true, true) { r.cmd(command).unwrap(); }
+    r.cmd(Command::WindowOpened).unwrap();
+    let pick = crate::settings::views::tests::den_tv_after_reopening(r.sit());
+    r.cmd(pick).unwrap();
+    assert!(!r.has_job(Purpose::Switch), "selecting Den TV after reopening requested playback instead of the unfinished chime test");
+    assert_eq!(r.job(Purpose::Chime).speaker, id("den"));
+}
+
+/// The rule the first chime keeps: it sets no volume the person didn't
+/// choose. A speaker that reports its level keeps it, alone or leading a
+/// group, whether the app knows the level or not: the slider starts at its
+/// own level, and nothing is set from this PC until the slider is moved.
+#[test]
+fn the_first_chime_sets_no_level_the_person_did_not_choose() {
+    use FirstRunAction as A;
+    for (name, level, at_chime, grouped) in [
+        ("level not known", None, None, false),
+        ("level known", Some(64), None, false),
+        ("level given as the chime played", None, Some(57), false),
+        ("a group, level not known", None, None, true),
+        ("a group, level given as the chime played", None, Some(12), true),
+    ] {
+        for finish in [A::Heard, A::UseWithoutChecking] {
+            let mut w = world();
+            if grouped {
+                w.speakers[1].ways.clear();
+                w.speakers[1].grouped_with = Some("Kitchen".into());
+            }
+            w.speakers[0].level = level;
+            let mut r = Rig::with(Kept::default(), w);
+            r.cmd(Command::FirstRunAction(A::Chime(id(K)))).unwrap();
+            assert_eq!(r.job(Purpose::Chime).welcome_level, None, "{name}: the first chime ordered a level");
+            r.w.speakers[0].chime_level = at_chime;
+            r.end(Purpose::Chime, Ended::Ready);
+            let own = level.or(at_chime).unwrap_or(25);
+            assert_eq!(r.sit().first_run, Some(FirstRunStep::Two { speaker: id(K), level: Some(own), limit: 100 }), "{name}: where the slider starts");
+            r.cmd(Command::FirstRunAction(A::ChimeAgain)).unwrap();
+            assert_eq!(r.job(Purpose::Chime).welcome_level, None, "{name}: the chime again, with the slider where it was");
+            r.end(Purpose::Chime, Ended::Ready);
+            r.take();
+            r.cmd(Command::FirstRunAction(finish)).unwrap();
+            assert_eq!(r.job(Purpose::Switch).welcome_level, None, "{name}: the sound's start, with the slider where it was");
+            r.end(Purpose::Switch, Ended::Ready);
+            assert!(!r.take().iter().any(|d| matches!(d, Do::SetLevel { .. })), "{name}: a level nobody chose was set");
+            assert!(!r.core.kept().levels.contains_key(&id(K)), "{name}: a level nobody chose was kept");
+        }
+    }
+    // Moved, the slider's level is the chime's and then the sound's.
+    let mut r = Rig::with(Kept::default(), world());
+    r.cmd(Command::FirstRunAction(A::Chime(id(K)))).unwrap();
+    r.end(Purpose::Chime, Ended::Ready);
+    r.cmd(Command::FirstRunAction(A::ChimeVolume(41))).unwrap();
+    r.cmd(Command::FirstRunAction(A::ChimeAgain)).unwrap();
+    assert_eq!(r.job(Purpose::Chime).welcome_level, Some(41));
+    r.end(Purpose::Chime, Ended::Ready);
+    r.cmd(Command::FirstRunAction(A::Heard)).unwrap();
+    assert_eq!(r.job(Purpose::Switch).welcome_level, Some(41));
+    // An AirPlay speaker's level can't be asked beforehand, and the welcome
+    // orders none for it either. Its connection keeps the level the
+    // receiver gives and tells it for the slider; only where the receiver
+    // gives none does it start at the app's level for it, as when the
+    // sound starts on it, and the slider shows that.
+    for (name, at_chime, own) in [("the receiver gave its level", Some(34), 34), ("the receiver gave none", None, 25)] {
+        for finish in [A::Heard, A::UseWithoutChecking] {
+            let mut r = Rig::with(Kept::default(), world());
+            assert!(r.w.speakers[2].id == id(OFFICE) && r.w.speakers[2].level_unreadable);
+            r.cmd(Command::FirstRunAction(A::Chime(id(OFFICE)))).unwrap();
+            assert_eq!(r.job(Purpose::Chime).welcome_level, None, "AirPlay, {name}: the first chime ordered a level");
+            r.w.speakers[2].chime_level = at_chime;
+            r.end(Purpose::Chime, Ended::Ready);
+            assert_eq!(r.sit().first_run, Some(FirstRunStep::Two { speaker: id(OFFICE), level: Some(own), limit: 100 }), "AirPlay, {name}: where the slider starts");
+            r.cmd(Command::FirstRunAction(A::ChimeAgain)).unwrap();
+            assert_eq!(r.job(Purpose::Chime).welcome_level, None, "AirPlay, {name}: the chime again, with the slider where it was");
+            r.end(Purpose::Chime, Ended::Ready);
+            r.take();
+            r.cmd(Command::FirstRunAction(finish)).unwrap();
+            assert_eq!(r.job(Purpose::Switch).welcome_level, None, "AirPlay, {name}: the sound's start, with the slider where it was");
+            // Connected, its session knows the level it started at (the
+            // receiver's own, or the one it wrote): the speaker's level is
+            // read from then on, and nothing more is set.
+            r.w.speakers[2].level_unreadable = false;
+            r.w.speakers[2].level = Some(own);
+            r.end(Purpose::Switch, Ended::Ready);
+            assert!(!r.take().iter().any(|d| matches!(d, Do::SetLevel { .. })), "AirPlay, {name}: a level nobody chose was set");
+        }
+    }
+    // Moved, the slider's level is the AirPlay chime's too.
+    let mut r = Rig::with(Kept::default(), world());
+    r.cmd(Command::FirstRunAction(A::Chime(id(OFFICE)))).unwrap();
+    r.end(Purpose::Chime, Ended::Ready);
+    r.cmd(Command::FirstRunAction(A::ChimeVolume(18))).unwrap();
+    r.cmd(Command::FirstRunAction(A::ChimeAgain)).unwrap();
+    assert_eq!(r.job(Purpose::Chime).welcome_level, Some(18));
+}
+
+/// The rule the welcome keeps: a test chime stays a test until the person
+/// says they heard it or ends the setup. Trying the speaker again from the
+/// app's windows plays its chime again, and the window's close keeps an
+/// unanswered test for when the window opens again, where the same row
+/// asks for the same thing. None of them moves the PC's sound.
+#[test]
+fn an_unanswered_welcome_test_stays_a_test() {
+    use FirstRunAction as A;
+    let fresh = || Rig::with(Kept::default(), world());
+    let stays = |r: &Rig, what: &str| {
+        assert!(!r.has_job(Purpose::Switch) && !r.has_job(Purpose::TryAgain), "{what}: the sound was asked to move");
+        assert!(r.sit().place_speaker().is_none(), "{what}: the place changed");
+        assert_eq!(r.sit().spot, Spot::ThisPc(Some(out("speakers"))), "{what}: the sound left this PC");
+    };
+    // *Try Kitchen again*, in Help and on *Speaker missing?*.
+    for from in [Surface::Settings, Surface::Panel] {
+        for ended in [Ended::NotResponding, Ended::NotFound, Ended::NeedsSecret(Secret::Code)] {
+            let what = format!("try again from {from:?} after {ended:?}");
+            let mut r = fresh();
+            r.cmd(Command::FirstRunAction(A::Chime(id(K)))).unwrap();
+            r.end(Purpose::Chime, ended);
+            r.cmd_from(from, Command::TryAgain(id(K))).unwrap();
+            stays(&r, &what);
+            assert_eq!(r.job(Purpose::Chime).speaker, id(K), "{what}");
+            r.end(Purpose::Chime, Ended::Ready);
+            stays(&r, &what);
+            assert!(matches!(r.sit().first_run, Some(FirstRunStep::Two { speaker, level: Some(_), .. }) if speaker == id(K)), "{what}");
+        }
+    }
+    // With the welcome over, trying again connects the speaker as before.
+    let mut r = Rig::new();
+    r.cmd(Command::TryAgain(id(K))).unwrap();
+    assert!(r.has_job(Purpose::TryAgain) && !r.has_job(Purpose::Chime));
+
+    // The window's close and the window again.
+    let on_its_way = |r: &mut Rig| r.cmd(Command::FirstRunAction(A::Chime(id(K)))).map(|_| ()).unwrap();
+    let not_responding = |r: &mut Rig| {
+        r.cmd(Command::FirstRunAction(A::Chime(id(K)))).unwrap();
+        r.end(Purpose::Chime, Ended::NotResponding);
+    };
+    let code_asked = |r: &mut Rig| {
+        r.cmd(Command::FirstRunAction(A::Chime(id(K)))).unwrap();
+        r.end(Purpose::Chime, Ended::NeedsSecret(Secret::Code));
+    };
+    let played = |r: &mut Rig| {
+        r.cmd(Command::FirstRunAction(A::Chime(id(K)))).unwrap();
+        r.end(Purpose::Chime, Ended::Ready);
+    };
+    let cases: [(&str, &dyn Fn(&mut Rig)); 4] = [
+        ("a chime on its way", &on_its_way),
+        ("a chime that didn't play", &not_responding),
+        ("a code asked for", &code_asked),
+        ("a chime not answered", &played),
+    ];
+    let close = |r: &mut Rig| {
+        for command in crate::shell::main_window::close_commands(true, true) { r.cmd(command).unwrap(); }
+    };
+    let failure = |r: &Rig| r.sit().pick_failed.map(|p| (p.speaker, p.why, p.by));
+    for (what, test) in cases {
+        let mut r = fresh();
+        test(&mut r);
+        let (step, failed) = (r.sit().first_run, failure(&r));
+        close(&mut r);
+        assert_eq!(r.sit().first_run, None, "{what}: the close ends the welcome for now");
+        // Until the window shows again the test waits, and says so: the
+        // tray icon opens the window, not the list whose rows switch.
+        assert!(r.sit().welcome_waits, "{what}: nothing says the test waits");
+        assert!(crate::shell::main_window::tray_opens_window(true, None, r.sit().welcome_waits), "{what}");
+        r.wait(60_000);
+        stays(&r, what);
+        assert!(r.sit().welcome_waits, "{what}: the test stopped waiting by the clock");
+        r.cmd(Command::WindowOpened).unwrap();
+        assert!(!r.sit().welcome_waits, "{what}");
+        assert_eq!(r.sit().first_run, step, "{what}: the welcome isn't where it stood");
+        assert_eq!(failure(&r), failed, "{what}: the row doesn't say what it said");
+        stays(&r, what);
+        let again = if step == Some(FirstRunStep::One) { A::Chime(id(K)) } else { A::ChimeAgain };
+        r.cmd(Command::FirstRunAction(again)).unwrap();
+        assert_eq!(r.job(Purpose::Chime).speaker, id(K), "{what}: the row plays the chime");
+        stays(&r, what);
+        // The setup is over at the next close, where nothing waits.
+        if step == Some(FirstRunStep::One) {
+            r.end(Purpose::Chime, Ended::Ready);
+            r.cmd(Command::FirstRunAction(A::Heard)).unwrap();
+            r.end(Purpose::Switch, Ended::Ready);
+            close(&mut r);
+            r.cmd(Command::WindowOpened).unwrap();
+            assert_eq!(r.sit().first_run, None, "{what}: heard, the welcome is over");
+        }
+    }
+    // Nothing was tried: the × ends first run until the next start.
+    let mut r = fresh();
+    close(&mut r);
+    assert!(!r.sit().welcome_waits);
+    r.cmd(Command::WindowOpened).unwrap();
+    assert_eq!(r.sit().first_run, None);
+    for (what, test) in cases {
+        // The setup ended in the welcome (*Use this PC for now*); the
+        // window closes after it, however soon: its close keeps a test
+        // only where it is what ended the welcome.
+        for later_ms in [0, 200, 5_000] {
+            let mut r = fresh();
+            test(&mut r);
+            for command in [Command::StayOnThisPc, Command::FirstRunAction(A::Close)] {
+                r.cmd_from(Surface::Settings, command).unwrap();
+            }
+            assert_eq!(r.sit().first_run, None, "{what}");
+            r.wait(later_ms);
+            for command in crate::shell::main_window::close_commands(true, r.sit().first_run.is_some()) { r.cmd(command).unwrap(); }
+            assert!(!r.sit().welcome_waits, "{what}: ended by the person, a test waits ({later_ms} ms)");
+            r.cmd(Command::WindowOpened).unwrap();
+            assert_eq!(r.sit().first_run, None, "{what}: ended by the person, the welcome came back ({later_ms} ms)");
+        }
+        // The person chose where the sound plays while the window was closed.
+        let mut r = fresh();
+        test(&mut r);
+        close(&mut r);
+        let _ = r.cmd(Command::Switch { place: Place::ThisPc, way: None });
+        assert!(!r.sit().welcome_waits, "{what}: after a choice, the test still waits");
+        r.cmd(Command::WindowOpened).unwrap();
+        assert_eq!(r.sit().first_run, None, "{what}: after a choice by the clock, the welcome came back");
+    }
+    // The window's close is one command to the engine, so that nothing else
+    // can be taken for it; without a tray the app quits, the welcome closed.
+    use crate::shell::main_window::close_commands;
+    assert_eq!(close_commands(true, true).collect::<Vec<_>>(), [Command::WindowClosed]);
+    assert_eq!(close_commands(true, false).collect::<Vec<_>>(), [Command::WindowClosed]);
+    assert_eq!(close_commands(false, true).collect::<Vec<_>>(), [Command::FirstRunAction(A::Close), Command::Quit]);
 }
 
 #[test]

@@ -116,25 +116,14 @@ fn run_with(app: Arc<App>, source: Box<dyn AudioSource>, reopen: Reopen, timing:
         };
         let got = rx.recv_deadline(wake);
         match got {
-            Ok(FromReader::Packet(mut pkt, playback, received)) => {
+            Ok(FromReader::Packet(pkt, playback, received)) => {
                 if is_stream_stop(&pkt) {
                     // The driver completes the read it holds with nothing
                     // when Windows stops the stream.
                     debug!("audio: stream stopped; sending silence until it starts again");
                     let _ = feed.source_stopped(Instant::now(), pace);
                 } else {
-                    let handover = feed.source_packet(Instant::now(), pkt.frame_count(), pace);
-                    if handover.fill > 0 {
-                        let at = received.checked_sub(duration_of(handover.fill)).unwrap_or(received);
-                        out.publish(&app, AudioPacket::silence(handover.fill), PacketOrigin::Idle(at));
-                    }
-                    if handover.trim > 0 {
-                        let cut = (handover.trim * pkt.channels as usize).min(pkt.samples.len());
-                        pkt.samples.drain(..cut);
-                    }
-                    if !pkt.samples.is_empty() {
-                        out.publish(&app, pkt, PacketOrigin::Source(playback, received + duration_of(handover.trim)));
-                    }
+                    out.publish_from_source(&app, &mut feed, pkt, playback, received, Instant::now(), pace);
                     back.sound();
                 }
             }
@@ -301,6 +290,33 @@ impl Output {
         }
     }
 
+    /// A packet from the source, taken at `now`, goes out: after silence,
+    /// behind the silence that fills the time up to its sound, and whole
+    /// unless the stream would run more than this packet ahead of the clock
+    /// (see [`Feed::source_packet`]).
+    #[allow(clippy::too_many_arguments)]
+    fn publish_from_source(
+        &mut self,
+        app: &App,
+        feed: &mut Feed,
+        pkt: AudioPacket,
+        playback: LocalPlayback,
+        received: Instant,
+        now: Instant,
+        pace: Duration,
+    ) {
+        let Handover { fill, over } = feed.source_packet(now, pkt.frame_count(), pace);
+        if fill > 0 {
+            let at = received.checked_sub(duration_of(fill)).unwrap_or(received);
+            self.publish(app, AudioPacket::silence(fill), PacketOrigin::Idle(at));
+        }
+        let mut pkt = pkt;
+        leave_out_quietest(&mut pkt.samples, pkt.channels as usize, over);
+        if !pkt.samples.is_empty() {
+            self.publish(app, pkt, PacketOrigin::Source(playback, received));
+        }
+    }
+
     /// Process the packet and publish it to the stream.
     fn publish(&mut self, app: &App, mut pkt: AudioPacket, origin: PacketOrigin) {
         if pkt.flags & PACKET_FLAG_STREAM_RESTART != 0 {
@@ -318,7 +334,7 @@ impl Output {
             PacketOrigin::Source(playback, _) => {
                 if let Some(tap) = app.capture_tap.get() { tap.block_from(&pkt.samples, playback); }
             }
-            PacketOrigin::Idle(_) => { app.idle_silence_packets.fetch_add(1, Ordering::Relaxed); }
+            PacketOrigin::Idle(_) => {}
         }
 
         // EQ before the silence detector, so the keep-alive noise floor
@@ -343,33 +359,29 @@ impl Output {
             app.note_source_packet(checking.unwrap_or_else(|| self.silence.heard_sound()));
         }
 
-        // Rate-fudge: insert / drop a frame when the accumulator crosses ±1.0.
+        // Rate-fudge: every whole frame the correction owes this packet is
+        // inserted or dropped now; only the fraction is carried on.
         let fudge_ppm = app.rate_fudge_ppm.load(Ordering::Relaxed);
-        if fudge_ppm != 0 && !pkt.samples.is_empty() {
-            let frames_in_pkt = pkt.samples.len() / pkt.channels as usize;
+        let ch = pkt.channels as usize;
+        if fudge_ppm != 0 && ch != 0 && pkt.samples.len() >= ch {
+            let frames_in_pkt = pkt.samples.len() / ch;
             self.fudge_accum += (frames_in_pkt as f64) * (fudge_ppm as f64) * 1e-6;
-            let ch = pkt.channels as usize;
-            if self.fudge_accum >= 1.0 {
-                self.fudge_accum -= 1.0;
-                let n = pkt.samples.len();
-                if n >= ch {
-                    let mut last = Vec::with_capacity(ch);
-                    last.extend_from_slice(&pkt.samples[n - ch..]);
-                    pkt.samples.extend_from_slice(&last);
-                }
-            } else if self.fudge_accum <= -1.0 {
-                self.fudge_accum += 1.0;
-                let n = pkt.samples.len();
-                if n >= ch {
-                    pkt.samples.truncate(n - ch);
-                }
-            }
+            // A packet keeps at least one of its frames.
+            let whole = (self.fudge_accum.trunc() as isize).max(1 - frames_in_pkt as isize);
+            self.fudge_accum -= whole as f64;
+            trim_rate(&mut pkt.samples, ch, whole);
         }
 
         if checking.is_none() { app.mix_test_sound(&mut pkt.samples, pkt.channels); }
         let bytes = samples_to_wav_le_bytes(&pkt.samples);
-        app.hub.publish(PcmFrame(Arc::new(bytes)));
-        app.packets_published_total.fetch_add(1, Ordering::Relaxed);
+        // A packet counts as sent when a consumer of the stream took it: with
+        // nobody reading the stream, nothing left this loop.
+        if app.hub.publish(PcmFrame(Arc::new(bytes))) > 0 {
+            app.packets_published_total.fetch_add(1, Ordering::Relaxed);
+            if matches!(origin, PacketOrigin::Idle(_)) {
+                app.idle_silence_packets.fetch_add(1, Ordering::Relaxed);
+            }
+        }
 
         self.packet_count_since_log += 1;
         if self.last_packet_log.elapsed() >= Duration::from_secs(10) {
@@ -382,6 +394,42 @@ impl Output {
             self.last_packet_log = Instant::now();
         }
     }
+}
+
+/// Adds (`frames` above zero) or drops (below zero) whole frames of a
+/// packet, spread evenly over it with the last of them at its end: a single
+/// frame is the packet's last one, repeated or dropped.
+fn trim_rate(samples: &mut Vec<i16>, ch: usize, frames: isize) {
+    let have = samples.len() / ch;
+    let n = frames.unsigned_abs();
+    if n == 0 || have == 0 {
+        return;
+    }
+    // How many of the `n` are due by the end of frame `k`.
+    let due = |k: usize| k * n / have;
+    let mut out = Vec::with_capacity(samples.len() + if frames > 0 { n * ch } else { 0 });
+    for f in 0..have {
+        let here = due(f + 1) - due(f);
+        let copies = if frames > 0 { 1 + here } else { 1usize.saturating_sub(here) };
+        for _ in 0..copies {
+            out.extend_from_slice(&samples[f * ch..(f + 1) * ch]);
+        }
+    }
+    *samples = out;
+}
+
+/// Leaves `frames` frames out of a packet where it is quietest (a stretch
+/// is as loud as its loudest sample; of equally quiet stretches, the last),
+/// so the first frames of a sound are the last to go.
+fn leave_out_quietest(samples: &mut Vec<i16>, ch: usize, frames: usize) {
+    let have = if ch == 0 { 0 } else { samples.len() / ch };
+    let n = frames.min(have);
+    if n == 0 {
+        return;
+    }
+    let levels: Vec<u16> = samples.chunks_exact(ch).map(|f| f.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0)).collect();
+    let at = (0..=have - n).rev().min_by_key(|&at| levels[at..at + n].iter().max().copied().unwrap_or(0)).unwrap_or(0);
+    samples.drain(at * ch..(at + n) * ch);
 }
 
 /// How long the source may be quiet before silence is published in its
@@ -398,15 +446,6 @@ const QUIET_BEFORE_SILENCE: Duration = Duration::from_millis(200);
 /// a stall that long may have run a pulling speaker dry, and silence made
 /// up after that only adds to its delay.
 const SILENCE_MAX_BEHIND: Duration = QUIET_BEFORE_SILENCE;
-
-/// What goes out with the first packet from the source after silence.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Handover {
-    /// Frames of silence to send first.
-    fill: usize,
-    /// Frames to leave out from the start of the packet.
-    trim: usize,
-}
 
 /// When the window may say this PC's sound is back after the source
 /// failed: once sound comes from it, or once the reopened source has stayed
@@ -477,15 +516,29 @@ impl BackCheck {
     }
 }
 
+/// What goes out with a packet from the source.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Handover {
+    /// Frames of silence to send first.
+    fill: usize,
+    /// Frames to leave out of the packet: what would put the stream more
+    /// than this packet ahead of the clock.
+    over: usize,
+}
+
 /// Whose packet goes out next: the source's, or silence on a schedule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Feed {
-    /// Waiting on the source, which last delivered at `last`.
-    Source { last: Instant },
+    /// Waiting on the source, which last delivered at `last`. The stream is
+    /// `early` ahead of the clock: the part of the first packet after a
+    /// pause whose time had gone out already. The silence after a stop
+    /// starts that much later.
+    Source { last: Instant, early: Duration },
     /// The source is quiet. The next silence packet covers the `pace`
     /// before `next` and goes out at `next`, once that time has passed, so
-    /// the silence sent never runs ahead of the clock.
-    Silence { next: Instant },
+    /// the silence sent never runs ahead of the clock. `sent` is the time
+    /// the stream has gone out up to.
+    Silence { next: Instant, sent: Instant },
 }
 
 /// Frames of sound in `d` at the wire rate.
@@ -502,59 +555,67 @@ impl Feed {
     /// At start, as if the source had just delivered: silence follows if
     /// it stays quiet.
     fn new(now: Instant) -> Self {
-        Feed::Source { last: now }
+        Feed::Source { last: now, early: Duration::ZERO }
     }
 
     /// When something is due if no packet arrives first.
     fn wake_at(&self) -> Instant {
         match *self {
-            Feed::Source { last } => last + QUIET_BEFORE_SILENCE,
-            Feed::Silence { next } => next,
+            Feed::Source { last, .. } => last + QUIET_BEFORE_SILENCE,
+            Feed::Silence { next, .. } => next,
         }
     }
 
     /// A packet of `frames` came from the source: it goes out, and silence
-    /// waits. Returns what goes with it: after silence, the stretch between
-    /// the end of the silence sent and the start of this packet's sound
-    /// (its arrival less its length) is filled, or, if the silence already
-    /// covers part of this packet's time, that part of the packet is left
-    /// out, so the stream keeps to the clock across the hand-over.
+    /// waits. After a pause, silence first fills the stretch between the
+    /// end of the silence sent and the start of this packet's sound (its
+    /// arrival less its length). If the stream has gone out past that start
+    /// already, nothing is cut from the packet's start (its first frames
+    /// are the start of a sound): the stream runs ahead of the clock by
+    /// that part until the silence after the next stop, which starts that
+    /// much later. It never runs more than this packet ahead: what a sound
+    /// that restarts faster than its packets are long would add to that is
+    /// left out of the packet ([`Handover::over`]). So the stream keeps to
+    /// the clock from one pause to the next and nothing adds up.
     fn source_packet(&mut self, now: Instant, frames: usize, pace: Duration) -> Handover {
-        let was = std::mem::replace(self, Feed::Source { last: now });
-        let Feed::Silence { next } = was else {
-            return Handover::default();
+        let (handover, early) = match *self {
+            Feed::Source { early, .. } => (Handover::default(), early),
+            Feed::Silence { next, sent } => {
+                let whole = duration_of(frames);
+                let sound_starts = now.checked_sub(whole).unwrap_or(now);
+                // At the rate silence goes out (one packet per pace).
+                let gap = sound_starts.saturating_duration_since(next - pace);
+                let fill = gap.as_nanos() * SILENCE_FRAMES as u128 / pace.as_nanos().max(1);
+                let ahead = sent.saturating_duration_since(sound_starts);
+                let over = frames_in(ahead.saturating_sub(whole)).min(frames);
+                (Handover { fill: fill as usize, over }, ahead.saturating_sub(duration_of(over)))
+            }
         };
-        let silence_ends = next - pace;
-        let sound_starts = now.checked_sub(duration_of(frames)).unwrap_or(now);
-        if sound_starts >= silence_ends {
-            // At the rate silence goes out (one packet per pace).
-            let gap = sound_starts - silence_ends;
-            let fill = gap.as_nanos() * SILENCE_FRAMES as u128 / pace.as_nanos().max(1);
-            Handover { fill: fill as usize, trim: 0 }
-        } else {
-            Handover { fill: 0, trim: frames_in(silence_ends - sound_starts).min(frames) }
-        }
+        *self = Feed::Source { last: now, early };
+        handover
     }
 
     /// The source says its stream stopped: silence takes over from now on,
     /// its first packet going out once its time has passed. Returns how many
     /// frames of silence go out at once (none).
     fn source_stopped(&mut self, now: Instant, pace: Duration) -> usize {
-        if let Feed::Source { .. } = *self {
-            *self = Feed::Silence { next: now + pace };
+        if let Feed::Source { early, .. } = *self {
+            *self = Feed::Silence { next: now + early + pace, sent: now + early };
         }
         0
     }
 
     /// The first frame time of the silence packet due at `now`, counting it as sent.
     fn silence_due(&mut self, now: Instant, pace: Duration) -> Option<Instant> {
-        if let Feed::Source { last } = *self {
+        if let Feed::Source { last, early } = *self {
             if now < last + QUIET_BEFORE_SILENCE {
                 return None;
             }
-            *self = Feed::Silence { next: last + QUIET_BEFORE_SILENCE + pace };
+            // The quiet stretch is not made up: the stream is behind the
+            // clock from here, whatever it was ahead.
+            *self = Feed::Silence { next: last + QUIET_BEFORE_SILENCE + pace, sent: last + early };
         }
-        let Feed::Silence { next } = self else { return None };
+        let Feed::Silence { next, sent } = self else { return None };
         if now < *next {
             return None;
         }
@@ -563,6 +624,7 @@ impl Feed {
         // the clock.
         let end = if now.saturating_duration_since(*next + pace) > SILENCE_MAX_BEHIND { now } else { *next };
         *next = end + pace;
+        *sent = end;
         Some(end - pace)
     }
 }
@@ -637,6 +699,26 @@ mod feed_tests {
     }
 
     #[test]
+    fn the_first_frame_of_resumed_sound_survives_the_silence_handover() {
+        let app = App::for_tests();
+        let hub = app.hub.subscribe();
+        let mut out = Output::new(&app);
+        let stop = Instant::now();
+        let mut feed = Feed::new(stop);
+        feed.source_stopped(stop, PACE);
+        assert_eq!(due_at(&mut feed, stop + PACE), 1);
+        // The only attack is at frame zero of the next 10 ms of real audio.
+        let attack = [24_000i16, -12_000];
+        let mut pkt = AudioPacket { flags: 0, ..AudioPacket::silence(441) };
+        pkt.samples[..2].copy_from_slice(&attack);
+        let at = stop + PACE + ms(1);
+        out.publish_from_source(&app, &mut feed, pkt, LocalPlayback::Any, at, at, PACE);
+        let sent: Vec<i16> = hub.try_iter().flat_map(|f| f.0.chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]])).collect::<Vec<_>>()).collect();
+        assert_eq!(sent.len() / 2, 441, "handover discards {} real frames from the attack", 441usize.saturating_sub(sent.len() / 2));
+        assert_eq!(sent[..2], attack);
+    }
+
+    #[test]
     fn a_stop_from_the_source_starts_the_silence_straight_away() {
         let t0 = Instant::now();
         let mut feed = Feed::new(t0);
@@ -650,29 +732,61 @@ mod feed_tests {
         assert_eq!(due_at(&mut feed, t0 + ms(21)), 1);
     }
 
-    /// Silence from a driver stop at `t0` up to the first real packet of
-    /// `frames` at `t0 + after`, waking `late` after each due time: what
-    /// went out, silence and audio together, in frames.
-    fn across_a_restart(after: Duration, frames: usize, late: Duration) -> usize {
-        let t0 = Instant::now() + Duration::from_secs(1);
-        let mut feed = Feed::new(t0 - ms(500));
-        let _ = feed.source_packet(t0 - ms(2), 88, PACE);
-        let mut out = feed.source_stopped(t0, PACE);
-        let t1 = t0 + after;
-        let mut now = t0;
-        loop {
-            let wake = feed.wake_at().max(now) + late;
-            if wake > t1 {
-                break;
-            }
-            now = wake;
-            while feed.silence_due(now, PACE).is_some() {
-                out += SILENCE_FRAMES;
-            }
+    /// A stream as the loop feeds it: the frames that went out since the
+    /// driver's stop at `t0`, silence and audio together.
+    struct Sent {
+        feed: Feed,
+        t0: Instant,
+        now: Instant,
+        out: usize,
+    }
+
+    impl Sent {
+        fn stopped_at(t0: Instant) -> Self {
+            let mut feed = Feed::new(t0 - ms(500));
+            let _ = feed.source_packet(t0 - ms(2), 88, PACE);
+            let out = feed.source_stopped(t0, PACE);
+            Sent { feed, t0, now: t0, out }
         }
-        let handover = feed.source_packet(t1, frames, PACE);
-        assert!(handover.trim <= frames);
-        out + handover.fill + frames - handover.trim
+
+        /// Silence goes out up to `until`, the loop waking `late` after
+        /// each due time.
+        fn quiet_until(&mut self, until: Instant, late: Duration) {
+            loop {
+                let wake = self.feed.wake_at().max(self.now) + late;
+                if wake > until {
+                    break;
+                }
+                self.now = wake;
+                while self.feed.silence_due(self.now, PACE).is_some() {
+                    self.out += SILENCE_FRAMES;
+                }
+            }
+            self.now = until;
+        }
+
+        /// A packet of `frames` comes from the source at `at` and goes out
+        /// behind the silence that fills the time up to it, whole unless
+        /// the stream would run more than the packet ahead.
+        fn packet(&mut self, at: Instant, frames: usize) {
+            self.now = at;
+            let Handover { fill, over } = self.feed.source_packet(at, frames, PACE);
+            self.out += fill + frames - over;
+        }
+
+        /// The sound plays on, each packet of `frames` coming as its time
+        /// has passed, and then the driver stops.
+        fn plays_on_and_stops(&mut self, packets: usize, frames: usize) {
+            for _ in 0..packets {
+                self.packet(self.now + duration_of(frames), frames);
+            }
+            let _ = self.feed.source_stopped(self.now, PACE);
+        }
+
+        /// The frames of time since the stop at `t0`.
+        fn passed(&self) -> usize {
+            frames_in(self.now - self.t0)
+        }
     }
 
     #[test]
@@ -683,19 +797,110 @@ mod feed_tests {
                 // the stop, before and after each silence packet's time.
                 for step in 0..=480u64 {
                     let after = Duration::from_micros(step * 250);
-                    let out = across_a_restart(after, frames, ms(late));
-                    let passed = frames_in(after);
+                    let mut sent = Sent::stopped_at(Instant::now() + Duration::from_secs(1));
+                    let t1 = sent.t0 + after;
+                    sent.quiet_until(t1, ms(late));
+                    sent.packet(t1, frames);
+                    let (out, passed) = (sent.out, sent.passed());
+                    let case = format!("{after:?}, {frames}-frame packet, {late} ms late");
+                    // The first packet goes out whole (its first frames are
+                    // the start of the sound): ahead by its length at most.
+                    assert!(out <= passed + frames + 1, "{out} frames went out for {passed} frames of time ({case})");
+                    assert!(out + frames_in(ms(1)) >= passed, "{out} frames went out for {passed} frames of time ({case})");
+                    // With the next silence the stream is back on the clock.
+                    sent.plays_on_and_stops(5, frames);
+                    sent.quiet_until(sent.now + ms(100), ms(late));
+                    let (out, passed) = (sent.out, sent.passed());
+                    assert!(out <= passed + 1, "after the next silence {out} frames went out for {passed} frames of time ({case})");
                     assert!(
-                        out <= passed + 1,
-                        "{out} frames went out for {passed} frames of time ({after:?}, {frames}-frame packet, {late} ms late)"
-                    );
-                    assert!(
-                        out + frames_in(ms(1)) >= passed,
-                        "{out} frames went out for {passed} frames of time ({after:?}, {frames}-frame packet, {late} ms late)"
+                        out + SILENCE_FRAMES + frames_in(ms(late + 1)) >= passed,
+                        "after the next silence {out} frames went out for {passed} frames of time ({case})"
                     );
                 }
             }
         }
+    }
+
+    /// Pause after pause, each sound's first packet going out whole: the
+    /// stream is never ahead of the clock by more than that packet, and
+    /// what it is ahead does not add up from one pause to the next.
+    #[test]
+    fn many_restarts_in_a_row_never_put_the_stream_further_ahead() {
+        for frames in [44, 88, 441, 2048] {
+            for late in [0, 3, 7] {
+                let mut sent = Sent::stopped_at(Instant::now() + Duration::from_secs(1));
+                // Pauses from none at all up to 120 ms: also shorter than the
+                // first packet is long.
+                for step in 0..=480u64 {
+                    let restart = sent.now + Duration::from_micros(step * 250);
+                    sent.quiet_until(restart, ms(late));
+                    sent.packet(restart, frames);
+                    let (out, passed) = (sent.out, sent.passed());
+                    // Two frames for the rounding of the times.
+                    assert!(
+                        out <= passed + frames + 2,
+                        "restart {step}: {out} frames went out for {passed} frames of time ({frames}-frame packets, {late} ms late)"
+                    );
+                    sent.plays_on_and_stops(3, frames);
+                }
+                let end = sent.now + QUIET_BEFORE_SILENCE;
+                sent.quiet_until(end, ms(late));
+                let (out, passed) = (sent.out, sent.passed());
+                assert!(out <= passed + 2, "after 481 restarts {out} frames went out for {passed} frames of time ({frames}-frame packets, {late} ms late)");
+            }
+        }
+    }
+
+    /// A sound that restarts faster than its packets are long (a stop, a
+    /// 10 ms packet a millisecond later, a stop, and so on) never puts the
+    /// stream more than one packet ahead of the clock.
+    #[test]
+    fn restarts_faster_than_a_packet_is_long_stay_within_one_packet_ahead() {
+        let mut sent = Sent::stopped_at(Instant::now() + Duration::from_secs(1));
+        for restart in 1..=50 {
+            sent.packet(sent.now + ms(1), 441);
+            let (out, passed) = (sent.out, sent.passed());
+            assert!(out <= passed + 441 + 2, "restart {restart}: {out} frames went out for {passed} frames of time");
+            // The stop comes with the packet: no time passes unsent.
+            let _ = sent.feed.source_stopped(sent.now, PACE);
+        }
+        // With the silence after the last stop the stream is on the clock.
+        sent.quiet_until(sent.now + ms(100), ms(0));
+        let (out, passed) = (sent.out, sent.passed());
+        assert!(out <= passed + 2, "{out} frames went out for {passed} frames of time");
+        assert!(out + SILENCE_FRAMES + frames_in(ms(1)) >= passed, "{out} frames went out for {passed} frames of time");
+    }
+
+    /// Sounds a little more than the quiet mark apart, with no stop between
+    /// them and no silence sent yet: nothing went out in that time, so the
+    /// stream is not ahead and each packet goes out whole.
+    #[test]
+    fn a_sound_right_after_the_quiet_mark_goes_out_whole_and_puts_nothing_ahead() {
+        let t0 = Instant::now() + Duration::from_secs(1);
+        let mut feed = Feed::new(t0);
+        let mut at = t0;
+        for _ in 0..20 {
+            at += QUIET_BEFORE_SILENCE + ms(5);
+            // The loop woke at the mark: no silence packet is due yet.
+            assert_eq!(due_at(&mut feed, at - ms(5)), 0);
+            assert_eq!(feed.source_packet(at, 441, PACE), Handover::default());
+            assert_eq!(feed, Feed::Source { last: at, early: Duration::ZERO });
+        }
+    }
+
+    #[test]
+    fn frames_left_out_of_a_packet_are_its_quietest_not_the_start_of_its_sound() {
+        // An attack in the first two frames, a quiet stretch, a loud end.
+        let packet = vec![24_000i16, -12_000, 20_000, 20_000, 3, 3, 0, 0, 0, 0, 9_000, 9_000];
+        let mut samples = packet.clone();
+        leave_out_quietest(&mut samples, 2, 2);
+        assert_eq!(samples, [24_000, -12_000, 20_000, 20_000, 3, 3, 9_000, 9_000]);
+        let mut samples = packet.clone();
+        leave_out_quietest(&mut samples, 2, 0);
+        assert_eq!(samples, packet);
+        let mut samples = packet.clone();
+        leave_out_quietest(&mut samples, 2, 10);
+        assert!(samples.is_empty());
     }
 
     #[test]
@@ -713,8 +918,10 @@ mod feed_tests {
                     out += SILENCE_FRAMES;
                 }
             }
+            // The packet goes out whole.
             let handover = feed.source_packet(t1, 88, PACE);
-            let out = out + handover.fill + 88 - handover.trim;
+            assert_eq!(handover.over, 0);
+            let out = out + handover.fill + 88;
             let passed = frames_in(t1 - t0);
             // Short by the quiet spell before silence started, no more.
             assert!(out <= passed + 1, "{out} > {passed}");
@@ -803,6 +1010,89 @@ mod tests {
 
     fn first_sample(frame: &PcmFrame) -> i16 {
         i16::from_le_bytes([frame.0[0], frame.0[1]])
+    }
+
+    #[test]
+    fn publishing_with_no_audio_consumers_reports_no_packets_sent() {
+        let app = App::for_tests();
+        let mut out = Output::new(&app);
+        assert_eq!(app.hub.subscriber_count(), 0);
+        out.publish(&app, sound(), PacketOrigin::Source(LocalPlayback::Any, Instant::now()));
+        let report = app.diagnostics_report(true, false);
+        assert!(!report.lines().any(|line| line == "Packets sent: 1"),
+            "the report says Packets sent: 1 with zero audio consumers");
+    }
+
+    /// *Packets sent* counts a packet only when a consumer of the stream took
+    /// it, and the silence made while Windows plays nothing likewise.
+    #[test]
+    fn a_packet_counts_as_sent_only_when_a_consumer_takes_it() {
+        let app = App::for_tests();
+        let mut out = Output::new(&app);
+        let counts = |app: &App| (app.packets_published(), app.idle_silence_packets.load(Ordering::Relaxed));
+        let mut both = |app: &App| {
+            out.publish(app, sound(), PacketOrigin::Source(LocalPlayback::Any, Instant::now()));
+            out.publish(app, sound(), PacketOrigin::Idle(Instant::now()));
+        };
+        both(&app);
+        assert_eq!(counts(&app), (0, 0), "nobody reads the stream");
+        let reader = app.hub.subscribe();
+        both(&app);
+        assert_eq!(counts(&app), (2, 1), "one reader took the sound and the silence");
+        assert_eq!(reader.try_iter().count(), 2);
+        drop(reader);
+        both(&app);
+        assert_eq!(counts(&app), (2, 1), "the reader left");
+        assert!(app.diagnostics_report(true, false).lines().any(|line| line == "Packets sent: 2"));
+    }
+
+    #[test]
+    fn clock_drift_applies_all_due_frames_before_a_lower_setting_takes_effect() {
+        let app = App::for_tests();
+        let hub = app.hub.subscribe();
+        let mut out = Output::new(&app);
+        let mut one_second = |ppm| {
+            app.set_rate_fudge_ppm(ppm);
+            let mut frames = 0usize;
+            for _ in 0..100 {
+                out.publish(&app, sound(), PacketOrigin::Source(LocalPlayback::Any, Instant::now()));
+                frames += hub.try_recv().unwrap().0.len() / 4;
+            }
+            frames
+        };
+        let high = one_second(10_000);
+        let low = one_second(20);
+        // Allow one fractional frame at either boundary.
+        assert!(high.abs_diff(44_541) <= 1 && (44_100..=44_101).contains(&low),
+            "one second at +10000 ppm delivered {high} frames, the next at +20 ppm delivered {low}");
+    }
+
+    /// Every whole frame the correction owes a packet goes into that
+    /// packet, whichever way the correction runs and however the packets
+    /// are cut: less than one frame is ever left to carry on.
+    #[test]
+    fn a_clock_drift_correction_is_never_a_whole_frame_behind() {
+        for ppm in [10_000, 2_500, 20, -20, -2_500, -10_000] {
+            for frames in [88usize, 441, 2048] {
+                let app = App::for_tests();
+                let hub = app.hub.subscribe();
+                let mut out = Output::new(&app);
+                app.set_rate_fudge_ppm(ppm);
+                let (mut taken, mut sent) = (0usize, 0usize);
+                for _ in 0..200 {
+                    let pkt = AudioPacket { samples: vec![1000; frames * 2], ..sound() };
+                    out.publish(&app, pkt, PacketOrigin::Source(LocalPlayback::Any, Instant::now()));
+                    taken += frames;
+                    sent += hub.try_recv().unwrap().0.len() / 4;
+                    let owed = taken as f64 * f64::from(ppm) * 1e-6;
+                    let applied = sent as f64 - taken as f64;
+                    assert!(
+                        (owed - applied).abs() < 1.0 + 1e-6,
+                        "{ppm} ppm in {frames}-frame packets: {applied} frames applied of {owed:.2} owed after {taken} frames"
+                    );
+                }
+            }
+        }
     }
 
     const PATIENCE: Duration = Duration::from_secs(5);

@@ -289,9 +289,7 @@ fn code_box(ui: &mut Ui, lang: crate::model::text::Lang, st: &mut PageState, cod
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
-            let g = ui.painter().layout_no_wrap(crate::settings::common::spaced_code(code), t.strong(26.0), t.c.text);
-            let (r, _) = ui.allocate_exact_size(g.size(), egui::Sense::hover());
-            ui.painter().galley(r.min, g, t.c.text);
+            crate::settings::widgets::code(ui, code, 26.0);
             crate::settings::widgets::copy_button(ui, st, "ma-code", &w!(lang, SetCopy), &w!(lang, SetCopied), code);
             if let Some(s) = left {
                 ui.add(

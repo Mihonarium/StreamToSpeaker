@@ -98,10 +98,16 @@ fn every_surface_word_is_used() {
     super::scene_tests::check_all_scenes();
     settings_file_notices_describe_what_the_app_can_recover();
     crate::settings::views::tests::draw_welcome_words();
-    for sample in samples::all() { super::phone::status(&view(sample.scene, Some(&samples::kitchen()), false, 1)); }
-    super::phone::page_words(Lang::English, "Laptop");
+    for sample in samples::all() {
+        let v = view(sample.scene, Some(&samples::kitchen()), false, 1);
+        // With the app's window, and in a run without one.
+        for window in [true, false] { super::phone::status_for_run(&v, window); }
+    }
+    for window in [true, false] { super::phone::page_words(Lang::English, "Laptop", window); }
     super::phone::act_gone(Lang::English);
-    for enabled in [false, true] { super::phone::scripts_access_error(Lang::English, enabled); }
+    for enabled in [false, true] {
+        for window in [true, false] { super::phone::scripts_access_error(Lang::English, enabled, window); }
+    }
     assert_eq!(refused_stream(Lang::English, "Desk radio"), "Desk radio tried to play the stream and wasn’t allowed. Only the speaker you pick and devices you allow can play the stream. You can allow this device in Settings.");
     device_name_not_running(Lang::English);
     window_cant_draw_lines(Lang::English, true);
@@ -129,6 +135,8 @@ fn every_surface_word_is_used() {
                 Refusal::UnknownPlace { name: "Office".into() }, Refusal::OnlyFromWindow { speaker: k.clone() }] {
                 reply(Err(why));
             }
+            // As a run without a window answers a phone or a script.
+            super::view::refusal_text_for_run(snapshot.lang, &Refusal::OnlyFromWindow { speaker: k.clone() }, &snapshot, false);
         }
     }
     for kind in [super::facts::SpeakerKind::HomePod, super::facts::SpeakerKind::HomePodPair, super::facts::SpeakerKind::AppleTv,

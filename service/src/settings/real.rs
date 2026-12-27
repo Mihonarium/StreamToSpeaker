@@ -521,7 +521,7 @@ impl AppSettings {
         let r = self.app.add_probed_speaker(kind, name, host, port, receiver);
         let mut inner = self.inner.lock().unwrap();
         inner.probe = match r {
-            Ok(_) => Probe::Added,
+            Ok(id) => Probe::Added(id),
             Err(why) => Probe::Invalid(why),
         };
     }
@@ -574,10 +574,50 @@ fn probe(app: &App, address: &str, name: &str) -> (Probe, Option<crate::airplay:
         ways.push(Found { name: found, kind: SpeakerKind::AirPlay, delay_ms, way: Way::AirPlay });
         receiver
     });
-    if ways.is_empty() {
-        (Probe::Nothing { address: host.to_string() }, None)
-    } else {
-        (Probe::Found { address: host.to_string(), ways }, receiver)
+    let listed = app.user_config.lock().unwrap().manual_speakers.clone();
+    match found_at(host, ways, &listed) {
+        found @ Probe::Found { .. } => (found, receiver),
+        other => (other, None),
+    }
+}
+
+/// What the page is told of the `ways` that answered at `address`. A way
+/// that is already in the list isn't offered again: what is left is the
+/// other way to the same speaker. Where every way that answered is in the
+/// list, the page says so, in the words *Add* would get.
+pub(crate) fn found_at(address: &str, mut ways: Vec<Found>, listed: &[manual_speakers::ManualSpeaker]) -> Probe {
+    let mut refused = None;
+    ways.retain(|found| {
+        let (kind, host, port) = manual_entry(found.way, address);
+        // One that can't be added for another reason is told so by *Add*.
+        if manual_speakers::validate(kind, "", &host, port, &[]).is_err() { return true; }
+        match manual_speakers::validate(kind, "", &host, port, listed) {
+            Ok(_) => true,
+            Err(why) => {
+                refused = Some(why);
+                false
+            }
+        }
+    });
+    match (ways.is_empty(), refused) {
+        (true, Some(why)) => Probe::Invalid(why),
+        (true, None) => Probe::Nothing { address: address.to_string() },
+        (false, _) => Probe::Found { address: address.to_string(), ways },
+    }
+}
+
+/// What *Add* makes of an address that answered by `way`: the kind, and
+/// the host and port its entry is kept under.
+fn manual_entry(way: Way, address: &str) -> (ManualKind, String, &'static str) {
+    match way {
+        Way::AirPlay => (ManualKind::AirPlay, address.to_string(), "7000"),
+        Way::Upnp => {
+            let host = match manual_speakers::resolve_ipv4(address, 1400) {
+                Ok(ip) => ip.to_string(),
+                Err(_) => address.to_string(),
+            };
+            (ManualKind::Upnp, format!("http://{host}:1400/xml/device_description.xml"), "")
+        }
     }
 }
 
@@ -692,6 +732,10 @@ impl SettingsPort for AppSettings {
         let address = app.find_manual_speaker(id).map(|m| m.host).or_else(||
             app.speaker_view_opts(true).speakers.into_iter().find(|s| s.id == id).map(|s| s.ip));
         let ids = self.transport_ids(id);
+        // Nothing is kept under the id of a receiver that announces another
+        // speaker's identity (see `change_speaker`): its page offers no
+        // setting that would have to be kept.
+        let kept = !crate::airplay::discovery::is_instance_id(id);
         let (saved_password, saved_pairing) = {
             let cfg = app.user_config.lock().unwrap();
             let has = |table: &str, id: &str| {
@@ -712,10 +756,11 @@ impl SettingsPort for AppSettings {
                 connection: Some(connection.to_string()),
             },
             row,
-            volume_limit: Some(stored.volume_limit.unwrap_or(100).min(100)),
-            tone: Some((tone.bands_db[0], tone.bands_db[crate::equalizer::EQ_BANDS - 1])),
-            song_titles,
-            show_as: Some(stored.show_as.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| shown_name.clone())),
+            volume_limit: kept.then(|| stored.volume_limit.unwrap_or(100).min(100)),
+            tone: kept.then(|| (tone.bands_db[0], tone.bands_db[crate::equalizer::EQ_BANDS - 1])),
+            song_titles: song_titles.filter(|_| kept),
+            show_as: kept.then(|| stored.show_as.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| shown_name.clone())),
+            can_hide: kept,
             allowed: self.allowed_on_page(id).into_iter().map(|(_, d)| Allowed { name: d.name, address: d.address.to_string() }).collect(),
             group: self.group_rooms(id),
         })
@@ -981,6 +1026,10 @@ impl SettingsPort for AppSettings {
         }
     }
 
+    fn chime_muted(&self, speaker: &crate::model::SpeakerId) -> Option<bool> {
+        self.app.hub.chime.lock().unwrap().as_ref().filter(|a| &a.speaker == speaker).and_then(|a| a.muted)
+    }
+
     fn playback_check(&self, scene: &crate::model::scene::Scene) -> PlaybackCheck {
         use crate::model::situation::Standing;
         let app = &self.app;
@@ -1187,7 +1236,17 @@ impl SettingsPort for AppSettings {
     }
 
     fn probe(&self) -> Probe {
-        self.inner.lock().unwrap().probe.clone()
+        let probe = self.inner.lock().unwrap().probe.clone();
+        // The speaker this page added was removed since: nothing is added
+        // here any more, and its entry can be sent again.
+        if let Probe::Added(id) = &probe {
+            if self.app.find_manual_speaker(id).is_none() {
+                let mut inner = self.inner.lock().unwrap();
+                if inner.probe == probe { inner.probe = Probe::Idle; }
+                return inner.probe.clone();
+            }
+        }
+        probe
     }
 
     fn tone(&self, id: &str) -> Option<ToneView> {
@@ -1478,6 +1537,15 @@ impl SettingsPort for AppSettings {
             }
             Act::SetVolume(v) => app.set_speaker_volume(v as u32),
             Act::Unmute => app.set_speaker_muted(false),
+            // The speaker's answer can take seconds: not on the window's thread.
+            Act::UnmuteTested(speaker) => {
+                let app = app.clone();
+                let started = std::thread::Builder::new().name("stream-to-speaker-unmute".into())
+                    .spawn(move || app.unmute_chimed(&speaker));
+                if let Err(e) = started {
+                    log::warn!("settings: couldn't start unmuting the test speaker: {e}");
+                }
+            }
             Act::DailyUpdateCheck(on) => app.set_check_for_updates(on),
             Act::CheckNow => app.check_for_updates_now(),
             // An app that doesn't update in place opens the page that has
@@ -1546,16 +1614,8 @@ impl SettingsPort for AppSettings {
                     let Probe::Found { address, .. } = &inner.probe else { return };
                     (address.clone(), inner.probed_airplay.clone())
                 };
-                match way {
-                    Way::AirPlay => self.add(ManualKind::AirPlay, &name, &address, "7000", receiver),
-                    Way::Upnp => {
-                        let host = match manual_speakers::resolve_ipv4(&address, 1400) {
-                            Ok(ip) => ip.to_string(),
-                            Err(_) => address.clone(),
-                        };
-                        self.add(ManualKind::Upnp, &name, &format!("http://{host}:1400/xml/device_description.xml"), "", None)
-                    }
-                }
+                let (kind, host, port) = manual_entry(way, &address);
+                self.add(kind, &name, &host, port, receiver.filter(|_| way == Way::AirPlay));
             }
             Act::AddByHand { airplay, host, port, description, name } => {
                 if airplay {

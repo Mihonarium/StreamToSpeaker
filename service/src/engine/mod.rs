@@ -11,3 +11,4 @@ pub(crate) mod place_driver;
 pub mod signals;
 
 pub use driver::{Engine, Opener};
+pub(crate) use driver::delay_refusal;

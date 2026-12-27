@@ -299,6 +299,103 @@ fn a_silent_renderer_does_not_hold_open_cancel_or_quit() {
 }
 
 #[test]
+fn a_successful_script_selection_has_already_published_the_new_volume_target() {
+    use crate::model::Port;
+    // A speaker that says what its level is: one that doesn't has no volume control to show.
+    let (fake, playing, finish_play) = held_renderer_with_level("Play");
+    let host = TestApp::with_speaker(&fake, UserConfig::in_memory());
+    let engine = crate::engine::Engine::start(host.app.clone(), FakePlatform::new().platform()).unwrap();
+    let remote = crate::remote::for_app(host.app.clone());
+    let (sent, received) = bounded(1);
+    let client = std::thread::spawn(move || {
+        let selected = remote.select(DEN, false);
+        let place = remote.status().unwrap().place;
+        sent.send((selected, place)).unwrap();
+    });
+    playing.recv_timeout(WAIT).unwrap();
+    // Hold the engine in its current turn while the renderer finishes Play.
+    let (entered, in_opener) = bounded(1);
+    let (resume, paused) = bounded(1);
+    engine.on_open(Box::new(move |_| {
+        entered.send(()).unwrap();
+        paused.recv_timeout(WAIT).unwrap();
+    }));
+    engine.send(Surface::Panel, Command::Open(Open::Panel));
+    in_opener.recv_timeout(WAIT).unwrap();
+    finish_play.send(()).unwrap();
+    let early = received.recv_timeout(Duration::from_secs(1)).ok();
+    resume.send(()).unwrap();
+    let (selected, place) = early.unwrap_or_else(|| received.recv_timeout(WAIT).unwrap());
+    client.join().unwrap();
+    engine.quit();
+    selected.unwrap();
+    assert_eq!(place.id, DEN, "status immediately after successful selection: {}", place.name);
+    assert!(place.volume.is_some_and(|v| v.enabled && v.owner == DEN));
+}
+
+/// The rule behind the test above, where the status is slowest to follow:
+/// the speaker is the place, and its answer about its level isn't in yet.
+/// The selecting client is answered once the status has the volume control.
+#[test]
+fn a_selection_succeeds_once_the_status_has_the_speakers_volume_control() {
+    let (fake, asked_for_level, give_level) = held_renderer_with_level("GetVolume");
+    let host = TestApp::with_speaker(&fake, UserConfig::in_memory());
+    let engine = crate::engine::Engine::start(host.app.clone(), FakePlatform::new().platform()).unwrap();
+    let remote = crate::remote::for_app(host.app.clone());
+    let (sent, received) = bounded(1);
+    let selecting = remote.clone();
+    let client = std::thread::spawn(move || {
+        let selected = selecting.select(DEN, false);
+        sent.send((selected, selecting.status().unwrap().place)).unwrap();
+    });
+    asked_for_level.recv_timeout(WAIT).unwrap();
+    // The connection gets ready, and the status follows: Den, with no volume control yet.
+    let until = Instant::now() + WAIT;
+    loop {
+        let place = remote.status().unwrap().place;
+        if place.id == DEN && host.app.engine_view().is_some_and(|v| v.scene.connection != 0) {
+            assert!(place.volume.is_none(), "the level isn't known yet");
+            break;
+        }
+        assert!(Instant::now() < until, "Den never became the place");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // More than one of the engine's own turns later, the client still waits.
+    assert!(received.recv_timeout(Duration::from_millis(600)).is_err(), "answered before a volume command could be taken");
+    give_level.send(()).unwrap();
+    let (selected, place) = received.recv_timeout(WAIT).unwrap();
+    client.join().unwrap();
+    engine.quit();
+    selected.unwrap();
+    assert_eq!(place.id, DEN);
+    let volume = place.volume.unwrap();
+    assert!(volume.enabled && volume.owner == DEN && volume.level == 32, "{volume:?}");
+}
+
+#[test]
+fn the_selecting_client_gets_the_named_reason_for_an_unreachable_speaker() {
+    let app = App::for_tests();
+    // A speaker saved by address is still listed when its description server goes away.
+    let address = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let speaker = app.add_manual_speaker(crate::manual_speakers::ManualKind::Upnp, "Kitchen",
+        &format!("http://{address}/description.xml"), "").unwrap();
+    let engine = crate::engine::Engine::start(app.clone(), FakePlatform::new().platform()).unwrap();
+    let remote = crate::remote::for_app(app);
+    let refusal = remote.select(&speaker, false).unwrap_err().into_text();
+    let until = Instant::now() + WAIT;
+    let reason = loop {
+        if let Some(title) = remote.status().unwrap().message.and_then(|m| m.title) {
+            if title.contains("Kitchen") { break title; }
+        }
+        assert!(Instant::now() < until, "the failure never appeared in status");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    engine.quit();
+    assert!(refusal.contains("Kitchen") && ["reach", "respond", "answer", "network", "switched on"]
+        .iter().any(|word| refusal.contains(word)), "status says {reason:?}, selection says {refusal:?}");
+}
+
+#[test]
 fn a_second_pick_answers_with_the_connection_it_joined() {
     for from in [Surface::CommandLine, Surface::Api] {
         let (fake, reached, go) = held_renderer("Play");
@@ -348,8 +445,17 @@ fn levels_set_outside_the_panel_settle_and_song_titles_follow_other_sound() {
     let mut r = Rig::new(&fake, UserConfig::in_memory());
     r.playing();
     receive_pcm(&r.app);
-    r.driver.look();
-    let played = r.app.speaker_settings(DEN).last_played.unwrap();
+    // The stream server notes a delivery just after it wrote the sound, so
+    // the reader can have the sound first.
+    let end = Instant::now() + WAIT;
+    let played = loop {
+        r.driver.look();
+        if let Some(played) = r.app.speaker_settings(DEN).last_played {
+            break played;
+        }
+        assert!(Instant::now() < end, "the sound that reached the speaker was never noted");
+        std::thread::sleep(Duration::from_millis(2));
+    };
     r.app.vsync.window_changed(47);
     r.windows.app_plays("Music", OURS, None);
     let track = crate::now_playing::NowPlaying { title: "Song".into(), ..Default::default() };

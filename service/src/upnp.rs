@@ -270,6 +270,46 @@ pub fn set_group_mute(control_url: &str, muted: bool) -> Result<()> {
     Ok(())
 }
 
+/// Whether the speaker says it is muted.
+pub fn get_mute(control_url: &str) -> Result<bool> {
+    let body = r#"<?xml version="1.0" encoding="utf-8"?>
+<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
+<s:Body>
+<u:GetMute xmlns:u="urn:schemas-upnp-org:service:RenderingControl:1">
+<InstanceID>0</InstanceID>
+<Channel>Master</Channel>
+</u:GetMute>
+</s:Body>
+</s:Envelope>"#;
+    let resp = soap_post(control_url, RENDERING_CONTROL, "GetMute", body, &SHORT)?;
+    current_mute(&resp).ok_or_else(|| anyhow!("CurrentMute missing in response"))
+}
+
+/// Whether the Sonos group says it is muted.
+pub fn get_group_mute(control_url: &str) -> Result<bool> {
+    let body = r#"<?xml version="1.0" encoding="utf-8"?>
+<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
+<s:Body>
+<u:GetGroupMute xmlns:u="urn:schemas-upnp-org:service:GroupRenderingControl:1">
+<InstanceID>0</InstanceID>
+</u:GetGroupMute>
+</s:Body>
+</s:Envelope>"#;
+    let resp = soap_post(control_url, GROUP_RENDERING_CONTROL, "GetGroupMute", body, &SHORT)?;
+    current_mute(&resp).ok_or_else(|| anyhow!("CurrentMute missing in GetGroupMute response"))
+}
+
+/// `<CurrentMute>` of a GetMute answer: a UPnP boolean, as a digit or a
+/// word. Anything else isn't an answer.
+fn current_mute(xml: &str) -> Option<bool> {
+    let after = &xml[xml.find("<CurrentMute>")? + "<CurrentMute>".len()..];
+    match after[..after.find("</CurrentMute>")?].trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Some(true),
+        "0" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
 /// Fetch the entity-decoded ZoneGroupState XML from a Sonos device's
 /// ZoneGroupTopology service. Parsing lives in `sonos.rs`.
 pub fn get_zone_group_state(control_url: &str) -> Result<String> {

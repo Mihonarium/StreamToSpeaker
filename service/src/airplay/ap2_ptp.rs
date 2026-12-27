@@ -903,11 +903,12 @@ impl Registration {
         match h.msg_type {
             MSG_DELAY_REQ if pkt.len() >= 44 => {
                 let resp = build_delay_resp(self.timeline.clock_id, h.sequence_id, t_recv, &h.source_port_identity);
-                let _ = general.send_to(&wire_profile(resp, self.apple), SocketAddr::new(src.ip(), ports.peer_general));
                 // A follower asks its grandmaster this: the receiver
                 // follows this PC's clock (only a receiver of the session's
-                // counts).
+                // counts). Noted before the answer goes out, so that whoever
+                // has the answer finds the clock followed.
                 self.timeline.note_receiver_delay_req(src.ip());
+                let _ = general.send_to(&wire_profile(resp, self.apple), SocketAddr::new(src.ip(), ports.peer_general));
                 self.delay_resps += 1;
                 if self.delay_resps == 1 {
                     info!("AirPlay 2 PTP: receiver {} is exchanging Delay_Req — clock lock in progress", src.ip());

@@ -40,6 +40,8 @@ pub struct State {
     pub carried_over: Option<CarriedOver>,
     pub counters: Option<Vec<(String, String)>>,
     pub chime: ChimeCheck,
+    /// What the test speaker said about its mute at the chime.
+    pub chime_muted: Option<bool>,
     pub playback: PlaybackCheck,
     pub driver_again: DriverAgain,
     pub report_save: ReportSave,
@@ -195,6 +197,7 @@ impl SettingsPort for ScriptedSettings {
     }
     fn finish_delay_check(&self, _run: &crate::delay::check::Check, _heard: crate::airplay::record::Heard) -> bool { true }
     fn chime_check(&self, _: &crate::model::SpeakerId) -> ChimeCheck { self.state.lock().unwrap().chime.clone() }
+    fn chime_muted(&self, _: &crate::model::SpeakerId) -> Option<bool> { self.state.lock().unwrap().chime_muted }
     fn playback_check(&self, _: &crate::model::scene::Scene) -> PlaybackCheck {
         self.state.lock().unwrap().playback.clone()
     }
@@ -458,11 +461,28 @@ fn apply(s: &mut State, act: &Act) {
         }
         Act::ResetCarriedOver => s.carried_over = None,
         Act::Find { address, .. } => s.probe = Probe::Checking { address: address.clone() },
-        Act::AddFound { .. } | Act::AddByHand { .. } => s.probe = Probe::Added,
+        // Added under the id the app gives a speaker at that address, or
+        // refused in the app's words.
+        Act::AddFound { way, name } => {
+            use crate::manual_speakers::{validate, ManualKind};
+            if let Probe::Found { address, .. } = &s.probe {
+                let entry = match way {
+                    Way::AirPlay => validate(ManualKind::AirPlay, name, address, "7000", &[]),
+                    Way::Upnp => validate(ManualKind::Upnp, name, &format!("http://{address}:1400/xml/device_description.xml"), "", &[]),
+                };
+                s.probe = entry.map_or_else(Probe::Invalid, |e| Probe::Added(e.id()));
+            }
+        }
+        Act::AddByHand { airplay, host, port, description, name } => {
+            use crate::manual_speakers::{validate, ManualKind};
+            let entry = if *airplay { validate(ManualKind::AirPlay, name, host, port, &[]) } else { validate(ManualKind::Upnp, name, description, "", &[]) };
+            s.probe = entry.map_or_else(Probe::Invalid, |e| Probe::Added(e.id()));
+        }
         Act::ResetProbe => s.probe = Probe::Idle,
         Act::SubmitCode { .. } | Act::CancelPairing(_) | Act::CancelPassword(_) | Act::CancelSendspin(_) | Act::CloseMaCode => s.wanted = None,
         // Windows asks for approval first.
         Act::ReinstallDriver => s.driver_again = DriverAgain::Asking,
+        Act::UnmuteTested(_) => s.chime_muted = Some(false),
         _ => {}
     }
 }
@@ -488,6 +508,7 @@ fn page(row: SpeakerRow, model: Option<&str>) -> SpeakerView {
         tone: Some((0.0, 0.0)),
         song_titles: None,
         show_as: Some(name),
+        can_hide: true,
         allowed: Vec::new(),
         details: Details { model: model.map(Into::into), ..Default::default() },
         group: None,
@@ -649,6 +670,7 @@ pub fn example() -> State {
         #[cfg(test)]
         saved_report: None,
         chime: ChimeCheck::Unknown,
+        chime_muted: None,
         playback: PlaybackCheck {
             speaker: Some("Kitchen".into()),
             playing: Some(Ok(None)),

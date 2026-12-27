@@ -739,6 +739,17 @@ Test 'when no copy of the app runs afterwards, Windows is moved off its output' 
     Assert-True ($r.WasDefault -and $r.IsDefault -and -not $r.SoundMoved) 'still the default'
 }
 
+Test 'the role for calls alone is not where Windows plays' {
+    New-World -Devices @(Fake-Device) -BoundFolder 'OLD' -BoundHashes $NewHashes -Packages @('oem5.inf') -Endpoints @(Fake-Endpoint -Roles @(2))
+    $r = Install
+    Assert-True (-not $r.WasDefault -and -not $r.IsDefault) 'calls only: Setup does not say Windows plays to it'
+    New-World -Devices @(Fake-Device) -BoundFolder 'OLD' -BoundHashes $NewHashes -Packages @('oem5.inf') -Endpoints @(Fake-Endpoint -Roles @(0, 1, 2))
+    $r = Install
+    Assert-True ($r.WasDefault -and $r.IsDefault) 'ordinary playback and calls: it does'
+    Assert-True (-not (Test-OrdinaryPlayback @())) 'no role'
+    Assert-True (Test-OrdinaryPlayback @(1)) 'multimedia alone'
+}
+
 Test 'the result line carries what Setup reads back' {
     $r = New-DriverResult 'driver-not-started' 22
     $r.Problem = 52

@@ -1328,11 +1328,11 @@ mod tests {
         assert_eq!(
             line("http://10.0.5.20:1400/xml/device_description.xml"),
             "Not contacting 10.0.5.20 (from an SSDP reply by 192.168.1.30): it isn't on this PC's networks. \
-             To use a speaker there, add it by address (+ Add, under Speakers in the window)."
+             To use a speaker there, add it by address (\"Speaker missing?\" in the window, then \"Add a speaker by its address\")."
         );
         for this_pc in ["http://192.168.1.5:1400/", "http://127.0.0.1:1400/"] {
             assert!(
-                line(this_pc).ends_with("To use a speaker running on this PC, add it by address (+ Add, under Speakers in the window)."),
+                line(this_pc).ends_with("To use a speaker running on this PC, add it by address (\"Speaker missing?\" in the window, then \"Add a speaker by its address\")."),
                 "{this_pc}"
             );
         }

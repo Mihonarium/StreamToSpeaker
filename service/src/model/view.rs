@@ -226,6 +226,19 @@ pub(crate) fn busy_reply(lang: Lang, speaker: &str, pc: Option<&str>) -> String 
     }
 }
 
+/// [`refusal_text`] as a run of the app answers a phone or a script.
+/// `window`: this run has its window (a `--headless` run has none). A
+/// refusal that sends someone to the window says, in a run without one,
+/// that there is none and how to get it.
+pub fn refusal_text_for_run(lang: Lang, refusal: &Refusal, snap: &View, window: bool) -> String {
+    match refusal {
+        Refusal::OnlyFromWindow { speaker } if !window => {
+            t!(lang, RefuseNoWindow, speaker = &snap.scene.speaker_name(speaker))
+        }
+        _ => refusal_text(lang, refusal, snap),
+    }
+}
+
 /// The words for a refused command (the command line, and the API's
 /// `message`).
 pub fn refusal_text(lang: Lang, refusal: &Refusal, snap: &View) -> String {

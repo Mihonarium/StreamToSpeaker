@@ -736,6 +736,48 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "open: after a long idle the pair is rebuilt when sound returns, and a sound shorter than the rebuild is lost"]
+    fn both_pair_members_receive_the_one_sound_that_ends_a_long_idle() {
+        let hub = crate::http_server::StreamHub::new();
+        let now = std::cell::Cell::new(Instant::now());
+        let mut heard = [false; 2];
+        let mut input = vec![0; FRAMES_PER_PACKET * 4];
+        let marker = [24_000i16, -12_000];
+        for (bytes, sample) in input[..4].chunks_exact_mut(2).zip(marker) {
+            bytes.copy_from_slice(&sample.to_le_bytes());
+        }
+        let impulse = PcmFrame(Arc::new(input));
+        let on_wire = [marker[0].to_be_bytes(), marker[1].to_be_bytes()].concat();
+        for attempt in 0..2 {
+            let (left, _left_media, _left_control) = member("left", 10);
+            let (right, _right_media, _right_control) = member("right", 20);
+            let left_addr = left.data_addr;
+            let group = RealtimeGroup::new(vec![left, right], 1, PtpMasterClock::new(), 1);
+            let stop = Arc::new(AtomicBool::new(false));
+            let faults = FaultSlot::new(Arc::new(AtomicBool::new(false)), "idle pair".into());
+            let run = RealtimeRun { samples: Default::default(), group, codec: RealtimeCodec::Pcm, samples_rx: hub.subscribe(),
+                stop_flag: stop.clone(), faults: faults.clone(), name: "idle pair".into() };
+            let mut sent = 0;
+            run_with_idle_clock(run, || now.get(), |_, packet, to| {
+                let side = usize::from(to != left_addr);
+                let key = if side == 0 { 4 } else { 5 };
+                let pcm = crate::airplay::test_audio::open_audio(&[key; 32], packet);
+                heard[side] |= pcm.chunks_exact(4).any(|frame| frame == on_wire.as_slice());
+                sent += 1;
+                if attempt == 0 && sent == 2 {
+                    now.set(now.get() + Duration::from_secs(1801));
+                    hub.publish(impulse.clone());
+                }
+                if sent >= 20 { stop.store(true, Ordering::Release); }
+                Ok(packet.len())
+            });
+            // The app reconnects on this fault with a fresh subscription to the same hub.
+            if !faults.get().is_some_and(|f| f.retryable && f.code == PAIR_IDLE_RESUME) { break; }
+        }
+        assert_eq!(heard, [true, true], "members that received the waking impulse across the reconnect: {heard:?}");
+    }
+
+    #[test]
     fn a_pair_member_repeats_its_sealed_original_and_stops_repairs_before_render() {
         use crate::airplay::loss::LossHistory;
         let (mut left, left_media, left_control) = member("Left", 65535);

@@ -215,7 +215,9 @@ impl ViewContent for FirstRunPage {
                 || matches!(snap.panel.about, About::Note(_)) => snap.panel.place.name.clone(),
             FirstRunStep::Three { .. } => {
                 let place = &snap.panel.place;
-                if place.whole_pc_is_playing(&snap.scene) {
+                // That the speaker plays is the person's to say: without
+                // their *I heard it* the bar gives the place and its status.
+                if snap.scene.situation.heard_at_welcome && place.whole_pc_is_playing(&snap.scene) {
                     t!(snap.lang, FirstPlayingTitle, speaker = &place.name)
                 } else {
                     let ready_for_apps = snap.scene.situation.only_some_apps

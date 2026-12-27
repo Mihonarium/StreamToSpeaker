@@ -576,6 +576,47 @@ pub(crate) struct Ending {
     pub record: Option<EndRecord>,
 }
 
+/// What became of a copy started again that didn't say it runs within
+/// [`READY_WITHIN`], once Windows was asked to end it. Only a process whose
+/// exit is confirmed has ended: asking Windows to end it isn't its end.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unready {
+    /// Its process has ended: the end can be recorded, as the watcher's
+    /// doing.
+    Ended,
+    /// Windows took the request and the process hasn't ended yet: nothing
+    /// is recorded until it has. The end that comes is the watcher's doing.
+    ToldToEnd,
+    /// Windows refused to end it and it runs on: it is watched like any
+    /// copy that runs, and its end, when it comes, is its own.
+    Runs,
+}
+
+#[cfg(any(windows, test))]
+impl Unready {
+    /// `asked`: Windows took the request to end it. `exited`: its process
+    /// has ended, as its handle says.
+    pub(crate) fn of(asked: bool, exited: bool) -> Self {
+        match (exited, asked) {
+            (true, _) => Unready::Ended,
+            (false, true) => Unready::ToldToEnd,
+            (false, false) => Unready::Runs,
+        }
+    }
+
+    /// Whether its end can be recorded now.
+    pub(crate) fn ended(self) -> bool {
+        self == Unready::Ended
+    }
+
+    /// Whether its end, now or when it comes, is the watcher's doing (an
+    /// [`Ending`] that is `not_ready`).
+    pub(crate) fn by_the_watcher(self) -> bool {
+        self != Unready::Runs
+    }
+}
+
 /// What kind of end it was.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Ended {

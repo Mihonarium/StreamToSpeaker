@@ -36,6 +36,7 @@ impl PlaceDriver {
             let answer = received.and_then(|i| self.input(i));
             self.look();
             current = self.publish(&out, Some(current));
+            self.tell_waiting(&current, false);
             if let Some((reply, result)) = answer {
                 reply(result, current.clone());
             }
@@ -44,6 +45,7 @@ impl PlaceDriver {
             }
         }
         self.input(PlaceInput::Stop);
+        self.tell_waiting(&current, true);
         for t in self.threads {
             let _ = t.join();
         }

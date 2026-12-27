@@ -117,6 +117,9 @@ pub struct SpeakerWorld {
     pub follows_airplay_clock: bool,
     /// Its level now, where it can be read.
     pub level: Option<u8>,
+    /// The level it gave when it was asked as the last test chime played
+    /// on it, while it isn't where the sound plays.
+    pub chime_level: Option<u8>,
     /// *Maximum volume from this PC*.
     pub max_level: Option<u8>,
     /// The network it was last found on.
@@ -152,6 +155,7 @@ impl SpeakerWorld {
             level_unreadable: false,
             follows_airplay_clock: false,
             level: None,
+            chime_level: None,
             max_level: None,
             network: None,
             only_from_window: false,
@@ -273,6 +277,29 @@ pub enum Ended {
     CouldntStart,
     /// The speaker refused, for a reason of its own.
     Refused,
+}
+
+impl Ended {
+    /// Why a pick that ended this way didn't get ready, as its note and
+    /// its row say it; `None` for one that got ready.
+    pub(crate) fn why(&self) -> Option<crate::model::situation::PickWhy> {
+        use crate::model::situation::PickWhy;
+        Some(match self {
+            Ended::Ready => return None,
+            Ended::NotResponding => PickWhy::NotResponding,
+            Ended::BlockedHere => PickWhy::BlockedHere,
+            Ended::NotFound => PickWhy::NotFound,
+            Ended::NoNetwork => PickWhy::NoNetwork,
+            Ended::NeedsSecret(secret) => PickWhy::NeedsSecret(*secret),
+            Ended::WrongSecret(secret) => PickWhy::WrongSecret(*secret),
+            Ended::RealtimeFailed => PickWhy::RealtimeFailed,
+            Ended::CouldntStart => PickWhy::CouldntStart,
+            Ended::ReceiverRefusal(reason) => PickWhy::ReceiverRefusal(reason.clone()),
+            // Busy with nobody asked first is the speaker's own answer: it
+            // didn't take this PC's sound.
+            Ended::Busy { .. } | Ended::Refused => PickWhy::Refused,
+        })
+    }
 }
 
 pub use crate::engine::signals::SpeakerSignal;

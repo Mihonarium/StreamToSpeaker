@@ -21,6 +21,9 @@
   let volumeSending = false;
   let volumeNext = null;
   let pendingRow = null;
+  // The row tapped or the offered button pressed last: a row waits only
+  // while it is that choice.
+  let choice = 0;
   let errorTimer = 0;
   // The speaker whose delay is being typed in, while the field is open.
   let exactFor = null;
@@ -100,8 +103,9 @@
   }
 
   // A tap's request: whether the app did it. When it refused, its words
-  // say why.
-  async function act(path, body, timeoutMs) {
+  // say why. `shown` says whether the page still shows what was tapped:
+  // an answer that comes after the page has moved on says nothing on it.
+  async function act(path, body, timeoutMs, shown) {
     let done = false;
     try {
       const r = await call('POST', path, body, timeoutMs);
@@ -112,8 +116,8 @@
       }
       if (r.ok) {
         done = true;
-        hideError();
-      } else {
+        if (shown()) hideError();
+      } else if (shown()) {
         let text = words.actionFailed;
         if (r.status === 409 || r.status === 500) {
           try {
@@ -125,12 +129,17 @@
       }
     } catch (e) {
       if (gone) return false;
-      showError(words.noAnswer);
+      if (shown()) showError(words.noAnswer);
       failures = Math.max(failures, 1);
     }
     poll();
     return done;
   }
+
+  // The volume on the page is still this output's or speaker's.
+  const volumeShown = (place) => status?.place.volume?.owner === place;
+  // The delay on the page is still this speaker's, sent this way.
+  const delayShown = (body) => status?.delay?.speaker_id === body.speaker && status.delay.connection === body.connection;
 
   function setOffline(on) {
     document.body.classList.toggle('offline', on);
@@ -226,7 +235,9 @@
     if (!v) return;
     const mute = $('mute');
     if (sliderHeldUntil !== Infinity) level.dataset.place = v.owner;
-    level.dataset.max = String(v.max);
+    // The track ends at the highest level that can be chosen (a volume
+    // limit).
+    level.max = String(v.max);
     level.disabled = !v.enabled;
     level.setAttribute('aria-label', v.label);
     mute.disabled = !v.enabled;
@@ -251,7 +262,12 @@
     displayedPlaces = places;
     const list = $('places');
     const ids = places.map((e) => e.id).join('\n');
+    // The rows are made again when the list changes: the keyboard's focus
+    // goes with the speaker it was on, by its id, while that row remains.
+    let focused;
     if (list.dataset.ids !== ids) {
+      const active = document.activeElement;
+      if (active && list.contains(active)) focused = active.dataset.id;
       list.textContent = '';
       for (let i = 0; i < places.length; i += 1) {
         const li = document.createElement('li');
@@ -263,7 +279,9 @@
         const state = document.createElement('span');
         state.className = 'row-state';
         b.append(name, state);
-        li.append(b);
+        const onPc = document.createElement('p');
+        onPc.className = 'on-pc';
+        li.append(b, onPc);
         list.append(li);
       }
       list.dataset.ids = ids;
@@ -271,6 +289,10 @@
     places.forEach((e, i) => {
       const b = list.children[i].firstChild;
       b.dataset.id = e.id;
+      // Where on the PC the row's help is.
+      const onPc = list.children[i].children[1];
+      onPc.hidden = !e.on_pc;
+      setText(onPc, e.on_pc || '');
       // This PC's output goes under its name, as in the panel.
       b.classList.toggle('stacked', e.id === 'this-pc');
       setText(b.children[0], e.name);
@@ -285,6 +307,7 @@
       }
       b.classList.toggle('warn', e.warn);
       b.classList.toggle('busy', e.busy || pendingRow === e.id);
+      if (e.id === focused) b.focus({ preventScroll: true });
     });
   }
 
@@ -292,7 +315,7 @@
     const box = $('delay');
     box.hidden = !d;
     if (!d) {
-      closeExact();
+      dropExact();
       return;
     }
     box.dataset.speaker = d.speaker_id;
@@ -331,7 +354,7 @@
         setText(b, step.label);
         b.dataset.change = step.change;
         b.dataset.ms = String(step.ms);
-        b.disabled = !c.enabled;
+        b.disabled = !c.enabled || step.enabled === false;
       }
     }
     for (const [id, button, prefix] of [
@@ -409,7 +432,12 @@
   function renderExact(d) {
     const e = d.exact;
     $('exact').hidden = !e;
-    if (!e || (exactFor !== null && exactFor.connection !== d.connection)) closeExact();
+    if (exactFor !== null) {
+      // The same speaker, sent another way: what was typed stays, for the
+      // delay it has now.
+      if (e && exactFor.speaker === d.speaker_id) exactFor.connection = d.connection;
+      else dropExact();
+    }
     if (!e) return;
     setText($('exact-open'), e.open);
     const def = $('exact-default');
@@ -427,9 +455,9 @@
   function openExact() {
     const d = status && status.delay;
     if (!d || !d.exact) return;
-    exactFor = { speaker: d.speaker_id, connection: d.connection };
     const input = $('exact-ms');
     input.value = String(d.exact.ms);
+    exactFor = { speaker: d.speaker_id, connection: d.connection, opened: input.value, dropped: d.exact.dropped };
     $('exact-help').hidden = false;
     validateExact(false);
     $('exact-open').hidden = true;
@@ -443,6 +471,15 @@
     $('exact-help').hidden = true;
     $('exact-form').hidden = true;
     $('exact-open').hidden = false;
+  }
+
+  // The sound went elsewhere while a delay was being typed: the field
+  // closes, and the page says that what was typed wasn't set. Not when
+  // nothing was typed, nor when it was sent already.
+  function dropExact() {
+    const draft = exactFor;
+    closeExact();
+    if (draft && !draft.sent && draft.dropped && $('exact-ms').value.trim() !== draft.opened) showError(draft.dropped);
   }
 
   function typedMs() {
@@ -468,7 +505,13 @@
   async function setExact() {
     const ms = typedMs();
     if (!validateExact(true)) return;
-    if (await act('/phone/delay', { delay_ms: ms, speaker: exactFor.speaker, connection: exactFor.connection }, 10000)) closeExact();
+    // The answer closes the field it was sent from, not one opened since.
+    const draft = exactFor;
+    const body = { delay_ms: ms, speaker: draft.speaker, connection: draft.connection };
+    draft.sent = true;
+    const done = await act('/phone/delay', body, 10000, () => delayShown(body));
+    draft.sent = false;
+    if (done && exactFor === draft) closeExact();
   }
 
   function sendVolume(change) {
@@ -482,13 +525,13 @@
     volumeNext = null;
     if (!body) return;
     volumeSending = true;
-    await act('/phone/volume', body, 5000);
+    await act('/phone/volume', body, 5000, () => volumeShown(body.place));
     volumeSending = false;
     if (volumeNext) sendNextVolume();
   }
 
   function sliderLevel() {
-    const max = Number(level.dataset.max || 100);
+    const max = Number(level.max || 100);
     let n = Number(level.value);
     if (n > max) {
       n = max;
@@ -532,7 +575,7 @@
     const v = status?.place.volume;
     return v && { place: v.owner, muted: !v.muted };
   };
-  onTargetClick($('mute'), muteTarget, (_, target) => act('/phone/volume', target, 5000), target => target.place);
+  onTargetClick($('mute'), muteTarget, (_, target) => act('/phone/volume', target, 5000, () => volumeShown(target.place)), target => target.place);
 
   const placesList = $('places');
   placesList.addEventListener('pointerenter', () => { overPlaces = true; });
@@ -553,12 +596,15 @@
     const b = ev.target.closest('button.row');
     if (!b || b.disabled || b.getAttribute('aria-current') === 'true') return;
     const id = b.dataset.id;
+    const mine = ++choice;
     pendingRow = id;
     renderPlaces(status.places);
     // A switch answers once the speaker plays, or once the app has given
-    // up on it, which can take more than a minute.
-    act('/phone/select', { id }, 75000).finally(() => {
-      if (pendingRow === id) pendingRow = null;
+    // up on it, which can take more than a minute. By then the person may
+    // have chosen something else: the answer is then about nothing the
+    // page shows.
+    act('/phone/select', { id }, 75000, () => mine === choice).finally(() => {
+      if (mine === choice) pendingRow = null;
       if (status) renderPlaces(status.places);
     });
   });
@@ -569,13 +615,20 @@
     if (!b || b.disabled) return;
     const body = { speaker: status.delay.speaker_id, connection };
     body[b.dataset.change + '_ms'] = Number(b.dataset.ms);
-    act('/phone/delay', body, 10000);
+    act('/phone/delay', body, 10000, () => delayShown(body));
   });
 
   // Every other button is one the app offered by name.
   const offeredAct = ev => ev.target.closest('button[data-act]')?.dataset.act;
   onTargetClick(document, offeredAct, (ev, actId) => {
-    if (!ev.target.closest('button').disabled) act('/phone/act', { act: actId }, 15000);
+    if (ev.target.closest('button').disabled) return undefined;
+    // A newer choice than a row that waits: that row stops waiting.
+    const mine = ++choice;
+    if (pendingRow !== null) {
+      pendingRow = null;
+      if (status) renderPlaces(status.places);
+    }
+    return act('/phone/act', { act: actId }, 15000, () => mine === choice);
   });
 
   onTargetClick($('exact-open'), delayConnection, openExact);

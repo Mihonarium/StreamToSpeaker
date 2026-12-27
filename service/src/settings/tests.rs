@@ -488,6 +488,7 @@ const REAL_ONLY: &[Key] = &[
 fn every_sentence_of_the_settings_block_is_said_and_none_is_left_unfilled() {
     USED.with(|u| u.borrow_mut().clear());
     the_report_previews_exactly_what_is_copied();
+    the_report_keeps_the_included_device_details_in_view_over_its_buttons();
     a_welcome_password_plays_only_the_chime();
     saving_a_report_reports_the_file_and_folder_results();
     a_report_includes_only_the_recent_log_lines_or_the_read_error();
@@ -797,6 +798,45 @@ fn scripts_on_with_a_key_that_cant_be_read_say_so_and_get_a_new_one() {
 /// A speaker the test app lists: added by address.
 fn with_speaker(app: &crate::app::App) -> String {
     app.add_manual_speaker(crate::manual_speakers::ManualKind::AirPlay, "Garage", "192.0.2.40", "7000").unwrap()
+}
+
+/// What the app tells the page that adds a speaker by its address: *Added*
+/// only while that speaker is in the list, and of the ways that answer at
+/// an address only those that aren't in the list yet.
+#[test]
+fn an_added_speaker_is_added_while_it_is_listed_and_only_new_ways_are_offered() {
+    use crate::manual_speakers::ManualKind;
+    use crate::settings::real::found_at;
+    let (app, port, _) = real();
+    let by_hand = || port.act(Act::AddByHand { airplay: true, host: "192.0.2.40".into(), port: String::new(), description: String::new(), name: "Garage".into() });
+    by_hand();
+    let Probe::Added(id) = port.probe() else { panic!("not added: {:?}", port.probe()) };
+    assert!(app.find_manual_speaker(&id).is_some());
+    assert_eq!(port.probe(), Probe::Added(id.clone()), "added, while it is in the list");
+    // Removed, it is added no longer, and the same entry adds it again.
+    app.remove_manual_speaker(&id);
+    assert_eq!(port.probe(), Probe::Idle, "the page is still told that a removed speaker is added");
+    by_hand();
+    assert_eq!(port.probe(), Probe::Added(id.clone()));
+    // Sent once more while it is in the list, the entry is refused in the
+    // app's words (the page doesn't let it be sent).
+    by_hand();
+    assert_eq!(port.probe(), Probe::Invalid("That speaker is already in the list.".into()));
+
+    // The ways that answer at an address, and what is in the list.
+    let way = |kind, way, delay_ms| Found { name: "Garage".into(), kind, delay_ms, way };
+    let both = || vec![way(SpeakerKind::Sonos, Way::Upnp, 200), way(SpeakerKind::AirPlay, Way::AirPlay, 2000)];
+    let listed = |app: &crate::app::App| app.user_config.lock().unwrap().manual_speakers.clone();
+    let address = "192.0.2.41";
+    assert_eq!(found_at(address, both(), &listed(&app)), Probe::Found { address: address.into(), ways: both() });
+    assert_eq!(found_at(address, Vec::new(), &listed(&app)), Probe::Nothing { address: address.into() });
+    app.add_manual_speaker(ManualKind::AirPlay, "Garage", address, "7000").unwrap();
+    assert_eq!(found_at(address, both(), &listed(&app)), Probe::Found { address: address.into(), ways: vec![both().remove(0)] },
+        "the way that is in the list is offered again");
+    app.add_manual_speaker(ManualKind::Upnp, "Garage", &format!("http://{address}:1400/xml/device_description.xml"), "").unwrap();
+    assert_eq!(found_at(address, both(), &listed(&app)), Probe::Invalid("That speaker is already in the list.".into()));
+    // Another address is another speaker.
+    assert_eq!(found_at("192.0.2.42", both(), &listed(&app)), Probe::Found { address: "192.0.2.42".into(), ways: both() });
 }
 
 #[test]
@@ -1317,7 +1357,7 @@ fn the_chime_check_tracks_only_the_chosen_attempt_and_accepts_a_late_fetch() {
     let speaker = crate::model::SpeakerId::new("office");
     let ip = "127.0.0.1".parse().unwrap();
     let play = |age| ChimeEvidence::Play { accepted: Instant::now() - Duration::from_secs(age), ip };
-    *app.hub.chime.lock().unwrap() = Some(ChimeAttempt { samples: Default::default(), gen: 8, speaker: speaker.clone(), fetched: false, evidence: play(1) });
+    *app.hub.chime.lock().unwrap() = Some(ChimeAttempt { level: None, muted: None, samples: Default::default(), gen: 8, speaker: speaker.clone(), fetched: false, evidence: play(1) });
     assert_eq!(settings.chime_check(&crate::model::SpeakerId::new("kitchen")), ChimeCheck::Unknown);
     assert_eq!(settings.chime_check(&speaker), ChimeCheck::Waiting);
     app.hub.chime_evidence(7, play(10));
@@ -1598,6 +1638,18 @@ fn saving_a_report_reports_the_file_and_folder_results() {
 }
 
 #[test]
+fn the_report_form_only_promises_the_last_error_when_it_is_included() {
+    let (app, port, _) = real();
+    app.record_error("Audio capture stopped");
+    let parts = ReportParts { speakers: false, ..ReportParts::default() };
+    let report = port.report(parts);
+    let mut h = Harness::dialog(Dialog::Report(ReportDialog::default()), ScriptedSettings::new());
+    h.click("Speaker names, kinds, addresses and device IDs");
+    assert!(!h.has("Playback statistics and the last error") || report.contains("Audio capture stopped"),
+        "the form promises the last error but the report omits Audio capture stopped");
+}
+
+#[test]
 fn diagnostics_keep_a_nonidentifying_last_error_when_speakers_are_omitted() {
     let (app, port, _) = real();
     app.record_error("Audio capture stopped");
@@ -1792,6 +1844,121 @@ fn a_small_pairing_window_opens_with_the_code_in_reach() {
     let h = Harness::with(Dialog::MaCode(Default::default()), port, Vec2::new(360.0, 300.0), 2.0);
     let button = h.find("Copy code").unwrap();
     assert!(button.height() > 10.0 && button.bottom() < 228.0);
+}
+
+#[test]
+fn the_default_preview_draws_a_clear_gap_between_the_pairing_code_groups() {
+    let port = ScriptedSettings::new();
+    port.set(|s| s.wanted = Some(Wanted::MaCode(MaCodeShow {
+        server: "Home server".into(), code: "482917".into(), seconds_left: Some(102),
+    })));
+    let h = Harness::with(Dialog::MaCode(Default::default()), port, Vec2::new(360.0, 300.0), 2.0);
+    let Some(code) = h.texts.iter().find(|t| t.text.split_whitespace().collect::<String>() == "482917") else {
+        let left = h.find("482").expect("the first three digits");
+        let right = h.find("917").expect("the last three digits");
+        assert!(left.right() < right.left() && left.y_range().contains(right.center().y));
+        return;
+    };
+    let row = &code.galley.rows[0];
+    // A fallback box contributes a textured quad between 2 and 9. A real
+    // space (or an equivalent layout gap) has no painted area there.
+    let left = row.glyphs.iter().find(|g| g.chr == '2').unwrap();
+    let right = row.glyphs.iter().find(|g| g.chr == '9').unwrap();
+    let middle = (left.pos.x + left.advance_width + right.pos.x) / 2.0;
+    let mesh = &row.visuals.mesh;
+    let ink = mesh.indices.chunks_exact(3).any(|tri| {
+        let mut xs = tri.iter().map(|&i| mesh.vertices[i as usize].pos.x);
+        xs.clone().any(|x| x < middle) && xs.any(|x| x > middle)
+    });
+    assert!(!ink, "the default preview paints a glyph between the two digit groups");
+}
+
+/// The rule: wherever the Music Assistant code is drawn (its window, wide
+/// and narrow, and its page), the two groups of digits stand on one line
+/// with room between them and no character there, and no space drawn there
+/// is one that none of the app's fonts has (it would show as a box).
+#[test]
+fn the_pairing_code_is_grouped_by_room_wherever_it_is_drawn() {
+    let grouped = |texts: &[(String, Rect)], boxes: Vec<char>, what: &str| {
+        let find = |s: &str| texts.iter().find(|(t, _)| t == s).unwrap_or_else(|| panic!("{what}: no {s:?}")).1;
+        let (left, right) = (find("482"), find("917"));
+        assert_eq!(left.y_range(), right.y_range(), "{what}: the groups aren’t on one line");
+        let gap = right.left() - left.right();
+        assert!(gap >= 4.0 && gap < left.width(), "{what}: {gap} points between the groups");
+        assert!(!texts.iter().any(|(t, _)| t.split_whitespace().collect::<String>() == "482917"), "{what}: a character separates the groups");
+        // Spaces only: the arrows on the page come from Windows' symbol
+        // font, which the fonts of a test don't have.
+        let spaces: Vec<_> = boxes.iter().filter(|c| c.is_whitespace()).map(|c| format!("U+{:04X}", *c as u32)).collect();
+        assert!(spaces.is_empty(), "{what}: no font has the spaces {spaces:?}");
+    };
+    for (size, scale) in [(Vec2::new(360.0, 300.0), 2.0), (Vec2::new(360.0, 300.0), 1.0), (Vec2::new(520.0, 300.0), 1.0), (Vec2::new(840.0, 400.0), 1.0), (Vec2::new(840.0, 400.0), 1.25)] {
+        let port = ScriptedSettings::new();
+        port.set(|s| s.wanted = Some(Wanted::MaCode(MaCodeShow { server: "Home server".into(), code: "482917".into(), seconds_left: Some(102) })));
+        let h = Harness::with(Dialog::MaCode(Default::default()), port, size, scale);
+        let texts: Vec<_> = h.texts.iter().map(|t| (t.text.clone(), Rect::from_min_size(t.pos, t.galley.size()))).collect();
+        let boxes = h.texts.iter().flat_map(|t| preview::boxed(&h.ctx, &t.galley)).collect();
+        grouped(&texts, boxes, &format!("the window at {size:?}, scale {scale}"));
+    }
+    for (width, scale) in [(crate::surface::panel::WIDTH, 1.0), (crate::surface::panel::WIDTH, 2.0), (320.0, 1.0)] {
+        let (texts, boxes) = super::views::tests::music_assistant_code_page(width, scale);
+        grouped(&texts, boxes, &format!("the page at {width}, scale {scale}"));
+    }
+    // A code of another length stays whole.
+    assert_eq!(super::common::code_groups("482917"), ["482", "917"]);
+    assert_eq!(super::common::code_groups("4829"), ["4829"]);
+}
+
+#[test]
+fn the_compact_public_issue_action_shows_the_included_device_details() {
+    let h = Harness::with(Dialog::Report(Default::default()), ScriptedSettings::new(), Vec2::new(360.0, 300.0), 1.0);
+    if ReportParts::default().speakers && h.find("Open a public GitHub issue").is_some_and(|r| r.height() > 8.0) {
+        let disclosed = h.texts.iter().any(|t| t.text.to_ascii_lowercase().contains("address")
+            && t.text.to_ascii_lowercase().contains("id") && t.rect.height() >= t.galley.size().y - 1.0);
+        assert!(disclosed, "the public issue action is visible while included addresses and device IDs are below the fold");
+    }
+}
+
+/// The rule: whenever the report window offers the public issue, which
+/// details about devices the report includes is in view as the window
+/// opens: the option itself where the window has room for it, else a line
+/// over the buttons. A report without those details says nothing, and a
+/// window with room for the option looks as it did.
+#[test]
+fn the_report_keeps_the_included_device_details_in_view_over_its_buttons() {
+    let option = "Speaker names, kinds, addresses and device IDs";
+    let line = "The report includes speaker names, kinds, addresses and device IDs.";
+    let actions = ["Copy report", "Save as a file…", "Open a public GitHub issue", "Cancel"];
+    for (size, scale, small) in [
+        (Vec2::new(360.0, 300.0), 1.0, Some(true)), (Vec2::new(360.0, 300.0), 2.0, Some(true)), (Vec2::new(520.0, 300.0), 1.0, Some(true)),
+        (Vec2::new(840.0, 300.0), 1.0, None), (Vec2::new(840.0, 300.0), 2.0, None), (Vec2::new(840.0, 360.0), 1.0, None),
+        (Vec2::new(360.0, 700.0), 1.0, Some(false)), (Vec2::new(840.0, 560.0), 1.0, Some(false)), (Vec2::new(840.0, 560.0), 2.0, Some(false)),
+    ] {
+        let what = format!("{size:?} at {scale}");
+        let whole = |t: &Text| t.rect.height() >= t.galley.size().y - 1.0 && t.rect.width() >= t.galley.size().x - 1.0
+            && t.rect.left() >= 0.0 && t.rect.right() <= size.x && t.rect.bottom() <= size.y;
+        let h = Harness::with(Dialog::Report(Default::default()), ScriptedSettings::new(), size, scale);
+        // Every action is in view, and the highest of them is where the buttons start.
+        let buttons = actions.map(|label| h.texts.iter().find(|t| t.text == label && whole(t)).unwrap_or_else(|| panic!("{what}: {label} isn’t in view")).rect.top())
+            .into_iter().fold(f32::INFINITY, f32::min);
+        let option_in_view = h.texts.iter().any(|t| t.text == option && whole(t) && t.rect.bottom() <= buttons - 20.0);
+        let said = h.texts.iter().find(|t| t.text == line);
+        assert!(option_in_view || said.is_some(), "{what}: the public issue is offered while the included device details are out of view");
+        if let Some(said) = said {
+            assert!(whole(said) && said.rect.bottom() <= buttons, "{what}: the line at {:?}, the buttons from {buttons}", said.rect);
+        }
+        if let Some(small) = small {
+            assert_eq!(said.is_some(), small, "{what}");
+        }
+        assert_clean(&h.texts, size.x, &what);
+        // Without those details in the report, nothing says they are in it.
+        let mut without = ReportDialog::default();
+        without.parts = Some(ReportParts { speakers: false, ..ReportParts::default() });
+        let h = Harness::with(Dialog::Report(without), ScriptedSettings::new(), size, scale);
+        assert!(!h.has(line), "{what}: said without the details");
+        for label in actions {
+            assert!(h.texts.iter().any(|t| t.text == label && whole(t)), "{what}: {label} isn’t in view");
+        }
+    }
 }
 
 #[test]
