@@ -264,6 +264,7 @@ mod tests {
             (4, Some(0x107), 2),    // front three and one behind
             (5, Some(0x37), 2),     // 5.0, speakers behind
             (5, Some(0x607), 2),    // 5.0, speakers at the sides
+            (5, None, 2),           // five channels, layout not named
             (6, Some(0x3F), 2),     // 5.1, speakers behind
             (6, Some(0x60F), 2),    // 5.1, speakers at the sides
             (6, None, 2),           // six channels, layout not named
