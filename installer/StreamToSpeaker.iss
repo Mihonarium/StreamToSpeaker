@@ -213,6 +213,7 @@ ClosedYoursStarts=Setup closed the copy that ran in your account, and starts it 
 ClosedYoursStartIt=Setup closed the copy that ran in your account: start it again from the Start menu.
 StatusCheckDriver=Checking the Stream To Speaker sound driver...
 StatusDriver=Installing the Stream To Speaker sound driver (sound on this PC may stop for a moment)...
+ReadyDriver=Setup installs the Stream To Speaker sound driver (sound on this PC may stop for a moment).
 StatusFirewall=Adding the Windows Firewall rules for Stream To Speaker...
 StatusEarlier=Removing the earlier copy of Stream To Speaker...
 DoneNew=Stream To Speaker is installed.%n%nNext: pick a speaker in the app. By default, the app switches Windows' sound output for you.
@@ -1341,6 +1342,24 @@ begin
       IntToStr(WizardForm.RunList.Items.Count) + '.');
 end;
 
+// A first install adds the sound driver, and this PC's sound may stop for
+// a moment while it does: the page with Install says so, under its own
+// sentence, before the person clicks. The label keeps the height it grew
+// to, so the list under it moves down once however often the page shows.
+procedure SayDriverOnReadyPage();
+var
+  Notice: String;
+  Grow: Integer;
+begin
+  Notice := CustomMessage('ReadyDriver');
+  if Pos(Notice, WizardForm.ReadyLabel.Caption) > 0 then
+    Exit;
+  WizardForm.ReadyLabel.Caption := WizardForm.ReadyLabel.Caption + #13#10#13#10 + Notice;
+  Grow := WizardForm.AdjustLabelHeight(WizardForm.ReadyLabel);
+  WizardForm.ReadyMemo.Top := WizardForm.ReadyMemo.Top + Grow;
+  WizardForm.ReadyMemo.Height := WizardForm.ReadyMemo.Height - Grow;
+end;
+
 // On an update the "start at sign-in" box shows what is set now for the
 // account that ran Setup (the person may have changed it in the app since),
 // unless the command line speaks of it (SignInNamed), and Setup then does
@@ -1364,7 +1383,9 @@ begin
     // After Cancel or Back the person decides whether to click it again.
     ReadyPassed := True;
     PostMessage(WizardForm.NextButton.Handle, $00F5, 0, 0); // BM_CLICK
-  end else if CurPageID = wpFinished then
+  end else if (CurPageID = wpReady) and not Upgrading and not WizardSilent then
+    SayDriverOnReadyPage()
+  else if CurPageID = wpFinished then
     UpdateFinishedPage();
 end;
 

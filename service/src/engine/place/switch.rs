@@ -423,6 +423,11 @@ impl Core {
         self.chime = Some(Chiming { job, by, from: who.from, deadline: PickDeadline::new(way, self.now) });
     }
 
+    /// The chime of connection `gen` is the welcome's test of a speaker.
+    pub(crate) fn welcome_chime(&self, gen: u64) -> bool {
+        self.chime.as_ref().is_some_and(|c| c.job.gen == gen && c.by == SwitchBy::FirstRun)
+    }
+
     /// The level a switch to `k` starts at after first run's chime on it:
     /// the level chosen on the slider.
     fn welcome_switch_level(&self, k: &SpeakerId, w: &World) -> Option<u8> {
@@ -431,16 +436,27 @@ impl Core {
             .flatten()
     }
 
+    /// The level the welcome's chime on `k` is played at, and the sound
+    /// starts at after it: the one on the slider, once the person moved it
+    /// or the app set it. The first chime comes before the slider, so
+    /// nobody chose a level yet and the welcome orders none (`None`): the
+    /// speaker starts as it does when it starts playing. One that reports
+    /// its level keeps it, an AirPlay one too; only where the connection
+    /// finds no level to read does it start at the app's level for it.
     pub(super) fn welcome_level(&self, k: &SpeakerId, w: &World) -> Option<u8> {
         let speaker = self.speaker_world(k, w)?;
         let level = match &self.first_run {
+            FirstRun::Two { speaker, .. } if speaker == k && self.welcome_untouched => return None,
             FirstRun::Two { speaker, level, .. } if speaker == k => (*level)?,
-            _ => speaker.level.unwrap_or_else(|| {
-                levels::start_level(true, None, self.levels.get(k).copied(), None, self.now.wall)
-                    .expect("an unreadable speaker has a starting level")
-            }),
+            _ => return None,
         };
         Some(level.min(speaker.max_level.unwrap_or(100)))
+    }
+
+    /// The level the app gives a speaker whose level it doesn't know.
+    fn first_level(&self, k: &SpeakerId) -> u8 {
+        levels::start_level(true, None, self.levels.get(k).copied(), None, self.now.wall)
+            .expect("an unreadable speaker has a starting level")
     }
 
     fn set_welcome_level(&mut self, k: &SpeakerId, level: u8, w: &World, now: Clock, out: &mut Vec<Do>) {
@@ -502,6 +518,7 @@ impl Core {
                 if let FirstRun::Two { speaker: k, level: Some(_) } = self.first_run.clone() {
                     let limit = self.speaker_world(&k, w).and_then(|s| s.max_level).unwrap_or(100);
                     self.first_run = FirstRun::Two { speaker: k, level: Some(value.min(limit)) };
+                    self.welcome_untouched = false;
                 }
             }
             FirstRunAction::Heard | FirstRunAction::UseWithoutChecking => {
@@ -525,8 +542,7 @@ impl Core {
                 }
             }
             FirstRunAction::Close | FirstRunAction::Done => {
-                self.leave_first_run_step(out);
-                self.first_run = FirstRun::Off;
+                self.close_welcome(false, out);
                 if act == FirstRunAction::Done {
                     self.first_run_done = true;
                     out.push(Do::Save);
@@ -535,6 +551,7 @@ impl Core {
             FirstRunAction::StartAtSignIn(on) => out.push(Do::StartAtSignIn(on)),
             FirstRunAction::ShowAgain => {
                 self.leave_first_run_step(out);
+                self.welcome_left = None;
                 self.first_run = FirstRun::One;
                 self.welcome_heard = None;
                 self.first_run_done = false;
@@ -542,6 +559,61 @@ impl Core {
             }
         }
         Ok(Effect::Done)
+    }
+
+    /// The welcome ends until the next start. Where its window closed
+    /// (`window`), a test chime nobody answered waits for the window to
+    /// show again; a close chosen in the welcome leaves none.
+    pub(super) fn close_welcome(&mut self, window: bool, out: &mut Vec<Do>) {
+        let left = if window { self.unanswered_test() } else { None };
+        self.leave_first_run_step(out);
+        self.first_run = FirstRun::Off;
+        self.welcome_left = left;
+    }
+
+    /// The welcome comes back for `left` when the window shows: not once
+    /// the sound went somewhere else meanwhile.
+    fn resumes(&self, left: &WelcomeLeft) -> bool {
+        self.first_run == FirstRun::Off && !self.first_run_done && self.place == left.place && self.switch.is_none()
+    }
+
+    /// A test chime of the welcome waits for its window: see [`WelcomeLeft`].
+    pub(super) fn welcome_waits(&self) -> bool {
+        self.welcome_left.as_ref().is_some_and(|left| self.resumes(left))
+    }
+
+    /// The welcome's test chime that waits for the person: on its way or
+    /// asked about, ended without playing, or played and not yet answered.
+    fn unanswered_test(&self) -> Option<WelcomeLeft> {
+        let failed = self.pick_failed.clone().filter(|(p, _)| self.first_run_failure(p));
+        let waits = match &self.first_run {
+            FirstRun::One => {
+                failed.is_some()
+                    || self.chime.as_ref().is_some_and(|c| c.by == SwitchBy::FirstRun)
+                    || self.confirm.as_ref().is_some_and(|c| c.by == SwitchBy::FirstRun)
+            }
+            FirstRun::Two { level, .. } => level.is_some(),
+            FirstRun::Off | FirstRun::Three(_) => false,
+        };
+        waits.then(|| WelcomeLeft { step: self.first_run.clone(), failed, place: self.place.clone() })
+    }
+
+    /// The window shows again. A test chime that closing the window left
+    /// unanswered stays a test: the welcome is back where it stood, and
+    /// its rows play the chime as they did. Not after the person chose
+    /// where the sound plays meanwhile.
+    pub(super) fn resume_welcome(&mut self, w: &World) {
+        let Some(left) = self.welcome_left.take() else { return };
+        if !self.resumes(&left) {
+            return;
+        }
+        self.first_run = match left.step {
+            FirstRun::Two { speaker, level } if self.speaker_world(&speaker, w).is_some() => FirstRun::Two { speaker, level },
+            _ => FirstRun::One,
+        };
+        if self.pick_failed.is_none() && self.first_run == FirstRun::One {
+            self.pick_failed = left.failed;
+        }
     }
 
     /// A connection the core asked for ended.
@@ -700,7 +772,16 @@ impl Core {
                 self.rec(&k).last_try = None;
                 self.rec(&k).busy = None;
                 if self.first_run == FirstRun::One && by == SwitchBy::FirstRun {
-                    self.first_run = FirstRun::Two { speaker: k, level: job.welcome_level };
+                    // The slider starts where the chime played: at the level
+                    // asked for, else at the speaker's own as it gave it,
+                    // else where the app's first level would be. Only the
+                    // first was set from this PC.
+                    let speaker = self.speaker_world(&k, w);
+                    let own = speaker.and_then(|s| s.level.or(s.chime_level));
+                    let level = job.welcome_level.or(own).unwrap_or_else(|| self.first_level(&k));
+                    let level = level.min(speaker.and_then(|s| s.max_level).unwrap_or(100));
+                    self.welcome_untouched = job.welcome_level.is_none();
+                    self.first_run = FirstRun::Two { speaker: k, level: Some(level) };
                 }
                 return;
             }

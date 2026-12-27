@@ -1276,6 +1276,83 @@ fn a_delay_button_near_the_sonos_limit_names_the_change_it_makes() {
     }
 }
 
+/// The rule the delay buttons keep: an enabled button names the amount it
+/// applies, in the panel and on the phone page, so that the same amount in
+/// the other row takes it back. Checked at every setting a speaker can have.
+/// And a row never offers one thing twice: where no more than the small
+/// step is left before the limit, the small button applies all of it and
+/// the large one stays in its place, greyed, under its usual amount.
+#[test]
+fn every_enabled_delay_button_applies_the_amount_it_names() {
+    use crate::delay::{setting, Kind, Request};
+    let at = |change: i32| {
+        let mut native = setting(Kind::Upnp, &Default::default(), &Default::default(), &Default::default());
+        native.change_ms = change;
+        native
+    };
+    let limits = at(0).limits.unwrap();
+    let mut s = scene();
+    s.speakers[0].ways[0].delay = SpeakerDelay::asked(at(0).own_ms);
+    s.speakers[0].ways[0].range = DelayRange { max_removed_ms: limits.remove_ms, max_added_ms: limits.add_ms };
+    let (mut checked, mut cut, mut greyed) = (0, 0, 0);
+    let mut change = -(limits.remove_ms as i32);
+    while change <= limits.add_ms as i32 {
+        s.speakers[0].ways[0].delay.change_ms = change;
+        let controls = delay(view(&s).about);
+        let phone = crate::model::phone::status(&crate::model::view::view(s.clone(), None, false, 1)).delay.expect("the phone page's delay");
+        assert_eq!(controls.rows.len(), phone.columns.len());
+        for (row, column) in controls.rows.iter().zip(&phone.columns) {
+            assert_eq!(row.enabled, column.enabled, "at {change} ms");
+            assert!(row.enabled || !row.large_enabled, "at {change} ms a disabled row offers its large step");
+            assert_eq!((column.buttons[0].enabled, column.buttons[1].enabled), (row.large_enabled, row.enabled), "at {change} ms the phone page and the panel offer different buttons");
+            if !row.enabled { continue; }
+            let mut applied = Vec::new();
+            for (act, step, nominal, offered) in [(&row.large, &column.buttons[0], s.steps.large_ms, row.large_enabled), (&row.small, &column.buttons[1], s.steps.small_ms, true)] {
+                let Command::ChangeDelay { step: asked, .. } = &act.command else { panic!("a delay button changes the delay") };
+                if !offered {
+                    // Greyed in its place, under its usual amount.
+                    assert_eq!(act.label, format!("{nominal} ms"), "at {change} ms");
+                    assert_eq!(step.ms, nominal, "at {change} ms");
+                    greyed += 1;
+                    continue;
+                }
+                let (request, back) = match asked {
+                    DelayStep::Remove(ms) => (Request::Remove(*ms), Request::Add(*ms)),
+                    DelayStep::Add(ms) => (Request::Add(*ms), Request::Remove(*ms)),
+                    other => panic!("a delay button asked for {other:?}"),
+                };
+                let (after, _) = at(change).after(request).expect("an enabled button changes the delay");
+                let moved = (after - change).unsigned_abs();
+                assert!(moved > 0, "at {change} ms an enabled button changes nothing");
+                assert_eq!(act.label, format!("{moved} ms"), "at {change} ms the panel's button names another amount than it applies");
+                assert_eq!(step.ms, moved, "at {change} ms the phone page asks for another amount than it applies");
+                assert!(step.label.starts_with(&format!("{moved} ms ")), "at {change} ms the phone page says {:?} and applies {moved} ms", step.label);
+                assert_eq!(at(after).after(back).map(|(to, _)| to), Some(change), "at {change} ms the same amount in the other row doesn't take {} back", act.label);
+                checked += 1;
+                if moved < nominal { cut += 1; } else { assert_eq!(moved, nominal, "at {change} ms"); }
+                applied.push((moved, act.label.clone(), act.spoken.clone(), step.label.clone()));
+            }
+            // The buttons a row offers differ in what they do and say. The
+            // large one is missing only where the small one already goes
+            // all the way to the limit.
+            match applied.as_slice() {
+                [large, small] => {
+                    assert!(large.0 > small.0, "at {change} ms the row offers {} ms twice", small.0);
+                    assert!(large.1 != small.1 && large.2 != small.2 && large.3 != small.3, "at {change} ms two buttons of a row read the same: {large:?}");
+                }
+                [(moved, ..)] => {
+                    let limit = if matches!(row.small.command, Command::ChangeDelay { step: DelayStep::Remove(_), .. }) { -(limits.remove_ms as i32) } else { limits.add_ms as i32 };
+                    assert_eq!(change.abs_diff(limit), *moved, "at {change} ms the large step is greyed though the small one stops short of the limit");
+                    assert!(*moved <= s.steps.small_ms, "at {change} ms");
+                }
+                other => panic!("at {change} ms an enabled row offers {other:?}"),
+            }
+        }
+        change += 5;
+    }
+    assert!(checked > 0 && cut > 0 && greyed > 0, "{checked} buttons checked, {cut} of them near a limit, {greyed} greyed in their place");
+}
+
 #[test]
 fn delay_limits_fixed_progress_and_dimmed_states() {
     let mut s = scene();

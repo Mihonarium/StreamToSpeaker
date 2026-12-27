@@ -127,6 +127,7 @@ impl Core {
             window_close_explained: self.window_close_explained,
             first_run,
             heard_at_welcome,
+            welcome_waits: self.welcome_waits(),
         }
     }
 

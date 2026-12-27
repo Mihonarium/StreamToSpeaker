@@ -117,6 +117,9 @@ pub struct SpeakerWorld {
     pub follows_airplay_clock: bool,
     /// Its level now, where it can be read.
     pub level: Option<u8>,
+    /// The level it gave when it was asked as the last test chime played
+    /// on it, while it isn't where the sound plays.
+    pub chime_level: Option<u8>,
     /// *Maximum volume from this PC*.
     pub max_level: Option<u8>,
     /// The network it was last found on.
@@ -152,6 +155,7 @@ impl SpeakerWorld {
             level_unreadable: false,
             follows_airplay_clock: false,
             level: None,
+            chime_level: None,
             max_level: None,
             network: None,
             only_from_window: false,

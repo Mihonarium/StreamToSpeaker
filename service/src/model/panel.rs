@@ -232,6 +232,11 @@ pub struct DelayRow {
     pub small: Act,
     pub large: Act,
     pub enabled: bool,
+    /// The large step is offered too. Not where no more than the small
+    /// step is left before the limit: it could only do what the small
+    /// button does, and would be that button a second time. It stays in
+    /// its place, greyed, under its usual amount.
+    pub large_enabled: bool,
 }
 
 pub fn panel(scene: &Scene) -> Panel {
@@ -1085,7 +1090,16 @@ pub(crate) fn delay_about(scene: &Scene, id: &SpeakerId) -> About {
     let lower = target <= i64::from(min_ms) || at_limit(DelayStep::Remove(1));
     let upper = target >= i64::from(max_ms) || at_limit(DelayStep::Add(1));
     let row = |remove| {
-        let button = |ms| {
+        // A step that would pass the speaker's limit stops at it. The
+        // button names and asks for what is left before the limit, so that
+        // the same amount in the other row takes it back.
+        let room = if remove { target - i64::from(min_ms) } else { i64::from(max_ms) - target };
+        let enabled = !dimmed && current.applies != Applies::Fixed && !(if remove { lower } else { upper });
+        // What is left is no more than the small step: the small button
+        // applies all of it, and the large one has nothing of its own.
+        let large_enabled = enabled && !(room > 0 && room <= i64::from(scene.steps.small_ms));
+        let button = |step_ms: u32, offered: bool| {
+            let ms = if room > 0 && offered { i64::from(step_ms).min(room) as u32 } else { step_ms };
             let (step, spoken) = if remove {
                 (DelayStep::Remove(ms), t!(lang, RemoveMs, ms = ms))
             } else {
@@ -1111,11 +1125,10 @@ pub(crate) fn delay_about(scene: &Scene, id: &SpeakerId) -> About {
             } else {
                 t!(lang, AddBare)
             },
-            small: button(scene.steps.small_ms),
-            large: button(scene.steps.large_ms),
-            enabled: !dimmed
-                && current.applies != Applies::Fixed
-                && !(if remove { lower } else { upper }),
+            small: button(scene.steps.small_ms, true),
+            large: button(scene.steps.large_ms, large_enabled || !enabled),
+            enabled,
+            large_enabled,
         }
     };
     let progress = if here { scene.progress } else { Progress::Settled };

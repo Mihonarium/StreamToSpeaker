@@ -40,7 +40,7 @@ pub use io::{
 };
 pub use kept::{Kept, KeptHeadphones, KeptLevel, KeptNote};
 
-use crate::model::command::{Command, Effect, Refusal, Surface};
+use crate::model::command::{Command, Effect, FirstRunAction, Refusal, Surface};
 use crate::model::situation::{
     Ahead, Away, Cause, Clock, Confirm, NetJoined, Note, PickFailed, Popup, RoutingQuestion, Shown, SwitchBy, SwitchFrom, WallTime,
     WayChoice,
@@ -242,6 +242,18 @@ enum FirstRun {
     Three(SpeakerId),
 }
 
+/// A test chime of the welcome that the person hadn't answered when its
+/// window closed: where the welcome stood, to go on from there when they
+/// come back. Only the window's close leaves one: a close chosen in the
+/// welcome (*Use this PC for now*, *Close*) ends the setup.
+#[derive(Clone, Debug, PartialEq)]
+struct WelcomeLeft {
+    step: FirstRun,
+    /// What the chime ended with, where it didn't play.
+    failed: Option<(PickFailed, bool)>,
+    place: Option<SpeakerId>,
+}
+
 /// A change of Windows' default that may still turn out to be Windows'
 /// own doing (an output comes or goes within the window).
 #[derive(Clone, Debug, PartialEq)]
@@ -344,6 +356,12 @@ pub struct Core {
     /// The speaker whose chime the person said they heard at the welcome
     /// steps (*I heard it*), since the steps began.
     welcome_heard: Option<SpeakerId>,
+    /// The welcome's slider stands where the test speaker's own level is
+    /// (or is taken to be) and nobody moved it: the chime played without a
+    /// level set from this PC, and none is set until the slider is moved.
+    welcome_untouched: bool,
+    /// See [`WelcomeLeft`].
+    welcome_left: Option<WelcomeLeft>,
     window_close_explained: bool,
     /// A chime on its way: its job, its speaker, and whether the app's own
     /// windows asked for it.
@@ -438,6 +456,8 @@ impl Core {
             first_run: if first_run_done { FirstRun::Off } else { FirstRun::One },
             first_run_done,
             welcome_heard: None,
+            welcome_untouched: false,
+            welcome_left: None,
             window_close_explained: kept.window_close_explained,
             chime: None,
             gen: 0,
@@ -799,6 +819,14 @@ impl Core {
 
     fn handle(&mut self, from: Surface, cmd: &Command, w: &World, now: Clock, out: &mut Vec<Do>) -> Result<Effect, Refusal> {
         let who = Asker::of(from);
+        // A welcome test that the window's close left waits for the window.
+        // A choice of where the sound plays while the window is closed is
+        // the person going on without it.
+        if self.welcome_left.is_some() && matches!(cmd, Command::Switch { .. } | Command::SwitchOutput(_) | Command::StayOnThisPc
+            | Command::PlayOnSpeaker(_) | Command::PlayTakingOver(_) | Command::TryAgain(_)
+            | Command::PlayWhenListed { .. } | Command::PlayAfterPairing { .. } | Command::FirstRunAction(_)) {
+            self.welcome_left = None;
+        }
         match cmd {
             Command::PlayWhenListed { speaker, .. } => self.switch_request(speaker.clone(), None, SwitchBy::Switch, who, false, w, now, out),
             Command::Switch { place, way } => match place.speaker() {
@@ -836,6 +864,12 @@ impl Core {
             Command::PlayOnSpeaker(k) => {
                 if !self.paused_at_speaker || self.place.as_ref() != Some(k) { return Err(Refusal::ControlChanged); }
                 self.switch_request(k.clone(), None, SwitchBy::TryAgain, who, false, w, now, out)
+            }
+            // In the welcome a speaker is tried with its chime, and trying
+            // it again from the app's windows (Help's button) is that chime
+            // again: the sound stays where it is until *I heard it*.
+            Command::TryAgain(k) if self.first_run == FirstRun::One && who.in_window => {
+                self.first_run_action(FirstRunAction::Chime(k.clone()), who, w, now, out)
             }
             Command::TryAgain(k) => self.switch_request(k.clone(), None, SwitchBy::TryAgain, who, false, w, now, out),
             Command::CancelSwitch => {
@@ -884,9 +918,17 @@ impl Core {
             Command::WindowOpened => {
                 self.window_open = true;
                 self.keep_no_speaker_popup();
+                self.resume_welcome(w);
                 Ok(Effect::Done)
             }
             Command::WindowClosed => {
+                // The window closed with the welcome open: the welcome ends
+                // until the next start, and a test chime nobody answered
+                // waits for the window. The shell says so with this command
+                // alone, so no other close is taken for the window's.
+                if self.first_run != FirstRun::Off {
+                    self.close_welcome(true, out);
+                }
                 self.window_open = false;
                 self.no_speaker_chosen = false;
                 // Counted as told once it has shown: while another pop-up or

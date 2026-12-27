@@ -327,12 +327,12 @@ impl<'a> Layout<'a> {
                         t.font(SMALL),
                         ink(d.dimmed || !row.enabled, t.c.text, t),
                     );
-                    for (x, a) in [(SMALL_AMOUNT, &row.small), (LARGE, &row.large)] {
+                    for (x, a, enabled) in [(SMALL_AMOUNT, &row.small, row.enabled), (LARGE, &row.large, row.large_enabled)] {
                         out.button(
                             ui,
                             rect(o, x, y, AMOUNT, AMOUNT_H),
                             a,
-                            row.enabled && !d.dimmed,
+                            enabled && !d.dimmed,
                             true,
                         );
                     }

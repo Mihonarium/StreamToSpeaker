@@ -799,6 +799,45 @@ fn with_speaker(app: &crate::app::App) -> String {
     app.add_manual_speaker(crate::manual_speakers::ManualKind::AirPlay, "Garage", "192.0.2.40", "7000").unwrap()
 }
 
+/// What the app tells the page that adds a speaker by its address: *Added*
+/// only while that speaker is in the list, and of the ways that answer at
+/// an address only those that aren't in the list yet.
+#[test]
+fn an_added_speaker_is_added_while_it_is_listed_and_only_new_ways_are_offered() {
+    use crate::manual_speakers::ManualKind;
+    use crate::settings::real::found_at;
+    let (app, port, _) = real();
+    let by_hand = || port.act(Act::AddByHand { airplay: true, host: "192.0.2.40".into(), port: String::new(), description: String::new(), name: "Garage".into() });
+    by_hand();
+    let Probe::Added(id) = port.probe() else { panic!("not added: {:?}", port.probe()) };
+    assert!(app.find_manual_speaker(&id).is_some());
+    assert_eq!(port.probe(), Probe::Added(id.clone()), "added, while it is in the list");
+    // Removed, it is added no longer, and the same entry adds it again.
+    app.remove_manual_speaker(&id);
+    assert_eq!(port.probe(), Probe::Idle, "the page is still told that a removed speaker is added");
+    by_hand();
+    assert_eq!(port.probe(), Probe::Added(id.clone()));
+    // Sent once more while it is in the list, the entry is refused in the
+    // app's words (the page doesn't let it be sent).
+    by_hand();
+    assert_eq!(port.probe(), Probe::Invalid("That speaker is already in the list.".into()));
+
+    // The ways that answer at an address, and what is in the list.
+    let way = |kind, way, delay_ms| Found { name: "Garage".into(), kind, delay_ms, way };
+    let both = || vec![way(SpeakerKind::Sonos, Way::Upnp, 200), way(SpeakerKind::AirPlay, Way::AirPlay, 2000)];
+    let listed = |app: &crate::app::App| app.user_config.lock().unwrap().manual_speakers.clone();
+    let address = "192.0.2.41";
+    assert_eq!(found_at(address, both(), &listed(&app)), Probe::Found { address: address.into(), ways: both() });
+    assert_eq!(found_at(address, Vec::new(), &listed(&app)), Probe::Nothing { address: address.into() });
+    app.add_manual_speaker(ManualKind::AirPlay, "Garage", address, "7000").unwrap();
+    assert_eq!(found_at(address, both(), &listed(&app)), Probe::Found { address: address.into(), ways: vec![both().remove(0)] },
+        "the way that is in the list is offered again");
+    app.add_manual_speaker(ManualKind::Upnp, "Garage", &format!("http://{address}:1400/xml/device_description.xml"), "").unwrap();
+    assert_eq!(found_at(address, both(), &listed(&app)), Probe::Invalid("That speaker is already in the list.".into()));
+    // Another address is another speaker.
+    assert_eq!(found_at("192.0.2.42", both(), &listed(&app)), Probe::Found { address: "192.0.2.42".into(), ways: both() });
+}
+
 #[test]
 fn a_search_error_is_reported_until_the_next_search_starts() {
     let (app, settings, _) = real();
@@ -1317,7 +1356,7 @@ fn the_chime_check_tracks_only_the_chosen_attempt_and_accepts_a_late_fetch() {
     let speaker = crate::model::SpeakerId::new("office");
     let ip = "127.0.0.1".parse().unwrap();
     let play = |age| ChimeEvidence::Play { accepted: Instant::now() - Duration::from_secs(age), ip };
-    *app.hub.chime.lock().unwrap() = Some(ChimeAttempt { samples: Default::default(), gen: 8, speaker: speaker.clone(), fetched: false, evidence: play(1) });
+    *app.hub.chime.lock().unwrap() = Some(ChimeAttempt { level: None, muted: None, samples: Default::default(), gen: 8, speaker: speaker.clone(), fetched: false, evidence: play(1) });
     assert_eq!(settings.chime_check(&crate::model::SpeakerId::new("kitchen")), ChimeCheck::Unknown);
     assert_eq!(settings.chime_check(&speaker), ChimeCheck::Waiting);
     app.hub.chime_evidence(7, play(10));

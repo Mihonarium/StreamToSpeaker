@@ -171,6 +171,10 @@ pub struct Step {
     /// `remove` or `add`, for `POST /api/delay`.
     pub change: &'static str,
     pub ms: u32,
+    /// The button can be pressed. The larger step can't where no more than
+    /// the smaller one is left before the limit: it stays in its place,
+    /// greyed.
+    pub enabled: bool,
 }
 
 /// The phone sends the displayed delay as `delay_ms` to `POST /phone/delay`.
@@ -544,18 +548,21 @@ impl<'a> Page<'a> {
             DelayHead::One(_) => None,
         };
         let column = |row: &DelayRow| {
-            let step = |act: &Act| match &act.command {
-                Command::ChangeDelay { step: DelayStep::Remove(ms), .. } => {
-                    Some(Step { label: t!(lang, RemoveMs, ms = *ms), change: "remove", ms: *ms })
+            let step = |(act, enabled): (&Act, bool)| {
+                let enabled = enabled && !d.dimmed;
+                match &act.command {
+                    Command::ChangeDelay { step: DelayStep::Remove(ms), .. } => {
+                        Some(Step { label: t!(lang, RemoveMs, ms = *ms), change: "remove", ms: *ms, enabled })
+                    }
+                    Command::ChangeDelay { step: DelayStep::Add(ms), .. } => {
+                        Some(Step { label: t!(lang, AddMs, ms = *ms), change: "add", ms: *ms, enabled })
+                    }
+                    _ => None,
                 }
-                Command::ChangeDelay { step: DelayStep::Add(ms), .. } => {
-                    Some(Step { label: t!(lang, AddMs, ms = *ms), change: "add", ms: *ms })
-                }
-                _ => None,
             };
             Column {
                 question: row.question.clone(),
-                buttons: [&row.large, &row.small].into_iter().filter_map(step).collect(),
+                buttons: [(&row.large, row.large_enabled), (&row.small, row.enabled)].into_iter().filter_map(step).collect(),
                 enabled: row.enabled && !d.dimmed,
             }
         };

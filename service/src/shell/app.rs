@@ -233,6 +233,7 @@ pub fn run(opts: ShellOptions, wiring: Wiring) -> anyhow::Result<()> {
                 tray_tickets: Vec::new(),
                 started: false,
                 first_run: None,
+                welcome_waited: false,
                 root_seen: None,
                 closing: false,
                 stall: super::StallWatch::default(),
@@ -359,6 +360,9 @@ struct Shell {
     started: bool,
     /// The previous scene, to raise the window when first run is requested again.
     first_run: Option<bool>,
+    /// The last situation said a test chime of the welcome waits for the
+    /// window.
+    welcome_waited: bool,
     /// The root window's visibility and extended style bits the log last
     /// named.
     root_seen: Option<(bool, u32)>,
@@ -451,7 +455,9 @@ impl Shell {
     /// Open the panel, or give it the focus if it is open; `why` is for
     /// the log.
     fn open_panel(&mut self, ctx: &egui::Context, icon: Option<super::placement::PxRect>, why: &str) {
-        if super::main_window::tray_opens_window(self.opts.tray, self.port.snapshot().scene.situation.first_run.as_ref()) {
+        let snap = self.port.snapshot();
+        let situation = &snap.scene.situation;
+        if super::main_window::tray_opens_window(self.opts.tray, situation.first_run.as_ref(), situation.welcome_waits) {
             self.open_window(ctx, true);
             return;
         }
@@ -490,7 +496,7 @@ impl Shell {
             w.pages = self.memory.reopen(self.now, |(v, _)| v.holds_unused_text());
             w
         });
-        window.sync_first_run(self.port.snapshot().scene.situation.first_run.as_ref());
+        window.sync_first_run(&self.port.snapshot().scene.situation);
         if home { window.home(); }
         if already_open {
             for c in super::main_window::foreground_commands() { ctx.send_viewport_cmd_to(main_id(), c); }
@@ -863,10 +869,14 @@ impl eframe::App for Shell {
             super::content::with_connection_prompt(&mut snap);
         }
         let first_run = snap.scene.situation.first_run.is_some();
-        if self.first_run == Some(false) && first_run {
+        // A new welcome takes the window. One that is back for a test chime
+        // left unanswered came with the window the person opened: it goes
+        // under what they opened it for, and opens nothing by itself.
+        if super::main_window::welcome_takes_window(self.first_run, self.welcome_waited, first_run) {
             self.open_window(ctx, true);
         }
         self.first_run = Some(first_run);
+        self.welcome_waited = snap.scene.situation.welcome_waits;
 
         let mut sent: Vec<(Surface, Command)> = Vec::new();
         while let Ok(ev) = self.tray_rx.try_recv() {

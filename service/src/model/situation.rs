@@ -680,6 +680,11 @@ pub struct Situation {
     /// its speaker (*I heard it*). The step says the speaker plays this
     /// PC's sound only on their word, not on the connection's.
     pub heard_at_welcome: bool,
+    /// The welcome's window closed on a test chime nobody answered, and the
+    /// person chose nothing since: the test waits for the window, which
+    /// shows the welcome where it stood. Until then the tray icon opens
+    /// the window, as it does during the welcome.
+    pub welcome_waits: bool,
 }
 
 impl Situation {

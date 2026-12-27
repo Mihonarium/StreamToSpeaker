@@ -85,6 +85,7 @@ pub fn scene() -> Scene {
             window_close_explained: false,
             first_run: None,
             heard_at_welcome: false,
+            welcome_waits: false,
         },
         outputs: vec![output],
         speakers: vec![seen(kitchen(), "Kitchen")],

@@ -130,7 +130,7 @@ fn ordinary_in(ui: &mut Ui, sample: &str, page: Option<crate::model::Open>, body
     crate::ui::look::set_focus_visible(ui.ctx(), snap.scene.situation.first_run.is_some() && page.is_none());
     let mut window = MainWindow::new(None, None);
     let page_state = egui::Id::new(("window-page", sample));
-    window.sync_first_run(snap.scene.situation.first_run.as_ref());
+    window.sync_first_run(&snap.scene.situation);
     if let Some((_, state)) = &mut window.welcome {
         *state = ui.ctx().data(|d| d.get_temp(page_state)).unwrap_or_default();
     }

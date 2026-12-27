@@ -32,6 +32,9 @@ pub struct MissingView {
     description: String,
     /// The name of the speaker last added, for the line that says so.
     pub(super) added: Option<String>,
+    /// The speaker last added was one of the ways that answered at its
+    /// address: *Add* looks the address up again, for the other way.
+    other_way: bool,
     /// Put the keyboard in the address field (opened to add a speaker).
     focus_address: bool,
     focus_networks: bool,
@@ -51,6 +54,7 @@ impl MissingView {
             port_typed: String::new(),
             description: String::new(),
             added: None,
+            other_way: false,
             focus_address: false,
             focus_networks: false,
             target: None,
@@ -212,20 +216,26 @@ impl ViewContent for MissingView {
             }
         }
         thin(ui);
-        self.address_part(ui, lang);
+        self.address_part(ui, lang, snap, ask);
     }
 
     fn holds_unused_text(&self) -> bool {
         [&self.address, &self.port_typed, &self.description].iter().any(|field| !field.is_empty())
-            && !(self.added.is_some() && matches!(self.port.probe(), Probe::Added))
+            && !(self.added.is_some() && matches!(self.port.probe(), Probe::Added(_)))
     }
 }
 
 impl MissingView {
     /// *Add a speaker by its address*: the field and *Add*; the result in
-    /// place.
-    fn address_part(&mut self, ui: &mut Ui, lang: crate::model::text::Lang) {
+    /// place. What was added isn't sent again until something in it is
+    /// changed: the next thing offered is to try the new speaker. That
+    /// holds while the speaker is in the list (removed, the page no longer
+    /// says *Added*, and the entry can be sent again), and for the way it
+    /// was added by: where the address answered in two ways, *Add* looks
+    /// it up again for the other one.
+    fn address_part(&mut self, ui: &mut Ui, lang: crate::model::text::Lang, snap: &Snapshot, ask: &mut dyn FnMut(Ask)) {
         let probe = self.port.probe();
+        let sent = self.added.is_some() && matches!(probe, Probe::Added(_)) && !self.other_way;
         plain(ui, &w!(lang, SetAddByItsAddress));
         sentence(ui, &w!(lang, SetAddressWhere));
         let add = w!(lang, SetAddButton);
@@ -239,7 +249,7 @@ impl MissingView {
                 + 34.0;
             let field_w = if self.by_hand { ui.available_width() } else { (ui.available_width() - button_w - 8.0).max(80.0) };
             let r = TextField::new(&mut self.address, &w!(lang, SetAddress)).hint(&w!(lang, SetAddressHint)).width(field_w).show(ui);
-            if r.changed() { self.added = None; self.adding = false; }
+            if r.changed() { self.added = None; self.adding = false; self.other_way = false; }
             if std::mem::take(&mut self.focus_address) {
                 r.request_focus();
                 r.scroll_to_me(Some(egui::Align::Center));
@@ -251,7 +261,7 @@ impl MissingView {
             let checking = matches!(probe, Probe::Checking { .. });
             // At the right edge, whatever its width turns out to be.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if Button::standard(&add).enabled(!self.address.trim().is_empty() && !checking).show(ui).clicked() {
+                if Button::standard(&add).enabled(!self.address.trim().is_empty() && !checking && !sent).show(ui).clicked() {
                     go = true;
                 }
             });
@@ -260,15 +270,16 @@ impl MissingView {
             if Button::link(&w!(lang, SetFindDetailsLink)).show(ui).clicked() {
                 self.by_hand = false;
             } else {
-                self.by_hand_fields(ui, lang, go);
-                if let Some(name) = self.added.as_ref().filter(|_| matches!(probe, Probe::Added)) {
+                self.by_hand_fields(ui, lang, go, sent);
+                if let (Some(name), Probe::Added(id)) = (&self.added, &probe) {
                     marked(ui, Mark::Done, Tone::Secondary, &w!(lang, SetAddedNamed, speaker = name), &[]);
+                    try_added(ui, lang, snap, id, ask);
                 }
                 if let Probe::Invalid(why) = &probe { marked(ui, Mark::Error, Tone::Red, why, &[]); }
             }
             return;
         }
-        if go && !self.address.trim().is_empty() && !matches!(probe, Probe::Checking { .. }) {
+        if go && !sent && !self.address.trim().is_empty() && !matches!(probe, Probe::Checking { .. }) {
             self.adding = true;
             self.way = None;
             self.added = None;
@@ -286,9 +297,10 @@ impl MissingView {
                 marked(ui, Mark::Error, Tone::Red, why, &[]);
             }
             Probe::Found { address, ways } => self.found(ui, lang, address, ways),
-            Probe::Added => {
+            Probe::Added(id) => {
                 if let Some(name) = &self.added {
                     marked(ui, Mark::Done, Tone::Secondary, &w!(lang, SetAddedNamed, speaker = name), &[]);
+                    try_added(ui, lang, snap, id, ask);
                 }
             }
             Probe::Idle => {}
@@ -297,6 +309,7 @@ impl MissingView {
             self.by_hand = true;
             self.adding = false;
             self.added = None;
+            self.other_way = false;
             self.port.act(Act::ResetProbe);
         }
     }
@@ -308,6 +321,7 @@ impl MissingView {
             if self.adding {
                 self.adding = false;
                 self.added = Some(first.name.clone());
+                self.other_way = false;
                 self.port.act(Act::AddFound { way: first.way, name: first.name.clone() });
             }
             let line = w!(lang, SetFoundLine, kind = &words::kind_short(lang, &first.kind), address = address, delay = &words::estimated_delay(lang, first.delay_ms));
@@ -336,18 +350,20 @@ impl MissingView {
         let label = crate::settings::widgets::fitting(ui, &add, &short);
         if Button::primary(label).accessible_name(add.clone()).show(ui).clicked() {
             self.added = Some(chosen.name.clone());
+            self.other_way = true;
             self.port.act(Act::AddFound { way, name: chosen.name.clone() });
         }
     }
 
     /// The details by hand: AirPlay or UPnP, the port or the description
     /// address, *Add*.
-    fn by_hand_fields(&mut self, ui: &mut Ui, lang: crate::model::text::Lang, enter: bool) {
+    fn by_hand_fields(&mut self, ui: &mut Ui, lang: crate::model::text::Lang, enter: bool, sent: bool) {
         gap(ui);
         let label = w!(lang, SetConnectsBy);
         let options = manual_kinds(lang);
         let refs: Vec<&str> = options.iter().map(String::as_str).collect();
         if let Some(i) = super::parts::drop_line(ui, "by-hand-kind", &label, Some(&w!(lang, SetConnectionHint)), &refs, if self.airplay { 0 } else { 1 }) {
+            if self.airplay != (i == 0) { self.added = None; }
             self.airplay = i == 0;
         }
         let detail = if self.airplay {
@@ -365,9 +381,10 @@ impl MissingView {
         };
         if detail.changed() { self.added = None; }
         let enter = enter || crate::ui::inputs::submitted(&detail);
-        let ready = if self.airplay { !self.address.trim().is_empty() } else { !self.description.trim().is_empty() };
+        let ready = !sent && if self.airplay { !self.address.trim().is_empty() } else { !self.description.trim().is_empty() };
         if Button::standard(&w!(lang, SetAddButton)).enabled(ready).show(ui).clicked() || (enter && ready) {
             self.added = Some(if self.airplay { &self.address } else { &self.description }.trim().to_string());
+            self.other_way = false;
             self.port.act(Act::AddByHand {
                 airplay: self.airplay,
                 host: self.address.trim().to_string(),
@@ -375,6 +392,29 @@ impl MissingView {
                 description: self.description.trim().to_string(),
                 name: String::new(),
             });
+        }
+    }
+}
+
+/// Under *Added Garage.*: the next thing to do with the new speaker is to
+/// try it. In the welcome that is the chime its row there plays, and the
+/// welcome goes on with it. Elsewhere it is a test chime, on the speaker's
+/// own page, where a question about the chime shows.
+fn try_added(ui: &mut Ui, lang: crate::model::text::Lang, snap: &Snapshot, id: &str, ask: &mut dyn FnMut(Ask)) {
+    use crate::model::command::FirstRunAction;
+    use crate::model::situation::FirstRunStep;
+    use crate::model::{Command, Open};
+    let id = crate::model::SpeakerId::new(id);
+    if !snap.scene.situation.speaker(&id).is_some_and(|s| s.can_chime) {
+        return;
+    }
+    if Button::standard(&w!(lang, PlayTestChime)).show(ui).clicked() {
+        if snap.scene.situation.first_run == Some(FirstRunStep::One) {
+            ask(Ask::Command(Command::FirstRunAction(FirstRunAction::Chime(id))));
+            ask(Ask::Back);
+        } else {
+            ask(Ask::Command(Command::PlayChime { speaker: id.clone(), confirmed: false }));
+            ask(Ask::Open(Open::SpeakerSettings(id)));
         }
     }
 }

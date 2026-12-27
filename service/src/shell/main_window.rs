@@ -8,7 +8,7 @@ use super::placement::{monitor_for, Monitor, PxRect};
 use super::{Ask, ViewContent};
 use crate::settings::views::FirstRunPage;
 use crate::model::command::FirstRunAction;
-use crate::model::situation::FirstRunStep;
+use crate::model::situation::{FirstRunStep, Situation};
 use crate::model::{Command, Open, Snapshot};
 use crate::surface::{grid, panel};
 use crate::ui::theme::Theme;
@@ -46,12 +46,28 @@ impl Windows {
     }
 }
 
-pub fn tray_opens_window(tray: bool, first_run: Option<&FirstRunStep>) -> bool {
-    !tray || first_run.is_some()
+/// The tray icon opens the window, not the flyout: where there is no tray,
+/// during the welcome, and while a test chime of the welcome waits for the
+/// window (`welcome_waits`). The flyout's rows would move the PC's sound;
+/// the window shows the welcome where it stood.
+pub fn tray_opens_window(tray: bool, first_run: Option<&FirstRunStep>, welcome_waits: bool) -> bool {
+    !tray || first_run.is_some() || welcome_waits
 }
 
+/// The welcome came on since the frame before (`was` is what that frame
+/// saw of it). A new welcome takes the window, which opens on it. One that
+/// is back for a test chime left unanswered (`waited`) came with the
+/// window the person opened: it takes nothing from them.
+pub fn welcome_takes_window(was: Option<bool>, waited: bool, now: bool) -> bool {
+    was == Some(false) && now && !waited
+}
+
+/// What closing the window tells the app. With a tray, that the window
+/// closed and nothing else: this ends an open welcome and keeps a test
+/// chime nobody answered, which no close chosen in the welcome does.
+/// Without a tray the app quits, the welcome closed first.
 pub fn close_commands(tray: bool, first_run: bool) -> impl Iterator<Item = Command> {
-    first_run.then_some(Command::FirstRunAction(FirstRunAction::Close)).into_iter()
+    (first_run && !tray).then_some(Command::FirstRunAction(FirstRunAction::Close)).into_iter()
         .chain([if tray { Command::WindowClosed } else { Command::Quit }])
 }
 
@@ -63,6 +79,9 @@ pub struct MainWindow {
     pub panel: panel::PanelUi,
     pub pages: Vec<OpenView>,
     pub(crate) welcome: Option<(FirstRunPage, ViewState)>,
+    /// The situation this window saw last said a test chime of the welcome
+    /// waits for the window.
+    welcome_waited: bool,
     opening_control: Option<(f64, egui::Id)>,
     restore_focus: Option<egui::Id>,
     pub geometry: Geometry,
@@ -78,6 +97,7 @@ impl MainWindow {
             panel,
             pages: Vec::new(),
             welcome: None,
+            welcome_waited: false,
             opening_control: None,
             restore_focus: None,
             geometry: Geometry::new(chosen, monitor),
@@ -91,11 +111,16 @@ impl MainWindow {
         self.pages.is_empty() && self.welcome.is_none() && !self.minimized
     }
 
-    pub(crate) fn sync_first_run(&mut self, next: Option<&FirstRunStep>) {
-        match (&mut self.welcome, next) {
+    /// The welcome is the window's root while it runs. A new welcome takes
+    /// the window. One that is back for a test chime left unanswered goes
+    /// under the pages that are open: the page the person opened the
+    /// window for stays, and *Back* shows the welcome.
+    pub(crate) fn sync_first_run(&mut self, situation: &Situation) {
+        let resumed = std::mem::replace(&mut self.welcome_waited, situation.welcome_waits);
+        match (&mut self.welcome, situation.first_run.as_ref()) {
             (Some((page, _)), Some(step)) if page.same_page(step) => page.step = step.clone(),
             (_, Some(step)) => {
-                self.home();
+                if !resumed || self.welcome.is_some() { self.home(); }
                 self.welcome = Some((FirstRunPage::new(step.clone()), ViewState::default()));
             }
             (Some(_), None) => {
@@ -174,7 +199,7 @@ impl MainWindow {
     }
 
     fn draw_column(&mut self, ui: &mut Ui, snap: &Snapshot, tray: bool, height: f32) -> Body {
-        self.sync_first_run(snap.scene.situation.first_run.as_ref());
+        self.sync_first_run(&snap.scene.situation);
         if self.pages.is_empty() {
             if let Some((view, state)) = &mut self.welcome {
                 view.tray = tray;
@@ -656,16 +681,16 @@ mod tests {
         use crate::settings::{scripted::ScriptedSettings, views::SettingsViews};
         let port = ScriptedEngine::new("pc-plain");
         let send = |act| { port.send(Surface::Panel, Command::FirstRunAction(act)); };
-        let sync = |window: &mut MainWindow| window.sync_first_run(port.snapshot().scene.situation.first_run.as_ref());
+        let sync = |window: &mut MainWindow| window.sync_first_run(&port.snapshot().scene.situation);
         let views = SettingsViews::new(std::sync::Arc::new(ScriptedSettings::new()));
         let mut main = MainWindow::new(None, None);
         let id = SpeakerId::new("kitchen");
         assert!(main.shows_panel());
-        assert!(!tray_opens_window(true, None));
+        assert!(!tray_opens_window(true, None, false));
         for finish in [A::Heard, A::UseWithoutChecking] {
             send(A::ShowAgain);
             sync(&mut main);
-            assert!(tray_opens_window(true, port.snapshot().scene.situation.first_run.as_ref()));
+            assert!(tray_opens_window(true, port.snapshot().scene.situation.first_run.as_ref(), false));
             assert!(!main.shows_panel());
             send(A::Chime(id.clone()));
             sync(&mut main);
@@ -728,6 +753,83 @@ mod tests {
             assert!(port.snapshot().scene.situation.first_run.is_none());
             assert!(port.snapshot().popup.is_some());
         }
+    }
+
+    /// A test chime of the welcome that the window's close left unanswered
+    /// waits for the window. The icon by the clock opens the window, not
+    /// the list whose rows switch; the welcome is there where it stood; and
+    /// a page the person opened the window for stays over it.
+    #[test]
+    fn an_unanswered_welcome_test_comes_back_with_the_window_under_the_page_asked_for() {
+        use crate::model::command::FirstRunAction as A;
+        use crate::settings::{scripted::ScriptedSettings, views::SettingsViews};
+        let views = SettingsViews::new(std::sync::Arc::new(ScriptedSettings::new()));
+        let port = ScriptedEngine::new("pc-welcome-chime");
+        let situation = || port.snapshot().scene.situation.clone();
+        let step = situation().first_run;
+        assert!(matches!(&step, Some(FirstRunStep::Two { level: Some(_), .. })), "{step:?}");
+        // The window's close is one command; the welcome is over for now.
+        let close = || {
+            let commands: Vec<_> = close_commands(true, situation().first_run.is_some()).collect();
+            assert_eq!(commands, [Command::WindowClosed]);
+            for c in commands { port.send(Surface::Panel, c); }
+            assert!(situation().first_run.is_none() && situation().welcome_waits);
+        };
+        close();
+        // While the test waits, the icon opens the window.
+        assert!(tray_opens_window(true, situation().first_run.as_ref(), situation().welcome_waits));
+        assert!(!tray_opens_window(true, None, false), "the icon opens the list by the clock otherwise");
+        let mut main = MainWindow::new(None, None);
+        main.sync_first_run(&situation());
+        port.send(Surface::Panel, Command::WindowOpened);
+        assert!(!situation().welcome_waits);
+        main.sync_first_run(&situation());
+        assert_eq!(main.welcome.as_ref().map(|(page, _)| &page.step), step.as_ref(), "the welcome isn't where it stood");
+        assert!(main.pages.is_empty() && !main.shows_panel());
+
+        // The window opened for a page (Settings in the icon's menu), whether
+        // the engine has answered the window's opening by then or not.
+        for answered in [false, true] {
+            close();
+            let mut main = MainWindow::new(None, None);
+            if answered { port.send(Surface::Panel, Command::WindowOpened); }
+            let waited = situation().welcome_waits;
+            main.sync_first_run(&situation());
+            main.page(views.view(&Open::Settings, &port.snapshot()).unwrap(), false);
+            if !answered { port.send(Surface::Panel, Command::WindowOpened); }
+            // The next frame: the welcome is on again.
+            assert!(situation().first_run.is_some());
+            assert!(!welcome_takes_window(Some(false), true, true), "a welcome that is back takes the window from the page");
+            if !waited { assert!(main.welcome.is_some(), "answered: the welcome was there before the page"); }
+            main.sync_first_run(&situation());
+            assert_eq!(main.pages.len(), 1, "the page the window was opened for is gone (answered first: {answered})");
+            assert_eq!(main.welcome.as_ref().map(|(page, _)| &page.step), step.as_ref());
+            main.sync_first_run(&situation());
+            assert_eq!(main.pages.len(), 1);
+            // *Back* shows the welcome.
+            main.back();
+            assert!(main.pages.is_empty() && main.welcome.is_some() && !main.shows_panel());
+        }
+
+        // A new welcome takes the window, as it did.
+        assert!(welcome_takes_window(Some(false), false, true));
+        assert!(!welcome_takes_window(None, false, true) && !welcome_takes_window(Some(true), false, true)
+            && !welcome_takes_window(Some(false), false, false));
+        let port = ScriptedEngine::new("pc-plain");
+        let mut main = MainWindow::new(None, None);
+        main.sync_first_run(&port.snapshot().scene.situation);
+        main.page(views.view(&Open::Settings, &port.snapshot()).unwrap(), false);
+        port.send(Surface::Settings, Command::FirstRunAction(A::ShowAgain));
+        main.sync_first_run(&port.snapshot().scene.situation);
+        assert!(main.pages.is_empty() && main.welcome.is_some());
+        // A choice of where the sound plays ends the wait.
+        let port = ScriptedEngine::new("pc-welcome-chime");
+        port.send(Surface::Panel, Command::WindowClosed);
+        assert!(port.snapshot().scene.situation.welcome_waits);
+        port.send(Surface::Tray, Command::StayOnThisPc);
+        assert!(!port.snapshot().scene.situation.welcome_waits);
+        port.send(Surface::Panel, Command::WindowOpened);
+        assert!(port.snapshot().scene.situation.first_run.is_none());
     }
 
     #[test]

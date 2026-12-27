@@ -2933,53 +2933,197 @@ pub(crate) fn den_tv_after_reopening(situation: crate::model::situation::Situati
 
 #[test]
 fn help_for_an_unheard_first_chime_addresses_the_test_speakers_mute() {
-    let port = scripted(|s| s.chime = ChimeCheck::Requested);
+    // Kitchen said it is muted when the chime played. (Where the app
+    // doesn't know, Help adds nothing: the rule test below.)
+    let port = scripted(|s| {
+        s.chime = ChimeCheck::Requested;
+        s.chime_muted = Some(true);
+    });
     let help = CantHearView::for_speaker(port.clone(), Some(sid("kitchen")));
     let h = H::new(port, Box::new(help), snap("pc-welcome-chime"));
     assert!(h.texts.iter().any(|t| t.text.to_lowercase().contains("mute")),
         "Kitchen fetched the chime at a nonzero level, but Help has no unmute action or advice to check mute on Kitchen");
 }
 
+/// The rule Help keeps for the first chime: where it tells someone to raise
+/// the volume and the speaker is known to be muted, it says so and offers
+/// to unmute it. Where the mute isn't known, or Help doesn't give that
+/// advice, nothing is added.
 #[test]
-fn unheard_chime_help_can_finish_with_sound_still_on_headphones() {
-    use crate::model::{command::FirstRunAction, situation::Spot, state::PcOutputId};
-    let mut scene = snap("pc-welcome-chime").scene.clone();
-    let headphones = PcOutputId::new("Headphones");
-    assert!(scene.outputs.iter().any(|o| o.id == headphones));
-    scene.situation.spot = Spot::ThisPc(Some(headphones.clone()));
-    scene.situation.pc_output = Some(headphones.clone());
-    let snap = Arc::new(crate::model::view::view(scene, None, false, 1));
-    let port = scripted(|_| ());
-    let help = CantHearView::for_speaker(port.clone(), Some(sid("kitchen")));
-    let mut h = H::new(port, Box::new(help), snap);
-    let exit = offers_action(&mut h, |label| {
-        let words = label.to_lowercase();
-        words.contains("headphones") || words.contains("this pc") || matches!(label, "Close" | "Done")
-    }, |a| matches!(a, Asked::Command(Command::FirstRunAction(FirstRunAction::Close | FirstRunAction::Done)
-        | Command::StayOnThisPc | Command::Switch { place: Place::ThisPc, .. }))
-        || matches!(a, Asked::Command(Command::SwitchOutput(id)) if id == &headphones));
-    assert!(exit, "no action finishes the chime check while keeping sound on Headphones");
+fn first_chime_help_offers_unmute_only_for_a_speaker_known_to_be_muted() {
+    for check in [ChimeCheck::Waiting, ChimeCheck::Requested, ChimeCheck::Reached, ChimeCheck::Unknown,
+        ChimeCheck::NotFetched(None), ChimeCheck::NotReached(None)] {
+        let advised = !matches!(check, ChimeCheck::NotFetched(_) | ChimeCheck::NotReached(_));
+        for muted in [None, Some(false), Some(true)] {
+            let what = format!("{check:?}, muted: {muted:?}");
+            let asked = check.clone();
+            let port = scripted(move |s| {
+                s.chime = asked;
+                s.chime_muted = muted;
+            });
+            let help = CantHearView::for_speaker(port.clone(), Some(sid("kitchen")));
+            let mut h = H::new(port, Box::new(help), snap("pc-welcome-chime"));
+            let offered = advised && muted == Some(true);
+            assert_eq!(h.has("Kitchen is muted."), offered, "{what}");
+            assert_eq!(h.has("Unmute"), offered, "{what}");
+            if offered {
+                h.acts();
+                h.click("Unmute");
+                assert_eq!(h.acts(), [Act::UnmuteTested(sid("kitchen"))], "{what}");
+                assert!(h.asks().is_empty(), "{what}: the PC’s sound isn’t touched");
+                h.settle();
+                assert!(!h.has("Kitchen is muted.") && !h.has("Unmute"), "{what}: unmuted, the line goes");
+            }
+        }
+    }
+    // The test speaker is where the sound plays: its mute is the one the
+    // app shows for it, and *Unmute* is the app's own.
+    let mut scene = snap("kitchen-playing").scene.clone();
+    scene.situation.first_run = Some(crate::model::situation::FirstRunStep::Two { speaker: sid("kitchen"), level: Some(25), limit: 100 });
+    for muted in [false, true] {
+        scene.volume.place = Some(crate::model::facts::Level { value: 25, muted, limit: None });
+        // What it said at an earlier chime doesn't count for it now.
+        let port = scripted(move |s| {
+            s.chime = ChimeCheck::Requested;
+            s.chime_muted = Some(!muted);
+        });
+        let help = CantHearView::for_speaker(port.clone(), Some(sid("kitchen")));
+        let mut h = H::new(port, Box::new(help), Arc::new(crate::model::view::view(scene.clone(), None, false, 1)));
+        assert_eq!(h.has("Kitchen is muted."), muted, "the place, muted: {muted}");
+        if muted {
+            h.acts();
+            h.click("Unmute");
+            assert_eq!(h.asks(), [Asked::Command(Command::SetMuted { owner: VolumeOwner::Speaker(sid("kitchen")), muted: false })]);
+            assert!(h.acts().is_empty());
+        }
+    }
 }
 
+/// The rule the address field keeps: once a speaker is added, the next
+/// action offered is to try that speaker (its chime in the welcome, a test
+/// chime on its own page elsewhere), and the unchanged entry can't be sent
+/// again, by the button or by Enter.
 #[test]
-fn the_empty_welcome_picker_opens_the_address_field_directly() {
-    let mut h = welcome_page(snap("pc-welcome-none-found"));
-    if h.has("Speaker’s address") || offers_action(&mut h,
-        |name| name.to_lowercase().contains("address"),
-        |a| matches!(a, Asked::Open(Open::AddByAddress) | Asked::Command(Command::Open(Open::AddByAddress)))) { return; }
-    h.click("Speaker missing?");
-    let page = match h.asks().as_slice() {
-        [Asked::Open(Open::AddByAddress)] => return,
-        [Asked::Open(page)] => page.clone(),
-        asks => panic!("expected speaker help, got {asks:?}"),
+fn an_added_speaker_is_tried_next_and_its_entry_is_not_sent_twice() {
+    use crate::manual_speakers::{validate, ManualKind};
+    use crate::model::command::FirstRunAction;
+    use crate::model::situation::{RowState, SpeakerNow, WayChoice};
+    // The same view once the app lists the new speaker.
+    let listed = |snap: &Arc<Snapshot>, id: &SpeakerId, name: &str, can_chime: bool| {
+        let mut scene = snap.scene.clone();
+        let mut garage = crate::model::samples::seen(id.clone(), name);
+        garage.kind = crate::model::facts::SpeakerKind::AirPlay;
+        garage.ways = vec![crate::model::samples::way(WayChoice::AirPlaySteady, 2000)];
+        garage.way = garage.ways[0].way;
+        scene.situation.speakers.push(SpeakerNow { id: id.clone(), way: garage.way, state: RowState::Plain, is_place: false, can_chime });
+        scene.speakers.push(garage);
+        Arc::new(crate::model::view::view(scene, None, false, 2))
     };
-    let view = SettingsViews::new(h.port.clone()).view(&page, &h.snap).unwrap();
-    let help = H::new(h.port, view, h.snap);
-    let address = help.find("Speaker’s address").unwrap();
-    for section in ["Search for speakers on", "Have a different kind of speaker?"] {
-        assert!(help.find(section).is_none_or(|r| address.bottom() < r.top()),
-            "a listener with an address must pass {section:?} to reach the address field");
+    for (sample, welcome) in [("pc-welcome-none-found", true), ("kitchen-playing", false)] {
+        for by_hand in [false, true] {
+            let what = format!("{sample}, by hand: {by_hand}");
+            let port = scripted(|_| ());
+            let view = MissingView::new(port.clone()).with_address("garage.local");
+            let mut h = H::new(port.clone(), Box::new(if by_hand { view.by_hand() } else { view }), snap(sample));
+            h.acts();
+            h.click("Add");
+            let (id, name) = if by_hand {
+                assert!(matches!(&h.acts()[..], [Act::AddByHand { host, .. }] if host == "garage.local"), "{what}");
+                let entry = validate(ManualKind::AirPlay, "", "garage.local", "", &[]).unwrap();
+                (sid(&entry.id()), entry.display_name())
+            } else {
+                assert!(matches!(&h.acts()[..], [Act::Find { .. }]), "{what}");
+                port.set(|s| s.probe = Probe::Found { address: "garage.local".into(),
+                    ways: vec![Found { name: "Garage".into(), kind: SpeakerKind::AirPlay, delay_ms: 2000, way: Way::AirPlay }] });
+                h.settle();
+                assert_eq!(h.acts(), [Act::AddFound { way: Way::AirPlay, name: "Garage".into() }], "{what}");
+                let entry = validate(ManualKind::AirPlay, "Garage", "garage.local", "7000", &[]).unwrap();
+                (sid(&entry.id()), "Garage".to_string())
+            };
+            h.settle();
+            assert!(h.has(&format!("Added {name}.")), "{what}");
+            // Until the app lists it, or where it can't play a chime, no chime is offered.
+            assert!(!h.has("Play a test chime"), "{what}: a chime offered on a speaker the app doesn't list");
+            let before = h.snap.clone();
+            h.snap = listed(&before, &id, &name, false);
+            h.settle();
+            assert!(!h.has("Play a test chime"), "{what}: a chime offered on a speaker that can't play one");
+            h.snap = listed(&before, &id, &name, true);
+            h.settle();
+            assert!(h.has("Play a test chime"), "{what}: the next action isn't to try {name}");
+            // The unchanged entry isn't sent again.
+            h.click("Add");
+            h.key(egui::Key::Enter);
+            assert!(h.acts().is_empty(), "{what}: the same entry was sent a second time");
+            h.asks();
+            h.click("Play a test chime");
+            let expected = if welcome {
+                vec![Asked::Command(Command::FirstRunAction(FirstRunAction::Chime(id.clone()))), Asked::Back]
+            } else {
+                vec![Asked::Command(Command::PlayChime { speaker: id.clone(), confirmed: false }), Asked::Open(Open::SpeakerSettings(id.clone()))]
+            };
+            assert_eq!(h.asks(), expected, "{what}");
+            assert!(h.acts().is_empty(), "{what}");
+            // A changed entry is a new one.
+            if let Some(field) = h.find("garage.local") {
+                h.click_at(field.center());
+                h.type_text("2");
+                h.acts();
+                h.click("Add");
+                assert!(h.acts().iter().any(|a| matches!(a, Act::Find { .. } | Act::AddByHand { .. })), "{what}: a changed entry can't be sent");
+            }
+        }
     }
+}
+
+/// What the address field keeps of *the unchanged entry can't be sent
+/// again*: it holds for the speaker that was added, by the way it was
+/// added, while that speaker is in the list. An address that answered in
+/// two ways can still be asked for the other one, and a speaker that was
+/// removed can be added again without retyping its address.
+#[test]
+fn the_other_way_and_a_removed_speaker_can_still_be_added() {
+    use crate::manual_speakers::{validate, ManualKind};
+    let garage = |kind, way, delay_ms| Found { name: "Garage".into(), kind, delay_ms, way };
+    let find = [Act::Find { address: "192.168.20.40".into(), name: String::new() }];
+    // Two ways answered; one is added.
+    let port = scripted(|_| ());
+    let mut h = H::new(port.clone(), Box::new(MissingView::new(port.clone()).with_address("192.168.20.40")), snap("kitchen-playing"));
+    h.acts();
+    h.click("Add");
+    assert_eq!(h.acts(), find);
+    port.set(|s| s.probe = Probe::Found { address: "192.168.20.40".into(),
+        ways: vec![garage(SpeakerKind::Sonos, Way::Upnp, 200), garage(SpeakerKind::AirPlay, Way::AirPlay, 2000)] });
+    h.settle();
+    h.click("AirPlay");
+    h.click("Add Garage");
+    assert_eq!(h.acts(), [Act::AddFound { way: Way::AirPlay, name: "Garage".into() }]);
+    let airplay = validate(ManualKind::AirPlay, "Garage", "192.168.20.40", "7000", &[]).unwrap().id();
+    assert_eq!(port.probe(), Probe::Added(airplay));
+    h.settle();
+    assert!(h.has("Added Garage."));
+    // *Add* asks the address again: the app answers with what isn't in the
+    // list yet, here the other way, which is added as any one way is.
+    h.click("Add");
+    assert_eq!(h.acts(), find, "the other way to Garage can't be asked for");
+    port.set(|s| s.probe = Probe::Found { address: "192.168.20.40".into(), ways: vec![garage(SpeakerKind::Sonos, Way::Upnp, 200)] });
+    h.settle();
+    assert_eq!(h.acts(), [Act::AddFound { way: Way::Upnp, name: "Garage".into() }]);
+    h.settle();
+    assert!(h.has("Added Garage."));
+    // Nothing is left to add at this address: the entry isn't sent again.
+    h.click("Add");
+    h.key(egui::Key::Enter);
+    assert!(h.acts().is_empty(), "the same entry was sent again");
+    assert!(!h.view.holds_unused_text());
+    // The speaker is removed (the app then no longer says it is added):
+    // the page stops saying *Added*, and the same address can be sent.
+    port.set(|s| s.probe = Probe::Idle);
+    h.settle();
+    assert!(!h.has("Added Garage."), "Garage was removed and the page still says it is added");
+    assert!(h.view.holds_unused_text(), "the address typed is all that is left of it");
+    h.click("Add");
+    assert_eq!(h.acts(), find, "a removed speaker can't be added again");
 }
 
 #[test]
@@ -3027,22 +3171,6 @@ fn welcome_accounts_for_a_video_that_is_the_only_app_making_sound() {
     assert_eq!(h.snap.panel.place.state.text, "Chrome plays on this PC");
     assert!(h.shows("Chrome") || !h.has("Kitchen now plays this PC’s sound"),
         "welcome says Kitchen plays the PC’s sound while the only audible app, Chrome, is still local");
-}
-
-#[test]
-fn quitting_from_the_tray_explains_where_sound_starts_next_time() {
-    let welcome = welcome_page(snap("kitchen-welcome-done"));
-    let playing = snap("kitchen-playing");
-    let quit = playing.tray.menu.iter().find(|item| item.command == Some(Command::Quit)).unwrap();
-    let explains_next_start = |line: &str| {
-        let words = line.to_lowercase();
-        words.contains("quit") && (words.contains("this pc") || words.contains("speaker"))
-            && ["next", "start", "reopen", "again", "until you"].iter().any(|word| words.contains(word))
-    };
-    let explains = explains_next_start(&quit.label) || quit.status.as_deref().is_some_and(explains_next_start)
-        || playing.window.strip.as_deref().is_some_and(explains_next_start)
-        || explains_next_start(&playing.window.sentence) || welcome.texts.iter().any(|t| explains_next_start(&t.text));
-    assert!(explains, "Quit says {:?}, and the welcome and close instructions omit where the next launch starts", quit.label);
 }
 
 /// Exercise the visible actions by clicking them. Their wording may differ

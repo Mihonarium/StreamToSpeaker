@@ -331,7 +331,7 @@
         setText(b, step.label);
         b.dataset.change = step.change;
         b.dataset.ms = String(step.ms);
-        b.disabled = !c.enabled;
+        b.disabled = !c.enabled || step.enabled === false;
       }
     }
     for (const [id, button, prefix] of [

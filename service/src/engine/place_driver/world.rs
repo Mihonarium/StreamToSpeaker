@@ -170,7 +170,9 @@ impl PlaceDriver {
         let kept = self.core.kept();
         self.ids.clear();
         let mut speakers = Vec::new();
+        let chimed = app.hub.chime.lock().unwrap().as_ref().and_then(|a| a.level.map(|level| (a.speaker.clone(), level)));
         for (ids, mut s) in rows {
+            s.chime_level = chimed.as_ref().filter(|(speaker, _)| *speaker == ids.id).map(|(_, level)| *level);
             s.only_from_window = ids.airplay.as_deref().is_some_and(|id| app.is_airplay_newcomer(id));
             let plays_here =
                 bound_place.map_or_else(|| bound.as_deref().is_some_and(|id| ids.has(id)), |k| *k == ids.id);

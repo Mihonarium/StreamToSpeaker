@@ -230,7 +230,10 @@ pub fn scenes() -> Vec<Scene> {
             v.port_typed = "70000".into();
             v
         })),
-        s("view-missing-by-hand-added", 0.0, |ui, _| missing_view(ui, "manual-added", |s| s.probe = Probe::Added, |v| {
+        s("view-missing-by-hand-added", 0.0, |ui, _| missing_view(ui, "manual-added", |s| {
+            let entry = crate::manual_speakers::validate(crate::manual_speakers::ManualKind::AirPlay, "", "garage.local", "", &[]).unwrap();
+            s.probe = Probe::Added(entry.id());
+        }, |v| {
             let mut v = v.by_hand().with_address("garage.local");
             v.added = Some("garage.local".into());
             v

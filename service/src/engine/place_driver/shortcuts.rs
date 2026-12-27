@@ -97,7 +97,9 @@ impl PlaceDriver {
         };
         let row = &controls.rows[usize::from(press.add)];
         if row.enabled {
-            let button = if press.large { &row.large } else { &row.small };
+            // Where the large step isn't offered, the small button applies
+            // all that is left before the limit: the large key does that.
+            let button = if press.large && row.large_enabled { &row.large } else { &row.small };
             let _ = self.command(Surface::Shortcut, &button.command);
         }
     }

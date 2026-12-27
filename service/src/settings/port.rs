@@ -54,6 +54,9 @@ pub trait SettingsPort: Send + Sync {
     fn start_delay_check(&self, connection: u64, way: crate::model::situation::WayChoice, shown_ms: u32) -> Option<crate::delay::check::Check>;
     fn finish_delay_check(&self, run: &crate::delay::check::Check, heard: crate::airplay::record::Heard) -> bool;
     fn chime_check(&self, speaker: &crate::model::SpeakerId) -> ChimeCheck;
+    /// Whether `speaker` said it was muted when the welcome's test chime
+    /// played on it. `None` where it wasn't asked or didn't say.
+    fn chime_muted(&self, speaker: &crate::model::SpeakerId) -> Option<bool>;
     fn playback_check(&self, scene: &crate::model::scene::Scene) -> PlaybackCheck;
     /// Installing the sound driver again, offered at the end of *Can't hear
     /// it?*; [`DriverAgain::Off`] where this copy can't.
@@ -813,8 +816,8 @@ pub enum Probe {
     /// The address or what was typed can't be used (today's validation
     /// words, already a sentence).
     Invalid(String),
-    /// Added; the dialog can close.
-    Added,
+    /// Added, with the new speaker's id: the page offers to try it.
+    Added(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -941,6 +944,9 @@ pub enum Act {
     TryAirPlay,
     TrySteady,
     Unmute,
+    /// Unmute the speaker the welcome's test chime played on, which isn't
+    /// where the sound plays.
+    UnmuteTested(crate::model::SpeakerId),
     SetVolume(u8),
     LookOnlyOn(String),
     OpenApiHelp,

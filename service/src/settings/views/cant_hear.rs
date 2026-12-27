@@ -259,6 +259,24 @@ impl CantHearView {
                 }
                 let check_room = !matches!(check, ChimeCheck::NotFetched(_) | ChimeCheck::NotReached(_));
                 if check_room {
+                    // The advice below is to raise the volume, which a
+                    // muted speaker doesn't answer: where the app knows it
+                    // is muted, it says so and offers to unmute it.
+                    let place = snap.scene.situation.place_speaker() == Some(speaker);
+                    let muted = if place { snap.scene.volume.place.map(|v| v.muted) } else { self.port.chime_muted(speaker) };
+                    if muted == Some(true) {
+                        check_line(ui, Found::Bad, &w!(lang, SetCheckMuted, speaker = &name), None, |ui| {
+                            if Button::standard(&w!(lang, Unmute)).show(ui).clicked() {
+                                if place {
+                                    ask(Ask::Command(Command::SetMuted { owner: volume_owner(speaker), muted: false }));
+                                } else {
+                                    self.port.act(Act::UnmuteTested(speaker.clone()));
+                                }
+                            }
+                        });
+                        // The line goes when the speaker has answered.
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+                    }
                     super::first_run::chime_volume(ui, snap, &name, *level, *limit, ask);
                     let advice = if level < limit {
                         w!(lang, FirstDidntHearLouder, speaker = &name)

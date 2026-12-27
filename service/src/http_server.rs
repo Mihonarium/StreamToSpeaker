@@ -177,6 +177,11 @@ pub(crate) struct ChimeAttempt {
     pub speaker: crate::model::SpeakerId,
     pub evidence: ChimeEvidence,
     pub fetched: bool,
+    /// What the speaker gave when it was asked once the chime played, where
+    /// it can be asked: its own level, and whether it is muted. For an
+    /// AirPlay speaker, the level its session started it at.
+    pub level: Option<u8>,
+    pub muted: Option<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -1217,7 +1222,7 @@ impl Ctx {
             if let Err(reply) = self.check_phone_control(|s| s.delay.as_ref().is_some_and(|d| {
                 if body.speaker.as_ref() != Some(&d.speaker_id) || body.connection.as_ref() != Some(&d.connection) { return false; }
                 if let Some(ms) = body.delay_ms { return d.exact.as_ref().is_some_and(|e| (e.min_ms..=e.max_ms).contains(&ms)); }
-                d.columns.iter().filter(|c| c.enabled).flat_map(|c| &c.buttons).any(|b| match b.change {
+                d.columns.iter().filter(|c| c.enabled).flat_map(|c| &c.buttons).filter(|b| b.enabled).any(|b| match b.change {
                     "remove" => body.remove_ms == Some(b.ms),
                     "add" => body.add_ms == Some(b.ms),
                     _ => false,
@@ -2711,7 +2716,7 @@ mod tests {
     #[test]
     fn only_a_get_for_this_chime_counts_even_when_it_precedes_the_play_reply() {
         let (port, hub, _server) = minimal();
-        *hub.chime.lock().unwrap() = Some(ChimeAttempt { samples: Default::default(), gen: 17, speaker: crate::model::SpeakerId::new("kitchen"),
+        *hub.chime.lock().unwrap() = Some(ChimeAttempt { level: None, muted: None, samples: Default::default(), gen: 17, speaker: crate::model::SpeakerId::new("kitchen"),
             evidence: ChimeEvidence::Unknown, fetched: false });
         for (method, play, expected) in [("HEAD", 17, false), ("GET", 16, false), ("GET", 17, true)] {
             let req = format!("{method} /chime.wav?play={play} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");

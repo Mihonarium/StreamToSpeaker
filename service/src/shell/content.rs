@@ -129,7 +129,14 @@ pub(super) fn shell_action(contents: &dyn Contents, from: crate::model::Surface,
     if matches!(from, Surface::Panel | Surface::Settings) ||
         (from == Surface::Tray && !crate::airplay::discovery::is_instance_id(password_id(snap, speaker).as_str())) {
         if let Some(dialog) = contents.before_play(speaker, way, snap) {
-            return ShellAction::Password(dialog);
+            // At the welcome's first step a retry from the app's windows is
+            // the test chime again (the engine makes it one): the password
+            // the speaker asks for goes on to the chime, not to the sound.
+            let chime = matches!(command, Command::TryAgain(_))
+                && matches!(from, Surface::Panel | Surface::Settings)
+                && snap.scene.situation.first_run == Some(crate::model::situation::FirstRunStep::One);
+            let welcome = chime.then(|| contents.open(&Open::WelcomePassword(speaker.clone()), snap, true)).flatten();
+            return ShellAction::Password(welcome.unwrap_or(dialog));
         }
     }
     ShellAction::Dispatch(command)
@@ -490,6 +497,59 @@ mod tests {
         with_connection_prompt(&mut snap);
         assert_eq!(snap.panel.list.this_pc.command, Some(Command::CancelSwitch));
         assert!(snap.tray.menu.iter().any(|r| r.checked && r.command == Some(Command::CancelSwitch)));
+    }
+
+    /// The rule the welcome keeps on the way through the shell: at its
+    /// first step, trying a speaker again from the app's windows is its
+    /// test chime again. Where the speaker asks for its password first,
+    /// the password goes on to the chime, as on the welcome's own row, and
+    /// not to a connection that moves the PC's sound.
+    #[test]
+    fn a_retry_in_the_welcome_asks_the_password_for_the_chime_not_for_the_sound() {
+        use crate::model::{situation::FirstRunStep, Command, Place, Surface};
+        use crate::settings::port::AfterPassword;
+        let office = SpeakerId::new("office");
+        // The password typed into the dialog the shell opens, and Enter.
+        let submitted = |from: Surface, command: Command, welcome: Option<FirstRunStep>| {
+            let (contents, settings) = contents();
+            let engine = ScriptedEngine::new("pc-office-needs-password");
+            let mut scene = engine.snapshot().scene.clone();
+            scene.situation.first_run = welcome;
+            engine.publish(scene);
+            let snap = engine.snapshot();
+            let ShellAction::Password(mut dialog) = shell_action(&contents, from, command, &snap) else { panic!("no password asked from {from:?}") };
+            assert!(dialog.connection_prompt());
+            let ctx = crate::ui::preview::context(crate::fonts::definitions(&[], &mut |_| None).0, crate::ui::theme::Mode::Light);
+            let mut passes = crate::shell::passes::Passes::default();
+            for frame in 0..8 {
+                let mut input = crate::ui::preview::input(dialog.sizes().0, 1.0, frame as f64 * 0.05);
+                match frame {
+                    3 => input.events.push(egui::Event::Text("secret".into())),
+                    5 => input.events.push(egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true,
+                        repeat: false, modifiers: egui::Modifiers::NONE }),
+                    _ => {}
+                }
+                let _ = ctx.run(input, |ctx| crate::shell::passes::dialog_pass(ctx, &mut passes, dialog.as_mut(), &snap));
+            }
+            match settings.take_acts().as_slice() {
+                [Act::SubmitPassword { password, after, .. }] if password == "secret" => after.clone(),
+                acts => panic!("the password wasn't submitted once: {acts:?}"),
+            }
+        };
+        let retry = || Command::TryAgain(office.clone());
+        for from in [Surface::Settings, Surface::Panel] {
+            assert_eq!(submitted(from, retry(), Some(FirstRunStep::One)), AfterPassword::Chime(office.clone()),
+                "Try Office again in the welcome, from {from:?}, connects Office and moves the sound");
+            // With the welcome over, trying again connects, as before.
+            assert_eq!(submitted(from, retry(), None), AfterPassword::Connect, "{from:?}");
+        }
+        // The engine makes a chime only of a retry from the app's windows,
+        // at the first step: everything else asks as it did.
+        assert_eq!(submitted(Surface::Tray, retry(), Some(FirstRunStep::One)), AfterPassword::Connect);
+        let two = FirstRunStep::Two { speaker: SpeakerId::new("kitchen"), level: Some(25), limit: 100 };
+        assert_eq!(submitted(Surface::Settings, retry(), Some(two)), AfterPassword::Connect);
+        let pick = Command::Switch { place: Place::Speaker(office.clone()), way: None };
+        assert_eq!(submitted(Surface::Panel, pick, Some(FirstRunStep::One)), AfterPassword::Connect);
     }
 
     #[test]

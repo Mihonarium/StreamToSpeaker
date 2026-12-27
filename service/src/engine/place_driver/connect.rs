@@ -65,6 +65,7 @@ impl PlaceDriver {
             *self.app.hub.chime.lock().unwrap() = Some(crate::http_server::ChimeAttempt {
                 samples: Default::default(),
                 gen, speaker: job.speaker.clone(), evidence: crate::http_server::ChimeEvidence::Unknown, fetched: false,
+                level: None, muted: None,
             });
         }
         let id = self.app_id(&job.speaker, job.way);
@@ -88,7 +89,8 @@ impl PlaceDriver {
         self.app.engine_connect_started(speaker.as_str(), gen);
         let server_wait_ms =
             if speaker.is_music_assistant() { self.core.server_wait_ms(job.purpose, self.clock()) } else { None };
-        let worker = Worker { app, target: id.clone(), job, own, chime_here, parked, attempt, server_wait_ms };
+        let welcome_chime = self.core.welcome_chime(gen);
+        let worker = Worker { app, target: id.clone(), job, own, chime_here, parked, attempt, server_wait_ms, welcome_chime };
         let spawned = std::thread::Builder::new().name("stream-to-speaker-connect".into()).spawn(move || {
             worker.run(&platform, tx);
         });
@@ -114,6 +116,9 @@ struct Worker {
     /// For Music Assistant: how long to wait for its server before the
     /// connection ends as not found; `None` connects without one.
     server_wait_ms: Option<u64>,
+    /// The welcome's test chime: once it plays, the speaker is asked for
+    /// its own level and mute.
+    welcome_chime: bool,
 }
 
 impl Worker {
@@ -229,7 +234,7 @@ impl Worker {
             }
         }
         if job.purpose == Purpose::Chime {
-            app.chime_beside(target, !job.look_first, job.welcome_level, job.in_window, job.gen)?;
+            app.chime_beside(target, !job.look_first, job.welcome_level, job.in_window, job.gen, self.welcome_chime)?;
             return Ok(Ended::Ready);
         }
         // Before anything is taken off the speaker that plays now: without

@@ -7472,6 +7472,40 @@ impl App {
         Ok(())
     }
 
+    /// The UPnP speaker a test chime on `id` goes to, and the id its
+    /// settings are kept under: for a Sonos room, the room that leads its
+    /// group.
+    fn upnp_for_chime(&self, id: &str) -> Option<(String, Renderer)> {
+        let (speaker, r) = self.discovery.as_ref().and_then(|d| d.find_by_id(id)).map(|r| (r.stable_id(), r)).or_else(|| {
+            self.find_manual_speaker(id).filter(|m| m.kind == ManualKind::Upnp)
+                .and_then(|m| self.manual_renderer(&m).map(|r| (m.id(), r)))
+        })?;
+        let own_udn = r.udn.clone();
+        let r = self.upnp_coordinator(r, self.find_manual_speaker(id).is_some());
+        let speaker = if own_udn == r.udn { speaker } else { r.stable_id() };
+        Some((speaker, r))
+    }
+
+    /// *Unmute* in Help for the welcome's test speaker, which isn't where
+    /// the sound plays: the speaker its chime went to is asked to unmute,
+    /// and what it said about its mute follows its answer.
+    pub(crate) fn unmute_chimed(&self, speaker: &crate::model::SpeakerId) {
+        let Some((_, r)) = self.upnp_for_chime(speaker.as_str()) else { return };
+        let result = match (r.group_volume_control_url(), r.rendering_control_control_url.as_deref()) {
+            (Some(url), _) => upnp::set_group_mute(url, false),
+            (None, Some(url)) => upnp::set_mute(url, false),
+            (None, None) => return,
+        };
+        match result {
+            Ok(()) => {
+                if let Some(a) = self.hub.chime.lock().unwrap().as_mut().filter(|a| &a.speaker == speaker) {
+                    a.muted = Some(false);
+                }
+            }
+            Err(e) => warn!("test speaker refused the unmute: {e:#}"),
+        }
+    }
+
     /// Play the test chime on speaker `id`, which isn't the place, while
     /// the place's sound goes on: a second, short session of its own,
     /// ended after the chime. A UPnP speaker is given the chime's file at
@@ -7480,7 +7514,7 @@ impl App {
     /// and then lets go. A speaker that plays something else is left
     /// alone (it gets the chime only once a person confirmed that it may
     /// stop what plays there). Runs on the caller's thread: network I/O.
-    pub(crate) fn chime_beside(self: &Arc<Self>, id: &str, confirmed: bool, level: Option<u8>, in_window: bool, gen: u64) -> Result<(), String> {
+    pub(crate) fn chime_beside(self: &Arc<Self>, id: &str, confirmed: bool, level: Option<u8>, in_window: bool, gen: u64, ask_own: bool) -> Result<(), String> {
         check_job()?;
         let _asking = crate::engine::cancel::asking_speaker();
         let name = self.speaker_name(id).unwrap_or_else(|| id.to_string());
@@ -7488,14 +7522,7 @@ impl App {
             return Err(format!("{name} is playing something else"));
         }
         check_job()?;
-        let upnp = self.discovery.as_ref().and_then(|d| d.find_by_id(id)).map(|r| (r.stable_id(), r)).or_else(|| {
-            self.find_manual_speaker(id).filter(|m| m.kind == ManualKind::Upnp)
-                .and_then(|m| self.manual_renderer(&m).map(|r| (m.id(), r)))
-        });
-        if let Some((speaker, r)) = upnp {
-            let own_udn = r.udn.clone();
-            let r = self.upnp_coordinator(r, self.find_manual_speaker(id).is_some());
-            let speaker = if own_udn == r.udn { speaker } else { r.stable_id() };
+        if let Some((speaker, r)) = self.upnp_for_chime(id) {
             let _device = self.wait_for_release(&speaker, Some(&r))?;
             let local = self.local_ip_toward(r.ip)?;
             let uri = format!("http://{}{}?play={gen}", SocketAddr::new(local, self.stream_port()), CHIME_PATH);
@@ -7516,6 +7543,28 @@ impl App {
             upnp::play(avt).map_err(refused)?;
             self.hub.chime_evidence(gen, crate::http_server::ChimeEvidence::Play { accepted: Instant::now(), ip: r.ip });
             info!("test chime on {name} beside the place");
+            if !ask_own { return Ok(()); }
+            // The welcome's chime plays. What the speaker says about its own
+            // level and mute is asked now, so that the chime never waits for
+            // it: the welcome's slider starts at that level, and Help knows
+            // a mute. One that doesn't give its level isn't asked a second
+            // time.
+            let group = r.group_volume_control_url();
+            let own = r.rendering_control_control_url.as_deref();
+            let level = match (group, own) {
+                (Some(url), _) => upnp::get_group_volume(url).ok(),
+                (None, Some(url)) => upnp::get_volume(url).ok(),
+                (None, None) => None,
+            };
+            let muted = level.and_then(|_| match (group, own) {
+                (Some(url), _) => upnp::get_group_mute(url).ok(),
+                (None, Some(url)) => upnp::get_mute(url).ok(),
+                (None, None) => None,
+            });
+            if let Some(a) = self.hub.chime.lock().unwrap().as_mut().filter(|a| a.gen == gen) {
+                a.level = level.map(|v| v.min(100) as u8);
+                a.muted = muted;
+            }
             return Ok(());
         }
         let manual = self.find_manual_speaker(id).filter(|m| m.kind == ManualKind::AirPlay);
@@ -7537,6 +7586,16 @@ impl App {
             if let Err(e) = result {
                 if crate::engine::cancel::cancelled() { session.silence(); } else { session.stop(); }
                 return Err(e);
+            }
+        }
+        // The welcome's chime: the level this session started the speaker
+        // at (its own where it gave one, else the one the app wrote) is
+        // where the welcome's slider starts. Nothing is asked for it.
+        if ask_own {
+            if let Some(level) = session.level_on_connect() {
+                if let Some(a) = self.hub.chime.lock().unwrap().as_mut().filter(|a| a.gen == gen) {
+                    a.level = Some(level.min(100) as u8);
+                }
             }
         }
         // The chime in the frames the audio loop sends, at their pace,
