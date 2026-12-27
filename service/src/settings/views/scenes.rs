@@ -131,7 +131,7 @@ pub fn scenes() -> Vec<Scene> {
         s("view-speaker-refused", 0.0, speaker_kitchen),
         s("view-speaker-allowed", 1600.0, speaker_allowed),
         s("view-settings-update-offered", 1150.0, settings_update),
-        s("view-settings-update-ready", 1080.0, |ui, _| settings_view(ui, "settings-update-ready", |s| {
+        s("view-settings-update-ready", 0.0, |ui, _| settings_view(ui, "settings-update-ready", |s| {
             starting(s);
             s.about.updates.installs_here = true;
             s.about.updates.speaker = Some("Kitchen".into());

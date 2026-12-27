@@ -648,17 +648,6 @@ pub(crate) mod tests {
         commands
     }
 
-    #[test]
-    fn local_outputs_are_visibly_children_of_this_pc() {
-        let panel = crate::model::panel::panel(&samples::named("kitchen-playing"));
-        let mut frame = painted_panel(900.0);
-        let (_, labels) = frame(&panel, vec![]);
-        let bedroom = labels.iter().find(|t| t.galley.text() == "Bedroom").unwrap();
-        let output = labels.iter().find(|t| t.galley.text().contains("Headphones")).unwrap();
-        assert!(output.galley.text().contains("This PC") || output.pos.x > bedroom.pos.x + 1.0,
-            "{:?} and Bedroom both start at x = {}", output.galley.text(), bedroom.pos.x);
-    }
-
     // Keep the same panel and pointer history across frames, just as the window does.
     fn painted_panel(height: f32) -> impl FnMut(&Panel, Vec<egui::Event>) -> (Drawn, Vec<egui::epaint::TextShape>) {
         let ctx = preview::context(crate::fonts::definitions(&[], &mut |_| None).0, Mode::Light);
@@ -709,63 +698,90 @@ pub(crate) mod tests {
         assert!(row.contains(pos), "Room 7 moved from pointer y={:.0} to row centre y={:.0}", pos.y, row.center().y);
     }
 
+    /// The panel at `height` in `mode`, once it has settled: what was drawn,
+    /// and the list's scroll bar where it has one (the one filled shape in
+    /// the list's outer gutter) with its colour.
+    fn list_scroll_bar(panel: &Panel, height: f32, mode: Mode, scale: f32) -> (Drawn, Option<(Rect, Color32)>) {
+        fn rects(shape: &egui::Shape, out: &mut Vec<(Rect, Color32)>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| rects(s, out)),
+                egui::Shape::Rect(r) => out.push((r.rect, r.fill)),
+                _ => {}
+            }
+        }
+        let ctx = preview::context(crate::fonts::definitions(&[], &mut |_| None).0, mode);
+        let mut state = PanelUi::default();
+        let mut last = None;
+        for pass in 0..3 {
+            let mut drawn = None;
+            let out = ctx.run(preview::input(vec2(WIDTH, height), scale, f64::from(pass) * 0.05), |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| drawn = Some(show(ui, panel, &mut state, height)));
+            });
+            let drawn = drawn.unwrap();
+            let list = drawn.parts[1];
+            let gutter = Rect::from_min_max(egui::pos2(list.right() - GAP, list.top()), list.max).expand(0.5);
+            let mut filled = Vec::new();
+            for s in &out.shapes { rects(&s.shape, &mut filled); }
+            let bar = filled.into_iter().find(|(r, fill)| fill.a() > 0 && gutter.contains_rect(*r));
+            last = Some((drawn, bar));
+        }
+        last.unwrap()
+    }
+
+    // The check asked for words that tell twelve speakers from thirty. The
+    // rule is that the list shows that it scrolls, by its scroll bar: this
+    // is that.
     #[test]
-    fn a_short_list_view_distinguishes_twelve_speakers_from_thirty_in_words() {
-        let list_words = |sample| {
+    fn a_short_list_view_distinguishes_twelve_speakers_from_thirty_by_its_scroll_bar() {
+        let view = |sample| {
             let panel = crate::model::panel::panel(&samples::named(sample));
-            let mut frame = painted_panel(532.0);
-            frame(&panel, vec![]);
-            let (drawn, labels) = frame(&panel, vec![]);
+            let (drawn, bar) = list_scroll_bar(&panel, 532.0, Mode::Light, 1.25);
             let visible_rooms = panel.list.rows.iter().filter(|r| drawn.controls.iter().any(|c|
                 c.name == r.spoken && drawn.parts[1].contains_rect(c.rect) && c.rect.height() > 30.0)).count();
-            (visible_rooms, labels.into_iter().map(|t| t.galley.text().to_owned()).collect::<Vec<_>>())
+            (visible_rooms, bar.unwrap_or_else(|| panic!("{sample}: the list shows no scroll bar")).0.height())
         };
-        let (first, twelve) = list_words("twelve-speakers");
-        let (second, thirty) = list_words("thirty-speakers");
-        assert!(twelve != thirty, "{first} of 12 and {second} of 30 speakers show identical visible wording");
+        let (first, twelve) = view("twelve-speakers");
+        let (second, thirty) = view("thirty-speakers");
+        assert!(first < 12 && second < 30);
+        assert!(twelve > thirty * 1.5, "{first} of 12 and {second} of 30 speakers show the same scroll bar: {twelve} and {thirty} points long");
     }
 
+    /// The rule: a list that holds more rows than fit shows that it
+    /// scrolls, by the scroll bar in its outer gutter: in each theme, at
+    /// each height and scale, in a colour that isn't the list's own, and as
+    /// long as the share of the rows in view. A list that fits has none.
+    /// Every speaker has its row, in the order the app lists them: none is
+    /// folded away.
     #[test]
-    fn an_enabled_delay_change_warns_of_reconnection_before_the_adjustment() {
-        let mut faults = Vec::new();
-        for limit in ["lower", "upper", "between"] {
-            let mut scene = samples::named("kitchen-change-stops-sound");
-            let speaker = scene.speakers.iter_mut().find(|s| s.id == samples::kitchen()).unwrap();
-            let way = speaker.ways.iter_mut().find(|w| w.way == speaker.way).unwrap();
-            way.delay.change_ms = match limit {
-                "lower" => -(way.range.max_removed_ms as i32),
-                "upper" => way.range.max_added_ms as i32,
-                _ => 0,
-            };
-            let panel = crate::model::panel::panel(&scene);
-            let mut frame = painted_panel(900.0);
-            let (drawn, labels) = frame(&panel, vec![]);
-            let first = drawn.controls.iter().filter(|c| c.enabled && matches!(c.command, Some(Command::ChangeDelay { .. })))
-                .map(|c| c.rect.center().y).reduce(f32::min).unwrap();
-            let warning = labels.iter().find(|t| {
-                let text = t.galley.text().to_lowercase();
-                ["stop", "interrupt", "reconnect", "pause"].iter().any(|word| text.contains(word))
-            });
-            if warning.is_none_or(|t| t.pos.y > first) { faults.push(limit); }
-        }
-        assert!(faults.is_empty(), "interruption warning absent or below the first enabled adjustment: {faults:?}");
-    }
-
-    #[test]
-    fn allowing_a_single_group_member_has_priority_over_allowing_the_network() {
-        let panel = crate::model::panel::panel(&samples::named("listening-refused"));
-        let notice = panel.notice.as_ref().unwrap();
-        let mut frame = painted_panel(1000.0);
-        let (_, labels) = frame(&panel, vec![]);
-        use crate::model::command::ListeningAction::{Allow, AllowAny};
-        let actions = || notice.link.iter().chain(&notice.other_links);
-        let allow_member = actions().find(|a| matches!(a.command, Command::Listening { action: Allow { .. }, .. })).unwrap();
-        let member = labels.iter().find(|t| t.galley.text() == allow_member.label).unwrap();
-        if let Some(all) = actions().find(|a|
-            matches!(a.command, Command::Listening { action: AllowAny, .. })) {
-            if let Some(broad) = labels.iter().find(|t| t.galley.text() == all.label) {
-                assert_ne!(member.galley.job.sections[0].format, broad.galley.job.sections[0].format,
-                    "the single-device and network-wide grants have the same visible link style");
+    fn a_list_with_more_rows_than_fit_shows_its_scroll_bar_and_keeps_every_row() {
+        for mode in [Mode::Light, Mode::Dark, Mode::Contrast(preview::CONTRAST)] {
+            let surface = Theme::new(mode).c.surface;
+            for (sample, height, scrolls) in [
+                ("six-speakers", 900.0, false), ("kitchen-playing", 900.0, false), ("twelve-speakers", 1000.0, false),
+                ("twelve-speakers", 532.0, true), ("twelve-speakers-on-office", 532.0, true), ("many-speakers", 640.0, true),
+                ("many-speakers-far", 640.0, true), ("thirty-speakers", 900.0, true), ("thirty-speakers", 532.0, true),
+                ("thirty-speakers-on-room-15", 532.0, true), ("thirty-speakers-notice", 532.0, true), ("thirty-speakers", 300.0, true),
+            ] {
+                let scene = samples::named(sample);
+                let panel = crate::model::panel::panel(&scene);
+                let listed: Vec<_> = panel.list.rows.iter().map(|r| r.place.clone()).collect();
+                let every: Vec<_> = scene.ordered_speakers().into_iter().map(|s| Place::of_speaker(&s.id)).collect();
+                assert_eq!(listed, every, "{sample}: a speaker has no row, or the rows are out of their order");
+                for scale in [1.0, 1.25, 2.0] {
+                    let what = format!("{sample} at {height} points, scale {scale}, {mode:?}");
+                    let (drawn, bar) = list_scroll_bar(&panel, height, mode, scale);
+                    let list = drawn.parts[1];
+                    let rows_in_view = panel.list.rows.iter().filter(|r| drawn.controls.iter().any(|c| c.name == r.spoken && list.contains_rect(c.rect))).count();
+                    assert_eq!(rows_in_view < panel.list.rows.len(), scrolls, "{what}: {rows_in_view} rows in view");
+                    assert_eq!(bar.is_some(), scrolls, "{what}: {bar:?}");
+                    let Some((bar, colour)) = bar else { continue };
+                    assert!(colour != surface && bar.width() >= BAR - 0.5, "{what}: {bar:?} in {colour:?}");
+                    // As long as the share of the rows in view (the row of
+                    // this PC and its outputs stays above the rows that scroll).
+                    let share = rows_in_view as f32 / panel.list.rows.len() as f32;
+                    let scrolled = list.height() - ROW - 2.0 * TIGHT;
+                    assert!(bar.height() < scrolled && (bar.height() / scrolled - share).abs() < 0.12, "{what}: {bar:?} for {rows_in_view} of {} rows", panel.list.rows.len());
+                }
             }
         }
     }

@@ -488,6 +488,7 @@ const REAL_ONLY: &[Key] = &[
 fn every_sentence_of_the_settings_block_is_said_and_none_is_left_unfilled() {
     USED.with(|u| u.borrow_mut().clear());
     the_report_previews_exactly_what_is_copied();
+    the_report_keeps_the_included_device_details_in_view_over_its_buttons();
     a_welcome_password_plays_only_the_chime();
     saving_a_report_reports_the_file_and_folder_results();
     a_report_includes_only_the_recent_log_lines_or_the_read_error();
@@ -1872,6 +1873,41 @@ fn the_default_preview_draws_a_clear_gap_between_the_pairing_code_groups() {
     assert!(!ink, "the default preview paints a glyph between the two digit groups");
 }
 
+/// The rule: wherever the Music Assistant code is drawn (its window, wide
+/// and narrow, and its page), the two groups of digits stand on one line
+/// with room between them and no character there, and no space drawn there
+/// is one that none of the app's fonts has (it would show as a box).
+#[test]
+fn the_pairing_code_is_grouped_by_room_wherever_it_is_drawn() {
+    let grouped = |texts: &[(String, Rect)], boxes: Vec<char>, what: &str| {
+        let find = |s: &str| texts.iter().find(|(t, _)| t == s).unwrap_or_else(|| panic!("{what}: no {s:?}")).1;
+        let (left, right) = (find("482"), find("917"));
+        assert_eq!(left.y_range(), right.y_range(), "{what}: the groups aren’t on one line");
+        let gap = right.left() - left.right();
+        assert!(gap >= 4.0 && gap < left.width(), "{what}: {gap} points between the groups");
+        assert!(!texts.iter().any(|(t, _)| t.split_whitespace().collect::<String>() == "482917"), "{what}: a character separates the groups");
+        // Spaces only: the arrows on the page come from Windows' symbol
+        // font, which the fonts of a test don't have.
+        let spaces: Vec<_> = boxes.iter().filter(|c| c.is_whitespace()).map(|c| format!("U+{:04X}", *c as u32)).collect();
+        assert!(spaces.is_empty(), "{what}: no font has the spaces {spaces:?}");
+    };
+    for (size, scale) in [(Vec2::new(360.0, 300.0), 2.0), (Vec2::new(360.0, 300.0), 1.0), (Vec2::new(520.0, 300.0), 1.0), (Vec2::new(840.0, 400.0), 1.0), (Vec2::new(840.0, 400.0), 1.25)] {
+        let port = ScriptedSettings::new();
+        port.set(|s| s.wanted = Some(Wanted::MaCode(MaCodeShow { server: "Home server".into(), code: "482917".into(), seconds_left: Some(102) })));
+        let h = Harness::with(Dialog::MaCode(Default::default()), port, size, scale);
+        let texts: Vec<_> = h.texts.iter().map(|t| (t.text.clone(), Rect::from_min_size(t.pos, t.galley.size()))).collect();
+        let boxes = h.texts.iter().flat_map(|t| preview::boxed(&h.ctx, &t.galley)).collect();
+        grouped(&texts, boxes, &format!("the window at {size:?}, scale {scale}"));
+    }
+    for (width, scale) in [(crate::surface::panel::WIDTH, 1.0), (crate::surface::panel::WIDTH, 2.0), (320.0, 1.0)] {
+        let (texts, boxes) = super::views::tests::music_assistant_code_page(width, scale);
+        grouped(&texts, boxes, &format!("the page at {width}, scale {scale}"));
+    }
+    // A code of another length stays whole.
+    assert_eq!(super::common::code_groups("482917"), ["482", "917"]);
+    assert_eq!(super::common::code_groups("4829"), ["4829"]);
+}
+
 #[test]
 fn the_compact_public_issue_action_shows_the_included_device_details() {
     let h = Harness::with(Dialog::Report(Default::default()), ScriptedSettings::new(), Vec2::new(360.0, 300.0), 1.0);
@@ -1879,6 +1915,49 @@ fn the_compact_public_issue_action_shows_the_included_device_details() {
         let disclosed = h.texts.iter().any(|t| t.text.to_ascii_lowercase().contains("address")
             && t.text.to_ascii_lowercase().contains("id") && t.rect.height() >= t.galley.size().y - 1.0);
         assert!(disclosed, "the public issue action is visible while included addresses and device IDs are below the fold");
+    }
+}
+
+/// The rule: whenever the report window offers the public issue, which
+/// details about devices the report includes is in view as the window
+/// opens: the option itself where the window has room for it, else a line
+/// over the buttons. A report without those details says nothing, and a
+/// window with room for the option looks as it did.
+#[test]
+fn the_report_keeps_the_included_device_details_in_view_over_its_buttons() {
+    let option = "Speaker names, kinds, addresses and device IDs";
+    let line = "The report includes speaker names, kinds, addresses and device IDs.";
+    let actions = ["Copy report", "Save as a file…", "Open a public GitHub issue", "Cancel"];
+    for (size, scale, small) in [
+        (Vec2::new(360.0, 300.0), 1.0, Some(true)), (Vec2::new(360.0, 300.0), 2.0, Some(true)), (Vec2::new(520.0, 300.0), 1.0, Some(true)),
+        (Vec2::new(840.0, 300.0), 1.0, None), (Vec2::new(840.0, 300.0), 2.0, None), (Vec2::new(840.0, 360.0), 1.0, None),
+        (Vec2::new(360.0, 700.0), 1.0, Some(false)), (Vec2::new(840.0, 560.0), 1.0, Some(false)), (Vec2::new(840.0, 560.0), 2.0, Some(false)),
+    ] {
+        let what = format!("{size:?} at {scale}");
+        let whole = |t: &Text| t.rect.height() >= t.galley.size().y - 1.0 && t.rect.width() >= t.galley.size().x - 1.0
+            && t.rect.left() >= 0.0 && t.rect.right() <= size.x && t.rect.bottom() <= size.y;
+        let h = Harness::with(Dialog::Report(Default::default()), ScriptedSettings::new(), size, scale);
+        // Every action is in view, and the highest of them is where the buttons start.
+        let buttons = actions.map(|label| h.texts.iter().find(|t| t.text == label && whole(t)).unwrap_or_else(|| panic!("{what}: {label} isn’t in view")).rect.top())
+            .into_iter().fold(f32::INFINITY, f32::min);
+        let option_in_view = h.texts.iter().any(|t| t.text == option && whole(t) && t.rect.bottom() <= buttons - 20.0);
+        let said = h.texts.iter().find(|t| t.text == line);
+        assert!(option_in_view || said.is_some(), "{what}: the public issue is offered while the included device details are out of view");
+        if let Some(said) = said {
+            assert!(whole(said) && said.rect.bottom() <= buttons, "{what}: the line at {:?}, the buttons from {buttons}", said.rect);
+        }
+        if let Some(small) = small {
+            assert_eq!(said.is_some(), small, "{what}");
+        }
+        assert_clean(&h.texts, size.x, &what);
+        // Without those details in the report, nothing says they are in it.
+        let mut without = ReportDialog::default();
+        without.parts = Some(ReportParts { speakers: false, ..ReportParts::default() });
+        let h = Harness::with(Dialog::Report(without), ScriptedSettings::new(), size, scale);
+        assert!(!h.has(line), "{what}: said without the details");
+        for label in actions {
+            assert!(h.texts.iter().any(|t| t.text == label && whole(t)), "{what}: {label} isn’t in view");
+        }
     }
 }
 

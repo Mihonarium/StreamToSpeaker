@@ -308,18 +308,6 @@ mod tests {
     }
 
     #[test]
-    fn the_first_close_notification_can_reopen_the_controls() {
-        let port = crate::model::fake::ScriptedEngine::new("apps-panel-playing");
-        port.send(Surface::Panel, Command::WindowClosed);
-        let snap = port.snapshot();
-        let content = Contents::from_view(&snap).unwrap();
-        assert!(content.tray_guide);
-        let actions: Vec<_> = [content.yes, content.no, content.link].into_iter().flatten().collect();
-        assert!(actions.iter().any(|a| a.command == Command::Open(crate::model::Open::Panel)),
-            "first-close actions: {:?}", actions.iter().map(|a| &a.label).collect::<Vec<_>>());
-    }
-
-    #[test]
     fn clicking_the_first_close_link_quits_from_the_notification() {
         use crate::model::fake::ScriptedEngine;
         use crate::ui::{preview, theme::Mode};

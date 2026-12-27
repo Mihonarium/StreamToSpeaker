@@ -465,8 +465,10 @@ impl CantHearView {
                                 ask(Ask::Open(crate::model::command::Open::MusicAssistantSettings));
                             }
                         }),
+                        // The button names the speaker it connects to, as
+                        // the panel's buttons do.
                         _ => check_line(ui, Found::Bad, &w!(lang, SetCheckNotConnected), None, |ui| {
-                            if Button::standard(&w!(lang, SetConnect)).show(ui).clicked() {
+                            if Button::standard(&w!(lang, PlayOnSpeaker, speaker = &speaker)).max_width(ui.max_rect().width()).show(ui).clicked() {
                                 self.port.act(Act::Reconnect);
                             }
                         }),

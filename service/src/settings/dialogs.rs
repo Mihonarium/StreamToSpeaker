@@ -679,7 +679,6 @@ impl MaCodeDialog {
             _ => return DialogAction::Finished,
         };
         let mut action = DialogAction::Stay;
-        let t = Theme::of(ui.ctx());
         let compact = ui.available_width() < 560.0;
         let mut foot = frame(ui, |ui| {
             title(ui, &w!(lang, SetMaPairTitle));
@@ -697,9 +696,7 @@ impl MaCodeDialog {
                     let ui = &mut cols[columns - 1];
                     ui.vertical(|ui| {
                         if columns == 2 { column_label(ui, &w!(lang, SetOnThisPc)); }
-                        let g = ui.painter().layout_no_wrap(super::common::spaced_code(&show.code), t.strong(34.0), t.c.text);
-                        let (r, _) = ui.allocate_exact_size(g.size(), Sense::hover());
-                        ui.painter().galley(r.min, g, t.c.text);
+                        super::widgets::code(ui, &show.code, 34.0);
                         super::widgets::copy_button(ui, &mut self.st, "ma-code", &w!(lang, SetCopyCode), &w!(lang, SetCopied), &show.code);
                         let waiting = match show.seconds_left {
                             Some(s) => w!(lang, SetWaitingForMaLeft, left = &words::left(lang, s)),
@@ -782,7 +779,19 @@ impl ReportDialog {
         let mut action = DialogAction::Stay;
         let t = Theme::of(ui.ctx());
         let narrow = ui.available_width() < 580.0;
-        let mut foot = frame_with_footer(ui, if narrow { 120.0 } else { 72.0 }, |ui| {
+        // Which details about devices the report includes is in view when
+        // the form opens, wherever its buttons are: where the window is too
+        // short for the option that says it, the footer says it, over the
+        // buttons. What the last pass found, and the height of that line.
+        let devices_id = egui::Id::new("report-device-details");
+        let (below, line_h): (bool, f32) = ui.data(|d| d.get_temp(devices_id)).unwrap_or((false, 0.0));
+        let devices = (below && self.parts.is_some_and(|p| p.speakers)).then(|| w!(lang, SetReportSpeakersIncluded));
+        let foot_h = if narrow { 120.0 } else { 72.0 };
+        let room = ui.max_rect().height() - foot_h;
+        let line_room = if devices.is_some() { line_h + ui.spacing().item_spacing.y } else { 0.0 };
+        let mut option_bottom = 0.0;
+        let mut foot = frame_with_footer(ui, foot_h + line_room, |ui| {
+            let form_top = ui.min_rect().top();
             title(ui, &w!(lang, SetReportProblem));
             body(ui, &w!(lang, SetWhatHappened));
             let edit = egui::TextEdit::multiline(&mut self.what).desired_rows(2).desired_width(f32::INFINITY).font(t.font(size::BODY));
@@ -803,6 +812,7 @@ impl ReportDialog {
                         if let Some(on) = Check::new(p.speakers, &w!(lang, SetReportSpeakers)).show(ui) {
                             p.speakers = on;
                         }
+                        option_bottom = ui.min_rect().bottom() - form_top;
                         if let Some(on) = Check::new(p.versions, &w!(lang, SetReportVersions)).show(ui) {
                             p.versions = on;
                         }
@@ -871,16 +881,37 @@ impl ReportDialog {
                     action = DialogAction::Dismiss;
                 }
             };
-            if narrow {
+            let mut drawn_h = line_h;
+            if narrow || devices.is_some() {
                 ui.vertical(|ui| {
-                    button_row(ui, |ui| issue_cancel(ui, self));
-                    button_row(ui, |ui| copy_save(ui, self));
+                    if let Some(line) = &devices {
+                        note(ui, line);
+                        drawn_h = ui.min_rect().height();
+                    }
+                    if narrow {
+                        button_row(ui, |ui| issue_cancel(ui, self));
+                        button_row(ui, |ui| copy_save(ui, self));
+                    } else {
+                        button_row(ui, |ui| {
+                            copy_save(ui, self);
+                            issue_cancel(ui, self);
+                        });
+                    }
                 });
             } else {
                 button_row(ui, |ui| {
                     copy_save(ui, self);
                     issue_cancel(ui, self);
                 });
+            }
+            // The option's place is measured from the form's top, so that
+            // scrolling changes nothing here, and against the room the form
+            // has without the footer's line, so that the line can't decide
+            // about itself.
+            let now = (option_bottom > room + 0.5, drawn_h);
+            if now.0 != below || (now.1 - line_h).abs() > 0.5 {
+                ui.data_mut(|d| d.insert_temp(devices_id, now));
+                ui.ctx().request_discard("the report's line about device details");
             }
         }
         action

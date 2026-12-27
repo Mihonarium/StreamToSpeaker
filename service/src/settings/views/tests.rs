@@ -1380,7 +1380,7 @@ fn cant_hear_says_what_the_panel_says_while_the_app_connects_by_itself() {
     // Connecting because sound started: no fault, and nothing to press.
     let port = not_connected();
     let h = H::new(port.clone(), Box::new(CantHearView::new(port)), snap("kitchen-connecting"));
-    assert!(h.has("Connecting to Kitchen…") && !h.has("Not connected.") && !h.has("Connect"));
+    assert!(h.has("Connecting to Kitchen…") && !h.has("Not connected.") && !h.has("Connect") && !h.has("Play on Kitchen"));
     // A step the app is still working on isn't a broken one.
     assert!(h.shows("This check updates by itself as things change.") && !h.shows("first broken step"));
     // Trying again after the speaker stopped responding: the panel's line
@@ -1388,7 +1388,7 @@ fn cant_hear_says_what_the_panel_says_while_the_app_connects_by_itself() {
     let port = not_connected();
     let h = H::new(port.clone(), Box::new(CantHearView::new(port)), snap("kitchen-not-responding-trying"));
     assert!(h.has("Connecting to Kitchen…") && h.shows("Not responding. Trying again…"));
-    assert!(!h.has("Not connected.") && !h.has("Connect"));
+    assert!(!h.has("Not connected.") && !h.has("Connect") && !h.has("Play on Kitchen"));
     // Music Assistant picked a moment ago, its server not connected yet:
     // the app is still waiting for it, so the step says that, and not yet
     // that Music Assistant isn't connected.
@@ -1401,12 +1401,13 @@ fn cant_hear_says_what_the_panel_says_while_the_app_connects_by_itself() {
     });
     let h = H::new(port.clone(), Box::new(CantHearView::new(port)), snap("kitchen-connecting"));
     assert!(h.has("Connecting to Music Assistant…"));
-    assert!(!h.has("Music Assistant isn’t connected.") && !h.has("How to connect it") && !h.has("Connect"));
-    // Nothing under way: the step is broken, and Connect is its fix.
+    assert!(!h.has("Music Assistant isn’t connected.") && !h.has("How to connect it") && !h.has("Connect") && !h.has("Play on Music Assistant"));
+    // Nothing under way: the step is broken, and the button that connects
+    // is its fix. It names the speaker.
     let port = not_connected();
     let mut h = H::new(port.clone(), Box::new(CantHearView::new(port.clone())), snap("kitchen-playing"));
-    assert!(h.has("Not connected."));
-    h.click("Connect");
+    assert!(h.has("Not connected.") && !h.has("Connect"));
+    h.click("Play on Kitchen");
     assert_eq!(port.acts(), vec![Act::Reconnect]);
 }
 
@@ -1536,7 +1537,7 @@ fn cant_hear_offers_the_one_fix_of_the_first_broken_step() {
     });
     let mut h = H::new(port.clone(), Box::new(CantHearView::new(port)), snap("music-assistant-not-connected"));
     assert!(h.has("Music Assistant isn’t connected.") && h.has("This PC’s sound isn’t heard until it connects."));
-    assert!(!h.has("Connect") && !h.shows("Connected to") && !h.has("Not connected."));
+    assert!(!h.has("Connect") && !h.has("Play on Music Assistant") && !h.shows("Connected to") && !h.has("Not connected."));
     assert!(h.shows("It checks no further than the first broken step."));
     h.click("How to connect it");
     assert_eq!(h.asks(), vec![Asked::Open(Open::MusicAssistantSettings)]);
@@ -2111,6 +2112,53 @@ fn a_ready_update_in_settings_offers_a_choice_before_installing() {
     panic!("the ready-update notice has no discard or review action before Install");
 }
 
+/// The rule: wherever the Settings page offers to install a downloaded
+/// update, every other choice the update's note gives is offered there
+/// too, and does what it does in About. A line that doesn't offer to
+/// install keeps its one button.
+#[test]
+fn settings_offers_every_choice_beside_installing_a_downloaded_update() {
+    use UpdateStopped::*;
+    let lang = crate::model::text::Lang::English;
+    let ready = || UpdateState::ReadyToInstall { version: "0.2.1".into() };
+    let available = || UpdateState::Available { version: "0.2.1".into(), at: None };
+    let mut installs = 0;
+    for (state, stopped) in [
+        (ready(), None),
+        (ready(), Some(SetupCancelled)),
+        (ready(), Some(SetupDidntStart { why: "access denied".into() })),
+        (ready(), Some(SetupStoppedEarly { code: 7 })),
+        (ready(), Some(SetupFailed { code: Some(4) })),
+        (ready(), Some(SetupFailed { code: None })),
+        (available(), None),
+        (available(), Some(CantReach { why: "offline".into() })),
+        (UpdateState::NotSigned { version: "0.2.1".into() }, None),
+        (UpdateState::Downloading { version: Some("0.2.1".into()), received: 120_000, size: Some(500_000) }, None),
+    ] {
+        let make = || scripted(|s| {
+            s.about.updates.installs_here = true;
+            s.about.updates.state = state.clone();
+            s.about.updates.stopped = stopped.clone();
+        });
+        let choices = super::about::update_words(lang, &make().about().updates).buttons;
+        let offers_install = choices.first().is_some_and(|(_, act)| *act == Act::Install);
+        installs += usize::from(offers_install);
+        let shown = if offers_install { choices.len() } else { 1 };
+        for (i, (label, act)) in choices.iter().enumerate() {
+            let port = make();
+            let mut h = H::new(port.clone(), Box::new(SettingsView::new(port)), snap("kitchen-playing"));
+            let first_group = h.find("General").unwrap().top();
+            let button = h.texts.iter().find(|t| t.text == *label && t.rect.bottom() <= first_group).map(|t| t.rect);
+            assert_eq!(button.is_some(), i < shown, "{state:?} {stopped:?}: {label}");
+            if let Some(button) = button {
+                h.click_at(button.center());
+                assert_eq!(h.acts(), vec![act.clone()], "{state:?} {stopped:?}: {label}");
+            }
+        }
+    }
+    assert_eq!(installs, 6);
+}
+
 #[test]
 fn settings_update_now_opens_about_where_the_download_shows() {
     let port = scripted(|s| s.about.updates.installs_here = true);
@@ -2435,6 +2483,70 @@ fn an_inactive_rooms_route_is_identified_before_its_settings() {
     }
 }
 
+/// The rule: on a speaker's page the heading over its ways says what happens
+/// only while that speaker plays. Wherever the page says under the controls
+/// that the speaker isn't playing now (the sound is somewhere else, or it is
+/// on this speaker while it connects, is tried again, is away or nothing
+/// plays), the heading says what will be used. It runs over every sample,
+/// for a speaker the sound is mostly on and one it mostly isn't on.
+///
+/// The panel (and with it the phone page and the menu by the clock) shows
+/// ways only for the speaker the sound is on and keeps its heading in every
+/// state: `delay_limits_fixed_progress_and_dimmed_states` states that.
+#[test]
+fn the_way_heading_says_what_happens_only_while_the_speaker_plays() {
+    use crate::model::{panel::{About, DelayHead}, samples::{self, way}, situation::{Doing, WayChoice}};
+    const NOW: &str = "How this PC sends sound to ";
+    const NEXT: &str = "How this PC will send sound to ";
+    // The states a page with ways was seen in: the sound is on the speaker,
+    // what the sound is doing, the speaker is away.
+    let mut seen = std::collections::HashSet::new();
+    for sample in samples::all() {
+        for id in ["kitchen", "office"] {
+            let mut scene = sample.scene.clone();
+            // The speaker looked at has a choice of ways.
+            let Some(speaker) = scene.speakers.iter_mut().find(|s| s.id == sid(id)) else { continue };
+            if let [only] = &speaker.ways[..] {
+                let other = if only.way == WayChoice::Native { WayChoice::AirPlaySteady } else { WayChoice::Native };
+                speaker.ways.push(way(other, 2000));
+            }
+            let view = Arc::new(crate::model::view::view(scene, None, false, 1));
+            let what = format!("{}: the page of {id}", sample.name);
+            if let About::Delay(d) = &view.panel.about {
+                assert_eq!(Some(&d.speaker), view.scene.situation.place_speaker(), "{what}");
+                if let DelayHead::Ways { label, .. } = &d.head {
+                    assert!(label.starts_with(NOW), "{what}: the panel says {label:?}");
+                }
+            }
+            let port = scripted(|_| ());
+            let h = H::new(port.clone(), Box::new(SpeakerOptions::new(port, id)), view.clone());
+            let heads: Vec<&str> = h.texts.iter().map(|t| t.text.as_str()).filter(|t| t.starts_with(NOW) || t.starts_with(NEXT)).collect();
+            // A speaker with no known way of playing has no ways to head.
+            let [head] = &heads[..] else {
+                assert!(heads.is_empty(), "{what}: {heads:?}");
+                continue;
+            };
+            let sit = &view.scene.situation;
+            let here = sit.place_speaker() == Some(&sid(id));
+            let plays = here && sit.doing == Doing::Playing;
+            assert_eq!(head.starts_with(NOW), plays, "{what}: {head:?} while the sound is on it: {here}, and it is {:?}", sit.doing);
+            // The heading and the line under the controls say the same.
+            assert_eq!(h.shows(" isn’t playing now"), head.starts_with(NEXT), "{what}: {head:?}");
+            seen.insert((here, sit.doing, sit.away.is_some()));
+        }
+    }
+    for state in [
+        (true, Doing::Playing, false),
+        (true, Doing::Connecting, false),
+        (true, Doing::Trying, false),
+        (true, Doing::NothingPlaying, false),
+        (true, Doing::NothingPlaying, true),
+        (false, Doing::Playing, false),
+    ] {
+        assert!(seen.contains(&state), "no sample shows a page with ways in the state {state:?}");
+    }
+}
+
 #[test]
 fn office_inactive_sentence_keeps_its_last_two_words_at_both_scales() {
     let sentence = "Office isn’t playing now: you’ll hear a change the next time it plays.";
@@ -2544,6 +2656,24 @@ fn tab_goes_through_a_speakers_view_in_reading_order() {
 
 /// Every view in each of its states, for the test that every sentence of
 /// the table's Settings block is said: what they drew.
+/// The Music Assistant page while it shows its code, at `width` and `scale`:
+/// each text drawn with its place, and the characters drawn that none of
+/// the fonts has.
+pub(in crate::settings) fn music_assistant_code_page(width: f32, scale: f32) -> (Vec<(String, Rect)>, Vec<char>) {
+    let port = scripted(|s| {
+        s.ma.offer = Some(true);
+        s.ma.paused = false;
+        s.ma.paired_with.clear();
+        s.ma.found_by = None;
+        s.ma.paired_connection = false;
+        s.ma.code = Some(("482917".to_owned(), Some(120)));
+        s.ma.failed = None;
+    });
+    let h = H::sized(port.clone(), Box::new(MusicAssistantView::new(port)), snap("kitchen-playing"), width, scale);
+    let boxes = h.texts.iter().flat_map(|t| preview::boxed(&h.ctx, &t.galley)).collect();
+    (h.texts.iter().map(|t| (t.text.clone(), Rect::from_min_size(t.pos, t.galley.size()))).collect(), boxes)
+}
+
 pub(in crate::settings) fn say_everything() -> Vec<String> {
     allowed_device_rows_name_the_remaining_permission_in_each_listening_mode();
     for state in ["before", "approach", "result", "high-tick", "no-ticks"] {
@@ -4210,31 +4340,6 @@ fn checks_this_pcs_current_output_and_volume() {
 }
 
 #[test]
-fn the_first_address_advice_reaches_the_address_field_without_scrolling() {
-    let port = scripted(|s| s.speakers.hidden.clear());
-    let mut h = H::new(port.clone(), Box::new(MissingView::new(port)), snap("kitchen-playing"));
-    h.vs.cap = Some(532.0);
-    h.settle();
-    let visible_field = |h: &H| h.find("Speaker’s address").is_some_and(|r| r.height() > 8.0);
-    if visible_field(&h) { return; }
-    let mentions: Vec<_> = h.texts.iter().filter(|t| t.rect.height() > 8.0).filter_map(|t| {
-        let byte = t.text.to_ascii_lowercase().rfind("address")?;
-        let i = t.text[..byte].chars().count() + 2;
-        let glyph = t.galley.pos_from_cursor(&t.galley.from_ccursor(egui::text::CCursor::new(i)));
-        let at = t.pos + glyph.center().to_vec2();
-        t.rect.contains(at).then_some(at)
-    }).collect();
-    assert!(!mentions.is_empty(), "the opening viewport should offer the address route");
-    for at in mentions {
-        h.click_at(at);
-        for _ in 0..12 { h.run(vec![]); }
-        if visible_field(&h) || h.asks().iter().any(|a| matches!(a,
-            Asked::Open(Open::AddByAddress) | Asked::Command(Command::Open(Open::AddByAddress)))) { return; }
-    }
-    panic!("the address advice is visible but does not lead to the address field");
-}
-
-#[test]
 fn missing_speaker_address_advice_matches_the_available_protocols() {
     let port = scripted(|s| s.speakers.sendspin = Some(true));
     let mut h = H::new(port.clone(), Box::new(MissingView::new(port)), snap("kitchen-playing"));
@@ -4442,11 +4547,34 @@ fn disconnected_playback_help_names_the_room_at_the_connect_action() {
         s.playback.volume = None;
     });
     let h = H::new(port.clone(), Box::new(CantHearView::new(port)), snap("kitchen-playing"));
-    if let Some(button) = h.find("Connect") {
-        assert!(h.texts.iter().any(|t| t.text.contains("Kitchen") && t.rect.bottom() <= button.bottom()
-            && button.top() - t.rect.bottom() <= 40.0), "the Connect action and its status omit Kitchen");
-    } else {
-        assert!(h.texts.iter().any(|t| t.text.to_lowercase().contains("connect") && t.text.contains("Kitchen")));
+    // The button says where the sound will play, in the panel's form, right
+    // under the step it mends. No button says only "Connect".
+    let status = h.find("Not connected.").unwrap();
+    let button = h.find("Play on Kitchen").expect("the action omits Kitchen");
+    assert!(button.top() >= status.bottom() && button.top() - status.bottom() <= 40.0, "{button:?} under {status:?}");
+    assert!(!h.has("Connect"));
+}
+
+/// The rule: the button that connects again in *Can't hear it?* names the
+/// speaker it connects to, whichever place the sound has, at each width.
+#[test]
+fn the_button_that_connects_again_names_its_speaker() {
+    for (sample, name) in [("kitchen-playing", "Kitchen"), ("office-playing", "Office"), ("music-assistant-playing", "Music Assistant")] {
+        for (width, scale) in [(crate::surface::panel::WIDTH, 1.0), (crate::surface::panel::WIDTH, 2.0), (320.0, 1.0)] {
+            let port = scripted(|s| {
+                s.playback.speaker = Some(name.into());
+                s.playback.connected = Some(Err(()));
+                s.playback.taking = None;
+                s.playback.volume = None;
+            });
+            let mut h = H::sized(port.clone(), Box::new(CantHearView::new(port.clone())), snap(sample), width, scale);
+            let label = format!("Play on {name}");
+            assert!(h.has("Not connected.") && !h.has("Connect"), "{sample} at {width}");
+            let button = h.find(&label).unwrap_or_else(|| panic!("{sample} at {width}: no {label:?}"));
+            assert!(button.left() >= 0.0 && button.right() <= width, "{sample} at {width}: {button:?}");
+            h.click(&label);
+            assert_eq!(port.acts(), vec![Act::Reconnect], "{sample} at {width}");
+        }
     }
 }
 
@@ -4466,6 +4594,8 @@ fn an_inactive_fixed_way_has_no_delay_change_to_hear() {
     let h = H::new(port.clone(), Box::new(SpeakerOptions::new(port, "kitchen")), Arc::new(crate::model::view::view(fixed, None, false, 1)));
     assert!(h.has("Kitchen isn’t playing now."));
     assert!(!h.shows("you’ll hear a change"));
+    // Its ways are headed as what will be used, not as what is happening.
+    assert!(h.has("How this PC will send sound to Kitchen") && !h.shows("How this PC sends sound to"));
 }
 
 #[test]

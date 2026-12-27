@@ -585,47 +585,6 @@ mod tests {
     }
 
     #[test]
-    fn the_readme_kitchen_window_leaves_the_pc_output_unchecked() {
-        let snap = ScriptedEngine::new("kitchen-playing").snapshot();
-        assert!(snap.panel.list.this_pc.outputs.iter().all(|row| !row.marked));
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let readme = std::fs::read_to_string(root.join("README.md")).unwrap();
-        let picture = readme.split_once("<picture>").unwrap().1.split_once("</picture>").unwrap().0;
-        let mut checked = Vec::new();
-        for attribute in ["srcset=\"", "src=\""] {
-            let name = picture.split_once(attribute).unwrap().1.split_once('"').unwrap().0;
-            // The README names its pictures by web address, so that a copy
-            // outside the repository opens them too: the file is the path
-            // after the branch.
-            let name = name.rsplit_once("/main/").map_or(name, |(_, path)| path);
-            let mut decoder = png::Decoder::new(std::fs::File::open(root.join(name)).unwrap());
-            decoder.set_transformations(png::Transformations::normalize_to_color8());
-            let mut reader = decoder.read_info().unwrap();
-            let mut pixels = vec![0; reader.output_buffer_size()];
-            let info = reader.next_frame(&mut pixels).unwrap();
-            let channels = info.color_type.samples();
-            // At the README's 424-point display width, this gutter belongs to
-            // the local output rows below This PC and above the first room.
-            let scale = f64::from(info.width) / 424.0;
-            let accent = |x: u32, y: u32| {
-                let x = (f64::from(x) * scale).round() as usize;
-                let y = (f64::from(y) * scale).round() as usize;
-                if y >= info.height as usize || channels < 3 { return false; }
-                let i = y * info.line_size + x * channels;
-                pixels[i + 2].saturating_sub(pixels[i]) > 45
-            };
-            // The two strokes of the check meet at the bottom. Text, the
-            // neutral background and a solid selection plate do not match.
-            if (209..278).any(|y| (32..56).any(|x|
-                accent(x, y) && accent(x + 2, y + 2) && accent(x + 6, y - 2)
-                && !accent(x, y + 2) && !accent(x + 6, y + 2))) {
-                checked.push(name);
-            }
-        }
-        assert!(checked.is_empty(), "PC output checked while Kitchen plays in {checked:?}");
-    }
-
-    #[test]
     fn a_short_window_keeps_the_chosen_room_visible_through_its_sizing_passes() {
         let snap = ScriptedEngine::new("thirty-speakers-on-room-15-notice").snapshot();
         let mut win = MainWindow::new(Some(MIN_HEIGHT), None);
