@@ -620,23 +620,65 @@ pub struct Foreground {
     pub own_title: Option<String>,
 }
 
-/// Windows' own shell windows, by class and program, and what they are.
-const SHELL_WINDOWS: [(&str, &str, &str); 14] = [
-    ("Shell_TrayWnd", "explorer.exe", "the taskbar"),
-    ("Shell_SecondaryTrayWnd", "explorer.exe", "the taskbar on another display"),
-    ("NotifyIconOverflowWindow", "explorer.exe", "the hidden icons"),
-    ("TopLevelWindowForOverflowXamlIsland", "explorer.exe", "the hidden icons"),
-    ("Progman", "explorer.exe", "the desktop"),
-    ("WorkerW", "explorer.exe", "the desktop"),
-    ("#32768", "explorer.exe", "a menu of the taskbar or the desktop"),
-    ("XamlExplorerHostIslandWindow", "explorer.exe", "switching windows"),
-    ("MultitaskingViewFrame", "explorer.exe", "switching windows"),
-    ("Windows.UI.Core.CoreWindow", "StartMenuExperienceHost.exe", "Start"),
-    ("Windows.UI.Core.CoreWindow", "SearchHost.exe", "search"),
-    ("Windows.UI.Core.CoreWindow", "SearchApp.exe", "search"),
-    ("Windows.UI.Core.CoreWindow", "ShellExperienceHost.exe", "a panel of the taskbar"),
-    ("Windows.UI.Core.CoreWindow", "ShellHost.exe", "a panel of the taskbar"),
+/// Windows' own shell windows, by class and program, what they are, and
+/// whether the tray icon can be in them or be what a click that brings
+/// them to the front lands on (`true`: the taskbar, the hidden icons and
+/// what opens from the taskbar).
+const SHELL_WINDOWS: [(&str, &str, &str, bool); 14] = [
+    ("Shell_TrayWnd", "explorer.exe", "the taskbar", true),
+    ("Shell_SecondaryTrayWnd", "explorer.exe", "the taskbar on another display", true),
+    ("NotifyIconOverflowWindow", "explorer.exe", "the hidden icons", true),
+    ("TopLevelWindowForOverflowXamlIsland", "explorer.exe", "the hidden icons", true),
+    ("Progman", "explorer.exe", "the desktop", false),
+    ("WorkerW", "explorer.exe", "the desktop", false),
+    ("#32768", "explorer.exe", "a menu of the taskbar or the desktop", true),
+    ("XamlExplorerHostIslandWindow", "explorer.exe", "switching windows", false),
+    ("MultitaskingViewFrame", "explorer.exe", "switching windows", false),
+    ("Windows.UI.Core.CoreWindow", "StartMenuExperienceHost.exe", "Start", false),
+    ("Windows.UI.Core.CoreWindow", "SearchHost.exe", "search", false),
+    ("Windows.UI.Core.CoreWindow", "SearchApp.exe", "search", false),
+    ("Windows.UI.Core.CoreWindow", "ShellExperienceHost.exe", "a panel of the taskbar", true),
+    ("Windows.UI.Core.CoreWindow", "ShellHost.exe", "a panel of the taskbar", true),
 ];
+
+/// The entry of [`SHELL_WINDOWS`] `fg` is, if it is one of Windows' own
+/// shell windows.
+fn shell_window(fg: &Foreground) -> Option<&'static (&'static str, &'static str, &'static str, bool)> {
+    let program = fg.program.as_deref()?;
+    let windows: &'static [(&str, &str, &str, bool); 14] = &SHELL_WINDOWS;
+    windows.iter().find(|(class, shell_program, _, _)| *class == fg.class && program.eq_ignore_ascii_case(shell_program))
+}
+
+/// The classes of the taskbar and of the hidden icons. A shell that isn't
+/// Windows' own gives its taskbar the same class (tray icons find the
+/// taskbar by it), so for where the tray icon is they count whatever
+/// program they belong to.
+const TASKBAR_CLASSES: [&str; 4] =
+    ["Shell_TrayWnd", "Shell_SecondaryTrayWnd", "NotifyIconOverflowWindow", "TopLevelWindowForOverflowXamlIsland"];
+
+/// Whether the focus the panel lost went to a window the tray icon isn't
+/// in, so that the click that took it can't have been one on the icon:
+/// another program's window, another window of this app that a person
+/// sees, or one of Windows' own that isn't the taskbar's (the desktop,
+/// Start, search, switching windows). Not when nobody can tell (no window
+/// in front, a program Windows doesn't name), and not for the taskbar, the
+/// hidden icons and what opens from the taskbar, where a press on the icon
+/// may have taken the focus.
+pub fn focus_went_elsewhere(fg: Option<&Foreground>) -> bool {
+    let Some(fg) = fg else { return false };
+    if let Some(title) = &fg.own_title {
+        // The panel itself, the app's window that is never shown and the
+        // tray icon's own window (it has no title) aren't somewhere else.
+        return !title.is_empty() && title != PANEL_TITLE && title != ROOT_TITLE;
+    }
+    if fg.program.is_none() || TASKBAR_CLASSES.contains(&fg.class.as_str()) {
+        return false;
+    }
+    match shell_window(fg) {
+        Some((_, _, _, near_the_icon)) => !near_the_icon,
+        None => true,
+    }
+}
 
 /// For the log: who has the foreground. The log file is something people
 /// attach to reports, so at the level a release writes only Windows' own
@@ -650,9 +692,8 @@ pub fn describe_foreground(fg: Option<&Foreground>, detailed: bool) -> String {
         return format!("this app's window \"{title}\" ({})", fg.class);
     }
     let program = fg.program.as_deref();
-    let shell = SHELL_WINDOWS.iter().find(|(class, shell_program, _)| *class == fg.class && program.is_some_and(|p| p.eq_ignore_ascii_case(shell_program)));
-    match (shell, detailed) {
-        (Some((class, shell_program, what)), _) => format!("{what} ({class}, {shell_program})"),
+    match (shell_window(fg), detailed) {
+        (Some((class, shell_program, what, _)), _) => format!("{what} ({class}, {shell_program})"),
         (None, true) => format!("{} ({})", fg.class, program.map_or_else(|| format!("process {}", fg.pid), str::to_string)),
         (None, false) => "another program".to_string(),
     }

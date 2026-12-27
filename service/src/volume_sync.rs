@@ -501,6 +501,49 @@ pub enum SpeakerCommand {
     Mute(bool),
 }
 
+/// Where the app's audio comes from, as it was started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioFrom {
+    /// The driver if it opens, else captured from one of Windows' outputs.
+    DriverElseCapture,
+    /// The driver.
+    Driver,
+    /// Captured from one of Windows' outputs.
+    Capture,
+    /// The test tone.
+    Tone,
+}
+
+/// What the driver tells of the app's output in Windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriverNews {
+    /// Its level changed (the volume keys, Windows' slider).
+    Volume,
+    /// Its mute changed.
+    Mute,
+    /// Windows started or stopped playing into it.
+    Stream,
+    /// The format Windows plays into it in changed.
+    Format,
+}
+
+impl AudioFrom {
+    pub const ALL: [AudioFrom; 4] = [AudioFrom::DriverElseCapture, AudioFrom::Driver, AudioFrom::Capture, AudioFrom::Tone];
+
+    /// Whether the app acts on what the driver tells. The level and the
+    /// mute of the app's output in Windows are the speaker's whichever
+    /// source the audio comes from: the volume keys reach the speaker also
+    /// when the audio is captured from an output or is the test tone.
+    /// Whether Windows plays into the app's output says whether sound is
+    /// coming only when the audio comes from there.
+    pub fn follows(self, news: DriverNews) -> bool {
+        match news {
+            DriverNews::Volume | DriverNews::Mute | DriverNews::Format => true,
+            DriverNews::Stream => matches!(self, AudioFrom::DriverElseCapture | AudioFrom::Driver),
+        }
+    }
+}
+
 /// Most changes kept waiting; past this the oldest go. With runs of one
 /// kind collapsed, only alternating volume and mute changes can fill it,
 /// and the newest of each kind are always kept.
@@ -569,6 +612,24 @@ pub fn sonos_to_millibels(level: u32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The rule: the volume keys reach the speaker whichever source the
+    /// audio comes from.
+    #[test]
+    fn the_level_and_mute_of_the_apps_output_are_followed_whichever_source_the_audio_comes_from() {
+        for from in AudioFrom::ALL {
+            assert!(from.follows(DriverNews::Volume), "the level, audio from {from:?}");
+            assert!(from.follows(DriverNews::Mute), "the mute, audio from {from:?}");
+        }
+        // Whether Windows plays into the app's output says nothing of
+        // audio that comes from somewhere else: the captured output and the
+        // test tone go on as they did.
+        assert!(!AudioFrom::Capture.follows(DriverNews::Stream));
+        assert!(!AudioFrom::Tone.follows(DriverNews::Stream));
+        // The driver's own audio is told by it as before.
+        assert!(AudioFrom::Driver.follows(DriverNews::Stream));
+        assert!(AudioFrom::DriverElseCapture.follows(DriverNews::Stream));
+    }
 
     #[test]
     fn outgoing_samples_keep_the_limit_and_mute_until_the_receiver_confirms() {

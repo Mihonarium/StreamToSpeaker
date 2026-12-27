@@ -628,6 +628,30 @@ fn a_copy_started_again_that_never_says_it_runs_is_given_up_with_the_couldnt_sta
     assert!(w.shown[0].details.ends_with("· It didn’t finish starting within 20 seconds."), "{}", w.shown[0].details);
 }
 
+/// The rule: a copy started again that didn't say it runs is recorded as
+/// ended only once its process's exit is confirmed, whatever Windows said
+/// to the request to end it.
+#[test]
+fn a_copy_told_to_end_has_ended_only_when_its_exit_is_confirmed() {
+    for asked in [true, false] {
+        for exited in [true, false] {
+            let unready = Unready::of(asked, exited);
+            assert_eq!(unready.ended(), exited, "Windows took the request: {asked}; its process has ended: {exited}");
+        }
+    }
+    // Told to end and not gone yet: its end is waited for, and is the
+    // watcher's doing when it comes (the window says it didn't start).
+    assert_eq!(Unready::of(true, false), Unready::ToldToEnd);
+    assert!(Unready::ToldToEnd.by_the_watcher());
+    // Windows wouldn't end it: it runs on and is watched like any copy;
+    // however it ends later, that end is its own.
+    assert_eq!(Unready::of(false, false), Unready::Runs);
+    assert!(!Unready::Runs.by_the_watcher());
+    // Gone at the deadline, whether or not Windows still took the request.
+    assert_eq!((Unready::of(true, true), Unready::of(false, true)), (Unready::Ended, Unready::Ended));
+    assert!(Unready::Ended.by_the_watcher());
+}
+
 #[test]
 fn an_app_that_cant_be_started_again_gives_up_and_says_why() {
     let mut w = FakeWindows::with_ends(vec![(400, crash(1))]);

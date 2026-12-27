@@ -607,6 +607,11 @@ fn push_windows_level(windows: &WindowsSlider, level: u32, muted: bool) {
     if windows.endpoint.get().is_some_and(|set| set(level.min(100), muted)) {
         return;
     }
+    push_windows_level_by_driver(windows, level, muted);
+}
+
+/// Set the Windows slider to `level` through the driver, if it is there.
+fn push_windows_level_by_driver(windows: &WindowsSlider, level: u32, muted: bool) {
     if let Some(push) = windows.driver.get() {
         if let Err(e) = push(sonos_to_millibels(level), muted) {
             warn!("failed to push volume to Windows: {:#}", e);
@@ -5233,8 +5238,26 @@ impl App {
     }
 
     /// Fall back to the driver when Windows has no active endpoint for this change.
+    /// `set` says whether it took the level over; one it took over and
+    /// Windows then didn't take comes back through
+    /// [`Self::windows_level_written`].
     pub(crate) fn try_windows_level_through(&self, set: impl Fn(u32, bool) -> bool + Send + Sync + 'static) {
         let _ = self.windows_volume.endpoint.set(Box::new(set));
+    }
+
+    /// What Windows answered to a level written through its endpoint
+    /// volume: the write is done only now. A level Windows didn't take goes
+    /// through the driver, as one for which Windows has no endpoint does.
+    /// Whether Windows took it.
+    pub(crate) fn windows_level_written(&self, level: u32, muted: bool, answer: Result<(), String>) -> bool {
+        match answer {
+            Ok(()) => true,
+            Err(e) => {
+                debug!("Windows didn't take the level of the app's output ({e}): through the driver");
+                push_windows_level_by_driver(&self.windows_volume, level, muted);
+                false
+            }
+        }
     }
 
     /// Mute or unmute the bound speaker from the app, as

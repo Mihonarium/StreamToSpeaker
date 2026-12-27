@@ -9,7 +9,9 @@
 //! waiting, and tells the engine when the default output or the set of
 //! outputs changed. Switching and setting a level go to the worker and wait for it
 //! (at most two seconds), so a hung audio service never holds the engine
-//! for long.
+//! for long. A change the worker hasn't started by then is never made, and
+//! one Windows finishes late doesn't stand against what was asked since
+//! ([`super::writes`]).
 
 #![cfg(windows)]
 
@@ -58,6 +60,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, PROPERTYKEY};
 
+use super::writes::{self, Call, Change};
 use super::{
     AppAudio, AudioSessions, EventSink, Handback, OurDevice, OutputInfo, OutputKind, Outputs, PcOutputId, Platform,
     Role, SystemEvent, SystemEvents,
@@ -311,21 +314,23 @@ struct Seen {
 }
 
 enum Job {
-    TurnOn(Sender<Result<(), String>>),
     CaptureName(PcOutputId, Sender<Option<String>>),
-    SetDefault(PcOutputId, Vec<Role>, Sender<Result<(), String>>),
-    SetVolume(PcOutputId, u8, bool, Sender<Result<(), String>>),
+    /// A change of Windows' audio settings: a default output, a level, a
+    /// mute, or the app's output switched on again.
+    Write(Arc<writes::Write>),
 }
 
 struct Shared {
     seen: Mutex<Seen>,
     jobs: OnceLock<Sender<Job>>,
+    /// What was asked of each setting last.
+    asked: Mutex<writes::Asked>,
 }
 
 impl Shared {
     /// Keep looking for Core Audio if it was unavailable at startup.
     fn start() -> Option<Arc<Shared>> {
-        let shared = Arc::new(Shared { seen: Mutex::new(Seen::default()), jobs: OnceLock::new() });
+        let shared = Arc::new(Shared { seen: Mutex::new(Seen::default()), jobs: OnceLock::new(), asked: Mutex::default() });
         let (ready_tx, ready) = bounded(1);
         let for_worker = shared.clone();
         std::thread::Builder::new().name("stream-to-speaker-windows-audio".into()).spawn(move || {
@@ -359,10 +364,18 @@ impl Shared {
         Some(shared)
     }
 
-    fn ask(&self, job: impl FnOnce(Sender<Result<(), String>>) -> Job) -> Result<(), String> {
-        let (tx, rx) = bounded(1);
-        self.jobs.get().ok_or("Windows audio is still starting")?.send(job(tx)).map_err(|_| "the Windows audio worker has stopped".to_string())?;
-        rx.recv_timeout(WAIT_FOR_WORKER).unwrap_or_else(|_| Err("Windows didn't answer in time".into()))
+    /// Have the worker make `changes` and wait for Windows' answer, so long
+    /// at most. Without one in time the write is given up: it never runs if
+    /// the worker hasn't started it, and if Windows has it, what it does
+    /// late is put right by the worker ([`writes::carry_out`]).
+    fn write(&self, changes: Vec<Change>) -> Result<(), String> {
+        let jobs = self.jobs.get().ok_or("Windows audio is still starting")?;
+        let write = self.asked.lock().unwrap().ask(changes);
+        jobs.send(Job::Write(write.clone())).map_err(|_| "the Windows audio worker has stopped".to_string())?;
+        match write.wait(WAIT_FOR_WORKER) {
+            writes::Outcome::Known(result) => result,
+            writes::Outcome::Cancelled | writes::Outcome::StillInWindows => Err("Windows didn't answer in time".into()),
+        }
     }
 }
 
@@ -399,19 +412,7 @@ impl Worker {
     fn run(&mut self, rx: &Receiver<Job>, shared: &Shared) {
         loop {
             match rx.recv_timeout(LOOK_EVERY) {
-                Ok(Job::SetDefault(id, roles, reply)) => {
-                    let r = output_ending().change(|| set_default(&id, &roles));
-                    self.look(shared);
-                    let _ = reply.send(r);
-                }
-                Ok(Job::TurnOn(reply)) => {
-                    let previous = shared.seen.lock().unwrap().disabled_ours.clone();
-                    let disabled = self.disabled_output(previous);
-                    let result = disabled.ok_or_else(|| "No disabled Stream To Speaker endpoint".to_string())
-                        .and_then(|id| crate::endpoint_name::turn_on_endpoint(id.as_str()).map_err(|e| e.to_string()));
-                    self.look(shared);
-                    let _ = reply.send(result);
-                }
+                Ok(Job::Write(write)) => writes::carry_out(&write, &shared.asked, &mut Turn { worker: &mut *self, shared }),
                 Ok(Job::CaptureName(id, reply)) => {
                     // SAFETY: this worker owns the enumerator and reads the live endpoint's property store.
                     let name = unsafe {
@@ -420,16 +421,6 @@ impl Worker {
                             .and_then(|store| text_of(&store, &PKEY_Device_FriendlyName))
                     };
                     let _ = reply.send(name);
-                }
-                Ok(Job::SetVolume(id, level, muted, reply)) => {
-                    let mut r = self.set_volume(&id, level, muted);
-                    // Its volume object may be one Windows' audio service
-                    // dropped when it restarted: once more on a new one.
-                    if r.is_err() && self.reopen(&id) {
-                        r = self.set_volume(&id, level, muted);
-                    }
-                    self.look(shared);
-                    let _ = reply.send(r);
                 }
                 Err(RecvTimeoutError::Timeout) => self.look(shared),
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -644,24 +635,75 @@ impl Worker {
         true
     }
 
-    fn set_volume(&self, id: &PcOutputId, level: u8, muted: bool) -> Result<(), String> {
+    /// Write an output's level, its mute, or both: what isn't given isn't
+    /// written, so Windows keeps what it has.
+    fn set_volume(&self, id: &PcOutputId, level: Option<u8>, muted: Option<bool>) -> Result<(), String> {
         let e = self.endpoints.get(id).ok_or("no such output")?;
         let v = e.volume.as_ref().ok_or("its level can't be set")?;
-        let level = level.min(100);
         // SAFETY: calls on an endpoint volume this thread activated.
         unsafe {
-            if e.ours {
-                // The app's own output: in dB, on the linear mapping its
-                // level node uses (Windows draws that node's slider
-                // linearly, so the scalar call's taper would misplace it).
-                let db = crate::volume_sync::sonos_to_millibels(level as u32) as f32 / 100.0;
-                v.SetMasterVolumeLevel(db, std::ptr::null()).map_err(|e| e.to_string())?;
-            } else {
-                v.SetMasterVolumeLevelScalar(level as f32 / 100.0, std::ptr::null()).map_err(|e| e.to_string())?;
+            if let Some(level) = level.map(|level| level.min(100)) {
+                if e.ours {
+                    // The app's own output: in dB, on the linear mapping its
+                    // level node uses (Windows draws that node's slider
+                    // linearly, so the scalar call's taper would misplace it).
+                    let db = crate::volume_sync::sonos_to_millibels(level as u32) as f32 / 100.0;
+                    v.SetMasterVolumeLevel(db, std::ptr::null()).map_err(|e| e.to_string())?;
+                } else {
+                    v.SetMasterVolumeLevelScalar(level as f32 / 100.0, std::ptr::null()).map_err(|e| e.to_string())?;
+                }
             }
-            v.SetMute(windows::Win32::Foundation::BOOL::from(muted), std::ptr::null()).map_err(|e| e.to_string())?;
+            if let Some(muted) = muted {
+                v.SetMute(windows::Win32::Foundation::BOOL::from(muted), std::ptr::null()).map_err(|e| e.to_string())?;
+            }
         }
         Ok(())
+    }
+
+    /// One call into Windows for a write.
+    fn call(&mut self, call: Call, shared: &Shared) -> Result<(), String> {
+        match call {
+            Call::Defaults(id, roles) => output_ending().change(|| set_default(&id, &roles)),
+            Call::Volume(id, level, muted) => {
+                let r = self.set_volume(&id, level, muted);
+                // Its volume object may be one Windows' audio service
+                // dropped when it restarted: once more on a new one.
+                if r.is_err() && self.reopen(&id) {
+                    return self.set_volume(&id, level, muted);
+                }
+                r
+            }
+            Call::TurnOn => {
+                let previous = shared.seen.lock().unwrap().disabled_ours.clone();
+                let disabled = self.disabled_output(previous);
+                disabled.ok_or_else(|| "No disabled Stream To Speaker endpoint".to_string())
+                    .and_then(|id| crate::endpoint_name::turn_on_endpoint(id.as_str()).map_err(|e| e.to_string()))
+            }
+        }
+    }
+}
+
+/// The worker's turn for one write.
+struct Turn<'a> {
+    worker: &'a mut Worker,
+    shared: &'a Shared,
+}
+
+impl writes::Carrier for Turn<'_> {
+    fn write(&mut self, changes: &[Change]) -> Result<(), String> {
+        // Every call is made; the first refusal is the answer.
+        let mut result = Ok(());
+        for call in writes::calls(changes) {
+            let made = self.worker.call(call, self.shared);
+            if result.is_ok() {
+                result = made;
+            }
+        }
+        result
+    }
+
+    fn look(&mut self) {
+        self.worker.look(self.shared);
     }
 }
 
@@ -867,14 +909,13 @@ impl Outputs for Windows {
         self.0.seen.lock().unwrap().outputs.clone()
     }
     fn set_default(&self, id: &PcOutputId, roles: &[Role]) -> Result<(), String> {
-        let roles = roles.to_vec();
-        self.0.ask(|reply| Job::SetDefault(id.clone(), roles, reply))
+        self.0.write(writes::defaults(id, roles))
     }
     fn volume(&self, id: &PcOutputId) -> Option<(u8, bool)> {
         self.0.seen.lock().unwrap().levels.get(id).copied()
     }
-    fn set_volume(&self, id: &PcOutputId, level: u8, muted: bool) -> Result<(), String> {
-        self.0.ask(|reply| Job::SetVolume(id.clone(), level, muted, reply))
+    fn set_volume(&self, id: &PcOutputId, level: Option<u8>, muted: Option<bool>) -> Result<(), String> {
+        self.0.write(writes::volume(id, level, muted))
     }
 }
 
@@ -896,7 +937,7 @@ impl OurDevice for WindowsDevice {
         self.0.as_ref().is_some_and(|audio| audio.seen.lock().unwrap().disabled_ours.is_some())
     }
     fn turn_on(&self) -> Result<(), String> {
-        self.0.as_ref().ok_or("No Windows audio worker")?.ask(Job::TurnOn)
+        self.0.as_ref().ok_or("No Windows audio worker")?.write(vec![Change::TurnOn])
     }
     fn repair(&self, approved: &mut dyn FnMut()) -> super::RepairExit {
         repair::run(approved)
@@ -945,24 +986,66 @@ fn session_handback() {
     ending.begin();
     if let Some(plans) = HANDBACK.get() {
         let plan = plans.current();
-        ending.finish(|| return_roles(&plan));
+        ending.finish(|| {
+            return_roles(&plan);
+        });
         let _ = crate::endpoint_name::rename_endpoint_now(&plan.name);
     }
 }
 
-fn return_roles(plan: &super::HandbackPlan) {
+/// Give Windows' roles back as `plan` says. The roles Windows still has on
+/// the app's output afterwards, read from Windows itself.
+fn return_roles(plan: &super::HandbackPlan) -> Vec<Role> {
     let lookup = || crate::endpoint_name::find_our_endpoint_id().ok().flatten().map(|id| PcOutputId::new(&id));
+    let mut kept = Vec::new();
     // SAFETY: the enumerator and devices stay on this thread and are dropped
     // before a successful COM initialization is balanced.
     unsafe {
         let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
         if let Ok(e) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) {
-            plan.return_roles(lookup, |role| {
+            kept = plan.return_roles(lookup, |role| {
                 let role_id = windows::Win32::Media::Audio::ERole(role_number(role));
                 e.GetDefaultAudioEndpoint(eRender, role_id).ok().and_then(|d| device_id(&d))
             }, |target, role| set_default(target, &[role]));
         }
         if hr.is_ok() { windows::Win32::System::Com::CoUninitialize(); }
+    }
+    if !kept.is_empty() {
+        warn!("Windows kept {kept:?} on the app's output when the sound was given back");
+    }
+    kept
+}
+
+/// Which speaker each channel of `output` is: the channel mask of the
+/// format Windows mixes its sound in. `None` when Windows doesn't say (the
+/// output is gone, or its format names no speakers).
+pub(crate) fn mix_channel_mask(output: &PcOutputId) -> Option<u32> {
+    use windows::Win32::Media::Audio::{IAudioClient, WAVEFORMATEX, WAVEFORMATEXTENSIBLE};
+    use windows::Win32::Media::KernelStreaming::WAVE_FORMAT_EXTENSIBLE;
+    if output.as_str().contains('\0') {
+        return None;
+    }
+    // SAFETY: the enumerator, the device and its client stay on this thread
+    // and are dropped before a successful COM initialization is balanced.
+    // GetMixFormat hands over one task-allocated format, which is freed
+    // here; its extension is read only after its extent is checked.
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let mask = (|| {
+            let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+            let device = enumerator.GetDevice(&windows::core::HSTRING::from(output.as_str())).ok()?;
+            let client: IAudioClient = device.Activate(CLSCTX_ALL, None).ok()?;
+            let format: *mut WAVEFORMATEX = client.GetMixFormat().ok()?;
+            let mask = format.as_ref().copied().and_then(|base| {
+                let extended = u32::from(base.wFormatTag) == WAVE_FORMAT_EXTENSIBLE
+                    && usize::from(base.cbSize) >= size_of::<WAVEFORMATEXTENSIBLE>() - size_of::<WAVEFORMATEX>();
+                extended.then(|| format.cast::<WAVEFORMATEXTENSIBLE>().read_unaligned().dwChannelMask)
+            });
+            CoTaskMemFree(Some(format.cast()));
+            mask.filter(|mask| *mask != 0)
+        })();
+        if hr.is_ok() { windows::Win32::System::Com::CoUninitialize(); }
+        mask
     }
 }
 
@@ -1007,42 +1090,13 @@ pub(crate) fn hand_back_for_watcher(used_last: &[PcOutputId], original: super::P
         return Some(SoundAfter::MayBeOnApp);
     }
     let w = Windows(shared);
-    let ours = w.our_output();
-    let held: Vec<Role> = match &ours {
-        Some(ours) => super::ALL_ROLES.iter().copied().filter(|r| w.default_for(*r).as_ref() == Some(ours)).collect(),
-        None => Vec::new(),
-    };
-    if !alone() {
-        return None;
-    }
-    if !held.is_empty() {
-        let plan = super::HandbackPlan::for_outputs(&w, used_last, original, saved_calls, name.to_string());
-        return_roles(&plan);
-    }
-    if !alone() {
-        return None;
-    }
-    if let Err(e) = crate::endpoint_name::rename_endpoint_now(name) {
-        debug!("watcher: the app's output wasn't renamed: {e:#}");
-    }
-    // The worker looks every quarter second: read Windows' outputs again
-    // after its next look.
-    std::thread::sleep(LOOK_EVERY * 2);
-    let outputs = w.list();
-    if outputs.is_empty() {
-        // Not even the app's output: nothing plays anywhere.
-        return Some(SoundAfter::NoOutput);
-    }
-    let ours = w.our_output().or(ours);
-    Some(match w.default_output() {
-        Some(id) if Some(&id) != ours.as_ref() => match outputs.iter().find(|o| o.id == id) {
-            Some(o) => {
-                let models: Vec<_> = outputs.iter().map(OutputInfo::to_model).collect();
-                SoundAfter::On { output: o.to_model().label_among(&models), moved: !held.is_empty() }
-            }
-            None => SoundAfter::MayBeOnApp,
-        },
-        _ => SoundAfter::MayBeOnApp,
+    super::hand_back_for_watcher(&w, used_last, original, saved_calls, name, alone, &mut |plan| return_roles(plan), &mut || {
+        if let Err(e) = crate::endpoint_name::rename_endpoint_now(name) {
+            debug!("watcher: the app's output wasn't renamed: {e:#}");
+        }
+        // The worker looks every quarter second: read Windows' outputs again
+        // after its next look.
+        std::thread::sleep(LOOK_EVERY * 2);
     })
 }
 

@@ -680,7 +680,9 @@ impl Shell {
         match frame.step {
             Step::Show => {}
             Step::CloseOnBlur => {
-                if self.toggle.blur_closes(now) {
+                // Who has the foreground now tells a click in another
+                // window from a press on the tray icon.
+                if self.toggle.lost_focus_to(self.desktop.foreground().as_ref(), now) {
                     self.close_panel("it lost the focus");
                 }
             }

@@ -340,8 +340,10 @@ impl PlaceDriver {
                 }
             }
             VolumeOwner::PcOutput(id) => {
-                let (old, was_muted) = self.platform.outputs.volume(id).unwrap_or((0, false));
-                if let Err(e) = self.platform.outputs.set_volume(id, level.unwrap_or(old), muted.unwrap_or(was_muted)) {
+                // Only what the person changed is written: the other of
+                // the two keeps what Windows has now, which may be newer
+                // than what was last read of it.
+                if let Err(e) = self.platform.outputs.set_volume(id, level, muted) {
                     debug!("couldn't set this PC's level: {}", e);
                 }
             }

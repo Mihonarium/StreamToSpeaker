@@ -31,6 +31,14 @@ pub enum TrayClick {
 /// the press that took it, in seconds.
 pub const PRESS_AFTER_BLUR: f64 = 0.5;
 
+/// The same when the focus went to a window the icon isn't in (another
+/// program's, the desktop, Start): that press was somewhere else, and the
+/// next one on the icon opens the panel. A press on the icon this soon
+/// after is still taken for the one that took the focus: what Windows says
+/// of the foreground can be a frame behind the press, and nobody clicks
+/// another window and then the icon this fast.
+pub const PRESS_AFTER_BLUR_ELSEWHERE: f64 = 0.15;
+
 /// How long the second press of a double click keeps the panel from
 /// closing when it loses the focus, at most, in seconds: until the button
 /// comes up, unless that never reaches the icon.
@@ -39,13 +47,17 @@ pub const DOUBLE_CLICK_HOLD: f64 = 1.0;
 /// Tells a click on the tray icon that should close the panel from one
 /// that should open it. Pressing the icon takes the focus from a flyout,
 /// which closes, before the button comes up; that click must leave it
-/// closed, not open it again. A double click is one click: it ends with
+/// closed, not open it again. Only that click: one that took the focus
+/// somewhere else (in another window) closes the panel too, and the next
+/// press on the icon opens it. A double click is one click: it ends with
 /// the panel as its first click left it (open after a double click on a
 /// closed panel, closed after one on an open panel), though its second
 /// press takes the focus again.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Toggle {
     closed_by_blur_at: Option<f64>,
+    /// The focus went, that time, to a window the icon isn't in.
+    blur_elsewhere: bool,
     /// The press of the click under way found the panel open (or just
     /// closed by it).
     press_found_open: Option<bool>,
@@ -58,7 +70,8 @@ pub struct Toggle {
 
 impl Toggle {
     fn just_closed(&self, now: f64) -> bool {
-        self.closed_by_blur_at.is_some_and(|at| now - at <= PRESS_AFTER_BLUR)
+        let within = if self.blur_elsewhere { PRESS_AFTER_BLUR_ELSEWHERE } else { PRESS_AFTER_BLUR };
+        self.closed_by_blur_at.is_some_and(|at| now - at <= within)
     }
 
     /// The double click under way, if its second press came lately: whether
@@ -67,13 +80,39 @@ impl Toggle {
         self.double.filter(|(at, _)| now - at <= DOUBLE_CLICK_HOLD).map(|(_, open)| open)
     }
 
-    /// The panel lost the focus at `now` (seconds): whether that closes
-    /// it. Not while a double click that leaves it open is under way.
+    /// The panel lost the focus at `now` (seconds), to the taskbar, to the
+    /// hidden icons, or nobody can tell where: whether that closes it. Not
+    /// while a double click that leaves it open is under way. A press on
+    /// the icon may have taken the focus: one that comes within
+    /// [`PRESS_AFTER_BLUR`] is that press.
     pub fn blur_closes(&mut self, now: f64) -> bool {
+        self.blur_closes_as(now, false)
+    }
+
+    /// The panel lost the focus at `now` to a window the icon isn't in
+    /// (see [`super::focus_went_elsewhere`]): whether that closes it. The
+    /// press that took the focus wasn't on the icon, so the next press on
+    /// the icon opens the panel.
+    pub fn blur_elsewhere_closes(&mut self, now: f64) -> bool {
+        self.blur_closes_as(now, true)
+    }
+
+    /// The panel lost the focus at `now` while `foreground` had the
+    /// foreground: whether that closes it.
+    pub fn lost_focus_to(&mut self, foreground: Option<&super::Foreground>, now: f64) -> bool {
+        if super::focus_went_elsewhere(foreground) {
+            self.blur_elsewhere_closes(now)
+        } else {
+            self.blur_closes(now)
+        }
+    }
+
+    fn blur_closes_as(&mut self, now: f64, elsewhere: bool) -> bool {
         if self.double_under_way(now) == Some(true) {
             return false;
         }
         self.closed_by_blur_at = Some(now);
+        self.blur_elsewhere = elsewhere;
         true
     }
 
@@ -513,13 +552,16 @@ mod tests {
     /// What reaches the shell from the tray icon and the panel's window,
     /// at a time in seconds: the left button's press, the second press of a
     /// double click (tray-icon's `DoubleClick`, which Windows sends instead
-    /// of the second press), its release, and the panel losing the focus.
+    /// of the second press), its release, and the panel losing the focus:
+    /// to the taskbar or the hidden icons, where the icon is (`LostFocus`),
+    /// or to a window the icon isn't in (`LostFocusElsewhere`).
     #[derive(Clone, Copy, Debug)]
     enum Ev {
         Down(f64),
         DoubleDown(f64),
         Up(f64),
         LostFocus(f64),
+        LostFocusElsewhere(f64),
     }
 
     /// The panel's state after `events`, starting `open` or not, handled as
@@ -539,6 +581,11 @@ mod tests {
                 // The shell hears of it only while the panel is open.
                 Ev::LostFocus(at) => {
                     if open && t.blur_closes(at) {
+                        open = false;
+                    }
+                }
+                Ev::LostFocusElsewhere(at) => {
+                    if open && t.blur_elsewhere_closes(at) {
                         open = false;
                     }
                 }
@@ -584,8 +631,101 @@ mod tests {
     fn clicking_the_tray_right_after_clicking_another_window_reopens_the_panel() {
         use Ev::*;
         // The click in the other window has finished before this tray press.
-        assert!(after(true, &[LostFocus(10.0), Down(10.2), Up(10.3)]),
+        assert!(after(true, &[LostFocusElsewhere(10.0), Down(10.2), Up(10.3)]),
             "the separate tray click left the panel closed");
+    }
+
+    /// The rule: only the press on the icon that closed the panel is kept
+    /// from opening it again; the next press opens it. Which press closed
+    /// it is told by where the focus went.
+    #[test]
+    fn only_the_press_that_closed_the_panel_is_kept_from_reopening_it() {
+        use Ev::*;
+        // A click in another window closed it: every press on the icon
+        // after that click opens it, a double click too.
+        for later in [0.2, 0.3, 0.5, 2.0] {
+            assert!(after(true, &[LostFocusElsewhere(10.0), Down(10.0 + later), Up(10.1 + later)]), "{later} s later");
+        }
+        assert!(after(true, &[LostFocusElsewhere(10.0), Down(10.2), Up(10.28), DoubleDown(10.45), Up(10.53)]));
+        // A release with no press seen (the keyboard): the same.
+        assert!(after(true, &[LostFocusElsewhere(10.0), Up(10.2)]));
+        // The press on the icon closed it, by taking the focus, whichever
+        // the shell hears of first: that click leaves it closed, and the
+        // next press opens it.
+        for closed in [[LostFocus(10.0), Down(10.02), Up(10.1)], [Down(10.0), LostFocus(10.02), Up(10.1)]] {
+            assert!(!after(true, &closed));
+            let mut then = closed.to_vec();
+            then.extend([Down(10.3), Up(10.4)]);
+            assert!(after(true, &then), "the next press, a fifth of a second later");
+        }
+        // The press on the icon took the focus and Windows named another
+        // window as the one in front (a frame behind, or a taskbar that
+        // isn't Windows' own): it is still the press that closed the
+        // panel, and the next one opens it.
+        assert!(!after(true, &[LostFocusElsewhere(10.0), Down(10.03), Up(10.1)]));
+        assert!(!after(true, &[Down(10.0), LostFocusElsewhere(10.02), Up(10.1)]));
+        assert!(after(true, &[LostFocusElsewhere(10.0), Down(10.03), Up(10.1), Down(10.3), Up(10.4)]));
+        // A double click that leaves the panel open keeps it open wherever
+        // the focus goes meanwhile.
+        assert!(after(false, &[Down(1.0), Up(1.08), DoubleDown(1.25), LostFocusElsewhere(1.26), Up(1.33)]));
+    }
+
+    /// Where the focus went decides which of the two it was: a window the
+    /// icon isn't in, for every kind of window Windows can name.
+    #[test]
+    fn the_window_in_front_tells_a_click_elsewhere_from_one_on_the_icon() {
+        use super::super::{Foreground, ROOT_TITLE};
+        let window = |class: &str, program: Option<&str>, own_title: Option<&str>| Foreground {
+            class: class.into(),
+            pid: 4242,
+            program: program.map(Into::into),
+            own_title: own_title.map(Into::into),
+        };
+        let shell = |class: &str, program: &str| window(class, Some(program), None);
+        let elsewhere = [
+            ("another program's window", window("Chrome_WidgetWin_1", Some("chat.exe"), None)),
+            ("the desktop", shell("Progman", "explorer.exe")),
+            ("the desktop behind the icons", shell("WorkerW", "EXPLORER.EXE")),
+            ("switching windows", shell("XamlExplorerHostIslandWindow", "explorer.exe")),
+            ("switching windows, as it was", shell("MultitaskingViewFrame", "explorer.exe")),
+            ("Start", shell("Windows.UI.Core.CoreWindow", "StartMenuExperienceHost.exe")),
+            ("search", shell("Windows.UI.Core.CoreWindow", "SearchHost.exe")),
+            ("search, as it was", shell("Windows.UI.Core.CoreWindow", "SearchApp.exe")),
+            ("File Explorer", shell("CabinetWClass", "explorer.exe")),
+            ("this app's main window", window("Window Class", Some("stream-to-speaker.exe"), Some(crate::PRODUCT_NAME))),
+        ];
+        let near_the_icon = [
+            ("nothing in front", None),
+            ("the taskbar", Some(shell("Shell_TrayWnd", "explorer.exe"))),
+            ("the taskbar on another display", Some(shell("Shell_SecondaryTrayWnd", "explorer.exe"))),
+            ("the hidden icons", Some(shell("TopLevelWindowForOverflowXamlIsland", "explorer.exe"))),
+            ("the hidden icons, as they were", Some(shell("NotifyIconOverflowWindow", "explorer.exe"))),
+            ("the taskbar of a shell that isn't Windows' own", Some(shell("Shell_TrayWnd", "othershell.exe"))),
+            ("a menu of the taskbar", Some(shell("#32768", "explorer.exe"))),
+            ("a panel of the taskbar", Some(shell("Windows.UI.Core.CoreWindow", "ShellExperienceHost.exe"))),
+            ("a panel of the taskbar, as it is now", Some(shell("Windows.UI.Core.CoreWindow", "ShellHost.exe"))),
+            ("a window of a program Windows doesn't name", Some(window("SomeClass", None, None))),
+            ("the panel itself", Some(window("Window Class", Some("stream-to-speaker.exe"), Some(super::super::PANEL_TITLE)))),
+            ("the app's window that is never shown", Some(window("Window Class", Some("stream-to-speaker.exe"), Some(ROOT_TITLE)))),
+            ("a window of the app with no title (the tray icon's own)", Some(window("tray_icon_app", Some("stream-to-speaker.exe"), Some("")))),
+        ];
+        // A press on the icon 0.3 s after the focus went: it opens the
+        // panel after a click elsewhere, and is the click that closed it
+        // when the focus went where the icon is.
+        let press_after = |foreground: Option<&Foreground>| {
+            let mut t = Toggle::default();
+            assert!(t.lost_focus_to(foreground, 10.0));
+            t.press(false, 10.3);
+            t.release(false, 10.4)
+        };
+        for (what, foreground) in &elsewhere {
+            assert!(super::super::focus_went_elsewhere(Some(foreground)), "{what}");
+            assert_eq!(press_after(Some(foreground)), TrayClick::Open, "{what}");
+        }
+        for (what, foreground) in &near_the_icon {
+            assert!(!super::super::focus_went_elsewhere(foreground.as_ref()), "{what}");
+            assert_eq!(press_after(foreground.as_ref()), TrayClick::Nothing, "{what}");
+        }
     }
 
     #[test]

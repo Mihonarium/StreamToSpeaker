@@ -81,8 +81,15 @@ impl Engine {
         log::info!("engine: start {start:?}");
         if LEVEL_THROUGH_WINDOWS {
             let outputs = platform.outputs.clone();
+            // The worker lives as long as the process: it doesn't keep the app.
+            let written = Arc::downgrade(&app);
             let levels = crate::latest::Latest::new("stream-to-speaker-windows-level", move |(id, level, muted): &(crate::model::PcOutputId, u32, bool)| {
-                outputs.set_volume(id, *level as u8, *muted).is_ok()
+                // Queued is not written: what Windows answers decides.
+                let answer = outputs.set_volume(id, Some(*level as u8), Some(*muted));
+                match written.upgrade() {
+                    Some(app) => app.windows_level_written(*level, *muted, answer),
+                    None => answer.is_ok(),
+                }
             });
             let outputs = platform.outputs.clone();
             app.try_windows_level_through(move |level, muted| {

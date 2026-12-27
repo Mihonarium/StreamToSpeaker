@@ -382,10 +382,13 @@ impl log::Log for NoteLog {
 
 impl WindowsHost {
     /// Wait for the copy to end; a copy started again that doesn't say it
-    /// runs within the time is ended here. Whether it was.
+    /// runs within the time is ended here. Whether it was. It has ended
+    /// only once its process handle says so: until then it is waited for.
     fn wait(&self) -> Result<bool, String> {
         let w = &self.current;
         const WAIT_FAILED: u32 = 0xFFFF_FFFF;
+        // The end that is waited for below is the watcher's doing.
+        let mut ended_here = false;
         // SAFETY: the handles are live for as long as `current` holds them.
         unsafe {
             if let Some((ready, started)) = w.ready {
@@ -402,16 +405,30 @@ impl WindowsHost {
                     WAIT_TIMEOUT if WaitForSingleObject(w.event, 0) == WAIT_OBJECT_0 => {}
                     WAIT_TIMEOUT => {
                         // Ended here: it can't take the sound back later.
-                        TerminateProcess(w.process, 1);
-                        let _ = WaitForSingleObject(w.process, 10_000);
-                        return Ok(true);
+                        let refused = (TerminateProcess(w.process, 1) == 0).then(|| GetLastError());
+                        let exited = WaitForSingleObject(w.process, 10_000) == WAIT_OBJECT_0;
+                        let unready = super::Unready::of(refused.is_none(), exited);
+                        if unready.ended() {
+                            return Ok(true);
+                        }
+                        note(&match refused {
+                            Some(error) => format!(
+                                "process {} didn't say it runs in time and Windows wouldn't end it (error {error}): still watching it",
+                                w.pid
+                            ),
+                            None => format!(
+                                "process {} didn't say it runs in time and was told to end, but hasn't ended yet: waiting for its end",
+                                w.pid
+                            ),
+                        });
+                        ended_here = unready.by_the_watcher();
                     }
                     r if r == WAIT_FAILED => return Err(format!("waiting failed ({})", GetLastError())),
                     r => return Err(format!("waiting ended unexpectedly ({r})")),
                 }
             }
             match WaitForSingleObject(w.process, INFINITE) {
-                WAIT_OBJECT_0 => Ok(false),
+                WAIT_OBJECT_0 => Ok(ended_here),
                 r => Err(format!("waiting failed ({r}, {})", GetLastError())),
             }
         }

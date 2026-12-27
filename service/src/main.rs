@@ -1352,9 +1352,16 @@ fn reopen_wasapi(device: Option<String>) -> audio_loop::Reopen {
 
 #[cfg(windows)]
 fn spawn_driver_event_consumer(app: Arc<App>, cli: &Cli) {
-    if cli.source == SourceKind::WasapiLoopback || cli.source == SourceKind::Sine {
-        return;
-    }
+    use stream_to_speaker::volume_sync::AudioFrom;
+    // The app's output in Windows has its level and its mute whichever
+    // source the audio comes from: the driver's events are read for every
+    // one, and `AudioFrom::follows` says which of them are acted on.
+    let from = match cli.source {
+        SourceKind::Auto => AudioFrom::DriverElseCapture,
+        SourceKind::Driver => AudioFrom::Driver,
+        SourceKind::WasapiLoopback => AudioFrom::Capture,
+        SourceKind::Sine => AudioFrom::Tone,
+    };
     use stream_to_speaker::ioctl_source::IoctlAudioSource;
     thread::Builder::new()
         .name("stream-to-speaker-driver-events".to_string())
@@ -1371,7 +1378,7 @@ fn spawn_driver_event_consumer(app: Arc<App>, cli: &Cli) {
                 }
             };
             loop {
-                if consume_driver_events(&app, &src) > 0 {
+                if consume_driver_events(&app, &src, from) > 0 {
                     attempts = 0;
                 }
                 if app.is_shutting_down() {
@@ -1392,11 +1399,16 @@ fn spawn_driver_event_consumer(app: Arc<App>, cli: &Cli) {
 }
 
 /// Act on the driver's events until its event stream ends or the app
-/// shuts down. Returns how many there were.
+/// shuts down: on those that mean something for audio that comes from
+/// `from`. Returns how many there were.
 #[cfg(windows)]
-fn consume_driver_events(app: &Arc<App>, src: &stream_to_speaker::ioctl_source::IoctlAudioSource) -> u64 {
+fn consume_driver_events(
+    app: &Arc<App>,
+    src: &stream_to_speaker::ioctl_source::IoctlAudioSource,
+    from: stream_to_speaker::volume_sync::AudioFrom,
+) -> u64 {
     use stream_to_speaker::ioctl_source::DriverEvent;
-    use stream_to_speaker::volume_sync::SpeakerCommand;
+    use stream_to_speaker::volume_sync::{DriverNews, SpeakerCommand};
     let rx = src.events();
     let mut count = 0;
     while let Ok(ev) = rx.recv() {
@@ -1404,6 +1416,16 @@ fn consume_driver_events(app: &Arc<App>, src: &stream_to_speaker::ioctl_source::
             return count;
         }
         count += 1;
+        let news = match ev {
+            DriverEvent::VolumeChanged { .. } => DriverNews::Volume,
+            DriverEvent::MuteChanged { .. } => DriverNews::Mute,
+            DriverEvent::StreamStart | DriverEvent::StreamStop => DriverNews::Stream,
+            DriverEvent::FormatChange { .. } => DriverNews::Format,
+        };
+        if !from.follows(news) {
+            debug!("driver: {ev:?} says nothing of audio that comes from {from:?}");
+            continue;
+        }
         match ev {
             DriverEvent::VolumeChanged { level_millibels } => {
                 // Windows maps our hardware volume node's slider linearly

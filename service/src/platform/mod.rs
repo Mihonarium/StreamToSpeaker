@@ -17,6 +17,8 @@ pub use crate::model::PcOutputId;
 
 mod ending;
 pub(crate) use ending::OutputEnding;
+#[cfg(any(windows, test))]
+mod writes;
 pub mod fake;
 #[cfg(any(windows, test))]
 mod install_hashes;
@@ -143,7 +145,10 @@ pub trait Outputs: Send + Sync {
     fn set_default(&self, id: &PcOutputId, roles: &[Role]) -> Result<(), String>;
     /// An output's level (0–100) and whether it is muted.
     fn volume(&self, id: &PcOutputId) -> Option<(u8, bool)>;
-    fn set_volume(&self, id: &PcOutputId, level: u8, muted: bool) -> Result<(), String>;
+    /// Write an output's level, its mute, or both. What isn't given isn't
+    /// written: Windows keeps the value it has now, which may be newer than
+    /// the one `volume` last read.
+    fn set_volume(&self, id: &PcOutputId, level: Option<u8>, muted: Option<bool>) -> Result<(), String>;
 }
 
 /// The key an app is known by in this seam, made from its program's file
@@ -450,19 +455,92 @@ impl HandbackPlan {
         Self { our_output: ours, calls, playback: pc, original, name }
     }
 
+    /// Give back each role that is on the app's output (ordinary playback,
+    /// media, calls): to the output it had before the app took it, else to
+    /// the PC's own. Each is read back afterwards: the roles Windows still
+    /// has on the app's output.
     fn return_roles(&self, lookup: impl FnOnce() -> Option<PcOutputId>,
-        mut current: impl FnMut(Role) -> Option<PcOutputId>, mut set: impl FnMut(&PcOutputId, Role) -> Result<(), String>) {
-        let Some(ours) = self.our_output.clone().or_else(lookup) else { return };
+        mut current: impl FnMut(Role) -> Option<PcOutputId>, mut set: impl FnMut(&PcOutputId, Role) -> Result<(), String>) -> Vec<Role> {
+        let Some(ours) = self.our_output.clone().or_else(lookup) else { return Vec::new() };
+        let mut kept = Vec::new();
         for &role in ALL_ROLES {
-            let target = if role == Role::Communications { self.calls.as_ref() } else { self.original.output(role).or(self.playback.as_ref()) };
-            let Some(target) = target else { continue };
             if current(role).as_ref() != Some(&ours) { continue; }
-            let _ = set(target, role);
-            if current(role).as_ref() == Some(&ours) {
-                if let Some(pc) = &self.playback { let _ = set(pc, role); }
+            let target = if role == Role::Communications { self.calls.as_ref() } else { self.original.output(role).or(self.playback.as_ref()) };
+            if let Some(target) = target {
+                let _ = set(target, role);
+                if current(role).as_ref() == Some(&ours) {
+                    if let Some(pc) = &self.playback { let _ = set(pc, role); }
+                }
             }
+            if current(role).as_ref() == Some(&ours) { kept.push(role); }
+        }
+        kept
+    }
+}
+
+/// What the watcher does with Windows' roles when it gives the sound back
+/// after the app has ended, and what it then says of the sound: each role
+/// that is on the app's output goes back (`give_back`, which returns the
+/// roles Windows kept there), `settle` lets Windows be read again, and the
+/// sound is "on" one of the PC's outputs only when none of the three roles
+/// is on the app's output any more. `None`, having changed nothing more,
+/// once `alone` says a copy of the app runs again.
+#[cfg(any(windows, test))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hand_back_for_watcher(
+    outputs: &dyn Outputs,
+    used_last: &[PcOutputId],
+    original: PlaybackBack,
+    saved_calls: Option<PcOutputId>,
+    name: &str,
+    alone: &dyn Fn() -> bool,
+    give_back: &mut dyn FnMut(&HandbackPlan) -> Vec<Role>,
+    settle: &mut dyn FnMut(),
+) -> Option<crate::watcher::SoundAfter> {
+    use crate::watcher::SoundAfter;
+    let ours = outputs.our_output();
+    let on_ours = |ours: &Option<PcOutputId>| -> Vec<Role> {
+        match ours {
+            Some(ours) => ALL_ROLES.iter().copied().filter(|r| outputs.default_for(*r).as_ref() == Some(ours)).collect(),
+            None => Vec::new(),
+        }
+    };
+    let held = on_ours(&ours);
+    if !alone() {
+        return None;
+    }
+    if !held.is_empty() {
+        let plan = HandbackPlan::for_outputs(outputs, used_last, original, saved_calls, name.to_string());
+        let kept = give_back(&plan);
+        if !kept.is_empty() {
+            log::warn!("watcher: Windows kept {kept:?} on the app's output");
         }
     }
+    if !alone() {
+        return None;
+    }
+    settle();
+    let list = outputs.list();
+    if list.is_empty() {
+        // Not even the app's output: nothing plays anywhere.
+        return Some(SoundAfter::NoOutput);
+    }
+    let ours = outputs.our_output().or(ours);
+    // Sound is back when every role is: one that is still on the app's
+    // output (calls, or media) goes nowhere while the app doesn't run.
+    if !on_ours(&ours).is_empty() {
+        return Some(SoundAfter::MayBeOnApp);
+    }
+    Some(match outputs.default_output() {
+        Some(id) => match list.iter().find(|o| o.id == id) {
+            Some(o) => {
+                let models: Vec<_> = list.iter().map(OutputInfo::to_model).collect();
+                SoundAfter::On { output: o.to_model().label_among(&models), moved: !held.is_empty() }
+            }
+            None => SoundAfter::MayBeOnApp,
+        },
+        None => SoundAfter::MayBeOnApp,
+    })
 }
 
 /// What happens to the sound if the app ends without quitting.
@@ -593,7 +671,7 @@ impl Outputs for NoSwitch {
     fn volume(&self, id: &PcOutputId) -> Option<(u8, bool)> {
         self.0.volume(id)
     }
-    fn set_volume(&self, id: &PcOutputId, level: u8, muted: bool) -> Result<(), String> {
+    fn set_volume(&self, id: &PcOutputId, level: Option<u8>, muted: Option<bool>) -> Result<(), String> {
         self.0.set_volume(id, level, muted)
     }
 }
@@ -617,7 +695,7 @@ impl Outputs for Passive {
     fn volume(&self, _: &PcOutputId) -> Option<(u8, bool)> {
         None
     }
-    fn set_volume(&self, _: &PcOutputId, _: u8, _: bool) -> Result<(), String> {
+    fn set_volume(&self, _: &PcOutputId, _: Option<u8>, _: Option<bool>) -> Result<(), String> {
         Err("this platform can't set an output's level".into())
     }
 }

@@ -883,7 +883,7 @@ fn pc_volume_readout_mute_and_phone_gestures_follow_the_named_output() {
         let mut r = Rig::on(App::for_tests());
         r.app.user_config.lock().unwrap().only_some_apps = selected_apps;
         r.windows.set_output_on(MONITOR, true);
-        r.windows.set_volume(&output(MONITOR), 65, false).unwrap();
+        r.windows.set_volume(&output(MONITOR), Some(65), Some(false)).unwrap();
         r.windows.app_plays("Music", MONITOR, Some(0.5));
         r.driver.look();
         let v = view(r.driver.scene(), None, false, 1);
@@ -905,7 +905,7 @@ fn the_pc_volume_control_adjusts_the_only_output_playing_music() {
     use crate::platform::{fake::MONITOR, Outputs};
     let mut r = Rig::on(App::for_tests());
     r.windows.set_output_on(MONITOR, true);
-    r.windows.set_volume(&output(MONITOR), 65, false).unwrap();
+    r.windows.set_volume(&output(MONITOR), Some(65), Some(false)).unwrap();
     r.windows.app_plays("Music", MONITOR, Some(0.5));
     r.driver.look();
     assert_eq!(r.default(), output(SPEAKERS));
@@ -919,7 +919,7 @@ fn the_pc_volume_control_adjusts_the_only_output_playing_music() {
 // Core Audio serves reads from its last poll but writes to the live endpoint.
 struct PolledOutputs {
     seen: Arc<FakePlatform>,
-    write_volume: Box<dyn Fn(&PcOutputId, u8, bool) -> Result<(), String> + Send + Sync>,
+    write_volume: Box<dyn Fn(&PcOutputId, Option<u8>, Option<bool>) -> Result<(), String> + Send + Sync>,
 }
 
 impl crate::platform::Outputs for PolledOutputs {
@@ -929,7 +929,7 @@ impl crate::platform::Outputs for PolledOutputs {
     fn list(&self) -> Vec<crate::platform::OutputInfo> { self.seen.list() }
     fn set_default(&self, id: &PcOutputId, roles: &[Role]) -> Result<(), String> { self.seen.set_default(id, roles) }
     fn volume(&self, id: &PcOutputId) -> Option<(u8, bool)> { self.seen.volume(id) }
-    fn set_volume(&self, id: &PcOutputId, level: u8, muted: bool) -> Result<(), String> {
+    fn set_volume(&self, id: &PcOutputId, level: Option<u8>, muted: Option<bool>) -> Result<(), String> {
         (self.write_volume)(id, level, muted)
     }
 }
@@ -948,9 +948,47 @@ fn moving_the_pc_slider_preserves_a_windows_mute_since_the_last_poll() {
     let mut r = Rig::with_platform(App::for_tests(), seen, platform);
     let owner = crate::model::panel::panel(&r.driver.scene()).place.volume.unwrap().owner.unwrap();
     let speakers = output(SPEAKERS);
-    live.set_volume(&speakers, 40, true).unwrap();
+    live.set_volume(&speakers, Some(40), Some(true)).unwrap();
     r.send(Command::SetVolume { owner, level: 8 });
     assert_eq!(live.volume(&speakers), Some((8, true)), "moving the PC slider cleared the live mute");
+}
+
+/// The rule, from every surface that changes this PC's level: a change of
+/// the level writes the level and nothing else, a change of mute the mute
+/// and nothing else, so neither puts back what Windows had at the last poll.
+#[test]
+fn a_pc_level_change_writes_only_the_level_and_a_mute_change_only_the_mute() {
+    use crate::model::command::VolumeOwner;
+    use crate::platform::Outputs;
+    for from in [Surface::Panel, Surface::Phone, Surface::Api, Surface::CommandLine, Surface::Shortcut] {
+        let seen = FakePlatform::new();
+        let live = FakePlatform::new();
+        let endpoint = live.clone();
+        let (wrote, writes) = unbounded();
+        let mut platform = seen.platform();
+        platform.outputs = Arc::new(PolledOutputs {
+            seen: seen.clone(),
+            write_volume: Box::new(move |id, level, muted| {
+                let _ = wrote.send((id.clone(), level, muted));
+                endpoint.set_volume(id, level, muted)
+            }),
+        });
+        let mut r = Rig::with_platform(App::for_tests(), seen, platform);
+        let speakers = output(SPEAKERS);
+        let owner = VolumeOwner::PcOutput(speakers.clone());
+        // Since the last poll, someone muted the output in Windows and moved its slider.
+        live.set_volume(&speakers, Some(55), Some(true)).unwrap();
+
+        r.driver.command(from, &Command::SetVolume { owner: owner.clone(), level: 8 }).unwrap();
+        assert_eq!(writes.try_recv(), Ok((speakers.clone(), Some(8), None)), "{from:?}: a level change");
+        assert_eq!(live.volume(&speakers), Some((8, true)), "{from:?}: the level change undid the mute");
+
+        live.set_volume(&speakers, Some(55), None).unwrap();
+        r.driver.command(from, &Command::SetMuted { owner, muted: false }).unwrap();
+        assert_eq!(writes.try_recv(), Ok((speakers.clone(), None, Some(false))), "{from:?}: a mute change");
+        assert_eq!(live.volume(&speakers), Some((55, false)), "{from:?}: the mute change put an old level back");
+        assert!(writes.try_recv().is_err(), "{from:?}: nothing else was written");
+    }
 }
 
 #[test]
@@ -970,7 +1008,7 @@ fn a_speaker_level_reaches_the_driver_when_windows_refuses_the_endpoint_write() 
     app.set_windows_volume_push(move |mb, muted| { pushed.send((mb, muted))?; Ok(()) });
     let engine = crate::engine::Engine::start(app.clone(), platform).unwrap();
     app.speaker_reported_level(Some(43), Some(true));
-    assert_eq!(attempts.recv_timeout(WAIT).unwrap(), (output(OURS), 43, true));
+    assert_eq!(attempts.recv_timeout(WAIT).unwrap(), (output(OURS), Some(43), Some(true)));
     let push = pushes.recv_timeout(Duration::from_secs(2));
     engine.quit();
     assert_eq!(push, Ok((crate::volume_sync::sonos_to_millibels(43), true)), "the fallback missed the speaker change");
@@ -982,7 +1020,7 @@ fn relaunch_uses_the_pc_output_chosen_in_windows_while_the_app_was_closed() {
     let mut first = Rig::on(App::for_tests());
     let windows = first.windows.clone();
     windows.set_output_on(MONITOR, true);
-    windows.set_volume(&output(MONITOR), 65, false).unwrap();
+    windows.set_volume(&output(MONITOR), Some(65), Some(false)).unwrap();
     first.driver.look();
     first.send(Command::SwitchOutput(output(MONITOR)));
     first.settle();
@@ -1029,7 +1067,7 @@ fn a_refused_pc_output_stays_unselected_and_can_be_picked_again() {
     use crate::platform::Outputs;
     let mut r = Rig::on(App::for_tests());
     r.windows.set_output_on(MONITOR, true);
-    r.windows.set_volume(&output(MONITOR), 65, false).unwrap();
+    r.windows.set_volume(&output(MONITOR), Some(65), Some(false)).unwrap();
     r.windows.app_plays("Music", SPEAKERS, Some(0.5));
     r.driver.look();
     r.windows.refuse_switches(true);

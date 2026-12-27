@@ -50,6 +50,8 @@ pub mod watcher;
 pub mod now_playing;
 #[cfg(windows)]
 pub mod wasapi_source;
+#[cfg(any(windows, test))]
+mod wasapi_mix;
 
 #[cfg(any(windows, test))]
 #[path = "ioctl_source/removal.rs"]
