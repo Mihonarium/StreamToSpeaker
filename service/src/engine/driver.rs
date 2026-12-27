@@ -448,6 +448,41 @@ mod tests {
         engine.quit();
     }
 
+    /// The rule: after the app has written a level to Windows, Windows has
+    /// it, whatever the app wrote the time before. Someone can have moved
+    /// the slider or muted the output in Windows in between.
+    #[test]
+    fn a_level_the_app_wrote_before_is_written_again_after_windows_changed_it() {
+        use crate::platform::{fake::OURS, Outputs};
+        let windows = FakePlatform::new();
+        let app = App::for_tests();
+        let engine = Engine::start(app.clone(), windows.platform()).unwrap();
+        let shows = |want: (u8, bool), when: &str| {
+            let until = std::time::Instant::now() + Duration::from_secs(2);
+            while windows.level_of(OURS) != Some(want) {
+                assert!(std::time::Instant::now() < until, "{when}: Windows has {:?}, not {want:?}", windows.level_of(OURS));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        app.speaker_reported_level(Some(43), Some(false));
+        shows((43, false), "the speaker's level and mute at first");
+        // Someone mutes the output in Windows, and the app has followed.
+        let ours = windows.our_output().expect("the app's output");
+        windows.set_volume(&ours, None, Some(true)).unwrap();
+        app.vsync.note_muted(true);
+        // The speaker is unmuted with its own remote: the level and mute the
+        // app wrote last time.
+        app.speaker_reported_level(None, Some(false));
+        shows((43, false), "after the speaker was unmuted");
+        // The same with the slider: moved in Windows, then the speaker goes
+        // back to the level the app wrote last.
+        windows.set_volume(&ours, Some(70), None).unwrap();
+        assert_eq!(app.vsync.driver_changed(70), Some(70), "the move in Windows is one the app follows");
+        app.speaker_reported_level(Some(43), None);
+        shows((43, false), "after the speaker went back to its level");
+        engine.quit();
+    }
+
     #[test]
     fn the_first_start_distinguishes_a_fresh_install_from_a_used_legacy_config() {
         for used in [false, true] {
