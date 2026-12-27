@@ -122,8 +122,9 @@ const TOP_BACK_LEFT: u32 = 0x8000;
 const TOP_BACK_CENTER: u32 = 0x1_0000;
 const TOP_BACK_RIGHT: u32 = 0x2_0000;
 
-/// The layout Windows means by a number of channels when a format names
-/// none: mono, stereo, 2.1, quadraphonic, 4.1, 5.1, 6.1 and 7.1.
+/// The layout taken for a number of channels when a format names none:
+/// mono, stereo, 2.1, quadraphonic, 5.0, 5.1, 6.1 and 7.1, the positions
+/// XAudio2 assumes for a format without a channel mask.
 fn usual_layout(channels: u16) -> Option<u32> {
     let front = FRONT_LEFT | FRONT_RIGHT;
     let back = BACK_LEFT | BACK_RIGHT;
@@ -132,7 +133,7 @@ fn usual_layout(channels: u16) -> Option<u32> {
         2 => front,
         3 => front | LOW_FREQUENCY,
         4 => front | back,
-        5 => front | LOW_FREQUENCY | back,
+        5 => front | FRONT_CENTER | SIDE_LEFT | SIDE_RIGHT,
         6 => front | FRONT_CENTER | LOW_FREQUENCY | back,
         7 => front | FRONT_CENTER | LOW_FREQUENCY | back | BACK_CENTER,
         8 => front | FRONT_CENTER | LOW_FREQUENCY | back | SIDE_LEFT | SIDE_RIGHT,
@@ -168,9 +169,9 @@ pub(crate) struct Downmix {
 impl Downmix {
     /// For an output of `channels` channels that stand where Windows'
     /// channel mask says. Without a mask (or with one that names another
-    /// number of speakers) they stand as Windows usually lays out that
-    /// many; where that isn't known either, the first two are left and
-    /// right and the rest is left out.
+    /// number of speakers) they stand in the usual layout for that many;
+    /// where there is none, the first two are left and right and the rest
+    /// is left out.
     pub(crate) fn for_layout(channels: u16, mask: Option<u32>) -> Self {
         let n = usize::from(channels);
         let shares = match n {
