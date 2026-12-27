@@ -1,0 +1,34 @@
+name: Software OpenGL
+description: >
+  Hosted Windows machines have no graphics driver, and the OpenGL Windows
+  has without one (1.1) is less than the app's windows need. This installs
+  Mesa from the image's MSYS2, which draws OpenGL in software, and says
+  where its opengl32.dll and the DLLs it needs are: STS_MESA_BIN, for the
+  steps that follow. A program finds that opengl32.dll first when it sits
+  in the program's own folder.
+
+  Mesa comes from MSYS2's UCRT64 repository; the MINGW64 one no longer has
+  it. It is not pinned: `pacman -Sy` installs the mirrors' current Mesa and
+  what it needs over the image's older MSYS2, which MSYS2 doesn't support
+  (a partial upgrade), so two runs can draw with different Mesa versions,
+  and some day this step can fail for reasons that have nothing to do with
+  the app. When it fails (a package that is gone, a dependency or file
+  conflict, a missing library when the app starts), look at what MSYS2
+  calls the package now, or update MSYS2 as a whole first (`pacman -Syu
+  --noconfirm`, run twice: the first may update only pacman itself), or
+  run again once the image has a newer MSYS2.
+
+runs:
+  using: composite
+  steps:
+    - shell: pwsh
+      run: |
+        $msys = "C:\msys64"
+        if (-not (Test-Path "$msys\usr\bin\bash.exe")) { throw "this image has no MSYS2 at $msys" }
+        $bin = "$msys\ucrt64\bin"
+        if (-not (Test-Path "$bin\opengl32.dll")) {
+            & "$msys\usr\bin\bash.exe" -lc "pacman -Sy --noconfirm --needed mingw-w64-ucrt-x86_64-mesa"
+            if ($LASTEXITCODE -ne 0) { throw "pacman couldn't install Mesa" }
+        }
+        if (-not (Test-Path "$bin\opengl32.dll")) { throw "MSYS2's Mesa brought no opengl32.dll" }
+        "STS_MESA_BIN=$bin" >> $env:GITHUB_ENV

@@ -389,18 +389,14 @@ jobs:
         run: .github/scripts/Test-InstallerLifecycle.ps1 -Phase reinstall-in-app
 
       # The installed app's windows use OpenGL. Mesa draws them in software
-      # on this machine, which has no display driver.
+      # on this machine, which has no display driver. The script finds it
+      # through STS_MESA_BIN, which the action sets.
       - name: Install software OpenGL for the watched app
         id: mesa
         if: matrix.chain == 'fresh-install'
         timeout-minutes: 5
         continue-on-error: true
-        shell: pwsh
-        run: |
-          if (-not (Test-Path 'C:\msys64\mingw64\bin\opengl32.dll')) {
-              & C:\msys64\usr\bin\bash.exe -lc "pacman -Sy --noconfirm --needed mingw-w64-x86_64-mesa"
-              if ($LASTEXITCODE -ne 0) { throw "Could not install Mesa" }
-          }
+        uses: ./.github/actions/software-opengl
 
       - name: Silent update while the app and its watcher run
         id: running_app

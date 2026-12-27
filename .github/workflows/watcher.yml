@@ -77,18 +77,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 
       # Hosted machines have no graphics driver, and the app's windows need
-      # more OpenGL than Windows has without one: Mesa from the image's MSYS2
-      # draws it in software, from the program's own folder (as in
-      # panel-click.yml, which says what to do when this step fails).
+      # more OpenGL than Windows has without one: Mesa draws it in software,
+      # from the program's own folder (the action says what to do when it
+      # fails).
+      - name: Install software OpenGL
+        uses: ./.github/actions/software-opengl
+
       - name: Put the app next to Mesa's OpenGL
         shell: pwsh
         run: |
-          $msys = "C:\msys64"
-          if (-not (Test-Path "$msys\usr\bin\bash.exe")) { throw "this image has no MSYS2 at $msys" }
-          & "$msys\usr\bin\bash.exe" -lc "pacman -Sy --noconfirm --needed mingw-w64-x86_64-mesa"
-          if ($LASTEXITCODE -ne 0) { throw "pacman couldn't install Mesa" }
-          $bin = "$msys\mingw64\bin"
-          if (-not (Test-Path "$bin\opengl32.dll")) { throw "MSYS2's Mesa brought no opengl32.dll" }
+          $bin = $env:STS_MESA_BIN
           Copy-Item "service\target\release\stream-to-speaker.exe" $bin
           "APP_EXE=$bin\stream-to-speaker.exe" >> $env:GITHUB_ENV
 

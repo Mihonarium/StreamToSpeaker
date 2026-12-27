@@ -1032,7 +1032,8 @@ class PanelClick(unittest.TestCase):
         refs = [(ref, rest) for where, ref, rest in uses_lines() if where.startswith(f"workflows/{self.NAME}:")]
         self.assertGreater(len(refs), 0)
         self.assertEqual([ref for ref, rest in refs
-                          if not (PINNED_RE.fullmatch(ref) and VERSION_COMMENT_RE.fullmatch(rest))], [])
+                          if not ref.startswith("./")
+                          and not (PINNED_RE.fullmatch(ref) and VERSION_COMMENT_RE.fullmatch(rest))], [])
         self.assertFalse([ref for ref, _ in refs if ref.startswith("actions/cache")])
         caches = [step for steps in jobs_steps(self.NAME).values() for step in steps
                   if (step_field(step, "uses") or "").startswith("Swatinem/rust-cache@")]
@@ -1120,7 +1121,8 @@ class Watcher(unittest.TestCase):
         refs = [(ref, rest) for where, ref, rest in uses_lines() if where.startswith(f"workflows/{self.NAME}:")]
         self.assertGreater(len(refs), 0)
         self.assertEqual([ref for ref, rest in refs
-                          if not (PINNED_RE.fullmatch(ref) and VERSION_COMMENT_RE.fullmatch(rest))], [])
+                          if not ref.startswith("./")
+                          and not (PINNED_RE.fullmatch(ref) and VERSION_COMMENT_RE.fullmatch(rest))], [])
         caches = [step for steps in jobs_steps(self.NAME).values() for step in steps
                   if (step_field(step, "uses") or "").startswith("Swatinem/rust-cache@")]
         self.assertEqual([step_with(step, "save-if") for step in caches], ["false"])
@@ -1192,7 +1194,8 @@ class DisplayRecoveryWorkflow(unittest.TestCase):
         refs = [(ref, rest) for where, ref, rest in uses_lines() if where.startswith(f"workflows/{self.NAME}:")]
         self.assertGreater(len(refs), 0)
         self.assertEqual([ref for ref, rest in refs
-                          if not (PINNED_RE.fullmatch(ref) and VERSION_COMMENT_RE.fullmatch(rest))], [])
+                          if not ref.startswith("./")
+                          and not (PINNED_RE.fullmatch(ref) and VERSION_COMMENT_RE.fullmatch(rest))], [])
         self.assertFalse([ref for ref, _ in refs if ref.startswith("actions/cache")])
         caches = [step for step in jobs_steps(self.NAME)["recover"]
                   if (step_field(step, "uses") or "").startswith("Swatinem/rust-cache@")]

@@ -67,6 +67,14 @@ jobs:
             exit 1
           }
 
+      # As the panel click test does: hosted machines have no graphics
+      # driver, and Mesa draws OpenGL in software. It is installed here,
+      # while this run's own commit is the only code on the machine: the
+      # action is this repository's, and nothing of the commit the app is
+      # built from has been checked out or run yet.
+      - name: Install software OpenGL
+        uses: ./.github/actions/software-opengl
+
       - name: Check out the commit to build the app from
         if: inputs.app_ref != ''
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -106,18 +114,12 @@ jobs:
           $built = (Resolve-Path "$src/target/release/stream-to-speaker.exe").Path
           "APP_BUILT=$built" >> $env:GITHUB_ENV
 
-      # As the panel click test does: hosted machines have no graphics
-      # driver, and Mesa from the image's MSYS2 draws OpenGL in software;
-      # its opengl32.dll is the one a program finds first in its own folder.
+      # Mesa's opengl32.dll is the one a program finds first in its own
+      # folder.
       - name: Put the app next to Mesa's OpenGL
         shell: pwsh
         run: |
-          $msys = "C:\msys64"
-          if (-not (Test-Path "$msys\usr\bin\bash.exe")) { throw "this image has no MSYS2 at $msys" }
-          & "$msys\usr\bin\bash.exe" -lc "pacman -Sy --noconfirm --needed mingw-w64-x86_64-mesa"
-          if ($LASTEXITCODE -ne 0) { throw "pacman couldn't install Mesa" }
-          $bin = "$msys\mingw64\bin"
-          if (-not (Test-Path "$bin\opengl32.dll")) { throw "MSYS2's Mesa brought no opengl32.dll" }
+          $bin = $env:STS_MESA_BIN
           Copy-Item $env:APP_BUILT $bin
           "APP_EXE=$bin\stream-to-speaker.exe" >> $env:GITHUB_ENV
 
