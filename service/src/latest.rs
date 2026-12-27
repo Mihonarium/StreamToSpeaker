@@ -3,6 +3,11 @@
 //! again, and a value counts as applied only once applying it worked. Used
 //! where several places ask for something slow and only the last request
 //! matters (the Windows device's name).
+//!
+//! "Already applied" is the worker's memory, so it holds only for a thing
+//! nobody else changes. For one that others change too (the level of the
+//! app's output, which a person moves in Windows), [`Latest::for_shared`]
+//! applies every value asked for.
 
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -26,6 +31,17 @@ impl<T: Clone + PartialEq + Send + 'static> Latest<T> {
     /// A worker thread named `name` that applies values with `apply`, which
     /// says whether it worked.
     pub fn new(name: &str, apply: impl Fn(&T) -> bool + Send + 'static) -> Self {
+        Self::start(name, apply, true)
+    }
+
+    /// As [`Self::new`], for a thing others change too: a value equal to
+    /// the last one applied is applied again, because the thing may no
+    /// longer have it.
+    pub fn for_shared(name: &str, apply: impl Fn(&T) -> bool + Send + 'static) -> Self {
+        Self::start(name, apply, false)
+    }
+
+    fn start(name: &str, apply: impl Fn(&T) -> bool + Send + 'static, ours_alone: bool) -> Self {
         let shared = Arc::new((
             Mutex::new(State { wanted: None, applied: None, asked: 0, done: 0 }),
             Condvar::new(),
@@ -40,7 +56,7 @@ impl<T: Clone + PartialEq + Send + 'static> Latest<T> {
                         st = wake.wait(st).unwrap();
                     }
                     let value = st.wanted.take().unwrap();
-                    let already = st.applied.as_ref() == Some(&value);
+                    let already = ours_alone && st.applied.as_ref() == Some(&value);
                     (value, st.asked, already)
                 };
                 let worked = already || apply(&value);
@@ -144,6 +160,23 @@ mod tests {
         let third = latest.want("kitchen");
         assert!(latest.wait(third, PATIENCE));
         assert!(started.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_thing_others_change_too_gets_the_same_value_again() {
+        let (started_tx, started) = unbounded();
+        let latest = Latest::for_shared("test-latest-shared", move |v: &&'static str| {
+            let _ = started_tx.send(*v);
+            true
+        });
+        let first = latest.want("forty");
+        assert_eq!(started.recv_timeout(PATIENCE), Ok("forty"));
+        assert!(latest.wait(first, PATIENCE));
+        // Someone else may have changed it since: applied again.
+        let again = latest.want("forty");
+        assert_eq!(started.recv_timeout(PATIENCE), Ok("forty"));
+        assert!(latest.wait(again, PATIENCE));
+        assert_eq!(latest.applied(), Some("forty"));
     }
 
     #[test]

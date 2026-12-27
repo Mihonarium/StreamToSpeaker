@@ -83,7 +83,9 @@ impl Engine {
             let outputs = platform.outputs.clone();
             // The worker lives as long as the process: it doesn't keep the app.
             let written = Arc::downgrade(&app);
-            let levels = crate::latest::Latest::new("stream-to-speaker-windows-level", move |(id, level, muted): &(crate::model::PcOutputId, u32, bool)| {
+            // A person moves this level in Windows too, so one equal to the
+            // last the app wrote is written again.
+            let levels = crate::latest::Latest::for_shared("stream-to-speaker-windows-level", move |(id, level, muted): &(crate::model::PcOutputId, u32, bool)| {
                 // Queued is not written: what Windows answers decides.
                 let answer = outputs.set_volume(id, Some(*level as u8), Some(*muted));
                 match written.upgrade() {
