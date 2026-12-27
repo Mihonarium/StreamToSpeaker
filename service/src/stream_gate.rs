@@ -605,18 +605,18 @@ mod tests {
             assert!(reads("192.168.1.50", mode, true, true, true, false), "the speaker that plays or a device allowed for it, {mode:?}");
             assert_eq!(reads("192.168.1.60", mode, true, true, false, false), mode != AlwaysBlock, "another device while a speaker plays, {mode:?}");
         }
-        // Settings: each sentence names a reader. What it says of the time
-        // and of the choice is what the gate does for that reader.
+        // Settings speaks of devices: the time it gives (while a speaker
+        // plays) covers both of its sentences about them, and the one that
+        // says the choice makes no difference names only readers for whom
+        // the gate's answer is the same under every choice.
         let said = crate::model::text::t!(crate::model::text::Lang::English, ListeningExplanation);
         let modes = [TellMe, AlwaysAllow, AlwaysBlock];
-        for (who, peer, granted) in [("a device on this network", "192.168.1.60", false),
-            ("devices you allow", "192.168.1.50", true), ("Programs on this PC", "127.0.0.1", false)] {
-            let sentence = said.split(". ").find(|s| s.contains(who)).unwrap_or_else(|| panic!("nothing about {who}: {said}"));
-            let with_no_speaker = modes.iter().all(|mode| reads(peer, *mode, true, false, granted, false));
+        let (_, of_devices) = said.split_once("While a speaker plays, ").unwrap_or_else(|| panic!("no time given: {said}"));
+        assert!(!said.contains("always"), "“always” of readers who need a speaker that plays: {said}");
+        for (who, peer, granted) in [("a device on this network", "192.168.1.60", false), ("devices you allow", "192.168.1.50", true)] {
+            let sentence = of_devices.split(". ").find(|s| s.contains(who)).unwrap_or_else(|| panic!("nothing about {who}: {said}"));
+            assert!(modes.iter().all(|mode| !reads(peer, *mode, true, false, granted, false)), "set-up: {who} needs a speaker that plays");
             let whatever_is_chosen = modes.iter().all(|mode| reads(peer, *mode, true, true, granted, false));
-            assert_eq!(sentence.contains("at any time"), with_no_speaker, "{sentence}");
-            assert_eq!(sentence.contains("While a speaker plays") || sentence.contains("while it plays"), !with_no_speaker, "{sentence}");
-            assert!(with_no_speaker || !sentence.contains("always"), "“always” of a reader who needs a speaker that plays: {sentence}");
             assert_eq!(sentence.contains("whatever you choose here"), whatever_is_chosen, "{sentence}");
         }
         // The panel, after “Always block other devices”: the sentence that

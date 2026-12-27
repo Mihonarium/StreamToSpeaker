@@ -2478,7 +2478,7 @@ pub fn english(key: Key) -> Template {
         ListeningTellMe => text("Let it play and tell me"),
         ListeningAlwaysAllow => text("Always let it play"),
         ListeningAlwaysBlock => text("Always block it"),
-        ListeningExplanation => text("The stream is whatever is playing through Stream To Speaker. While a speaker plays, a device on this network that has the stream’s address can play it. The speaker you pick, the rooms grouped with it and devices you allow can while it plays, whatever you choose here. Programs on this PC can play it at any time, whatever you choose here."),
+        ListeningExplanation => text("The stream is whatever is playing through Stream To Speaker. While a speaker plays, a device on this network that has the stream’s address can play it. The speaker you pick, the rooms grouped with it and devices you allow can, whatever you choose here. A program on this PC can play it at any time."),
         ListeningAllowOthers => text("Always allow other devices"),
         ListeningBlockOthers => text("Always block other devices"),
         ListeningAllAllowed => text("Other devices can play the stream, and the app won’t tell you."),

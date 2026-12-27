@@ -445,8 +445,17 @@ fn levels_set_outside_the_panel_settle_and_song_titles_follow_other_sound() {
     let mut r = Rig::new(&fake, UserConfig::in_memory());
     r.playing();
     receive_pcm(&r.app);
-    r.driver.look();
-    let played = r.app.speaker_settings(DEN).last_played.unwrap();
+    // The stream server notes a delivery just after it wrote the sound, so
+    // the reader can have the sound first.
+    let end = Instant::now() + WAIT;
+    let played = loop {
+        r.driver.look();
+        if let Some(played) = r.app.speaker_settings(DEN).last_played {
+            break played;
+        }
+        assert!(Instant::now() < end, "the sound that reached the speaker was never noted");
+        std::thread::sleep(Duration::from_millis(2));
+    };
     r.app.vsync.window_changed(47);
     r.windows.app_plays("Music", OURS, None);
     let track = crate::now_playing::NowPlaying { title: "Song".into(), ..Default::default() };

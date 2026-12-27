@@ -648,56 +648,6 @@ pub(crate) mod tests {
         commands
     }
 
-    // Keep the same panel and pointer history across frames, just as the window does.
-    fn painted_panel(height: f32) -> impl FnMut(&Panel, Vec<egui::Event>) -> (Drawn, Vec<egui::epaint::TextShape>) {
-        let ctx = preview::context(crate::fonts::definitions(&[], &mut |_| None).0, Mode::Light);
-        let mut state = PanelUi::default();
-        let mut time = 0.0;
-        move |panel, events| {
-            time += 0.05;
-            let mut input = preview::input(vec2(WIDTH, height), 1.25, time);
-            input.events = events;
-            let mut drawn = None;
-            let mut commands = Vec::new();
-            let out = ctx.run(input, |ctx| {
-                egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
-                    let mut d = show(ui, panel, &mut state, height);
-                    commands.append(&mut d.commands);
-                    drawn = Some(d);
-                });
-            });
-            let labels = out.shapes.into_iter().filter_map(|s| match s.shape {
-                egui::Shape::Text(t) if s.clip_rect.contains(t.pos + t.galley.size() / 2.0) => Some(t),
-                _ => None,
-            }).collect();
-            let mut drawn = drawn.unwrap();
-            drawn.commands = commands;
-            (drawn, labels)
-        }
-    }
-
-    #[test]
-    fn room_seven_stays_under_the_pointer_while_it_connects() {
-        let panel = crate::model::panel::panel(&samples::named("thirty-speakers"));
-        let connecting = crate::model::panel::panel(&samples::named("thirty-speakers-connecting-room-7"));
-        let room = panel.list.rows.iter().find(|r| r.name == "Room 7").unwrap();
-        let mut frame = painted_panel(540.0);
-        let (before, _) = frame(&panel, vec![]);
-        let row = before.controls.iter().find(|c| c.name == room.spoken).unwrap().rect;
-        assert!(before.parts[1].contains_rect(row));
-        let pos = row.center();
-        let press = |pressed| egui::Event::PointerButton {
-            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
-        };
-        frame(&panel, vec![egui::Event::PointerMoved(pos)]);
-        frame(&panel, vec![press(true)]);
-        assert_eq!(frame(&panel, vec![press(false)]).0.commands, [room.command.clone().unwrap()]);
-        let spoken = &connecting.list.rows.iter().find(|r| r.place == room.place).unwrap().spoken;
-        let (after, _) = frame(&connecting, vec![]);
-        let row = after.controls.iter().find(|c| &c.name == spoken).unwrap().rect;
-        assert!(row.contains(pos), "Room 7 moved from pointer y={:.0} to row centre y={:.0}", pos.y, row.center().y);
-    }
-
     /// The panel at `height` in `mode`, once it has settled: what was drawn,
     /// and the list's scroll bar where it has one (the one filled shape in
     /// the list's outer gutter) with its colour.

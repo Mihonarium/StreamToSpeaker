@@ -3593,12 +3593,7 @@ impl App {
         // web API (which scripts can drive), the launch connect, a resync
         // (which leaves the session playing) or Enable.
         if self.is_airplay_newcomer(id) {
-            // Its name says what it is ("<speaker> — another receiver with
-            // the same ID: …").
-            return Err(Declined::Refused(format!(
-                "To play to “{}”, pick it in the Stream To Speaker window.",
-                self.speaker_name(id).unwrap_or_else(|| id.to_string())
-            )));
+            return Err(Declined::Refused(self.newcomer_refusal(id)));
         }
         if self.command_sink.get().is_some() {
             return self.play_and_wait_declined(from, id, None);
@@ -3699,10 +3694,7 @@ impl App {
     /// answer a code prompt (today's path, without the engine).
     pub(crate) fn select_speaker_now(self: &Arc<Self>, id: &str) -> Result<(), String> {
         if self.is_airplay_newcomer(id) {
-            return Err(format!(
-                "To play to “{}”, pick it in the Stream To Speaker window.",
-                self.speaker_name(id).unwrap_or_else(|| id.to_string())
-            ));
+            return Err(self.newcomer_refusal(id));
         }
         self.note_user_pick();
         // Claim the same `connecting` slot the background connects use, so
@@ -5704,10 +5696,7 @@ impl App {
                     // As before: Enable never plays to a receiver announcing
                     // another speaker's identity.
                     if self.is_airplay_newcomer(&id) {
-                        return Err(format!(
-                            "To play to “{}”, pick it in the Stream To Speaker window.",
-                            self.speaker_name(&id).unwrap_or_else(|| id.to_string())
-                        ));
+                        return Err(self.newcomer_refusal(&id));
                     }
                     crate::model::Command::Switch { place: place_of(&id), way: None }
                 }
@@ -5760,6 +5749,24 @@ impl App {
     /// so nothing it says may send a person to a button there.
     pub fn has_window(&self) -> bool {
         self.config.has_window
+    }
+
+    /// What a script, the phone or the command line is told when it asks
+    /// for a receiver that announces another speaker's identity: only a
+    /// person's pick in the window plays to it. The receiver's name says
+    /// what it is ("<speaker> — another receiver with the same ID: …"). A
+    /// run without a window says that there is none, and how to get one.
+    fn newcomer_refusal(&self, id: &str) -> String {
+        let name = self.speaker_name(id).unwrap_or_else(|| id.to_string());
+        if self.has_window() {
+            format!("To play to “{name}”, pick it in the {} window.", crate::PRODUCT_NAME)
+        } else {
+            format!(
+                "This run of {} has no window (it was started with --headless). To play to “{name}”, stop it, start it \
+                 without --headless and pick it in the window.",
+                crate::PRODUCT_NAME
+            )
+        }
     }
 
     /// How a run without a window, started with no speaker, can be given
@@ -13558,14 +13565,32 @@ mod tests {
     /// the only way to play to it.
     #[test]
     fn the_web_api_refuses_a_newcomer() {
-        let (app, _discovery) = airplay_test_app_with(conflict_discovery());
-        let err = app.select_speaker(KITCHEN_2).expect_err("refused");
-        assert_eq!(
-            err,
-            "To play to “Kitchen — another receiver with the same ID: Kitchen 2 (192.168.1.66)”, pick it in the Stream To \
-             Speaker window."
-        );
-        assert!(app.connecting_to().is_none());
+        // A run with the app's window sends the person to it; one without
+        // says that it has none.
+        for (has_window, expected) in [
+            (
+                true,
+                "To play to “Kitchen — another receiver with the same ID: Kitchen 2 (192.168.1.66)”, pick it in the Stream \
+                 To Speaker window.",
+            ),
+            (
+                false,
+                "This run of Stream To Speaker has no window (it was started with --headless). To play to “Kitchen — \
+                 another receiver with the same ID: Kitchen 2 (192.168.1.66)”, stop it, start it without --headless and \
+                 pick it in the window.",
+            ),
+        ] {
+            let discovery = conflict_discovery();
+            let app = App::with_settings(
+                AppConfig { advertise_ip: None, has_window, ..App::test_config() },
+                UserConfig::in_memory(),
+                None,
+                Some(discovery),
+            );
+            let err = app.select_speaker(KITCHEN_2).expect_err("refused");
+            assert_eq!(err, expected);
+            assert!(app.connecting_to().is_none());
+        }
     }
 
     /// `--player` never takes a newcomer, whatever it is asked for: not by

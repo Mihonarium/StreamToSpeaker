@@ -912,6 +912,11 @@ impl ReportDialog {
             if now.0 != below || (now.1 - line_h).abs() > 0.5 {
                 ui.data_mut(|d| d.insert_temp(devices_id, now));
                 ui.ctx().request_discard("the report's line about device details");
+                // The line's place and then its height each take a pass:
+                // where this frame has none left, the next one follows at
+                // once, so that a footer measured too short isn't left on
+                // screen.
+                ui.ctx().request_repaint();
             }
         }
         action

@@ -392,7 +392,7 @@ when the maker is unknown. How a delay change applies depends on the connection.
 | **AirPlay · Real time** | 300 ms before applying the receiver’s floor | 20–999 ms, subject to the receiver’s floor | by connecting again |
 | AirPlay speaker or HomePod, **AirPlay · Buffered** | 2000 ms | 1000–3000 ms on the general realtime stream, subject to the receiver’s floor | by connecting again on realtime, fixed at 2 s on the AirPlay 2 buffered stream |
 | HomePod on **AirPlay · Real time**, or a HomePod stereo pair | 200 ms | the HomePod’s floor to 2000 ms | by connecting again |
-| Sendspin speaker | what it reports (500 ms until it does) | up to 2000 ms added | by connecting again |
+| Sendspin speaker | what it reports (500 ms until it does); a stream that runs keeps its delay when the speaker then reports less, until the speaker connects again | up to 2000 ms added | by connecting again |
 | Music Assistant | set in Music Assistant | — | — |
 
 Over AirPlay:
@@ -474,8 +474,9 @@ Speaker quits* apply for the current run.
   the delay after a pause is smaller. Useful range 12-25; above 30 risks
   underrun.
 - Silence injection (default on; `--no-silence-injection` turns it off)
-  replaces silent packets with ~|4|-peak white noise after 500 ms so the
-  speaker doesn't treat the stream as dead.
+  replaces packets of digital silence with ~|4|-peak white noise after
+  500 ms so the speaker doesn't treat the stream as dead. Faint sound is
+  sent as it is.
 
 ## Update check
 

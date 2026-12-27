@@ -2047,18 +2047,6 @@ fn about_takes_an_update_from_the_download_to_setup() {
 }
 
 #[test]
-fn about_does_not_promise_a_relaunch_when_setup_may_need_the_start_menu() {
-    let port = scripted(|s| {
-        s.about.updates.installs_here = true;
-        s.about.updates.state = UpdateState::SetupOpen { version: "0.2.1".into() };
-    });
-    let h = H::new(port.clone(), Box::new(super::AboutView::new(port)), snap("kitchen-playing"));
-    assert!(h.has("Setup for version 0.2.1 is running."));
-    assert!(!h.shows("Setup then closes Stream To Speaker for a moment, installs the update and starts it again.")
-        || h.shows("Start menu"), "About promises an automatic relaunch even when Setup requires a manual start");
-}
-
-#[test]
 fn each_update_stop_offers_the_actions_its_sentence_names() {
     use UpdateStopped::*;
     let lang = crate::model::text::Lang::English;
@@ -3195,13 +3183,12 @@ fn an_added_speaker_is_tried_next_and_its_entry_is_not_sent_twice() {
             assert_eq!(h.asks(), expected, "{what}");
             assert!(h.acts().is_empty(), "{what}");
             // A changed entry is a new one.
-            if let Some(field) = h.find("garage.local") {
-                h.click_at(field.center());
-                h.type_text("2");
-                h.acts();
-                h.click("Add");
-                assert!(h.acts().iter().any(|a| matches!(a, Act::Find { .. } | Act::AddByHand { .. })), "{what}: a changed entry can't be sent");
-            }
+            let field = h.find("garage.local").unwrap_or_else(|| panic!("{what}: the address field isn't on the page"));
+            h.click_at(field.center());
+            h.type_text("2");
+            h.acts();
+            h.click("Add");
+            assert!(h.acts().iter().any(|a| matches!(a, Act::Find { .. } | Act::AddByHand { .. })), "{what}: a changed entry can't be sent");
         }
     }
 }

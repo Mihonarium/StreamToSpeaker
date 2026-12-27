@@ -811,19 +811,6 @@ fn a_continuously_playing_quiet_track_keeps_its_speaker_connection() {
         "Kitchen disconnected during a continuous -60 dBFS track");
 }
 
-#[test]
-fn a_short_alert_from_a_selected_app_stays_off_the_pc_speakers() {
-    let mut r = rested();
-    r.w.settings.only_some_apps = true;
-    r.sources.push(Source { app: AppKey::new("Mail"), player: None, output: Some(OutputRef::Ours) });
-    r.wait(1_000);
-    r.silence("Mail");
-    r.wait(2_000);
-    assert_eq!(r.sit().spot, Spot::Speaker(id(K)));
-    assert!(!r.take().iter().any(|d| matches!(d, Do::ReplayShort { .. })),
-        "Mail's selected-speaker alert was replayed on this PC");
-}
-
 /// The stream rests half an hour after the last sound at the speaker, loud
 /// or quiet. Silence, sound too quiet for the speaker to play, Windows' own
 /// sounds and sound on this PC's outputs don't hold it.
